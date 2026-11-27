@@ -110,6 +110,11 @@ class Stage3OriginalEngineHTTPTests(unittest.TestCase):
                 account_id=account,mailbox_id=sender,nonce=nonce,
                 criterion='HEADER Message-ID "<step3-inquiry-001@example.test>"')
             self.assertEqual(verified['folder'],'Sent')
+            self.assertEqual(verified['total_matches'],1)
+            evidence=verified['items'][0]['mime_evidence']
+            import hashlib
+            self.assertEqual(evidence['body_text_sha256'],hashlib.sha256(b'Synthetic example.\n').hexdigest())
+            self.assertNotIn('body_text',evidence)
             with self.assertRaises(ATTEST.AttestationError):
                 SENT.verify(data,public_b64=ATTEST.load_pin(self.pin,account),
                     account_id=account,mailbox_id=sender,nonce=ATTEST.nonce(),

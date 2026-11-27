@@ -130,6 +130,21 @@ def _mock_imap_result(engine,context,stream,after_uid,limit):
                                              after_uid=after_uid,limit=limit)
         raise LegacyContextError('Invalid synthetic stream')
 
+def _attach_exact_sent_mime_evidence(engine, found, folder, criterion):
+    # Same exact-match semantic proof for both real and synthetic transport.
+    if (folder=='Sent' and criterion.startswith('HEADER Message-ID "<')
+        and found.get('ok') is True and found.get('total_matches')==1
+        and len(found.get('items') or [])==1):
+        import multi_sales_sent_mime_digest as MIME
+        item=found['items'][0]
+        if item.get('message_id')==criterion[len('HEADER Message-ID "'): -1]:
+            with engine.imap_scan_session() as imap:
+                imap.max_read_bytes=MIME.MAX_MIME_BYTES
+                raw=imap.read('Sent',str(item['uid']))
+            item['mime_evidence']=MIME.evidence(raw)
+    return found
+
+
 def _mock_imap_metadata(engine,context,action,command):
     """Fake transport with the original bootstrap/history/thread parsers."""
     from unittest.mock import patch
@@ -151,6 +166,7 @@ def _mock_imap_metadata(engine,context,action,command):
         def recent_uids(self,folder,lookback):return ['7']
         def search(self,folder,criterion):return ['7']
         def read_headers(self,folder,uid):return raw.split(b'\n\n',1)[0]+b'\n\n'
+        def read(self,folder,uid):return raw
     with patch.object(engine,'imap_scan_session',return_value=FakeSession()):
         if action=='imap_bootstrap':
             return engine.imap_bootstrap_result(folder='INBOX',
@@ -159,8 +175,9 @@ def _mock_imap_metadata(engine,context,action,command):
             return engine.thread_headers_result(
                 folder='INBOX',message_id=command['message_id'])
         if action=='imap_history':
-            return engine.imap_history_search_result(
+            found=engine.imap_history_search_result(
                 folder=command['folder'],criterion=command['criterion'],limit=20)
+            return _attach_exact_sent_mime_evidence(engine,found,command['folder'],command['criterion'])
         raise LegacyContextError('Invalid synthetic metadata operation')
 
 def _scan_command(engine,context,command,*,signing_seed=None):
@@ -215,18 +232,10 @@ def _scan_command(engine,context,command,*,signing_seed=None):
             # not just headers. Restrict full-message reads to an exact,
             # unique Sent Message-ID lookup; return digests only. Do not
             # expose RFC822 bodies or attachments over the control channel.
-            if (action=='imap_history' and folder=='Sent' and
-                criterion.startswith('HEADER Message-ID "<') and
-                found.get('ok') is True and
-                found.get('total_matches')==1 and
-                len(found.get('items') or [])==1):
-                import multi_sales_sent_mime_digest as MIME
-                item=found['items'][0]
-                if item.get('message_id')==criterion[len('HEADER Message-ID "'):-1]:
-                    with engine.imap_scan_session() as imap:
-                        imap.max_read_bytes=MIME.MAX_MIME_BYTES
-                        raw=imap.read('Sent',str(item['uid']))
-                    item['mime_evidence']=MIME.evidence(raw)
+            # Synthetic metadata already attaches its digest inside the fake
+            # session. Never reopen an unmocked IMAP connection in test mode.
+            if not synthetic:
+                found=_attach_exact_sent_mime_evidence(engine,found,folder,criterion)
         if not isinstance(found,dict) or not isinstance(found.get('ok'),bool):
             raise LegacyContextError('Invalid original IMAP operation result')
         if len(json.dumps(found,ensure_ascii=True,default=str))>1024*1024:
