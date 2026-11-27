@@ -62,3 +62,4 @@ runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_runtime_rehearsal
 PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_business_rehearsal.py --bin /path/to/private/install/bin
 CRM_TEST_MODE=1 PYTHONPATH="$(pwd):$(pwd)/server" .venv/bin/python -m unittest test_multi_sales_formal_business test_multi_sales_original_ui_contract test_p11_page_queries test_database_access test_schema_version_manager test_postgres_value_preflight test_p12_live_ledger_projection test_account_limit_config test_approval_budget_service
 ```
+- 发布验收：65e2514源码已推送；2026-11-28 06:12左右等待自然空闲45s超时，发布任务明确返回“No idle window; services were not held”，未重启、未设置hold。P3-3A生产SQLite代码仍待安全发布；PG未启用。下次继续时先确认最新HEAD及生产发布状态，再按原发布保护流程处理。P3-3B为下一开发子阶段。
