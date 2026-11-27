@@ -1,6 +1,8 @@
 """Read-only per-account queue state for CRM operator diagnostics."""
 from __future__ import annotations
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from pathlib import Path
 from multi_sales_crm_scheduler_adapter import due_in_beijing
 
@@ -9,8 +11,7 @@ def inspect_account_queue_readonly(queue_path:Path,*,account_id:str,owner_user_i
     if not path.is_file():
         return {"account_id":account_id,"state":"not_enrolled","total":0,
                 "queued_due":0,"queued_future":0,"uncertain":0,"cancelled":0}
-    uri=path.resolve().as_uri()+"?mode=ro"
-    with sqlite3.connect(uri,uri=True,timeout=5) as db:
+    with closing(SQLITE.read_only(path,timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         rows=db.execute("""SELECT send_at_beijing,state FROM m664_offline_handoffs
              WHERE account_id=? AND owner_user_id=? AND sender=?""",

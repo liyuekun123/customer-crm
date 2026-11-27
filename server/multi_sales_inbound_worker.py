@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import threading
 import time
 import uuid
@@ -85,7 +86,7 @@ def _acquire(conn_factory, owner: str, account: str, stream: str,
     token = uuid.uuid4().hex
     conn = conn_factory()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         if maintenance_hold_active():
             conn.rollback()
             return None, "inbound_maintenance_hold"
@@ -132,7 +133,7 @@ def _finish(conn_factory, *, account: str, stream: str, folder: str,
             token: str, result: dict):
     conn = conn_factory()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         conn.execute(
             """UPDATE email_account_sync_leases
                SET lease_token=NULL,worker_id=NULL,lease_expires_at=0,
@@ -197,6 +198,7 @@ def run_one(*, owner_user_id: str, account_id: str, stream: str,
     try:
         conn=conn_factory()
         try:
+            SQLITE.require_no_transaction(conn)
             result=PIPE.process_batch(conn,owner_user_id=owner_user_id,
                     account_id=account_id,stream=stream,folder=folder,
                     limit=min(25,max(1,int(limit))),transport=transport)
@@ -243,7 +245,7 @@ def run_one(*, owner_user_id: str, account_id: str, stream: str,
         audit=None
         try:
             audit=conn_factory()
-            audit.execute("BEGIN IMMEDIATE")
+            SQLITE.begin_write(audit)
             audit.execute(
                 """INSERT INTO email_account_sync_runs(
                    id,account_id,stream,folder,worker_id,started_at,

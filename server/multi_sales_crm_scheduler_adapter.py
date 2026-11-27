@@ -4,6 +4,8 @@ Production paths are read-only; fake delivery remains disabled outside tests.
 """
 from __future__ import annotations
 import os,re,sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -26,9 +28,8 @@ def discover_approved_readonly(crm_database:Path,spec,*,limit:int=50):
     """Discover account-owned pending handoffs without modifying CRM."""
     if not isinstance(limit,int) or not 1<=limit<=100:
         raise SchedulerAdapterError("Invalid discovery limit")
-    uri=Path(crm_database).resolve().as_uri()+"?mode=ro"
     try:
-        with sqlite3.connect(uri,uri=True,timeout=5) as db:
+        with closing(SQLITE.read_only(crm_database,timeout=5)) as db:
             db.row_factory=sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             candidates=db.execute("""SELECT e.id,e.approved_content_hash,e.send_at_beijing

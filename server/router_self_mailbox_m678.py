@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request
@@ -32,8 +34,7 @@ def _identity(req):
     if SCOPE.active_company()!="LANJING" or role not in ("admin","sales") or not actor:
         raise HTTPException(403,"Employee identity unavailable")
     try:
-        with sqlite3.connect(SCOPE.selected_db().resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as db:
+        with closing(SQLITE.read_only(SCOPE.selected_db().resolve(), timeout=5)) as db:
             db.execute("PRAGMA query_only=ON")
             row=db.execute("SELECT role,status FROM crm_users WHERE id=?",(actor,)).fetchone()
     except sqlite3.Error:
@@ -102,8 +103,7 @@ def _smtp_owner_spec(actor):
     db=SCOPE.selected_db()
     root=Path(__file__).resolve().parents[1]/"runtime"
     try:
-        with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as con:
+        with closing(SQLITE.read_only(db.resolve(), timeout=5)) as con:
             con.execute("PRAGMA query_only=ON")
             rows=con.execute(
                 """SELECT a.id FROM channel_accounts a
@@ -271,7 +271,7 @@ def workspace_inbox(req:Request,limit:int=20):
     requested=max(1,min(int(limit),50))
     try:
         import multi_sales_inbound_review as REVIEWS
-        with sqlite3.connect(SCOPE.selected_db().resolve().as_uri()+'?mode=ro',uri=True,timeout=5) as con:
+        with closing(SQLITE.read_only(SCOPE.selected_db().resolve(), timeout=5)) as con:
             con.row_factory=sqlite3.Row
             con.execute('PRAGMA query_only=ON')
             items=[]

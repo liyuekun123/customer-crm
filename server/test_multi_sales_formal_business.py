@@ -224,6 +224,14 @@ class EmployeeBusinessTests(unittest.TestCase):
         changed=self.call("POST","/api/employee-workspace/channels/email/signature",{
             "signature_text":"Best regards,\nUpdated Test User\nQingdao Lanjing Chemical Co., Ltd.",
             "show_logo":False})
+        self.assertEqual(changed.status_code,409,changed.text)
+        unchanged=self.call("GET","/api/employee-workspace/channels").json()
+        self.assertEqual(unchanged["email"]["signature_text"],
+                         "Best regards,\nIris Test\nQingdao Lanjing Chemical Co., Ltd.")
+        self.assertTrue(unchanged["email"]["show_logo"])
+        changed=self.call("POST","/api/employee-workspace/channels/email/signature",{
+            "signature_text":"Best regards,\nUpdated Test User\nQingdao Lanjing Chemical Co., Ltd.",
+            "show_logo":True})
         self.assertEqual(changed.status_code,200,changed.text)
         self.assertTrue(changed.json()["changed"])
         now=self.call("GET","/api/employee-workspace/channels").json()

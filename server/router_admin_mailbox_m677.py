@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import subprocess
 import sys
 import threading
@@ -41,8 +43,7 @@ def _admin(request):
         raise HTTPException(401,"Verified administrator required")
     db=SCOPE.selected_db()
     try:
-        with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as conn:
+        with closing(SQLITE.read_only(db.resolve(), timeout=5)) as conn:
             conn.execute("PRAGMA query_only=ON")
             row=conn.execute("SELECT role,status FROM crm_users WHERE id=?",
                              (actor,)).fetchone()

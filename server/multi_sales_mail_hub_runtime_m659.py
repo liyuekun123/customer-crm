@@ -16,6 +16,7 @@ import hmac
 import os
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import stat
 import tempfile
 from contextlib import closing
@@ -94,8 +95,7 @@ def _read_control(spec:RuntimeSpec)->str:
     try:
         if not path.is_file():
             return "unsafe_path"
-        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,
-                                    timeout=2)) as conn:
+        with closing(SQLITE.read_only(path,timeout=2)) as conn:
             conn.execute("PRAGMA query_only=ON")
             if conn.execute("PRAGMA quick_check").fetchone()[0]!="ok":
                 return "corrupt"
@@ -159,8 +159,8 @@ def provision_for_synthetic_test(spec:RuntimeSpec,*,test_mode:bool=False)->str:
         raise RuntimeIsolationError("Mailbox runtime directory is not private")
     # SQLite creates the file on first use. Never initialize an existing
     # account's control database with a different immutable identity.
-    with sqlite3.connect(str(spec.control_path),timeout=20) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with closing(SQLITE.open_connection(spec.control_path,mode="create",timeout=20)) as conn:
+        SQLITE.begin_write(conn)
         conn.execute("""CREATE TABLE IF NOT EXISTS account_runtime (
             company_id TEXT NOT NULL,account_id TEXT NOT NULL,
             owner_user_id TEXT NOT NULL,sender TEXT NOT NULL,

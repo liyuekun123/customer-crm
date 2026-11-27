@@ -6,6 +6,8 @@ An existing queue is accepted only if it is empty and explicitly disabled.
 from __future__ import annotations
 
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import stat
 
 import multi_sales_mail_hub_runtime_m659 as RUNTIME
@@ -35,8 +37,7 @@ def inspect(spec):
     if RUNTIME._read_control(spec)!="provisioned_inactive":
         raise QueueAuditError("Account control identity conflict")
     try:
-        with sqlite3.connect(spec.queue_path.resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=4) as conn:
+        with closing(SQLITE.read_only(spec.queue_path.resolve(),timeout=4)) as conn:
             conn.execute("PRAGMA query_only=ON")
             if conn.execute("PRAGMA quick_check").fetchone()[0]!="ok":
                 raise QueueAuditError("Queue integrity failure")

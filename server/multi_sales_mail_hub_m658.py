@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import time
 from contextlib import closing
 from pathlib import Path
@@ -168,8 +169,7 @@ def inspect(conn:sqlite3.Connection,actor:str,account_id:str,
 def inspect_readonly(database:Path,actor:str,account_id:str,
                      *,iris_source_running:bool=False)->dict:
     try:
-        with closing(sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",
-                                    uri=True,timeout=5)) as conn:
+        with closing(SQLITE.read_only(Path(database).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             return inspect(conn,actor,account_id,

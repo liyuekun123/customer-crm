@@ -11,6 +11,8 @@ import os
 import pty
 import secrets
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import stat
 import subprocess
 import sys
@@ -48,8 +50,7 @@ def consume_token(actor,provided):
         raise MailboxAdminRefused("Action authorization expired")
 
 def list_accounts(database:Path,root:Path):
-    with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",
-                         uri=True,timeout=5) as db:
+    with closing(SQLITE.read_only(Path(database).resolve(),timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         rows=db.execute("""SELECT a.id, a.address_normalized, u.id, u.display_name
             FROM channel_accounts a

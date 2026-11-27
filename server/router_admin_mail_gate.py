@@ -1,6 +1,8 @@
 """Verified-admin-only, read-only mail-gate report."""
 from __future__ import annotations
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from fastapi import APIRouter,Request
 import router_admin_mailbox_m677 as ADMIN
 import company_runtime_scope as SCOPE
@@ -14,8 +16,7 @@ def list_mail_gates(request:Request,days:int=7,page:int=1,
                     page_size:int=25,search:str=""):
     ADMIN._admin(request)
     path=SCOPE.selected_db()
-    with sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,
-                         timeout=5) as conn:
+    with closing(SQLITE.read_only(path.resolve(), timeout=5)) as conn:
         conn.row_factory=sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         return ADMIN._json_no_store(AUDIT.snapshot(

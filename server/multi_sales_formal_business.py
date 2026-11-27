@@ -7,6 +7,7 @@ checks and a field-level audit. No arbitrary SQL or cross-employee writes.
 from __future__ import annotations
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import datetime as dt
 import hashlib
 import secrets
@@ -71,12 +72,9 @@ def _active_owner(conn, uid, customer_id):
 
 
 def _tx(database:Path,work):
-    with closing(sqlite3.connect(str(database),timeout=15)) as conn:
-        conn.row_factory=sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=10000")
+    with closing(SQLITE.open_connection(database,mode="rw",timeout=10,rows=True,foreign_keys=True)) as conn:
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            SQLITE.begin_write(conn)
             result=work(conn)
             conn.commit()
             return result

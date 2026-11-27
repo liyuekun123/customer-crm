@@ -21,6 +21,7 @@ import prospect_research_next_action_v2 as NEXT
 import prospect_research_v2_worker as BUSINESS
 import lanjing_contact_priority as PURPOSE
 import prospect_first_touch_v3 as FT
+import sqlite_connection_policy as SQLITE
 from db import IdGen, get_conn, now_str
 
 VERSION = 'prospect-human-approved-first-touch-v2'
@@ -171,7 +172,7 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
             # a crash never causes an unbounded repeat. Human must decide
             # whether an uncertain/failed draft attempt merits a retry.
             try:
-                conn.execute('BEGIN IMMEDIATE')
+                SQLITE.begin_write(conn)
                 waiting=_quota_resume_task(conn,item['customer_id'],item['review_id'])
                 if waiting is False or FT.communication(conn,item['customer_id']) or FT.outboxes(conn,item['customer_id']):
                     conn.rollback();continue
@@ -203,6 +204,7 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                 raise
             diagnostics={}
             try:
+                SQLITE.require_no_transaction(conn)
                 subject,body,origin=(copy_fn or LEGACY._ai_first_touch_copy)(
                     conn,customer,contact,
                     warm_context={'full_historical_relationship':history,
@@ -213,7 +215,7 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                     raise ValueError('ai_provider_copy_unavailable')
                 if FIRST.copy_errors(subject,body):
                     raise ValueError('copy_factual_guard')
-                conn.execute('BEGIN IMMEDIATE')
+                SQLITE.begin_write(conn)
                 current=dict(conn.execute('SELECT * FROM contacts WHERE id=?',
                                           (contact['id'],)).fetchone())
                 current_customer=conn.execute("SELECT * FROM customers WHERE id=? AND owner_user_id=? AND excluded=0 AND IFNULL(merged_into,'')=''",(item['customer_id'],owner_user_id)).fetchone()

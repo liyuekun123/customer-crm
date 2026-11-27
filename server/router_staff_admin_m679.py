@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -91,7 +93,7 @@ def _consume(request,actor):
         raise HTTPException(403,"Action token expired") from None
 
 def _list(db):
-    with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=8) as conn:
+    with closing(SQLITE.read_only(db, timeout=8)) as conn:
         conn.execute("PRAGMA query_only=ON")
         rows=conn.execute("""
             WITH ranked_email AS (
@@ -151,7 +153,7 @@ def ownership_search(request:Request,q:str=""):
     if len(term)<2 or len(term)>100:
         raise HTTPException(422,"请输入至少两个字符的客户名称或编号")
     import multi_sales_identity as ID
-    with sqlite3.connect(_database().as_uri()+"?mode=ro",uri=True,timeout=10) as conn:
+    with closing(SQLITE.read_only(_database(), timeout=10)) as conn:
         conn.execute("PRAGMA query_only=ON")
         escaped=term.replace("%","\\%").replace("_","\\_")
         rows=conn.execute("""SELECT c.id,c.name,c.owner_user_id,u.display_name
@@ -178,10 +180,10 @@ async def transfer_customer_owner(request:Request):
         "customer_id","to_user_id","expected_owner_user_id","reason"))
     _consume(request,admin["id"])
     import multi_sales_identity as ID
-    with sqlite3.connect(_database(),timeout=20) as conn:
+    with closing(SQLITE.open_connection(_database(),mode="rw",timeout=20,foreign_keys=True)) as conn:
         conn.execute("PRAGMA foreign_keys=ON")
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            SQLITE.begin_write(conn)
             row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",
                              (data["customer_id"],)).fetchone()
             if not row:raise HTTPException(404,"客户不存在")
@@ -217,10 +219,10 @@ async def create_employee(request:Request):
     if not email.endswith("@lanjingchemical.com") or email.count("@")!=1:
         raise HTTPException(422,"员工登录邮箱必须使用 @lanjingchemical.com")
     # Email is the sole login ID. Never share the administrator's identity.
-    conn=sqlite3.connect(_database(),timeout=15)
+    conn=SQLITE.open_connection(_database(),mode="rw",timeout=15,foreign_keys=True)
     try:
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         result=ONBOARD.stage(conn,actor_user_id=person["id"],
                               username=email,display_name=data["name"],email=email)
         conn.commit()
@@ -238,10 +240,10 @@ async def suspend_employee(request:Request):
     person=_admin(request);_origin(request)
     data=await _payload(request,("user_id","confirmation"))
     _consume(request,person["id"])
-    conn=sqlite3.connect(_database(),timeout=15)
+    conn=SQLITE.open_connection(_database(),mode="rw",timeout=15,foreign_keys=True)
     try:
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         result=ONBOARD.suspend_employee(conn,actor_user_id=person["id"],
                            user_id=data["user_id"],confirmation=data["confirmation"])
         conn.commit()
@@ -258,24 +260,44 @@ async def resume_employee(request:Request):
     person=_admin(request);_origin(request)
     data=await _payload(request,("user_id","confirmation"))
     _consume(request,person["id"])
-    conn=sqlite3.connect(_database(),timeout=15)
-    try:
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("BEGIN IMMEDIATE")
-        row=conn.execute("""SELECT u.username,a.id,p.status,a.verification_status,
-                   COALESCE(p.transport_key,''),COALESCE(b.active,0)
+    database=_database()
+    def snapshot(conn):
+        rows=conn.execute("""SELECT u.username,a.id,p.status,a.verification_status,
+                   COALESCE(p.transport_key,''),COALESCE(b.active,0),u.session_version
                    FROM crm_users u JOIN user_channel_bindings b ON b.user_id=u.id
                    JOIN channel_accounts a ON a.id=b.account_id
                    LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=a.id
                    WHERE u.id=? AND u.status='suspended' AND u.role='sales'
                      AND a.company_id='LANJING' AND a.channel='email'
-                   """,(data["user_id"],)).fetchone()
-        if not row:raise ONBOARD.OnboardingError("Suspended employee not found")
-        username,account,transport,verified,endpoint,binding_active=row
+                   """,(data["user_id"],)).fetchall()
+        if len(rows)!=1:
+            raise ONBOARD.OnboardingError("Suspended employee mailbox not unique")
+        return rows[0]
+    try:
+        with closing(SQLITE.read_only(database,timeout=15)) as preflight:
+            before=snapshot(preflight)
+        if not before:raise ONBOARD.OnboardingError("Suspended employee not found")
+        username=before[0]
         if (data["confirmation"]!="RESUME "+username or username=="alexli"):
             raise ONBOARD.OnboardingError("Explicit employee approval required")
+        # Keychain probe may block for 8 seconds. No SQLite connection or
+        # writer reservation is held across this external operation.
         if not ONBOARD.keychain_password_present(username,service="com.lanjing.crm.pilot.login"):
             raise ONBOARD.OnboardingError("Employee CRM login credential not configured")
+    except ONBOARD.OnboardingError as exc:
+        raise HTTPException(409,str(exc)) from None
+    conn=SQLITE.open_connection(database,mode="rw",timeout=15,foreign_keys=True)
+    try:
+        SQLITE.begin_write(conn)
+        # Recheck both actor and exact target state after the external probe.
+        ONBOARD._admin(conn,person["id"])
+        actor=conn.execute("SELECT session_version FROM crm_users WHERE id=?",(person["id"],)).fetchone()
+        if actor is None or actor[0]!=person["session_version"]:
+            raise ONBOARD.OnboardingError("Administrator session changed during credential check")
+        row=snapshot(conn)
+        if row != before:
+            raise ONBOARD.OnboardingError("Employee state changed during credential check")
+        username,account,transport,verified,endpoint,binding_active,_version=row
         if (transport=="unconfigured" and verified=="unverified" and not endpoint
             and not binding_active):
             result=ONBOARD.activate_crm_only(

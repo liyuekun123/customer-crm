@@ -17,6 +17,8 @@ import hashlib
 import json
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from pathlib import Path
 
 import email_result_service as RESULTS
@@ -47,8 +49,7 @@ def _queue_rows(queue_path: Path):
     target = Path(queue_path).resolve()
     if not target.is_file():
         raise DeliveryEvidenceRefused("Durable 4193 queue unavailable")
-    uri = target.as_uri() + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as queue:
+    with closing(SQLITE.read_only(target,timeout=5)) as queue:
         queue.row_factory = sqlite3.Row
         return [dict(row) for row in queue.execute(
             """SELECT external_id,account_slot,mailbox_account_id,owner_user_id,

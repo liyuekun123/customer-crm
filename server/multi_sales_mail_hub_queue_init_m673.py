@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import stat
 from pathlib import Path
 
@@ -68,12 +70,12 @@ def _initialize_disabled(spec,state):
     try:
         # Both files belong to the same filesystem/directory. No WAL mode:
         # SQLite can recover the attached DB commit with a super-journal.
-        with sqlite3.connect(spec.control_path,timeout=10,
-                             isolation_level=None) as conn:
+        with closing(SQLITE.open_connection(spec.control_path,mode="create",timeout=10,
+                                               isolation_level=None)) as conn:
             conn.execute("ATTACH DATABASE ? AS mailq",(str(spec.queue_path),))
             conn.execute("PRAGMA main.journal_mode=DELETE")
             conn.execute("PRAGMA mailq.journal_mode=DELETE")
-            conn.execute("BEGIN IMMEDIATE")
+            SQLITE.begin_write(conn)
             try:
                 conn.execute("""CREATE TABLE account_runtime (
                     company_id TEXT NOT NULL, account_id TEXT NOT NULL,

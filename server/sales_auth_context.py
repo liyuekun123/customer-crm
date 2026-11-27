@@ -10,6 +10,8 @@ import hashlib
 import hmac
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import subprocess
 import time
 from functools import lru_cache
@@ -102,7 +104,7 @@ def lookup_user(db_path: str, *, user_id: str | None = None,
     p = Path(db_path).expanduser().resolve()
     if not p.is_file():
         return None
-    with sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=8) as conn:
+    with closing(SQLITE.read_only(p, timeout=8)) as conn:
         conn.row_factory = sqlite3.Row
         if user_id:
             row = conn.execute(
@@ -138,7 +140,7 @@ def scoped_sales_login(db_path: str, person: dict) -> bool:
         return False
     try:
         db=Path(db_path).expanduser().resolve()
-        with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=8) as conn:
+        with closing(SQLITE.read_only(db, timeout=8)) as conn:
             conn.execute("PRAGMA query_only=ON")
             owners=conn.execute("""
                 SELECT b.user_id FROM channel_accounts a

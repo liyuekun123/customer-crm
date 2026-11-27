@@ -6,6 +6,8 @@ neither operation creates a transport token or sends business communications.
 """
 from __future__ import annotations
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import uuid
 import os
 from pathlib import Path
@@ -102,8 +104,7 @@ def _employee_mailbox_route(conn,uid):
 
 
 def readiness(database,uid):
-    from contextlib import closing
-    with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=7)) as conn:
+    with closing(SQLITE.read_only(Path(database).resolve(), timeout=7)) as conn:
         conn.row_factory=sqlite3.Row
         _user(conn,uid)
         e=_email(conn,uid)
@@ -128,8 +129,7 @@ def readiness(database,uid):
 
 def mailbox_connection(database,uid,*,client=None):
     """Probe this employee's configured dedicated bridge; never send mail."""
-    with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",uri=True,
-                         timeout=7) as conn:
+    with closing(SQLITE.read_only(Path(database).resolve(), timeout=7)) as conn:
         conn.row_factory=sqlite3.Row
         _user(conn,uid)
         e=_email(conn,uid)
@@ -174,8 +174,7 @@ def inbox_headers(database,uid,limit:int=10,*,transport=None):
     """Authenticated employee's own IMAP header preview; no durable cursor write."""
     if not 1<=limit<=20:
         raise HTTPException(422,"邮件预览数量必须在 1 到 20 之间")
-    with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",uri=True,
-                         timeout=7) as conn:
+    with closing(SQLITE.read_only(Path(database).resolve(), timeout=7)) as conn:
         conn.row_factory=sqlite3.Row
         try:e,account,endpoint=_employee_mailbox_route(conn,uid)
         except MAIL.MailboxIdentityError:
@@ -216,8 +215,7 @@ def connect_email_bridge(database,uid,payload:EmailBridgeConnectIn,*,transport=N
     endpoint=MAIL._endpoint(f"http://127.0.0.1:{payload.port}",allowed)
     if payload.port==4193:
         raise HTTPException(409,"4193 是既有员工独占的端口，不可通过自助方式重新分配")
-    with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",uri=True,
-                         timeout=7) as conn:
+    with closing(SQLITE.read_only(Path(database).resolve(), timeout=7)) as conn:
         conn.row_factory=sqlite3.Row
         _user(conn,uid)
         e=_email(conn,uid)
@@ -371,8 +369,7 @@ def whatsapp_connection(database,uid,*,client=None):
     result={"ok":True,"registered":False,"bridge_reachable":False,
             "identity_verified":False,"outbound_approved":False,
             "state":"number_not_registered"}
-    with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",uri=True,
-                         timeout=7) as conn:
+    with closing(SQLITE.read_only(Path(database).resolve(), timeout=7)) as conn:
         conn.row_factory=sqlite3.Row
         _user(conn,uid)
         record=conn.execute("""SELECT c.id,c.address_normalized,c.enabled,
