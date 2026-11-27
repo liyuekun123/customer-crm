@@ -11692,11 +11692,12 @@ async function loadToolAIProvider() {
         <div style="flex:1 1 200px;min-width:0;overflow-wrap:anywhere"><div class="crow"><b>${esc(p.name)}</b><span class="pill ${p.id===profileSet.active_id?"ok":"info"}">${p.id===profileSet.active_id?"使用中":p.configured?"已配置":"待配置"}</span></div>
         <div class="faint">${esc(p.model||"未指定模型")}${p.base_url?" · "+esc(p.base_url):" · 共享 Codex 订阅额度"}${p.quota?.paused?" · 额度等待":p.quota?.phase==="half_open"?" · 等待恢复探测":""}</div></div>
         <div class="row-flex" style="gap:6px;align-items:center;flex-wrap:wrap">
+        ${p.id!==profileSet.active_id?`<button type="button" class="primary" data-profile-enable="${i}" ${p.configured?"":"disabled title='请先完成模型配置'"}>启用</button>`:""}
         ${p.configured?`<button type="button" class="ghost" data-profile-test="${i}" ${!providerEnabled?"disabled title='Provider 已暂停'":""}>测试连接</button><button type="button" class="ghost" data-profile-participate="${i}"></button>`:""}${p.kind!=="codex"?`<button class="ghost" data-profile-edit="${i}" ${initialPriority.includes(p.id)?"disabled title='先移出队列并保存'":""}>编辑</button><button class="ghost" data-profile-delete="${i}" ${initialPriority.includes(p.id)?"disabled title='先移出队列并保存'":""}>删除</button>`:""}</div></div>`).join("")}
       </div>
       <div class="row-flex"><button class="primary" id="saveProfilePriority">保存优先级</button><button class="ghost" id="profileAdd">＋ 新增模型</button></div><div id="profilePrioritySummary" class="faint" style="margin-top:8px"></div>
       <div id="profileListTestResult" role="status" aria-live="polite" style="margin-top:8px"></div>
-      <div class="faint" style="margin-top:8px">点击 ↑ / ↓ 交换相邻模型，保存后生效。从第1优先级开始选择可用模型，额度耗尽后顺延，高优先级恢复后自动回切。新加入外部API需要确认。编辑或删除参与模型前请先移出队列并保存；测试连接不改变优先级。</div>
+      <div class="faint" style="margin-top:8px">点击“启用”立即保存为第一优先级，保留已保存的备用队列；也可点击 ↑ / ↓ 调整顺序后保存。从第1优先级开始选择可用模型，额度耗尽后顺延，高优先级恢复后自动回切。新加入外部API需要确认。编辑或删除参与模型前请先移出队列并保存；测试连接不改变优先级。</div>
       <h3 style="margin-top:20px">原生 Codex 模型设置 <span class="n">仅修改 CRM 原生配置</span></h3>
       <div class="row-flex" style="margin-top:10px;align-items:flex-end">
         <label style="min-width:300px;flex:1">模型
@@ -11820,6 +11821,32 @@ async function loadToolAIProvider() {
     const out=await guard(()=>post("/api/email-ai/provider-profiles",{action:"set_priority",order:priorityOrder,confirm_external:newly.length>0}),"已保存自动切换优先级");
     if(out)await loadToolAIProvider();
   };
+  // Direct enable saves the selected model as first priority while retaining
+  // the persisted fallback queue. Unrelated unsaved edits are not applied.
+  body.querySelectorAll("[data-profile-enable]").forEach(btn=>btn.onclick=async()=>{
+    const p=profiles[Number(btn.dataset.profileEnable)];
+    if(!p?.configured||p.id===profileSet.active_id)return;
+    const order=[p.id,...initialPriority.filter(id=>id!==p.id)];
+    const external=p.id!=="codex"&&!initialPriority.includes(p.id);
+    const dirty=JSON.stringify(priorityOrder)!==JSON.stringify(initialPriority);
+    if((external||dirty)&&!confirm("启用 "+p.name+" 并保存为第一优先级？"+
+      (external?" 新加入的外部 API 可能接收 CRM 业务上下文并产生费用。":"")+
+      (dirty?" 其他尚未保存的队列调整不会一并保存。":"")))return;
+    const buttons=[...body.querySelectorAll("[data-profile-enable]")];
+    buttons.forEach(b=>b.disabled=true);
+    btn.textContent="启用中…";
+    try{
+      const out=await post("/api/email-ai/provider-profiles",{action:"set_priority",order,confirm_external:external});
+      if(out?.active_id===p.id)toast("已启用 "+p.name,"ok");
+      else toast("已设为第一优先级；模型暂不可用时仍按队列自动切换。");
+      await loadToolAIProvider();
+    }catch(e){
+      toast("启用失败："+e.message,"bad");
+    }finally{
+      buttons.forEach(b=>b.disabled=!profiles[Number(b.dataset.profileEnable)]?.configured);
+      btn.textContent="启用";
+    }
+  });
   body.querySelectorAll("[data-profile-delete]").forEach(btn=>btn.onclick=async()=>{
     const p=profiles[Number(btn.dataset.profileDelete)];
     if(!confirm("删除模型配置 "+p.name+"？"))return;
