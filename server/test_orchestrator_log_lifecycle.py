@@ -165,3 +165,36 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     c.execute("DELETE FROM worker_orchestrator_steps")
                 self.assertEqual(c.execute("SELECT count(*) FROM worker_orchestrator_steps").fetchone()[0],9)
+
+    def test_preview_retry_only_transient_and_bounded(self):
+        clock=[100]
+        job=life.DailyPreview(clock=lambda:clock[0],interval=86400,retry_interval=300,max_retries=2)
+        interrupted=sqlite3.OperationalError("interrupted")
+        interrupted.sqlite_errorcode=sqlite3.SQLITE_INTERRUPT
+        interrupted.sqlite_errorname="SQLITE_INTERRUPT"
+        def connect():
+            return sqlite3.connect(self.path)
+        with patch.object(life,"report",side_effect=interrupted) as report:
+            for i in range(3):
+                result=job.maybe_run(connect)
+                self.assertEqual(result["sqlite_errorname"],"SQLITE_INTERRUPT")
+                self.assertEqual(result["retry_scheduled"],i<2)
+                self.assertIsNone(job.maybe_run(connect))
+                clock[0]+=300
+            self.assertIsNone(job.maybe_run(connect))
+            self.assertEqual(report.call_count,3)
+
+    def test_preview_success_resets_retry_budget(self):
+        clock=[100]
+        job=life.DailyPreview(clock=lambda:clock[0],retry_interval=300,max_retries=1)
+        locked=sqlite3.OperationalError("synthetic")
+        locked.sqlite_errorcode=sqlite3.SQLITE_BUSY
+        locked.sqlite_errorname="SQLITE_BUSY"
+        def connect():
+            return sqlite3.connect(self.path)
+        with patch.object(life,"report",side_effect=[locked,{"mode":"read_only","eligible":2},locked]):
+            self.assertTrue(job.maybe_run(connect)["retry_scheduled"])
+            clock[0]+=300
+            self.assertEqual(job.maybe_run(connect)["eligible"],2)
+            clock[0]+=86400
+            self.assertTrue(job.maybe_run(connect)["retry_scheduled"])

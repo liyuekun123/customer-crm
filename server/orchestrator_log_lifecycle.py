@@ -101,11 +101,14 @@ def open_preview_connection():
 
 class DailyPreview:
     """Bounded, read-only maintenance observation; never applies archival."""
-    def __init__(self, *, clock=time.monotonic, interval=86400, timeout=5):
+    def __init__(self, *, clock=time.monotonic, interval=86400, timeout=15, retry_interval=300, max_retries=2):
         self.clock = clock
         self.interval = interval
         self.timeout = timeout
         self.next_at = 0
+        self.retry_interval = retry_interval
+        self.max_retries = max_retries
+        self.failures = 0
 
     def maybe_run(self, connect):
         now = self.clock()
@@ -120,12 +123,27 @@ class DailyPreview:
                 deadline = self.clock() + self.timeout
                 conn.set_progress_handler(lambda: int(self.clock() >= deadline), 10000)
                 try:
-                    return report(conn)
+                    result = report(conn)
+                    self.failures = 0
+                    return result
                 finally:
                     conn.set_progress_handler(None,0)
         except (sqlite3.Error, ValueError, OSError, RuntimeError) as exc:
+            # Distinguish transient SQLite busy/interrupt from broken schema,
+            # missing archive or an unexpected error. Only the former get
+            # limited retries; never repeat at every worker tick indefinitely.
+            code = getattr(exc,"sqlite_errorcode",0) or 0
+            name = getattr(exc,"sqlite_errorname",None)
+            transient = (code & 0xff) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED,sqlite3.SQLITE_INTERRUPT)
+            retry = transient and self.failures < self.max_retries
+            if retry:
+                self.failures += 1
+                self.next_at = self.clock() + min(self.retry_interval,self.interval)
+            else:
+                self.failures = 0
             # No raw SQL, parameters, database paths or payloads in logs.
-            return {"mode":"read_only","ok":False,"error_type":type(exc).__name__}
+            return {"mode":"read_only","ok":False,"error_type":type(exc).__name__,
+                    "sqlite_errorname":name,"retry_scheduled":retry}
 
 
 def _assert_isolated(conn):
