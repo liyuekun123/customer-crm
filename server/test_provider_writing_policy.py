@@ -78,7 +78,10 @@ class WritingPolicyTests(unittest.TestCase):
             prompt=POLICY.instructions(task)
             self.assertIn("reliable evidence associates a recorded personal name",prompt)
             self.assertIn("prefer a concise company-team greeting",prompt)
-            self.assertIn("names from email prefixes",prompt)
+            self.assertIn("do not force a Team greeting",prompt)
+            self.assertIn("a natural Hello, or Hi, is entirely acceptable",prompt)
+            self.assertIn("suitable department greeting",prompt)
+            self.assertIn("Never guess names from email prefixes",prompt)
             self.assertIn("MX/QEV delivery evidence does not establish personal identity",prompt)
             self.assertIn("not\napproval or transport rules",prompt)
     def test_sales_identity_is_buyer_centered_not_compliance_narrator(self):

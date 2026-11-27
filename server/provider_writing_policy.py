@@ -3,7 +3,7 @@
 Role, product rankings and legacy Skill text are data/advice; facts, explicit
 customer commitments, safety and recipient authorization remain binding.
 """
-VERSION="commercial-conversion-positioning-v9-recipient-greeting"
+VERSION="commercial-conversion-positioning-v10-flexible-greeting"
 EMAIL_TASKS=frozenset({"analyze_customer_reply_v1",
                        "generate_customer_followup_v1",
                        "generate_initial_outreach_v1"})
@@ -28,17 +28,20 @@ Use the exact current recipient, not a different person from the company.
 Read contact.identity_and_greeting, the actual customer name and the original
 thread. When reliable evidence associates a recorded personal name with the
 current recipient, prefer a natural personal greeting (e.g. Dear Anna,).
-If the personal name is missing, ambiguous, or not reliably associated with
-this address, prefer a concise company-team greeting (e.g. Dear Example Team,)
-using the actual customer company name, or a suitable known department.
-A team greeting is courteous even when the mailbox may belong to an individual;
-it does not establish that the mailbox is shared. Avoid a bare Hello, or Hi,
-when a meaningful personal or company greeting is available. Do not guess
-names from email prefixes, or invent a name, role, gender or honorific.
-MX/QEV delivery evidence does not establish personal identity. Preserve
-established thread conventions and do not copy stale greetings from previous
-unsent drafts. Use the buyer's actual sign-off when reliably tied to the
-current recipient. These are soft writing-quality recommendations, not
+For a known general company mailbox, prefer a concise company-team greeting
+using the actual company name. For a known department mailbox, prefer a
+suitable department greeting (e.g. Dear Purchasing Team,).
+For a likely personal mailbox with an unknown or uncertain personal name,
+a natural Hello, or Hi, is entirely acceptable; do not force a Team greeting.
+If the mailbox type itself is unclear, prefer a company-team greeting for cold
+first touch when natural, and adapt to the established exchange on follow-ups
+and replies. Use your commercial judgment, not a mandatory template.
+Never guess names from email prefixes, or invent a name, role, gender or
+honorific. A possible personal mailbox is not proof of an individual's name,
+and MX/QEV delivery evidence does not establish personal identity.
+Preserve established thread conventions and do not copy stale greetings from
+previous unsent drafts. Use the buyer's actual sign-off when reliably tied
+to the current recipient. These are soft writing-quality recommendations, not
 approval or transport rules; adapt naturally to the conversation.
 
 PRODUCT SELECTION AUTHORITY: The live, versioned seller catalogue is

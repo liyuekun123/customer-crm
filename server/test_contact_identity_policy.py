@@ -23,25 +23,33 @@ class IdentityTests(unittest.TestCase):
         for address,kind in [("info@example.invalid","general"),("purchase@example.invalid","department"),("sales-team@example.invalid","department"),("chris@example.invalid","unknown")]:
             self.assertEqual(I.mailbox_kind(address),kind)
         self.assertEqual(I.mailbox_kind("sales@example.invalid","Alice Rossi"),"department")
-    def test_unknown_identity_prefers_company_team_without_guessing(self):
+    def test_unknown_identity_allows_hello_without_guessing(self):
         contact={"name":None,"email":"val@example.invalid"}
         ctx=I.recipient_context(contact)
         self.assertEqual(ctx["mailbox_kind"],"unknown")
         self.assertIsNone(ctx["recorded_person_name"])
         self.assertIn("company-team greeting",ctx["greeting_advice"])
-        self.assertIn("do not infer a personal name",ctx["greeting_advice"])
+        self.assertIn("do not infer a personal name",ctx["greeting_advice"].lower())
         self.assertTrue(ctx["quality_only"])
         self.assertIsNone(I.review_greeting(contact,"Dear Example Team,\n\nWe supply additives."))
-        self.assertEqual(I.review_greeting(contact,"Hello,\n\nWe supply additives."),"bare_greeting_prefer_person_or_company_team")
+        self.assertIn("never force Team",ctx["greeting_advice"])
+        for stage in ("first_touch","followup","reply"):
+            self.assertIsNone(I.review_greeting(contact,"Hello,\n\nWe supply additives.",stage=stage))
+            self.assertIsNone(I.review_greeting(contact,"Hi,",stage=stage))
         self.assertIsNone(I.review_greeting(contact,"Thank you for your reply.\n\nHello,"))
         self.assertEqual(I.recipient_context({"name":"val@example.invalid","email":"val@example.invalid"})["mailbox_kind"],"unknown")
     def test_named_and_shared_address_greeting_advice(self):
         named={"name":"Anna Rossi","email":"anna@example.invalid"}
         self.assertIn("reliably tied",I.recipient_context(named)["greeting_advice"])
         self.assertIsNone(I.review_greeting(named,"Dear Anna,\n\nWe supply additives."))
-        self.assertEqual(I.review_greeting(named,"Hi,\n\nWe supply additives."),"bare_greeting_prefer_person_or_company_team")
+        self.assertEqual(I.review_greeting(named,"Hi,\n\nWe supply additives.",stage="first_touch"),"bare_greeting_prefer_person_or_company_team")
         self.assertIsNone(I.review_greeting({"email":"info@example.invalid"},"Dear Example Team,"))
         self.assertIsNone(I.review_greeting({"email":"purchase@example.invalid"},"Dear Purchasing Team,"))
+        for contact in (named,{"email":"info@example.invalid"},{"email":"purchase@example.invalid"}):
+            self.assertEqual(I.review_greeting(contact,"Hello,",stage="first_touch"),"bare_greeting_prefer_person_or_company_team")
+            for stage in ("followup","reply"):
+                self.assertIsNone(I.review_greeting(contact,"Hello,",stage=stage))
+
     def test_website_parser(self):
         page={"url":"https://example.invalid/contact","page_type":"contact","text":"Assistenza Tecnica Elena Rossi elena.rossi@example.invalid"}
         contacts=P._contact_candidates(page)
@@ -84,7 +92,7 @@ class WriterTests(S1Contracts):
             identity=W.provider_payload(ctx)["contact"]["identity_and_greeting"]
             self.assertIsNone(identity["recorded_person_name"])
             self.assertIn("company-team greeting",identity["greeting_advice"])
-            for greeting,expected in (("Dear Synthetic Team,",False),("Hello,",True)):
+            for greeting,expected in (("Dear Synthetic Team,",False),("Hello,",False)):
                 draft=C.DraftProposalV1(ctx.context_hash,ctx.customer_id,ctx.channel,ctx.stage,
                     "MCA supply for compounds",greeting+"\nWe supply MCA.",["MCA"])
                 result=Q.review(ctx,draft)

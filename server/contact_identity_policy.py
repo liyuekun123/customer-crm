@@ -101,23 +101,32 @@ def recipient_context(contact):
     if kind=="named":
         # The name is recorded, not independently certified by this helper.
         hint=("Prefer a natural personal greeting when the recorded name is reliably tied "
-              "to this recipient; use a given name only when clear. If identity is uncertain, "
-              "prefer the actual customer company team. Never infer a name from the email.")
+              "to this recipient; use a given name only when clear. If the name is uncertain "
+              "but the mailbox appears personal, Hello or Hi is fine; never force Team. "
+              "Never infer a name from the email.")
     elif kind=="department":
-        hint=("Prefer a company-team greeting or a suitable known department greeting; "
-              "do not invent an individual. Avoid a bare Hello or Hi.")
+        hint=("Prefer a suitable known department greeting. Adapt naturally to established "
+              "correspondence; do not invent an individual.")
+    elif kind=="general":
+        hint=("Prefer a company-team greeting using the actual customer name for cold outreach. "
+              "Adapt naturally to established correspondence; do not invent an individual.")
     else:
-        hint=("Prefer a company-team greeting using the actual customer name; "
-              "do not infer a personal name from the email prefix. Avoid a bare Hello or Hi. "
-              "A team greeting does not assert that the mailbox is shared.")
+        hint=("Identity and mailbox type are unresolved. If context suggests a likely personal "
+              "mailbox, Hello or Hi is natural and acceptable; never force Team. If mailbox "
+              "type is unclear, prefer a company-team greeting on cold first touch when natural. "
+              "Adapt to follow-up or reply context. Do not infer a personal name from the email "
+              "prefix or treat mailbox appearance as identity evidence.")
     return {"mailbox_kind":kind,"recorded_person_name":name if kind=="named" else None,
             "greeting_advice":hint,"quality_only":True}
 
-def review_greeting(contact,body):
+def review_greeting(contact,body,*,stage=None):
     first=next((line.strip() for line in str(body or "").splitlines() if line.strip()),"")
     kind=recipient_context(contact)["mailbox_kind"]
     if kind=="named" and re.match(r"^(?:dear|hello|hi)\b[^\n,]*\bteam\b",first,re.I):
         return "named_recipient_team_greeting"
-    if re.fullmatch(r"(?:hello|hi)[,!.]?",first,re.I):
+    # Only advise on clearly identified cold-outreach routes. Unknown may
+    # mean a personal mailbox; never penalize Hello there or in established
+    # exchanges. No classification or guessed name from an email prefix.
+    if stage=="first_touch" and kind in {"named","general","department"} and re.fullmatch(r"(?:hello|hi)[,!.]?",first,re.I):
         return "bare_greeting_prefer_person_or_company_team"
     return None

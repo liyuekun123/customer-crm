@@ -123,7 +123,7 @@ def review(context,proposal)->C.DraftReviewV1:
         hard.append("customer_stopped")
     advisory=_advisories(d.subject,d.body,c.stage)
     from contact_identity_policy import review_greeting
-    greeting_note=review_greeting(c.recipient,d.body)
+    greeting_note=review_greeting(c.recipient,d.body,stage=c.stage)
     if greeting_note:advisory.append(greeting_note)
     if c.stage=="first_touch":
         import first_touch_subject_policy as SUBJECT
