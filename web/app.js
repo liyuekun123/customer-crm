@@ -9203,7 +9203,7 @@ function aiHumanClarificationHtml(items) {
 
 // Today-only GET recovery. A browser deadline bounds each read (including
 // any retry), and aborts its fetch rather than allowing an endless spinner.
-async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),timeoutMs=url.startsWith("/api/workbench?")?20000:8000) {
+async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),timeoutMs=(url.startsWith("/api/workbench?")||url.startsWith("/api/daily-acquisition/workbench"))?20000:8000) {
   const controller=new AbortController();
   const timeoutError=Object.assign(new Error("读取超时"),{status:408});
   let timer;
@@ -9300,7 +9300,7 @@ async function renderToday() {
   const optional=[
     {url:"/api/orchestrator/operational-health?hours=24",label:"运行健康"},
     {url:"/api/agent-daily-activity?limit=30",label:"Agent 今日活动"},
-    {url:"/api/daily-acquisition/workbench",label:"潜客开发流水线"},
+    {url:"/api/daily-acquisition/workbench?compact=1",label:"潜客开发流水线"},
     ...[
       ["/api/daily-acquisition/status","获客状态"],
       ["/api/acquisition/supply-slo","供应时效"],
@@ -14056,7 +14056,7 @@ function invalidateCategoryReviewReadyCache(){
 async function loadCategoryReviewReadyIds(){
   if(Date.now()<categoryReviewReadyCache.expires)return categoryReviewReadyCache.ids;
   if(categoryReviewReadyCache.pending)return categoryReviewReadyCache.pending;
-  categoryReviewReadyCache.pending=api("/api/daily-acquisition/workbench")
+  categoryReviewReadyCache.pending=api("/api/daily-acquisition/workbench?compact=1")
     .then(data=>{
       const rows=data?.conversion_priorities?.human_category_review_preflight||[];
       categoryReviewReadyCache.ids=new Set(rows.map(x=>String(x.id||"")).filter(Boolean));

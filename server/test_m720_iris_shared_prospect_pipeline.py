@@ -65,7 +65,7 @@ class SharedProspectPipelineTests(unittest.TestCase):
                          str(b["discovery_outreach"]["customers"]))
         self.assertEqual(self.fake.client.get(
             "/api/daily-acquisition/workbench").status_code,401)
-        self.assertIn('api("/api/daily-acquisition/workbench")',
+        self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',
                       self.fake.get("/app.js").text)
 
     def test_shared_commercial_review_is_readable_and_recorded_by_actual_iris(self):

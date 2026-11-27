@@ -1237,10 +1237,10 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
             except ValueError as exc:raise HTTPException(422,str(exc)) from exc
 
     @app.get("/api/daily-acquisition/workbench")
-    def original_employee_shared_acquisition_pipeline(request:Request):
+    def original_employee_shared_acquisition_pipeline(request:Request,compact:int=0):
         uid=current(request)["id"]
         with closing(open_business()) as conn:
-            return SHARED_PIPELINE.report(conn,uid)
+            return SHARED_PIPELINE.report(conn,uid,compact=bool(compact))
 
     @app.get("/api/discovery/runs")
     def original_employee_shared_discovery_runs(request:Request,limit:int=30):

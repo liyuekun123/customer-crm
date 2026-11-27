@@ -50,6 +50,17 @@ class BusinessPipelineTests(unittest.TestCase):
         )
         self.conn.commit()
 
+    def test_compact_preserves_all_dashboard_fields_and_skips_only_mature_cohort(self):
+        from unittest.mock import patch
+        now=dt.datetime.now()
+        full=BW.report(self.conn,now=now)
+        with patch("acquisition_autonomy_audit.COHORT.report",side_effect=AssertionError("unused cohort must not run")):
+            compact=BW.report(self.conn,now=now,compact=True)
+        self.assertIn("mature_cohort_v3",full["autonomous_acquisition_audit"])
+        self.assertNotIn("mature_cohort_v3",compact["autonomous_acquisition_audit"])
+        full["autonomous_acquisition_audit"].pop("mature_cohort_v3")
+        self.assertEqual(full,compact)
+
     def test_funnel_disjoint_customer_and_mail_population(self):
         data=BW.report(self.conn)
         h=data["headline"]
@@ -209,8 +220,8 @@ class BusinessPipelineTests(unittest.TestCase):
         web=(Path(__file__).parent.parent/"web"/"app.js").read_text()
         self.assertIn('id="todayBusinessPipeline"',web)
         self.assertIn('id="todayAcquisitionEngineDiagnostics"',web)
-        self.assertIn('api("/api/daily-acquisition/workbench")',web)
-        self.assertIn('const readEngine = (url) => todayEngineExpanded ?',web)
+        self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',web)
+        self.assertIn('url:todayEngineExpanded?url:null',web)
         self.assertIn('data-business-all-prospects',web)
         self.assertIn('data-business-review-open',web)
         self.assertIn('data-business-customer-open',web)

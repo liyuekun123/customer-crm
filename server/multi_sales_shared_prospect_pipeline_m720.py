@@ -21,9 +21,9 @@ import prospect_discovery_service as DISCOVERY
 import multi_sales_private_channels as PRIVATE
 
 
-def report(conn, actor_user_id:str)->dict:
+def report(conn, actor_user_id:str, *, compact=False)->dict:
     VIEWS._verified(conn,actor_user_id)
-    full=FUNNEL.report(conn)
+    full=FUNNEL.report(conn,compact=compact)
     # This is company-wide discovery volume, NOT employee production. Only
     # the promoted customer detail list is personal; aggregate company stats
     # retain precisely the same denominators as the Alex Today dashboard.
