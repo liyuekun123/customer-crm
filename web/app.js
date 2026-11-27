@@ -9184,52 +9184,145 @@ function aiHumanClarificationHtml(items) {
     cards+'</section>';
 }
 
+// Today-only GET recovery. Never retry mutations or a generic authorization denial.
+async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))) {
+  try { return {value:await read(url),error:null}; }
+  catch (error) {
+    const retryable=(error?.status===401 && error.message==="Invalid employee signature")
+      || [502,503,504].includes(error?.status);
+    if (!retryable) return {value:null,error};
+    await pause(450);
+    try { return {value:await read(url),error:null}; }
+    catch (last) { return {value:null,error:last}; }
+  }
+}
+
+// Bound requests to two at once; preserve result order without rejecting siblings.
+async function readTodayModules(entries, read=readTodayModule) {
+  const results=new Array(entries.length);
+  let next=0;
+  async function lane() {
+    while (next<entries.length) {
+      const i=next++;
+      const entry=entries[i];
+      if (!entry.url) { results[i]={value:null,error:null}; continue; }
+      try {
+        results[i]=await read(entry.url);
+        if (!results[i]?.error && results[i]?.value==null) results[i]={value:null,error:new Error("Empty module response")};
+      }
+      catch (error) { results[i]={value:null,error}; }
+    }
+  }
+  await Promise.all([lane(),lane()]);
+  return results;
+}
+
+function todayLoadNotice(entries,results) {
+  const failed=entries.filter((_,i)=>results[i]?.error).map(x=>x.label);
+  if (!failed.length) return "";
+  return `<div class="alert warn" role="status">部分数据暂未加载：${esc(failed.join("、"))}。未加载的数据不计为零。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`;
+}
+
+function todayPartialHtml(core,results,loading=false) {
+  const [w,tw,aw,ai]=results.map(x=>x?.value);
+  const metrics=(counts,fields)=>fields.map(([key,label])=>
+    `<div class="today-focus-item"><b>${counts?.[key]==null?"—":esc(counts[key])}</b><span>${esc(label)}</span></div>`).join("");
+  const section=(label,data,fields)=>`<section class="today-focus-card"><h3>${esc(label)}</h3>
+    ${data?.counts?`<div class="today-focus-grid">${metrics(data.counts,fields)}</div>`:'<div class="faint">暂未取得数据</div>'}</section>`;
+  const rows=(title,list)=>!Array.isArray(list)?"":`<section class="card"><h3>${esc(title)}</h3>
+    ${list.slice(0,30).map(x=>`<div class="taskline"><span>${esc(x.customer_name||x.company_name||x.customer_id||"")}</span><span class="act">${esc(x.action||x.next_action||x.subject||"")}</span>${x.customer_id?`<button class="mini ghost" type="button" data-today-partial-customer="${esc(x.customer_id)}">打开客户</button>`:""}</div>`).join("")||'<div class="faint">暂无记录</div>'}</section>`;
+  return `<div class="today-partial"><div class="alert warn" role="status">${loading?"正在加载其余今日模块…":"今日页面部分模块暂不可用，以下仅显示本次已成功读取的数据。"} ${loading?"":'<button class="mini ghost" type="button" data-today-retry>重新加载</button>'}</div>
+    ${todayLoadNotice(core,results)}
+    <div class="row-flex"><button class="ghost" type="button" data-today-partial-view="approvals">待审批</button><button class="ghost" type="button" data-today-partial-view="customers">客户</button><button class="ghost" type="button" data-today-partial-view="prospects">潜客候选</button></div>
+    ${section("今日工作总览",w,[["reply_pending","客户新回复"],["overdue","逾期待办"],["due_today","今日到期"],["ready","可以继续开展"],["wa_now","现在可发WA"]])}
+    ${rows("客户新回复",w?.reply_pending)}
+    ${rows("逾期待办",w?.overdue)}
+    ${rows("今日到期",w?.due_today)}
+    ${section("人工任务总览",tw,[["human","人工工作"],["approval","待审批"]])}
+    ${rows("人工任务",tw?.human)}
+    ${section("Agent 工作队列",aw,[["human","人工工作"],["approval","待审批"]])}
+    ${rows("Agent 人工工作",aw?.human)}
+    ${section("AI 待答问题",ai,[["pending","待答问题"]])}
+    </div>`;
+}
+
+function bindTodayLoadControls(body) {
+  $$("[data-today-retry]",body).forEach(b=>b.addEventListener("click",()=>renderToday()));
+  $$("[data-today-partial-view]",body).forEach(b=>b.addEventListener("click",()=>setView(b.dataset.todayPartialView)));
+  $$("[data-today-partial-customer]",body).forEach(b=>b.addEventListener("click",()=>openCustomerFromAnywhere(b.dataset.todayPartialCustomer)));
+}
+
 async function renderToday() {
   if (todayRenderBusy) return;
   todayRenderBusy = true;
   const body = $("#todayBody");
-  const hadContent = !!body?.querySelector(".today-focus-card, .today-supply-card, .today-acquisition-card, .today-kpi, .wt-grid");
+  if (!body) { todayRenderBusy=false; return; }
+  const hadContent = !!body.querySelector(".today-focus-card, .today-supply-card, .today-acquisition-card, .today-kpi, .wt-grid");
   const savedScrollY = window.scrollY;
   if (!hadContent) body.innerHTML = `<div class="empty">加载中…</div>`;
+  let core=null,primary=null;
+  try {
   let w, aw, tw, oh, ad, da, supplySlo, poolResearch, sourceAudit, qualityConversion, commercialPriority, readiness, qg04Quality, qg05Feedback, qg06Novelty, qg07Review, qg08Routing, qg09Evidence, qg10Checks, qg11Supply, qg12Conversion, qg13Held, businessPipeline, aiQuestions;
   const qs = `?wa_in_hours=${waFilter.inHours ? 1 : 0}&wa_window=${waFilter.waWindow ? 1 : 0}`;
-  const readEngine = (url) => todayEngineExpanded ? api(url).catch(() => null) : Promise.resolve(null);
-  try {
-    [w, aw, tw, oh, ad, da, supplySlo, poolResearch, sourceAudit, qualityConversion, commercialPriority, readiness, qg04Quality, qg05Feedback, qg06Novelty, qg07Review, qg08Routing, qg09Evidence, qg10Checks, qg11Supply, qg12Conversion, qg13Held, businessPipeline, aiQuestions] = await Promise.all([
-      api("/api/workbench" + qs + "&compact=1"),
-      api("/api/agent-work/queue?limit=12&compact=1"),
-      api("/api/task-work/overview?limit=8"),
-      api("/api/orchestrator/operational-health?hours=24").catch(() => null),
-      api("/api/agent-daily-activity?limit=30").catch(() => null),
-      readEngine("/api/daily-acquisition/status"),
-      readEngine("/api/acquisition/supply-slo"),
-      readEngine("/api/lanjing/pool-research/status"),
-      readEngine("/api/daily-acquisition/source-effectiveness"),
-      readEngine("/api/daily-acquisition/quality-conversion"),
-      readEngine("/api/daily-acquisition/commercial-priority"),
-      readEngine("/api/daily-acquisition/development-readiness"),
-      readEngine("/api/daily-acquisition/source-quality"),
-      readEngine("/api/daily-acquisition/strategy-feedback"),
-      readEngine("/api/daily-acquisition/search-novelty"),
-      readEngine("/api/daily-acquisition/commercial-review"),
-      readEngine("/api/daily-acquisition/ai-action-routing"),
-      readEngine("/api/daily-acquisition/independent-evidence"),
-      readEngine("/api/daily-acquisition/source-verification"),
-      readEngine("/api/daily-acquisition/buyer-supply"),
-      readEngine("/api/daily-acquisition/candidate-conversion"),
-      readEngine("/api/daily-acquisition/held-independent-watch"),
-      api("/api/daily-acquisition/workbench").catch(() => null),
-      api("/api/ai-reply/clarifications").catch(() => ({items:[]})),
-    ]);
-  } catch (e) {
-    if (!hadContent) body.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
-    else toast("今日数据刷新失败：" + e.message, "bad");
-    todayRenderBusy = false;
+  core=[
+    {url:"/api/workbench"+qs+"&compact=1",label:"今日工作总览"},
+    {url:"/api/task-work/overview?limit=8",label:"人工任务总览"},
+    {url:"/api/agent-work/queue?limit=12&compact=1",label:"Agent 工作队列"},
+    {url:"/api/ai-reply/clarifications",label:"AI 待答问题"},
+  ];
+  primary=await readTodayModules(core.slice(0,2));
+  if (currentView!=="today") return;
+  if (!hadContent || body.querySelector(".today-partial")) {
+    body.innerHTML=todayPartialHtml(core,primary,true);
+    bindTodayLoadControls(body);
+  }
+  primary=primary.concat(await readTodayModules(core.slice(2)));
+  [w,tw,aw,aiQuestions]=primary.map(x=>x.value);
+  if (currentView!=="today") return;
+  // Never substitute empty counts for a failed core module, or reuse data
+  // from a previous account or refresh as if it were current.
+  if (primary.slice(0,3).some(x=>x.error || x.value==null)) {
+    body.innerHTML=todayPartialHtml(core,primary);
+    bindTodayLoadControls(body);
     return;
   }
+  const optional=[
+    {url:"/api/orchestrator/operational-health?hours=24",label:"运行健康"},
+    {url:"/api/agent-daily-activity?limit=30",label:"Agent 今日活动"},
+    {url:"/api/daily-acquisition/workbench",label:"潜客开发流水线"},
+    ...[
+      ["/api/daily-acquisition/status","获客状态"],
+      ["/api/acquisition/supply-slo","供应时效"],
+      ["/api/lanjing/pool-research/status","客户池研究"],
+      ["/api/daily-acquisition/source-effectiveness","来源效果"],
+      ["/api/daily-acquisition/quality-conversion","质量转化"],
+      ["/api/daily-acquisition/commercial-priority","商业优先级"],
+      ["/api/daily-acquisition/development-readiness","开发准备"],
+      ["/api/daily-acquisition/source-quality","来源质量"],
+      ["/api/daily-acquisition/strategy-feedback","策略反馈"],
+      ["/api/daily-acquisition/search-novelty","搜索去重"],
+      ["/api/daily-acquisition/commercial-review","商业复核"],
+      ["/api/daily-acquisition/ai-action-routing","AI 路由"],
+      ["/api/daily-acquisition/independent-evidence","独立证据"],
+      ["/api/daily-acquisition/source-verification","来源核验"],
+      ["/api/daily-acquisition/buyer-supply","买家供应"],
+      ["/api/daily-acquisition/candidate-conversion","候选转化"],
+      ["/api/daily-acquisition/held-independent-watch","暂停观察"],
+    ].map(([url,label])=>({url:todayEngineExpanded?url:null,label})),
+  ];
+  // Show real core data while secondary reports load; no all-or-nothing wait.
+  if (!hadContent || body.querySelector(".today-partial")) {
+    body.innerHTML=todayPartialHtml(core,primary,true);
+    bindTodayLoadControls(body);
+  }
+  const secondary=await readTodayModules(optional);
+  if (currentView!=="today") return;
+  [oh,ad,businessPipeline,da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=secondary.map(x=>x.value);
+  const partialNotice=todayLoadNotice(core,primary)+todayLoadNotice(optional,secondary);
   const c = w.counts;
+  const aiKnown=aiQuestions!=null;
   const aiPending=Array.isArray(aiQuestions?.items) ? aiQuestions.items : [];
-  updateAiAnswerIndicator(aiQuestions?.counts?.pending ?? aiPending.length,
+  if (aiKnown) updateAiAnswerIndicator(aiQuestions?.counts?.pending ?? aiPending.length,
     Number(c.reply_pending || 0) + Number(c.overdue || 0) + Number(c.due_today || 0));
   const wa = w.wa || { items: [], counts: {}, window: {}, now_bj: "" };
   const ac = aw.counts || {};
@@ -9310,6 +9403,7 @@ async function renderToday() {
   };
   const opsBlockers = (opsAcceptance.blockers || []).map(x => opsBlockerLabels[x] || x);
   body.innerHTML = `
+    ${partialNotice}
     <div class="kpi today-kpi">
       <div class="k hot" role="button" tabindex="0" data-today-target="todayReplyCard"><div class="v">${c.reply_pending || 0}</div><div class="l">客户新回复</div></div>
       <div class="k hot" role="button" tabindex="0" data-today-target="todayOverdueCard"><div class="v">${c.overdue}</div><div class="l">逾期待办</div></div>
@@ -9335,7 +9429,7 @@ async function renderToday() {
           <h2>先处理需要你决定的事情</h2>
           <div class="faint">客户回复、逾期、今日到期和人工门禁优先；自动化后台默认收起，不抢占工作区。</div>
         </div>
-        <div class="today-focus-total"><b>${todayFocusTotal}</b><span>需要关注</span></div>
+        <div class="today-focus-total"><b>${todayFocusTotal}</b><span>${aiKnown?"需要关注":"已知待关注（AI 未加载）"}</span></div>
       </div>
       <div class="today-focus-grid">
         <button class="today-focus-item ${Number(c.reply_pending || 0) ? "hot" : ""}" data-today-target="todayReplyCard"><b>${c.reply_pending || 0}</b><span>客户新回复</span></button>
@@ -9343,7 +9437,7 @@ async function renderToday() {
         <button class="today-focus-item ${Number(c.due_today || 0) ? "warm" : ""}" data-today-target="todayDueCard"><b>${c.due_today || 0}</b><span>今日到期</span></button>
         <button class="today-focus-item ${humanGateTotal ? "warm" : ""}" data-today-target="todayHumanGateList"><b>${humanGateTotal}</b><span>人工工作</span></button>
         <button class="today-focus-item" data-today-view="approvals"><b>${approvalFocusTotal}</b><span>待审批</span></button>
-        <button class="today-focus-item ${aiPending.length ? "hot" : ""}" data-today-target="todayAiClarifications"><b>${aiPending.length}</b><span>AI 待答问题</span></button>
+        <button class="today-focus-item ${aiPending.length ? "hot" : ""}" data-today-target="todayAiClarifications"><b>${aiKnown?aiPending.length:"—"}</b><span>AI 待答问题</span></button>
       </div>
       ${(twHuman.length || humanItems.length) ? `<div class="today-human-gates" id="todayHumanGateList">
         <div class="today-human-title"><b>你的人工工作清单</b><span class="faint">只显示需要你亲自做的动作；内部 Worker 术语收进“技术详情”。</span></div>
@@ -9355,7 +9449,7 @@ async function renderToday() {
       </div>` : `<div class="today-focus-clear">当前没有需要你亲自处理的人工工作，优先处理客户回复和到期待办。</div>`}
     </section>
 
-    ${aiHumanClarificationHtml(aiPending)}
+    ${aiKnown?aiHumanClarificationHtml(aiPending):""}
     <section class="today-pool-card" id="todayBusinessPipeline" aria-label="潜客开发业务流水线">
       <div class="today-pool-title">
         <div><h3>潜客开发流水线</h3><p>看企业能否开发、证据缺口与真实触达，不再按研发版本罗列调查结果。</p></div>
@@ -10217,6 +10311,7 @@ async function renderToday() {
         </details></div>
     </div>`;
 
+  bindTodayLoadControls(body);
   const leadBox=$("#linkedinProcurementLeads");
   leadBox?.closest("details")?.addEventListener("toggle",async()=>{
     if(!leadBox.closest("details").open||leadBox.dataset.loaded==="1")return;
@@ -10397,7 +10492,14 @@ async function renderToday() {
     $("#dcopy").addEventListener("click", () => copy($("#dtext").value));
     $("#dclose").addEventListener("click", closeModal);
   });
-  todayRenderBusy = false;
+  } catch (error) {
+    if (currentView==="today") {
+      body.innerHTML=(primary&&core?todayPartialHtml(core,primary):"")+`<div class="alert warn">今日页面暂时无法完成展示：${esc(error.message||error)}。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`;
+      bindTodayLoadControls(body);
+    }
+  } finally {
+    todayRenderBusy=false;
+  }
 }
 
 /* ============================================================
