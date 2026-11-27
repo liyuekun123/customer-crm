@@ -26,16 +26,16 @@ def _sha(raw):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def candidates(conn, *, limit=MAX_BATCH, after_id=""):
+def candidates(conn, *, limit=MAX_BATCH, after_id="", through_id=None):
     cap = min(MAX_BATCH, max(1, int(limit)))
     return conn.execute(
         """SELECT id,result_json FROM worker_orchestrator_runs
            WHERE status IN ('completed','failed') AND finished_at IS NOT NULL
-             AND id>? ORDER BY id LIMIT ?""", (after_id, cap)).fetchall()
+             AND id>? AND (? IS NULL OR id<=?) ORDER BY id LIMIT ?""", (after_id, through_id, through_id, cap)).fetchall()
 
 
-def plan(conn, *, limit=MAX_BATCH, after_id=""):
-    rows = candidates(conn, limit=limit, after_id=after_id)
+def plan(conn, *, limit=MAX_BATCH, after_id="", through_id=None):
+    rows = candidates(conn, limit=limit, after_id=after_id, through_id=through_id)
     result = {"scanned": len(rows), "eligible": 0, "already_compact": 0,
               "invalid": 0, "before_bytes": 0, "after_bytes": 0,
               "next_after_id": rows[-1][0] if rows else after_id}
@@ -105,9 +105,13 @@ def _assert_test_database(conn):
 
 def compact_test_batch(conn, archive_directory, *, limit=MAX_BATCH, after_id=""):
     _assert_test_database(conn)
+    return _compact_batch(conn, archive_directory, limit=limit, after_id=after_id)
+
+
+def _compact_batch(conn, archive_directory, *, limit=MAX_BATCH, after_id="", through_id=None):
     if conn.in_transaction:
         raise RuntimeError("Start outside an existing transaction")
-    report, changes = plan(conn, limit=limit, after_id=after_id)
+    report, changes = plan(conn, limit=limit, after_id=after_id, through_id=through_id)
     if not changes:
         return {**report, "updated": 0}
     archive = _archive(archive_directory, changes)
