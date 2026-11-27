@@ -182,3 +182,12 @@
 - [x] P1-4复测：5员工+4Worker 540操作/1.32s，零BUSY/LOCKED，20草稿上限/60唯一领取，连接0/GC0，WAL关闭后0；故障注入200ms超时实测218.16ms，WAL读取4.43ms，4租约竞争仅1胜，旧token不能释放、错误owner拒绝。均合成，无网络/真实邮件。
 - [x] docs/DATABASE_PORTABILITY_CONTRACT.md 记录PG隔离验证门槛：共享额度同锁域、队列SKIP LOCKED与明确ID语义、事务及异常、NULL/类型/排序/日期/rowid、原子编号、JSON/FTS/DDL及完整对象对账。PG模板未运行，未改变生产引擎/schema，未复制生产数据，未新增备份。
 - [ ] P2-2核心首批完成；剩余大量原始SQL、连接类型、隐式runtime DDL、全量schema差异及真实PG驱动尚未迁移。P2-3首先隔离验证已抽离契约，再逐模块完成剩余适配，不能声称全部兼容。生产发布及自然终态待验收。
+
+## P2-3 真实 PostgreSQL 隔离验证（2026-11-27）
+- [x] P2-2 6112956上轮发布自然空闲等待240秒超时，未设置hold/重启，ORC-011418后自然完成21:05:48。PG开发期间生产SQLite保持原服务，ORC-011419 21:13:52自然完成。
+- [x] Mac真实PG17.12官方源码SHA-256核验，私有临时目录编译（-j2，without-icu/readline/zlib），独立venv psycopg3.2.12；brew dry-run会升级8依赖故不全局安装。仅私有Unix socket、无TCP监听、独立fixture数据库/角色及路径身份校验；临时cluster成功stop并清理，不自动启动或迁移生产，不复制业务数据。
+- [x] scripts/postgres_catalog_shape.py 生产schema-only映射154普通表/1901列/182PK列，逐项核验PG实际结构；213/226普通索引含40唯一（列顺序、ASC/DESC、有效/唯一）、218/218外键（列、动作、validated）、329/342字面量默认值实际创建。空表候选不是业务等价。仍有13特殊索引、13表达式默认值、11自增表、9触发器、CHECK完整映射、137未显式NOT NULL的PK列实际值审计、FTS/rowid/日期/类型/运行时DDL。
+- [x] server/postgres_rehearsal_adapter.py 与 scripts/postgres_isolated_rehearsal.py：真正PG驱动、隔离连接、显式事务及Row契约、共享额度锁域、原子租约、按mailbox角色队列一次性领取；核心8表/队列合成迁移按PK记录数和SHA逐行对账（20员工2467行），重复键/FK错误rollback、NULL/CJK/引号/64位/无效JSON及日期保真。实际PG lock_timeout约201–203ms SQLSTATE55P03、4租约仅1胜、旧token拒绝、immediate明确ID不跳过锁/提交后不重领、repeatable-read快照、跨角色读拒绝。初始FTS默认分词漏292/1010，显式token候选8查询命中等价，snippet/全语义仍未完成。
+- [x] 2/5/10/20员工+4Worker同合成简化负载（持久独立连接，非完整P1-4 API）：首轮吞吐SQLite11658/7062/5167/3670 vs PG3161/3455/3599/3510 ops/s；20共享2318 vs3881。20个人审批P99 202.405→32.653ms；7200次个人119.888→33.689ms（吞吐5158→3918），共享140.945→59.333ms；14400次持续写入+挂起SQLite2077-1997=80、PG2063-1983=80；60唯一领取，吞吐4196.27→4039.69、审批P99 146.507→29.746ms、max1787.325→220.183；挂起P99 193.714→29.658ms。零超限/重复领取，测试均正常结束。最终带历史数据完整规模矩阵及索引/FK元数据2+4短样本复验通过。短时单次波动，不夸大全部性能提升，不是全量生产耐久。
+- [x] docs/POSTGRESQL_REHEARSAL_RUNBOOK.md 固化复现命令、实测数据、完整迁移阻断清单；不新增生产备份、不改schema、不引入生产PG驱动或运行路径。
+- [ ] P2-3核心实证完成；完整生产兼容、实际业务数据全量迁移、回切演练、权限认证、长期基线和全业务测试仍未完成，生产继续SQLite。后续须逐项完成剩余适配及明确owner备份/迁移审批，不能直接切换。
