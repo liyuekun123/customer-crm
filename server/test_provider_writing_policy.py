@@ -73,6 +73,14 @@ class WritingPolicyTests(unittest.TestCase):
             self.assertIn("warm, fluent",prompt)
             self.assertIn("being truthful does not require",prompt.lower())
 
+    def test_salutation_policy_shared_by_all_email_stages(self):
+        for task in POLICY.EMAIL_TASKS:
+            prompt=POLICY.instructions(task)
+            self.assertIn("reliable evidence associates a recorded personal name",prompt)
+            self.assertIn("prefer a concise company-team greeting",prompt)
+            self.assertIn("names from email prefixes",prompt)
+            self.assertIn("MX/QEV delivery evidence does not establish personal identity",prompt)
+            self.assertIn("not\napproval or transport rules",prompt)
     def test_sales_identity_is_buyer_centered_not_compliance_narrator(self):
         for task in POLICY.EMAIL_TASKS:
             prompt=POLICY.instructions(task)

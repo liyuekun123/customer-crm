@@ -23,6 +23,25 @@ class IdentityTests(unittest.TestCase):
         for address,kind in [("info@example.invalid","general"),("purchase@example.invalid","department"),("sales-team@example.invalid","department"),("chris@example.invalid","unknown")]:
             self.assertEqual(I.mailbox_kind(address),kind)
         self.assertEqual(I.mailbox_kind("sales@example.invalid","Alice Rossi"),"department")
+    def test_unknown_identity_prefers_company_team_without_guessing(self):
+        contact={"name":None,"email":"val@example.invalid"}
+        ctx=I.recipient_context(contact)
+        self.assertEqual(ctx["mailbox_kind"],"unknown")
+        self.assertIsNone(ctx["recorded_person_name"])
+        self.assertIn("company-team greeting",ctx["greeting_advice"])
+        self.assertIn("do not infer a personal name",ctx["greeting_advice"])
+        self.assertTrue(ctx["quality_only"])
+        self.assertIsNone(I.review_greeting(contact,"Dear Example Team,\n\nWe supply additives."))
+        self.assertEqual(I.review_greeting(contact,"Hello,\n\nWe supply additives."),"bare_greeting_prefer_person_or_company_team")
+        self.assertIsNone(I.review_greeting(contact,"Thank you for your reply.\n\nHello,"))
+        self.assertEqual(I.recipient_context({"name":"val@example.invalid","email":"val@example.invalid"})["mailbox_kind"],"unknown")
+    def test_named_and_shared_address_greeting_advice(self):
+        named={"name":"Anna Rossi","email":"anna@example.invalid"}
+        self.assertIn("reliably tied",I.recipient_context(named)["greeting_advice"])
+        self.assertIsNone(I.review_greeting(named,"Dear Anna,\n\nWe supply additives."))
+        self.assertEqual(I.review_greeting(named,"Hi,\n\nWe supply additives."),"bare_greeting_prefer_person_or_company_team")
+        self.assertIsNone(I.review_greeting({"email":"info@example.invalid"},"Dear Example Team,"))
+        self.assertIsNone(I.review_greeting({"email":"purchase@example.invalid"},"Dear Purchasing Team,"))
     def test_website_parser(self):
         page={"url":"https://example.invalid/contact","page_type":"contact","text":"Assistenza Tecnica Elena Rossi elena.rossi@example.invalid"}
         contacts=P._contact_candidates(page)
@@ -58,6 +77,21 @@ class WriterTests(S1Contracts):
             self.assertIn("named_recipient_team_greeting",r.soft_advisories)
             self.assertEqual(r.hard_errors,[])
             self.assertTrue(r.ready_for_human_review)
+    def test_unnamed_team_and_bare_hello_are_not_hard_gates(self):
+        self.c.execute("UPDATE contacts SET name=NULL,email='alias@synthetic.test' WHERE id='CON-X'")
+        for stage in ("first_touch","followup","reply"):
+            ctx=self.context(stage=stage)
+            identity=W.provider_payload(ctx)["contact"]["identity_and_greeting"]
+            self.assertIsNone(identity["recorded_person_name"])
+            self.assertIn("company-team greeting",identity["greeting_advice"])
+            for greeting,expected in (("Dear Synthetic Team,",False),("Hello,",True)):
+                draft=C.DraftProposalV1(ctx.context_hash,ctx.customer_id,ctx.channel,ctx.stage,
+                    "MCA supply for compounds",greeting+"\nWe supply MCA.",["MCA"])
+                result=Q.review(ctx,draft)
+                self.assertEqual(result.hard_errors,[])
+                self.assertTrue(result.ready_for_human_review)
+                self.assertEqual("bare_greeting_prefer_person_or_company_team" in result.soft_advisories,expected)
+                self.assertNotIn("unresolved_recipient_team_greeting",result.soft_advisories)
     def test_old_quote_is_not_current_greeting(self):
         self.assertIsNone(I.review_greeting({"name":"Elena Rossi","email":"elena.rossi@example.invalid"},"Dear Elena,\n\nNew text.\n--- Original Message ---\nDear Team,"))
 

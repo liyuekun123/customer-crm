@@ -99,20 +99,25 @@ def recipient_context(contact):
     name=person_name(c.get("name"))
     kind=mailbox_kind(c.get("email"),name)
     if kind=="named":
-        # Full printed name is safe; never guess which part is a given name.
-        hint="Address the named person naturally using the recorded name; use a given name only when clear."
-    elif kind=="unknown":
-        hint="Identity is unresolved. Prefer a neutral greeting such as Hello; do not infer a name from email or assume a team."
+        # The name is recorded, not independently certified by this helper.
+        hint=("Prefer a natural personal greeting when the recorded name is reliably tied "
+              "to this recipient; use a given name only when clear. If identity is uncertain, "
+              "prefer the actual customer company team. Never infer a name from the email.")
     elif kind=="department":
-        hint="Use a suitable department greeting or neutral Hello; do not invent an individual."
+        hint=("Prefer a company-team greeting or a suitable known department greeting; "
+              "do not invent an individual. Avoid a bare Hello or Hi.")
     else:
-        hint="Use a company or neutral greeting; do not invent an individual."
+        hint=("Prefer a company-team greeting using the actual customer name; "
+              "do not infer a personal name from the email prefix. Avoid a bare Hello or Hi. "
+              "A team greeting does not assert that the mailbox is shared.")
     return {"mailbox_kind":kind,"recorded_person_name":name if kind=="named" else None,
             "greeting_advice":hint,"quality_only":True}
 
 def review_greeting(contact,body):
     first=next((line.strip() for line in str(body or "").splitlines() if line.strip()),"")
     kind=recipient_context(contact)["mailbox_kind"]
-    if kind in {"named","unknown"} and re.match(r"^(?:dear|hello|hi)\b[^\n,]*\bteam\b",first,re.I):
-        return "named_recipient_team_greeting" if kind=="named" else "unresolved_recipient_team_greeting"
+    if kind=="named" and re.match(r"^(?:dear|hello|hi)\b[^\n,]*\bteam\b",first,re.I):
+        return "named_recipient_team_greeting"
+    if re.fullmatch(r"(?:hello|hi)[,!.]?",first,re.I):
+        return "bare_greeting_prefer_person_or_company_team"
     return None
