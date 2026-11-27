@@ -541,6 +541,8 @@ def create_app(
             # prefix is resolved only to the matching *registered* company user.
             lookup_name = supplied_user.lower() if "@" in supplied_user else supplied_user
             person = SALES_AUTH.lookup_user(users_db_path, username=lookup_name)
+            if not person:
+                person = SALES_AUTH.lookup_alex_login_alias(users_db_path, supplied_user)
             if (not person and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", supplied_user)):
                 candidate = SALES_AUTH.lookup_user(users_db_path,
                     username=supplied_user.lower()+"@lanjingchemical.com")

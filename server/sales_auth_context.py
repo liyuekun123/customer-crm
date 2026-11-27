@@ -119,6 +119,37 @@ def lookup_user(db_path: str, *, user_id: str | None = None,
         return dict(row) if row else None
 
 
+def lookup_alex_login_alias(db_path: str, login: str) -> dict | None:
+    """Resolve the owner's explicit aliases through an existing mailbox binding.
+
+    Never creates users/bindings or changes the canonical password lookup key.
+    Delegation or an ambiguous mailbox owner cannot grant administrator login.
+    """
+    if login.strip().casefold() not in {"alex", "alex@lanjingchemical.com"}:
+        return None
+    p = Path(db_path).expanduser().resolve()
+    if not p.is_file():
+        return None
+    try:
+        with closing(SQLITE.read_only(p, timeout=8)) as conn:
+            rows = conn.execute(
+                """SELECT DISTINCT b.user_id FROM user_channel_bindings b
+                   JOIN channel_accounts a ON a.id=b.account_id
+                   WHERE lower(a.address_normalized)='alex@lanjingchemical.com'
+                     AND a.company_id='LANJING' AND a.channel='email'
+                     AND b.active=1 AND b.permission='owner'"""
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    if len(rows) != 1:
+        return None
+    person = lookup_user(db_path, user_id=rows[0][0])
+    if (person and person["username"] == "alexli"
+            and person["role"] == "admin" and person["status"] == "active"):
+        return person
+    return None
+
+
 def get_verified_user(method: str, target: str, body: bytes, headers,
                       db_path: str, *, secret: str | None = None,
                       now: int | None = None) -> dict:
