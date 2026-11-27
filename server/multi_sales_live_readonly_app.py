@@ -1236,6 +1236,12 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
                 discovery_run_id=discovery_run_id,offset=offset)
             except ValueError as exc:raise HTTPException(422,str(exc)) from exc
 
+    @app.get("/api/daily-acquisition/today-results")
+    def original_employee_acquisition_today_results(request:Request):
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            return SHARED_PIPELINE.today_results(conn,uid)
+
     @app.get("/api/daily-acquisition/workbench")
     def original_employee_shared_acquisition_pipeline(request:Request,compact:int=0):
         uid=current(request)["id"]

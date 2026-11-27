@@ -224,3 +224,13 @@
 - [x] QEV缓存/历史/临时退信、原线程（含旧Alex）、官网询盘及当地工作时间、恢复待审资格显式双库仓储/真实原规则复用。PG仅隔离受信任只读RR服务，必需表缺失拒绝，名片风险证据及owner-test未迁场景fail closed。
 - [x] 真实154表PG合成81/81（76业务对账+5权限/缺表），生产SQLite只读245/245一致，最终507/507回归通过(82.441s)，无生产写/真实发送/新增备份，临时PG清理。详见P3实施文档。
 - [ ] B-2b尚需完整批准其余规则、附件/追踪/名片证据、实际批准与恢复写入及统一锁/授权、审核投影。Alex签名收件仍异常，生产发布暂缓，未更改生产服务。
+# Today prospect result-only read model (2026-11-28)
+
+- Today calls GET /api/daily-acquisition/today-results only for its prospect card.
+- The new endpoint reads stored candidate states and persisted mail outcomes. It makes six SQL statements on the measured production snapshot, without evidence evaluation, AI, QEV, promotion preflight, history audit, external lookups, or mutations.
+- Candidate counts are company-shared. Personal promoted customer counts require current ownership; mail counts additionally require recorded sales ownership and mailbox provenance. Active approval counts exclude held drafts. The three mail stages count distinct customers and can overlap. Sent means attempted, not delivered.
+- Today shows current stored status rather than claiming a fresh qualification assessment. The 14-day period is the current Beijing calendar day and preceding 13 days.
+- Detailed engine diagnostics and human commercial-review controls moved from Today to Prospect Workbench and load only when explicitly requested. The existing full/compact workbench endpoints and qualification/promotion safeguards remain unchanged.
+- Read-only production measurements: Alex 9.98/2.73/2.64 ms; Iris 2.25/2.13/2.12 ms; response about 0.43 KB. Prior compact report took approximately 5 seconds in the preceding benchmark; the two measurements are separate snapshots, not an HTTP latency guarantee.
+- Regression: 22 backend tests, 5 frontend tests passed. Synthetic Chrome mobile DOM test verified one prospect request on Today, 17 diagnostics requests only upon deliberate action in Prospect Workbench.
+- No production business data changed. Actual signed mobile network latency and intermittent internal-signature 401 remain separate acceptance items.

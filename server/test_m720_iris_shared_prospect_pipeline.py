@@ -68,6 +68,32 @@ class SharedProspectPipelineTests(unittest.TestCase):
         self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',
                       self.fake.get("/app.js").text)
 
+    def test_today_results_are_persisted_only_and_account_scoped(self):
+        self.db.execute("""INSERT INTO email_outbox(id,customer_id,status,approval_status,
+            sales_owner_user_id,mailbox_account_id) VALUES
+            ('EML-TODAY-OWN','CUS-FAKE','awaiting_approval','awaiting_approval','usr_alex',NULL),
+            ('EML-TODAY-FOREIGN','CUS-IRIS','sent','approved','usr_alex',NULL)""")
+        self.db.commit()
+        url="/api/daily-acquisition/today-results"
+        with patch.object(PIPE.FUNNEL,"report",side_effect=AssertionError("full report forbidden")):
+            iris=self.fake.get(url)
+            alex=self.fake.get(url,uid="usr_alex")
+        self.assertEqual(iris.status_code,200,iris.text)
+        self.assertEqual(alex.status_code,200,alex.text)
+        a,b=iris.json(),alex.json()
+        self.assertEqual(a["headline"],b["headline"])
+        self.assertEqual(a["headline"]["discoveries_total"],3)
+        self.assertEqual(a["headline"]["promoted_to_crm"],2)
+        self.assertEqual(a["own_promoted"]["customers"],1)
+        self.assertEqual(b["own_promoted"]["customers"],1)
+        self.assertEqual(a["own_promoted"]["sent"],0)
+        self.assertEqual(a["own_promoted"]["waiting_approval"],0)
+        self.assertEqual(b["own_promoted"]["waiting_approval"],1)
+        self.assertEqual(b["own_promoted"]["sent"],0)
+        self.assertNotIn("conversion_priorities",a)
+        self.assertNotIn("autonomous_acquisition_audit",a)
+        self.assertEqual(self.fake.client.get(url).status_code,401)
+
     def test_shared_commercial_review_is_readable_and_recorded_by_actual_iris(self):
         p="/api/daily-acquisition/commercial-review"
         board=self.fake.get(p)

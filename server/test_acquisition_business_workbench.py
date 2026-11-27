@@ -218,20 +218,19 @@ class BusinessPipelineTests(unittest.TestCase):
     def test_today_page_defaults_to_sales_flow_not_version_tiles(self):
         from pathlib import Path
         web=(Path(__file__).parent.parent/"web"/"app.js").read_text()
+        today=web[web.index("async function renderToday()"):web.index("function renderTodayContent(")]
         self.assertIn('id="todayBusinessPipeline"',web)
-        self.assertIn('id="todayAcquisitionEngineDiagnostics"',web)
-        self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',web)
-        self.assertIn('url:todayEngineExpanded?url:null',web)
+        self.assertIn('/api/daily-acquisition/today-results',today)
+        self.assertNotIn('/api/daily-acquisition/workbench',today)
+        self.assertNotIn('/api/daily-acquisition/commercial-review',today)
+        self.assertNotIn('/api/acquisition/supply-slo',today)
+        self.assertNotIn('todayEngineExpanded',web)
+        self.assertIn('id="prospectAcquisitionEngineDiagnostics"',web)
+        self.assertIn('function renderProspectAcquisitionDiagnostics()',web)
         self.assertIn('data-business-all-prospects',web)
-        self.assertIn('data-business-review-open',web)
-        self.assertIn('data-business-customer-open',web)
         self.assertIn('data-today-view="approvals"',web)
-        self.assertIn('if(diag)diag.open=true',web)
-        self.assertIn('if(review)review.open=true',web)
-        self.assertIn('promoted_customer_with_real_reply',web)
-        self.assertIn('promoted_customer_bounce_pending',web)
-        self.assertIn('邮件已发出（未确认送达）',web)
-        self.assertNotIn('已回复 <b>${Number(businessPipeline.discovery_outreach?.promoted_customer_replied_status',web)
+        self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',web)
+        self.assertIn('已发出（未确认送达）',web)
 
 
 if __name__=="__main__":

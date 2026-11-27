@@ -21,6 +21,57 @@ import prospect_discovery_service as DISCOVERY
 import multi_sales_private_channels as PRIVATE
 
 
+def today_results(conn, actor_user_id: str) -> dict:
+    """Persisted results only: no qualification, evidence scoring or audit."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    VIEWS._verified(conn, actor_user_id)
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = now.date().isoformat()
+    since = (now.date() - timedelta(days=13)).isoformat()
+    stages = {r[0]: int(r[1]) for r in conn.execute(
+        "SELECT discovery_status, COUNT(*) FROM prospect_candidates GROUP BY discovery_status")}
+    new = conn.execute("""SELECT
+        COUNT(CASE WHEN created_at>=? THEN 1 END),
+        COUNT(CASE WHEN created_at>=? THEN 1 END)
+        FROM prospect_candidates""", (today, since)).fetchone()
+    # Distinct linked customers, restricted by current owner and independently
+    # verified mailbox provenance. Held drafts are not active approvals.
+    predicate, args = PRIVATE.email_row(conn, actor_user_id, "e", "email_outbox")
+    mail = conn.execute("""SELECT
+        COUNT(DISTINCT CASE WHEN e.status='awaiting_approval'
+            AND COALESCE(e.review_held_at,'')='' THEN e.customer_id END),
+        COUNT(DISTINCT CASE WHEN e.status='scheduled' THEN e.customer_id END),
+        COUNT(DISTINCT CASE WHEN e.status IN ('sent','sent_archive_failed')
+            THEN e.customer_id END)
+        FROM email_outbox e JOIN customers c ON c.id=e.customer_id
+        WHERE c.owner_user_id=? AND e.sales_owner_user_id=?
+        AND COALESCE(c.merged_into,'')='' AND """ + predicate + """
+        AND EXISTS (SELECT 1 FROM prospect_candidates p WHERE
+            p.discovery_status='promoted_to_crm' AND p.crm_customer_id=c.id)
+        """, (actor_user_id, actor_user_id, *args)).fetchone()
+    owned = conn.execute("""SELECT COUNT(*) FROM customers c
+        WHERE c.owner_user_id=? AND COALESCE(c.merged_into,'')=''
+        AND EXISTS (SELECT 1 FROM prospect_candidates p WHERE
+            p.discovery_status='promoted_to_crm' AND p.crm_customer_id=c.id)
+        """, (actor_user_id,)).fetchone()[0]
+    return {
+        "ok": True, "as_of": now.isoformat(timespec="seconds"),
+        "scope": "company_shared_prospect_pool",
+        "headline": {"new_today": int(new[0]), "new_14d": int(new[1]),
+            "discoveries_total": sum(stages.values()),
+            "discovered": stages.get("discovered", 0),
+            "qualified": stages.get("qualified", 0),
+            "active_research": stages.get("discovered",0)+stages.get("qualified",0),
+            "promoted_to_crm": stages.get("promoted_to_crm",0),
+            "held_for_evidence": stages.get("on_hold",0),
+            "rejected": stages.get("rejected",0)},
+        "own_promoted": {"customers": int(owned), "waiting_approval": int(mail[0]),
+            "scheduled": int(mail[1]), "sent": int(mail[2])},
+        "mail_scope": "owner_and_mailbox", "read_only": True,
+    }
+
+
 def report(conn, actor_user_id:str, *, compact=False)->dict:
     VIEWS._verified(conn,actor_user_id)
     full=FUNNEL.report(conn,compact=compact)
