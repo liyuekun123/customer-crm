@@ -1144,13 +1144,8 @@ def _create_reply_draft(
     }, ensure_ascii=False) if (personal_sender or normalized.get('commercial_projection')
                                or normalized.get('quote_preparation_policy')
                                or normalized.get('provider_research')) else '{}'
-    conn.execute(
-        """INSERT INTO email_outbox(
-               id,customer_id,contact_id,task_id,reply_to_inbound_id,in_reply_to,references_json,
-               to_addr,cc,subject,body_text,body_html,attachments_json,send_at_beijing,send_at_utc,
-               status,approval_status,content_hash,ai_metadata_json,
-               ai_provider,ai_model,ai_prompt_version,created_at,updated_at
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+    import approval_draft_persistence as DRAFT_DB
+    DRAFT_DB.insert_sqlite(conn,DRAFT_DB.REPLY,
         (
             email_id, inbound["customer_id"], inbound.get("contact_id"), reply_task_id,
             inbound["id"], current_mid, draft["references_json"],

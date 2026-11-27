@@ -63,3 +63,17 @@ PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runt
 CRM_TEST_MODE=1 PYTHONPATH="$(pwd):$(pwd)/server" .venv/bin/python -m unittest test_multi_sales_formal_business test_multi_sales_original_ui_contract test_p11_page_queries test_database_access test_schema_version_manager test_postgres_value_preflight test_p12_live_ledger_projection test_account_limit_config test_approval_budget_service
 ```
 - 发布验收：65e2514源码已推送；2026-11-28 06:12左右等待自然空闲45s超时，发布任务明确返回“No idle window; services were not held”，未重启、未设置hold。P3-3A生产SQLite代码仍待安全发布；PG未启用。下次继续时先确认最新HEAD及生产发布状态，再按原发布保护流程处理。P3-3B为下一开发子阶段。
+
+### P3-3B-1 审批额度、配置及草稿持久化首批（2026-11-28）
+- [x] 复用真实 approval_budget_service 核心判定：显式 SQLite/PG repository，SQLite默认入口及原业务配额规则不变；保留legacy总额度、按渠道company/per_account混合、无总上限、held排除、邮件冻结owner回退、WA按customer owner、未分配/停用及归属变化拒绝。生产读取确认email per_account 25，本阶段不修改配置。
+- [x] account_limit_config 提取共享v5 normalize/apply_update（原文件锁/fsync/replace不变），PG候选单配置行JSONB及原完整历史同事务更新；只在隔离服务角色中调用。PG读REPEATABLE READ或持本事务共享配置锁；拒绝无锁RC及过期事务xid锁证明。候选statement trigger对outbox、customer、crm_users全部占用变化先获取共同配置锁，真实业务全路径锁次序仍需审核，禁止将临时夹具直接视为生产DDL。
+- [x] approval_draft_persistence 固定列及命名参数SQL用于三个原有SQLite写入点（email_followup_service、email_ai_service、task_work_service WhatsApp）与native挂起CAS；SQLite原有收件人/发件人冻结/签名/线程/审计及人工审批链保持在原业务函数中。真实PG仅调用已提取的持久化SQL与真实quota check，不执行完整AI/签名/批准/调度链。隔离worker角色列授权+RLS拒绝直接写已批准/发送状态和持久化恢复挂起；真实恢复待审必须完整验证HELD_POLICY/QEV及旧收件人证据，不移除生产旧入口安全校验。
+- [x] PG17.12真实全映射154表，合成SQLite init_db选定数据：152完整快照/准入结果逐字段相同（另8次分组usage），覆盖legacy、4个channel mode组合、0 cap、挂起及新增；3个真实持久化契约全部字段含content hash相同；4个hold CAS正负例。真实SCRAM角色并发24次公司准入5/拒19，24次个人准入9/拒15、最终各9；配置切换锁竞争、草稿/配置历史rollback、6个权限拒绝、resume fail closed、过期锁拒绝。PG临时实例每次停止删除；0真实数据/0真实发送/0 provider调用。测试使用特定夹具cap不是生产值，内部worker仍可直接写获准pending列，配置role可直接更新配置字段；正式授权和不可绕过业务准入仍待完成，不暴露这些角色给普通用户。
+- [x] 生产mode=ro/query_only同一快照新旧110完整响应一致（两活跃员工、50客户×2渠道等）。初轮扩大376项回归1错误：原本未修改的legacy resume-review直接查询不存在的lanjing_generic_draft_reviews（可选旧表）；改用已有HELD_POLICY.record_manual_resume，与native同一精确条件，无改动原恢复授权；5项专项通过，新增匹配台账/无关台账不变回归。
+- [ ] P3-3B整体尚未完成：B-2迁真实原版审批列表/人工批准与撤销、手动草稿、签名及邮箱冻结、完整恢复待审授权、编号分配和原线程安全，完整受控角色/占用种子/全部变更锁次序；采购/潜客日额度真实账本留D。不得跳过B-2宣称全链路兼容。生产仅SQLite，P3-3A及B-1代码待安全发布；本批无schema变更、无备份、无生产PG连接。
+
+复现：
+```bash
+PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_approval_rehearsal.py --bin /path/to/private/install/bin
+```
+- [x] 最终扩大回归377/377通过（66.311s，包含真实SQLite审批/草稿/跟进/回复/任务/WhatsApp/员工原生API；初轮376项与复测重叠不累加）。仅普通代码发布，无生产Schema变更。实际生产上线及自然终态另记录。

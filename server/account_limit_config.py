@@ -32,13 +32,18 @@ def enabled(conn):
 def read(conn):
     p=path(conn)
     if p and p.exists():
-        d=json.loads(p.read_text(encoding="utf-8"))
-        d["defaults"]=validate({"prospect_daily":50,**{k:v for k,v in d["defaults"].items() if k!="total"}})
-        legacy=d.get("mode","per_account")
-        d["modes"]=validate_modes({"prospect_daily":"company",**{k:v for k,v in d.get("modes",{k:legacy for k in KEYS if k!="prospect_daily"}).items() if k!="total"}})
-        d["mode"]=uniform_mode(d["modes"])
-        return d
+        return normalize(json.loads(p.read_text(encoding="utf-8")))
     return {"version":5,"mode":"mixed","modes":{k:("company" if k=="prospect_daily" else "per_account") for k in KEYS},"defaults":defaults(),"history":[]}
+
+def normalize(d):
+    """Shared legacy v5 configuration normalization; no I/O."""
+    d=dict(d)
+    d["defaults"]=validate({"prospect_daily":50,**{k:v for k,v in d["defaults"].items() if k!="total"}})
+    legacy=d.get("mode","per_account")
+    d["modes"]=validate_modes({"prospect_daily":"company",**{k:v for k,v in d.get("modes",{k:legacy for k in KEYS if k!="prospect_daily"}).items() if k!="total"}})
+    d["mode"]=uniform_mode(d["modes"])
+    return d
+
 
 def validate_modes(value):
     if not isinstance(value,dict) or set(value)!=set(KEYS) or any(v not in MODES for v in value.values()):
@@ -76,6 +81,21 @@ def limits(conn,owner=None):
     # One common set of numbers for all accounts, no individual overrides.
     return dict(read(conn)["defaults"])
 
+def apply_update(d,actor,modes,values,*,stamp=None):
+    """Pure configuration/history transition shared by file and PG stores."""
+    d=dict(d)
+    before={"modes":d["modes"],"limits":d["defaults"]}
+    after={"modes":modes,"limits":values}
+    old_overrides=d.pop("overrides",{})
+    d.update(version=5,mode=uniform_mode(modes),modes=modes,defaults=values)
+    if before!=after or old_overrides:
+        event={"at":stamp or datetime.datetime.now().isoformat(timespec="seconds"),
+            "actor":actor,"action":"scope_and_limits","before":before,"after":after}
+        if old_overrides:event["retired_overrides"]=old_overrides
+        d["history"]=[*d.get("history",[]),event]
+    return d
+
+
 def update(conn,actor,mode,values):
     p=path(conn)
     if p is None:raise ValueError("数据库配置目录不可用")
@@ -85,15 +105,7 @@ def update(conn,actor,mode,values):
     with os.fdopen(fd,"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         d=read(conn)
-        before={"modes":d["modes"],"limits":d["defaults"]}
-        after={"modes":modes,"limits":values}
-        old_overrides=d.pop("overrides",{})
-        d.update(version=5,mode=uniform_mode(modes),modes=modes,defaults=values)
-        if before!=after or old_overrides:
-            event={"at":datetime.datetime.now().isoformat(timespec="seconds"),
-                "actor":actor,"action":"scope_and_limits","before":before,"after":after}
-            if old_overrides:event["retired_overrides"]=old_overrides
-            d.setdefault("history",[]).append(event)
+        d=apply_update(d,actor,modes,values)
         f,tmp=tempfile.mkstemp(prefix=".account-limits-",dir=p.parent)
         try:
             with os.fdopen(f,"w",encoding="utf-8") as out:

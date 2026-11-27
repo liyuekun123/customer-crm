@@ -1997,22 +1997,9 @@ def resume_email_review(email_id: str):
         ).rowcount
         if changed != 1:
             raise HTTPException(409, "邮件状态已发生变化，请刷新后重试")
-        # A successful owner override must not be immediately re-held by the
-        # generic recipient worker on its next scan. Preserve the ledger and
-        # distinguish owner override from an automatic worker release.
-        ledger = conn.execute(
-            """SELECT state,reason,held_at FROM lanjing_generic_draft_reviews
-               WHERE email_id=?""", (email_id,)
-        ).fetchone()
-        if ledger and ledger["held_at"] == row["review_held_at"] and (
-            ledger["state"] == "research" and
-            ledger["reason"] == "bounded_contact_research"
-        ):
-            conn.execute(
-                """UPDATE lanjing_generic_draft_reviews
-                   SET state='released',reason='human_manual_resume',
-                       updated_at=? WHERE email_id=?""", (now,email_id)
-            )
+        # Reuse the same exact matching ledger transition as the signed
+        # employee route; legacy databases may not have the optional table.
+        HELD_POLICY.record_manual_resume(conn,email_id,row["review_held_at"],now)
         SV.log_change(
             conn, "email_outbox", email_id, "review_held_at", row["review_held_at"], None,
             reason="负责人明确恢复待审核；需重新核对并批准，不自动发送", actor=ACTOR,

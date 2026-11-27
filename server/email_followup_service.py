@@ -1393,13 +1393,8 @@ def _create_draft(
               for k in ("user_id","mailbox_account_id","signature_hash")}
              if expected_employee_sender else None)}, ensure_ascii=False
     ) if provider_meta or expected_employee_sender or buyer_product_decision else "{}"
-    conn.execute(
-        """INSERT INTO email_outbox(
-           id,customer_id,contact_id,task_id,to_addr,cc,subject,body_text,body_html,
-           attachments_json,send_at_beijing,send_at_utc,status,approval_status,
-           content_hash,in_reply_to,references_json,created_at,updated_at,
-           ai_provider,ai_model,ai_prompt_version,ai_context_hash,ai_metadata_json
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+    import approval_draft_persistence as DRAFT_DB
+    DRAFT_DB.insert_sqlite(conn,DRAFT_DB.FOLLOWUP,
         (
             email_id, task["customer_id"], contact["id"], task["id"],
             draft["to_addr"], draft["cc"], draft["subject"], draft["body_text"], draft["body_html"], attachments_json,

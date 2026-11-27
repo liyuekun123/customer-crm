@@ -84,6 +84,24 @@ class EmailReviewHoldTests(unittest.TestCase):
             self.assertEqual(BUDGET.snapshot(conn)["counts"]["email"], 1)
             self.assertEqual(PUSH.active_badge_count(conn), 1)
 
+    def test_resume_updates_only_exact_matching_optional_review_ledger(self):
+        held = RE.hold_email_review("EML-HOLD")["item"]["review_held_at"]
+        with db.get_conn(self.path) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS lanjing_generic_draft_reviews(
+                email_id TEXT PRIMARY KEY,state TEXT,reason TEXT,held_at TEXT,updated_at TEXT)""")
+            conn.execute("""INSERT INTO lanjing_generic_draft_reviews
+                (email_id,state,reason,held_at,updated_at) VALUES(?,?,?,?,?)""",
+                ("EML-HOLD","research","bounded_contact_research",held,held))
+            conn.execute("""INSERT INTO lanjing_generic_draft_reviews
+                (email_id,state,reason,held_at,updated_at) VALUES(?,?,?,?,?)""",
+                ("EML-OTHER","research","bounded_contact_research",held,held))
+        self.assertEqual(RE.resume_email_review("EML-HOLD")["changed"],1)
+        with db.get_conn(self.path) as conn:
+            rows=[tuple(r) for r in conn.execute("""SELECT email_id,state,reason
+                FROM lanjing_generic_draft_reviews ORDER BY email_id""")]
+        self.assertEqual(rows,[("EML-HOLD","released","human_manual_resume"),
+                               ("EML-OTHER","research","bounded_contact_research")])
+
     def test_held_draft_cannot_be_approved_even_via_direct_endpoint(self):
         RE.hold_email_review("EML-HOLD")
         with self.assertRaises(HTTPException) as ctx:

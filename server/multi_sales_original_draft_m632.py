@@ -90,11 +90,8 @@ def change_review_hold(database,uid,email_id,*,held):
                     "请由 CRM 核实新联系人后创建新的待审批邮件")
         stamp=now_str()
         new=stamp if held else None
-        changed=conn.execute("""UPDATE email_outbox SET review_held_at=?,updated_at=?
-            WHERE id=? AND sales_owner_user_id=? AND status IN ('draft','awaiting_approval')
-            AND approval_status!='approved' AND
-            ((?=1 AND review_held_at IS NULL) OR (?=0 AND review_held_at IS NOT NULL))""",
-            (new,stamp,email_id,uid,int(held),int(held))).rowcount
+        import approval_draft_persistence as DRAFT_DB
+        changed=DRAFT_DB.review_hold_cas(conn,email_id=email_id,uid=uid,held=held,stamp=stamp)
         if changed!=1:
             raise HTTPException(409,"邮件状态已改变，请刷新后重试")
         if not held:

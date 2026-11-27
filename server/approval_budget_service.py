@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import database_access as DB_ACCESS
 import account_limit_config as CONFIG
+from approval_repository import SQLiteApprovalRepository
 from typing import Any
 
 TOTAL_CAP = max(1, int(os.getenv("CRM_TOTAL_PENDING_APPROVAL_CAP", "15")))
@@ -33,16 +34,17 @@ class ApprovalBudgetExceeded(RuntimeError):
 def _count(conn, table: str, *, owner_user_id: str | None = None) -> int:
     return DB_ACCESS.pending_approval_count(conn,table,owner_user_id=owner_user_id)
 
-def pending_usage(conn):
+def pending_usage(conn,*,repository=None):
     """One live aggregate per channel; preserve global/orphan and owner counts.
 
     Request/transaction-local only. Do not persist this object or reuse it
     across mutations, admissions, databases, or processes.
     """
+    store=repository or SQLiteApprovalRepository(conn)
     total={"email":0,"whatsapp":0}
     owners={}
     for channel in ("email","whatsapp"):
-        for cid,owner,n in DB_ACCESS.pending_approval_groups(conn,channel):
+        for cid,owner,n in store.groups(channel):
             total[channel]+=n
             if cid and owner:
                 owners.setdefault(owner,{"email":0,"whatsapp":0})[channel]+=n
@@ -50,15 +52,16 @@ def pending_usage(conn):
 
 
 def _single_snapshot(conn, *, owner_user_id: str | None = None, configured=False,
-                     usage=None, config=None) -> dict[str, Any]:
+                     usage=None, config=None, repository=None) -> dict[str, Any]:
+    store=repository or SQLiteApprovalRepository(conn)
     if usage is None:
-        email = _count(conn, "email_outbox",owner_user_id=owner_user_id)
-        whatsapp = _count(conn, "whatsapp_outbox",owner_user_id=owner_user_id)
+        email = store.count("email_outbox",owner_user_id)
+        whatsapp = store.count("whatsapp_outbox",owner_user_id)
     else:
         counts=usage["owners"].get(owner_user_id,{}) if owner_user_id else usage["company"]
         email,whatsapp=counts.get("email",0),counts.get("whatsapp",0)
     total = email + whatsapp
-    caps={**(config["defaults"] if config is not None else CONFIG.limits(conn,owner_user_id)),"total":None} if configured else {"total":TOTAL_CAP,"email":EMAIL_CAP,"whatsapp":WHATSAPP_CAP}
+    caps={**(config["defaults"] if config is not None else store.limits(owner_user_id)),"total":None} if configured else {"total":TOTAL_CAP,"email":EMAIL_CAP,"whatsapp":WHATSAPP_CAP}
     remaining_email=max(0,caps["email"]-email)
     remaining_whatsapp=max(0,caps["whatsapp"]-whatsapp)
     remaining_total=(remaining_email+remaining_whatsapp if caps["total"] is None else max(0,caps["total"]-total))
@@ -90,26 +93,28 @@ def _single_snapshot(conn, *, owner_user_id: str | None = None, configured=False
     }
 
 
-def snapshot(conn, *, owner_user_id=None):
-    with DB_ACCESS.read_snapshot(conn):
-        return _snapshot(conn,owner_user_id=owner_user_id)
+def snapshot(conn, *, owner_user_id=None, repository=None):
+    store=repository or SQLiteApprovalRepository(conn)
+    with store.snapshot():
+        return _snapshot(conn,owner_user_id=owner_user_id,repository=store)
 
 
-def _snapshot(conn, *, owner_user_id=None):
-    if not CONFIG.enabled(conn):
-        return _single_snapshot(conn,owner_user_id=owner_user_id)
-    config=CONFIG.read(conn)
+def _snapshot(conn, *, owner_user_id=None,repository=None):
+    store=repository or SQLiteApprovalRepository(conn)
+    if not store.configured():
+        return _single_snapshot(conn,owner_user_id=owner_user_id,repository=store)
+    config=store.config()
     keys=("email","whatsapp")
     modes={k:config["modes"][k] for k in keys}
     caps={k:config["defaults"][k] for k in keys}
-    usage=pending_usage(conn)
-    shared=_single_snapshot(conn,configured=True,usage=usage,config=config)
+    usage=pending_usage(conn,repository=store)
+    shared=_single_snapshot(conn,configured=True,usage=usage,config=config,repository=store)
     global_counts=shared["counts"]
     global_remaining={k:max(0,caps[k]-global_counts[k]) for k in keys}
     company_caps={**{k:caps[k] if modes[k]=="company" else None for k in keys},"total":None}
     any_personal=any(v=="per_account" for v in modes.values())
     def owner_snapshot(uid):
-        local=_single_snapshot(conn,owner_user_id=uid,configured=True,usage=usage,config=config)
+        local=_single_snapshot(conn,owner_user_id=uid,configured=True,usage=usage,config=config,repository=store)
         own_counts=local["counts"]
         used={k:own_counts[k] if modes[k]=="per_account" else global_counts[k] for k in keys}
         rem={k:max(0,caps[k]-used[k]) for k in keys}
@@ -123,7 +128,7 @@ def _snapshot(conn, *, owner_user_id=None):
         return {**shared,"modes":modes,"company_caps":company_caps,"total_limit_enabled":False,
                 "company_cap_enabled":True}
     if owner_user_id:return owner_snapshot(owner_user_id)
-    rows=[owner_snapshot(x["id"]) for x in CONFIG.accounts(conn)]
+    rows=[owner_snapshot(x["id"]) for x in store.accounts()]
     counts={k:sum(x["owner_counts"][k] for x in rows) for k in (*keys,"total")}
     aggregate_capacity={k:(caps[k]*len(rows) if modes[k]=="per_account" else caps[k]) for k in keys}
     aggregate_capacity["total"]=sum(aggregate_capacity.values())
@@ -169,24 +174,25 @@ def owner_for(conn,cid):
 
 
 def check(conn, channel: str, *, acquire_write_lock: bool = False,
-          owner_user_id: str | None = None, customer_id: str | None = None) -> dict[str, Any]:
+          owner_user_id: str | None = None, customer_id: str | None = None, repository=None) -> dict[str, Any]:
     channel = str(channel or "").strip().lower()
     if channel not in {"email", "whatsapp"}:
         raise ValueError("approval budget channel must be email or whatsapp")
     # A last-moment automatic draft check may acquire SQLite's write lock so
     # count + insert happen inside one writer transaction.  If the caller
     # already has a transaction, it already owns/participates in that boundary.
+    store=repository or SQLiteApprovalRepository(conn)
     if acquire_write_lock:
-        DB_ACCESS.reserve_approval_write(conn)
-    configured=CONFIG.enabled(conn)
+        store.lock()
+    configured=store.configured()
     unresolved=False
     if customer_id is not None:
-        actual=owner_for(conn,customer_id)
-        if configured and (not CONFIG.active_owner(conn,actual) or (owner_user_id and actual!=owner_user_id)):
+        actual=store.owner(customer_id)
+        if configured and (not store.active_owner(actual) or (owner_user_id and actual!=owner_user_id)):
             unresolved=True
         if configured:owner_user_id=actual
-    if configured and owner_user_id and not CONFIG.active_owner(conn,owner_user_id):unresolved=True
-    out = snapshot(conn,owner_user_id=owner_user_id)
+    if configured and owner_user_id and not store.active_owner(owner_user_id):unresolved=True
+    out = snapshot(conn,owner_user_id=owner_user_id,repository=store)
     reasons = ["approval_owner_unassigned_or_changed"] if unresolved else []
     if out["caps"]["total"] is not None and out["at_cap"]["total"]:
         reasons.append("total_pending_approval_cap")
@@ -202,8 +208,8 @@ def check(conn, channel: str, *, acquire_write_lock: bool = False,
     return out
 
 
-def require_slot(conn, channel: str, *, customer_id=None, owner_user_id=None) -> dict[str, Any]:
-    out = check(conn, channel, acquire_write_lock=True,customer_id=customer_id,owner_user_id=owner_user_id)
+def require_slot(conn, channel: str, *, customer_id=None, owner_user_id=None, repository=None) -> dict[str, Any]:
+    out = check(conn, channel, acquire_write_lock=True,customer_id=customer_id,owner_user_id=owner_user_id,repository=repository)
     if not out["allowed"]:
         raise ApprovalBudgetExceeded(channel, out)
     return out

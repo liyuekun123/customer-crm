@@ -7419,18 +7419,12 @@ def _generate_bounce_recovery_whatsapp_draft(conn, task_id: str) -> dict:
         "accepted_whatsapp_evidence": evidence,
         "bounce_recipient": bounce.get("recipient"),
     }
-    conn.execute(
-        """INSERT INTO whatsapp_outbox(
-             id,customer_id,contact_id,task_id,recipient_name,phone_e164,message,
-             send_at_beijing,mode,status,approval_status,content_hash,created_at,updated_at,
-             ai_provider,ai_model,ai_prompt_version,ai_context_hash,ai_metadata_json
-           ) VALUES(
-             ?,?,?,?,?,?,?,?,?,'awaiting_approval','awaiting_approval',?,?,?,?,?,?,?,?
-           )""",
+    import approval_draft_persistence as DRAFT_DB
+    DRAFT_DB.insert_sqlite(conn,DRAFT_DB.WHATSAPP,
         (
             wid, customer["id"], contact["id"], task_id,
             payload["recipient_name"], payload["phone_e164"], payload["message"],
-            payload["send_at_beijing"], payload["mode"], payload["content_hash"],
+            payload["send_at_beijing"], payload["mode"], "awaiting_approval","awaiting_approval",payload["content_hash"],
             now, now, provider.get("mode"),
             provider.get("effective_model") or provider.get("model"),
             AIP.BOUNCE_RECOVERY_WHATSAPP_PROMPT_VERSION,

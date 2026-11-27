@@ -142,11 +142,12 @@ _APPROVAL_TABLES={
 }
 
 
-def pending_approval_count(conn,table,*,owner_user_id=None):
+def pending_approval_count(conn,table,*,owner_user_id=None,dialect="sqlite"):
     owner,held=_APPROVAL_TABLES[table]
     where=" WHERE e.approval_status='awaiting_approval' AND e.status NOT IN ('sent','cancelled')"+held
     if owner_user_id:
-        sql="SELECT COUNT(*) FROM "+table+" e JOIN customers c ON c.id=e.customer_id"+where+" AND "+owner+"=:owner"
+        marker={"sqlite":":owner","postgresql":"%(owner)s"}[dialect]
+        sql="SELECT COUNT(*) FROM "+table+" e JOIN customers c ON c.id=e.customer_id"+where+" AND "+owner+"="+marker
         return int(conn.execute(sql,{"owner":owner_user_id}).fetchone()[0])
     return int(conn.execute("SELECT COUNT(*) FROM "+table+" e"+where).fetchone()[0])
 
