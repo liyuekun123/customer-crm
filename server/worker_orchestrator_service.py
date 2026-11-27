@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from db import IdGen, get_conn, now_str
 import orchestrator_log_codec as LOG_CODEC
+import sqlite_connection_policy as SQLITE
 import orchestrator_log_lifecycle as LOG_LIFECYCLE
 import approval_budget_service as ABS
 import approved_unscheduled_watchdog as APPROVED_UNSCHEDULED
@@ -2314,7 +2315,11 @@ def run_once(
             "error": "orchestrator_run_in_progress",
         }
 
-    conn = get_conn()
+    try:
+        conn = get_conn()
+    except BaseException:
+        _RUN_LOCK.release()
+        raise
     run_id = None
     recovered_stale_run_id = None
     results: list[dict[str, Any]] = []
@@ -2355,6 +2360,9 @@ def run_once(
             sid = _step_start(conn, run_id, index, name)
             started = time.monotonic()
             try:
+                # Each durable checkpoint is committed before invoking a
+                # step that may use AI, IMAP, or another external service.
+                SQLITE.require_no_transaction(conn)
                 with SV.audit_scope(
                     run_id=run_id,
                     evidence={
@@ -2518,8 +2526,10 @@ def run_once(
         conn.commit()
         return payload
     finally:
-        conn.close()
-        _RUN_LOCK.release()
+        try:
+            conn.close()
+        finally:
+            _RUN_LOCK.release()
 
 
 def recent_runs(*, limit: int = 20, include_details: bool = True) -> dict[str, Any]:

@@ -15,6 +15,7 @@ import mimetypes
 import os
 import smtplib
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import ssl
 from contextlib import asynccontextmanager,closing
 from email.message import EmailMessage
@@ -52,8 +53,7 @@ def _owner_active(crm_db:Path,identity:CONTROL.Identity):
         # and writer exclusivity are independently enforced by the caller.
         import multi_sales_mail_hub_m658 as HUB
         try:
-            with closing(sqlite3.connect(Path(crm_db).resolve().as_uri()+'?mode=ro',
-                                         uri=True,timeout=6)) as db:
+            with closing(SQLITE.read_only(Path(crm_db), timeout=6)) as db:
                 db.row_factory=sqlite3.Row
                 db.execute('PRAGMA query_only=ON')
                 row=HUB._mailbox(db,identity.owner_user_id,
@@ -66,8 +66,7 @@ def _owner_active(crm_db:Path,identity:CONTROL.Identity):
         except (sqlite3.Error,HUB.MailHubRegistryError,OSError):
             return False
     try:
-        with closing(sqlite3.connect(Path(crm_db).resolve().as_uri()+"?mode=ro",
-                                     uri=True,timeout=6)) as conn:
+        with closing(SQLITE.read_only(Path(crm_db), timeout=6)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             rows=conn.execute("""SELECT u.username,u.role,u.status,
@@ -121,8 +120,7 @@ def _commercial_send_guard(crm_db:Path,job:dict,*,now_beijing=None):
     else:
         raise SMTPWorkerRefused("Invalid dispatcher clock")
     try:
-        with closing(sqlite3.connect(Path(crm_db).resolve().as_uri()+"?mode=ro",
-                                     uri=True,timeout=6)) as conn:
+        with closing(SQLITE.read_only(Path(crm_db), timeout=6)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             row=conn.execute("""SELECT e.* FROM email_outbox e

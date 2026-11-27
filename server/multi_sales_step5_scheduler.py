@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
 from contextlib import closing
 from pathlib import Path
 
@@ -68,8 +69,7 @@ def commissioned():
 
 def identities(database:Path,*,limit:int=16):
     if not 1<=limit<=16:raise ValueError('Account scheduler cap violated')
-    with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',
-                                uri=True,timeout=5)) as conn:
+    with closing(SQLITE.read_only(Path(database), timeout=5)) as conn:
         conn.row_factory=sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
         pairs=[(r[0],r[1]) for r in conn.execute('''

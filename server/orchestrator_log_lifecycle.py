@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import tempfile
 import time
 from zoneinfo import ZoneInfo
@@ -96,7 +97,7 @@ def open_preview_connection():
     import db
     path=Path(db.DB_PATH).resolve(strict=True)
     db._assert_safe_db_path(str(path))
-    return sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=1)
+    return SQLITE.read_only(path, timeout=1)
 
 
 class DailyPreview:

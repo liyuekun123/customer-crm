@@ -1,0 +1,68 @@
+"""Explicit SQLite connection/transaction primitives; no business side effects.
+
+Connection context managers in sqlite3 do NOT close the connection. Callers
+own it or use contextlib.closing. Preserve caller-specific isolation/timeout;
+do not set journal mode, synchronous, or retry any transaction body/commit.
+"""
+import os
+from pathlib import Path
+import sqlite3
+
+CRM_TIMEOUT = 20
+MAIL_QUEUE_TIMEOUT = 8
+
+
+def open_connection(path, *, mode, timeout, rows=False, foreign_keys=False,
+                    isolation_level=""):
+    if mode not in ("ro", "rw", "create"):
+        raise ValueError("Explicit SQLite mode required")
+    if not 0 <= timeout <= 60:
+        raise ValueError("SQLite timeout out of range")
+    if mode != "ro":
+        from db import _assert_safe_db_path
+        from legacy_archive_guard import is_frozen
+        _assert_safe_db_path(os.fspath(path))
+        if is_frozen(path):
+            raise PermissionError("Frozen database is read-only")
+    target = os.fspath(path) if mode == "create" else Path(path).resolve().as_uri() + "?mode=" + mode
+    conn = sqlite3.connect(target, uri=mode != "create", timeout=timeout,
+                           isolation_level=isolation_level)
+    try:
+        if rows:
+            conn.row_factory = sqlite3.Row
+        if foreign_keys:
+            conn.execute("PRAGMA foreign_keys=ON")
+        if mode == "ro":
+            conn.execute("PRAGMA query_only=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def read_only(path, *, timeout=5, rows=False, foreign_keys=False):
+    return open_connection(path, mode="ro", timeout=timeout, rows=rows,
+                           foreign_keys=foreign_keys)
+
+
+def is_lock_conflict(exc):
+    return isinstance(exc, sqlite3.OperationalError) and (
+        (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xff
+    ) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def begin_write(conn):
+    """Acquire the write reservation once, before doing any external work.
+
+    SQLite's per-connection busy handler already bounds lock acquisition.
+    No callback, automatic replay, COMMIT retry, or SMTP retry is provided.
+    """
+    if conn.in_transaction:
+        raise RuntimeError("Nested write transaction not allowed")
+    conn.execute("BEGIN IMMEDIATE")
+
+
+def require_no_transaction(conn):
+    """Fail closed before invoking a network-capable step on this connection."""
+    if conn.in_transaction:
+        raise RuntimeError("External work forbidden inside open SQLite transaction")

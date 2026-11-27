@@ -5,6 +5,7 @@
 """
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import datetime
 import sys
 
@@ -16,7 +17,7 @@ DB_PATH = os.environ.get("CRM_DB", PRODUCTION_DB_PATH)
 # Background discovery and the HTTP API share one WAL database. SQLite's
 # default five-second writer wait is too short for occasional concurrent
 # transactions; keep the wait bounded so genuine deadlocks still surface.
-SQLITE_BUSY_TIMEOUT_SECONDS = 20
+SQLITE_BUSY_TIMEOUT_SECONDS = SQLITE.CRM_TIMEOUT
 
 
 def _running_test_process() -> bool:
@@ -47,17 +48,10 @@ def get_conn(db_path: str | None = None) -> sqlite3.Connection:
     _assert_safe_db_path(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     from legacy_archive_guard import is_frozen
-    if is_frozen(path):
-        # No hidden mutations even from GET routes that try to update counters.
-        conn = sqlite3.connect(
-            "file:" + os.path.realpath(path) + "?mode=ro",
-            uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
-        )
-        conn.execute("PRAGMA query_only = ON")
-    else:
-        conn = sqlite3.connect(path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn = SQLITE.open_connection(
+        path, mode="ro" if is_frozen(path) else "create",
+        timeout=SQLITE_BUSY_TIMEOUT_SECONDS, rows=True, foreign_keys=True,
+    )
     # API and background workers are distinct processes. Refresh the active
     # signature at each production connection boundary, without schema writes
     # or touching the archived Luoke database.

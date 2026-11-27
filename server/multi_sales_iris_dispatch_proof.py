@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import stat
 from contextlib import closing
 from email.message import EmailMessage
@@ -178,7 +179,7 @@ def verify(conn:sqlite3.Connection,request:dict,*,mode:str,
 def verify_live(db_path:Path,request:dict,*,mode:str,
                 worker_sender:str|None=None,worker_endpoint:str|None=None):
     try:
-        with closing(sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as conn:
+        with closing(SQLITE.read_only(db_path, timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             return verify(conn,request,mode=mode,worker_sender=worker_sender,
@@ -233,7 +234,7 @@ def verify_physical_send(crm_db:Path,queue_db:Path,message:EmailMessage,*,employ
     if not mid or from_addrs!=[sender]:
         raise ApprovalProofError("SMTP message has no durable ID or wrong sender")
     try:
-        with closing(sqlite3.connect(queue_db.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as q:
+        with closing(SQLITE.read_only(queue_db, timeout=5)) as q:
             q.row_factory=sqlite3.Row
             q.execute("PRAGMA query_only=ON")
             if employee_identity is not None:

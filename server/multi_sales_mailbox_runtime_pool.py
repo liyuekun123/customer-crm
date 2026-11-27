@@ -11,6 +11,7 @@ import json
 import multiprocessing
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
 from datetime import datetime,timezone
 from contextlib import closing
 from pathlib import Path
@@ -142,8 +143,7 @@ class RuntimePool:
             raise RuntimeDenied('Owner identity mismatch')
         # Saving an account's Vault profile is allowed before verification,
         # but booting any mailbox worker requires the formal verified state.
-        with closing(sqlite3.connect(self.db.resolve().as_uri()+'?mode=ro',
-                                    uri=True,timeout=5)) as conn:
+        with closing(SQLITE.read_only(self.db, timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute('PRAGMA query_only=ON')
             row=HUB._mailbox(conn,actor,account)
@@ -319,8 +319,7 @@ class RuntimePool:
                 identity.sender!=ctx.sender or
                 identity.endpoint!='http://127.0.0.1:4193'):
                 raise RuntimeDenied('SMTP physical identity mismatch')
-            with closing(sqlite3.connect(self.db.resolve().as_uri()+'?mode=ro',
-                                        uri=True,timeout=5)) as con:
+            with closing(SQLITE.read_only(self.db, timeout=5)) as con:
                 con.row_factory=sqlite3.Row
                 con.execute('PRAGMA query_only=ON')
                 formal=HUB._mailbox(con,actor,account)

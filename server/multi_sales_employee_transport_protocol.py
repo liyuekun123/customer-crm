@@ -12,6 +12,7 @@ import hmac
 import json
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -337,8 +338,7 @@ def authorize_current(conn:sqlite3.Connection,identity:Identity,verified:dict)->
 def authorize_live(db_path:Path,identity:Identity,verified:dict):
     """Read current CRM from immutable formal path, never open a write DB."""
     try:
-        with closing(sqlite3.connect(Path(db_path).resolve().as_uri()+"?mode=ro",
-                                     uri=True,timeout=6)) as conn:
+        with closing(SQLITE.read_only(Path(db_path), timeout=6)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             return authorize_current(conn,identity,verified)

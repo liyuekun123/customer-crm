@@ -5,6 +5,7 @@ import datetime
 import json
 import re
 import sqlite3
+from contextlib import closing
 
 from typing import Any, List, Optional
 
@@ -15,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sqlite_connection_policy as SQLITE
 from db import get_conn, init_db, DB_PATH, IdGen, now_str      # noqa: E402
 from importers import common as C                              # noqa: E402
 import queries as Q                                            # noqa: E402
@@ -214,8 +216,7 @@ async def crm_verified_employee_context(request: Request, call_next):
             try:
                 # Authorization uses resolved server routes and read-only SQL;
                 # no business mutation occurs before this ownership check.
-                with sqlite3.connect(COMPANY_SCOPE.selected_db().as_uri()+"?mode=ro",
-                                     uri=True,timeout=6) as scope_conn:
+                with closing(SQLITE.read_only(COMPANY_SCOPE.selected_db(), timeout=6)) as scope_conn:
                     request.state.crm_write_scope=SALES_SCOPE.authorize_http(
                         scope_conn,request,actor_id=person["id"],role=person["role"])
             except (SALES_SCOPE.ScopeViolation,sqlite3.Error,ValueError):
@@ -231,8 +232,7 @@ def internal_lanjing_inbox_status(request:Request):
     if (not SERVICE_AUTH.enabled()
             or getattr(request.state,"crm_service_scope",None)!="inbox.monitor.read"):
         raise HTTPException(status_code=403,detail="independent service identity required")
-    with sqlite3.connect(COMPANY_SCOPE.selected_db().as_uri()+"?mode=ro",
-                         uri=True,timeout=5) as conn:
+    with closing(SQLITE.read_only(COMPANY_SCOPE.selected_db(), timeout=5)) as conn:
         counts={
             "pending_suspended_email_reviews":conn.execute(
                 "SELECT count(*) FROM email_suspended_outbox_reviews WHERE review_state='needs_review'").fetchone()[0],
@@ -256,7 +256,7 @@ def crm_session_identity(request: Request):
     person = SALES_AUTH.lookup_user(str(COMPANY_SCOPE.selected_db()), user_id=user_id)
     if not person or person["status"] != "active":
         raise HTTPException(status_code=401, detail="CRM employee not active")
-    with sqlite3.connect(COMPANY_SCOPE.selected_db().as_uri() + "?mode=ro", uri=True) as conn:
+    with closing(SQLITE.read_only(COMPANY_SCOPE.selected_db(), timeout=5)) as conn:
         conn.row_factory = sqlite3.Row
         channels = [dict(r) for r in conn.execute(
             """SELECT c.id,c.channel,c.address_normalized,c.verification_status,

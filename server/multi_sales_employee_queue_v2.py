@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import stat
 from contextlib import closing
 from datetime import datetime
@@ -120,11 +121,12 @@ def initialize_empty_v2(identity:CONTROL.Identity,path:Path,*,synthetic=False):
     fd=os.open(str(path),flags,0o600)
     os.close(fd)
     try:
-        with sqlite3.connect(path,timeout=8) as conn:
-            conn.executescript(SCHEMA)
-            conn.execute("INSERT INTO m673_queue_identity VALUES(?,?,?,?,1,2)",
-                         (slot,identity.mailbox_account_id,
-                          identity.owner_user_id,identity.sender))
+        with closing(SQLITE.open_connection(path,mode="rw",timeout=SQLITE.MAIL_QUEUE_TIMEOUT)) as conn:
+            with conn:
+                conn.executescript(SCHEMA)
+                conn.execute("INSERT INTO m673_queue_identity VALUES(?,?,?,?,1,2)",
+                             (slot,identity.mailbox_account_id,
+                              identity.owner_user_id,identity.sender))
         os.chmod(path,0o600)
         return inspect(identity,path)
     except BaseException:
@@ -136,10 +138,8 @@ def initialize_empty_v2(identity:CONTROL.Identity,path:Path,*,synthetic=False):
 def _open(identity,path):
     path,slot=validate_path(identity,path)
     try:
-        c=sqlite3.connect(path.resolve().as_uri()+"?mode=rw",
-                          uri=True,timeout=8,isolation_level=None)
-        c.row_factory=sqlite3.Row
-        c.execute("PRAGMA busy_timeout=8000")
+        c=SQLITE.open_connection(path, mode="rw", timeout=SQLITE.MAIL_QUEUE_TIMEOUT,
+                                 rows=True, isolation_level=None)
         rows=c.execute("""SELECT slot,account_id,owner_user_id,sender,
             dispatch_enabled,schema_version FROM m673_queue_identity LIMIT 2""").fetchall()
         if (len(rows)!=1 or tuple(rows[0])!=(
@@ -222,7 +222,7 @@ def enqueue(identity,path,verified):
     mid=_message_id(identity,verified["email_id"])
     now=_stamp()
     with closing(_open(identity,path)) as c:
-        c.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(c)
         try:
             previous=c.execute("SELECT * FROM outbox WHERE external_id=?",
                                (verified["email_id"],)).fetchone()
@@ -265,7 +265,7 @@ def cancel(identity,path,verified):
         raise QueueRefused("Wrong owner cancel request")
     data=verified["payload"]
     with closing(_open(identity,path)) as c:
-        c.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(c)
         try:
             row=c.execute("SELECT * FROM outbox WHERE external_id=?",
                           (verified["email_id"],)).fetchone()
@@ -309,7 +309,7 @@ def claim_due(identity,path,*,now=None,email_id=None,mode="scheduled"):
     if email_id is not None:
         CONTROL.target(identity,"receipt",email_id)
     with closing(_open(identity,path)) as c:
-        c.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(c)
         try:
             row=c.execute("""SELECT * FROM outbox
                 WHERE status='scheduled' AND send_at_cst<=? AND mode=?
@@ -355,7 +355,7 @@ def finalize(identity,path,email_id,*,accepted:bool,
     CONTROL.target(identity,"receipt",email_id)
     new_state="sent" if accepted else "delivery_unknown"
     with closing(_open(identity,path)) as c:
-        c.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(c)
         try:
             row=c.execute("SELECT * FROM outbox WHERE external_id=?",
                           (email_id,)).fetchone()
@@ -385,7 +385,7 @@ def finalize(identity,path,email_id,*,accepted:bool,
 def quarantine_interrupted(identity,path):
     """On worker restart, never requeue a job claimed before process loss."""
     with closing(_open(identity,path)) as c:
-        c.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(c)
         try:
             n=c.execute("""UPDATE outbox SET status='delivery_unknown',
                 smtp_status='unknown_after_worker_restart',

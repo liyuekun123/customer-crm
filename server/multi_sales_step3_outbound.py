@@ -16,6 +16,7 @@ import hmac
 import json
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import stat
 import socket
 from contextlib import closing
@@ -205,8 +206,7 @@ def dispatch_due(db:Path,root:Path,pool,actor,account,*,
 
 def _email_id_for_mid(identity,queue,message):
     mid=str(message.get('Message-ID') or '')
-    with closing(sqlite3.connect(Path(queue).resolve().as_uri()+'?mode=ro',
-                                 uri=True,timeout=5)) as con:
+    with closing(SQLITE.read_only(Path(queue), timeout=5)) as con:
         con.execute('PRAGMA query_only=ON')
         rows=con.execute('''SELECT external_id FROM outbox
             WHERE mailbox_account_id=? AND owner_user_id=? AND sender=?

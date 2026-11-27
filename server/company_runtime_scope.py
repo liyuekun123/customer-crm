@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,7 @@ def outbound_transport_ready() -> bool:
     if active_company() != "LANJING" or cutover_safe_mode():
         return False
     try:
-        conn = sqlite3.connect(LANJING_DB.as_uri()+"?mode=ro",uri=True)
+        conn = SQLITE.read_only(LANJING_DB, timeout=5)
         try:
             item=conn.execute(
                 "SELECT sender_email,email_authenticated,outbound_enabled "

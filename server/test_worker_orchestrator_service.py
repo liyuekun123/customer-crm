@@ -37,6 +37,14 @@ class WorkerOrchestratorTests(unittest.TestCase):
         if os.path.exists(self.path):
             os.unlink(self.path)
 
+    def test_connection_failure_does_not_leak_run_lock(self):
+        import sqlite3
+        with patch.object(O,"get_conn",side_effect=sqlite3.OperationalError("synthetic")):
+            with self.assertRaises(sqlite3.OperationalError):
+                O.run_once(limit=1,requested_by="test")
+        self.assertTrue(O._RUN_LOCK.acquire(blocking=False))
+        O._RUN_LOCK.release()
+
     def test_large_snapshot_persisted_and_detail_api_lossless(self):
         rid,_=O._create_run(self.conn,limit=1,requested_by="test")
         name="recalculate_today"
