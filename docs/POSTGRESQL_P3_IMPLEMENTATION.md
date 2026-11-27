@@ -40,3 +40,25 @@ CRM_TEST_MODE=1 PYTHONPATH="$(pwd):$(pwd)/server" .venv/bin/python -m unittest t
 runtime/pg_rehearsal/driver_env/bin/python -m pip install --only-binary=:all: -r scripts/requirements-postgres-rehearsal.txt
 runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_runtime_rehearsal.py --bin /path/to/private/install/bin
 ```
+
+
+## P3-3 全业务适配分批验收（2026-11-28）
+- [x] P3-3A 首批原生客户目录、客户资料维护、原版/正式联系人创建、原版/正式报价登记、报价列表、产品目录、人工任务创建/改期/完成；真实双库核心路径通过。客户详情/时间线/邮件来源及完整权限矩阵尚未迁入。
+- [ ] P3-3B 审批、额度、配置及草稿：复用真实approval_budget_service统计/准入、全部额度模式/配置版本/owner、邮箱权限/签名/草稿审核与撤销，不能用P3-2缩小fixture冒充实际业务。
+- [ ] P3-3C 自动任务/Worker/调度与状态机，持久化领取、优先级、租约、状态迁移及幂等；逐项审计SQLite事务和异常重试。
+- [ ] P3-3D 潜客、采购背调、AI provider/成本和调用账本，证据、任务晋升、失败恢复及额度。
+- [ ] P3-3E 邮件接收/发送/4193/WhatsApp、原线程、签名、投递不确定性及退信；先确定主库/私有队列架构，不触发真实网络。
+- [ ] P3-3F 通知、系统管理、剩余客户/联系人及业务接口，完整授权矩阵、历史原始SQL及懒DDL收敛；全业务覆盖清单与P3-4/P3-5衔接。
+
+### P3-3A 证据及边界
+- server/crm_business_repository.py 显式SQLite/PG查询及固定表/字段绑定；非任意SQL翻译。原版/正式写入路由调用共享in_tx函数，保留原HTTP payload/验证/返回值/SQLite事务边界。services.log_change统一构造原字段与审计上下文，仅PG调用显式writer；SQLite仍原参数化INSERT。原SQLite读取身份检查不变，PG必须session_user匹配，真实PG角色通过独立SCRAM连接池。
+- scripts/postgres_p3_business_rehearsal.py 使用P3-1完整154普通表候选schema（含约束/触发器）与SQLite真实init_db，双方仅插入相同合成fixture；不复制真实数据。PG实际执行8写3读，共享原业务逻辑，响应/选定字段/审计逐项相等（原版报价与产品完整响应）；4个业务拒绝、身份冒用拒绝、5项数据库级越权防护（跨客户插入、自动任务状态修改无影响、直接改编号账本、读取凭据/邮件拒绝）。手动任务PG行级隔离比legacy直接查询严格，故不宣称所有错误码及自动任务语义等价。
+- PG业务显示ID采用受保护的事务级计数器、fixture高水位；12并发实际联系人创建唯一连续，事务回滚后ID可复用且无残留联系人；原SQLite IdGen不变。正式生产高水位种子/编号所有写路径和防任意直接分配尚待迁移验证。父客户FOR SHARE或编辑FOR UPDATE，任务先锁父再锁任务并重检归属；真实归属转移等待已授权写提交，转移后旧员工拒绝、新员工允许。
+- PG授权仅实验角色：共享客户/联系人/报价/产品查询，列级员工身份字段，所属客户写入、人工任务RLS；不授邮件与凭据。业务角色仍能直接写获准列（例如可绕开部分应用校验、伪造本身份审计内容或任意ID），不能将其视为最终生产最小权限；后续需要完整受控写API、审计不可伪造、任务状态迁移数据库门禁、真实身份绑定、动态撤销和其他业务安全边界。PG尚未接入真实HTTP路由/生产连接路径。
+- 85项初批回归、最终126/126通过（22.148s，含原生HTTP SQLite业务、额度、迁移及访问层测试）；PG真实专项通过，cluster停机清理。生产只读同一快照两位员工新旧2页目录、报价及产品完整响应相等。无真实业务写入/数据拷贝/外部网络或新备份，生产Schema不变。P3-3总项未完成，不能直接进入P3-4宣称全业务可切换。
+
+复现（独立driver_env复用当前应用库，只用于测试）：
+```bash
+PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_business_rehearsal.py --bin /path/to/private/install/bin
+CRM_TEST_MODE=1 PYTHONPATH="$(pwd):$(pwd)/server" .venv/bin/python -m unittest test_multi_sales_formal_business test_multi_sales_original_ui_contract test_p11_page_queries test_database_access test_schema_version_manager test_postgres_value_preflight test_p12_live_ledger_projection test_account_limit_config test_approval_budget_service
+```

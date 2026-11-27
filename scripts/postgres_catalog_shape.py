@@ -59,10 +59,9 @@ def source_catalog():
         return data,dict(stats),details
 
 
-def verify_shape(conn,*,extended=False):
+def verify_shape(conn,*,extended=False,schema="catalog_shape_only",keep=False):
     from psycopg import sql
     data,stats,details=source_catalog()
-    schema="catalog_shape_only"
     with conn.transaction():
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         for table,cols in data.items():
@@ -96,7 +95,7 @@ def verify_shape(conn,*,extended=False):
             assert additional["identity_columns"]==stats["autoincrement_tables"]
             assert conn.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema=%s AND is_identity='YES'",(schema,)).fetchone()[0]==additional["identity_columns"]
             assert conn.execute("SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgrelid IN (SELECT oid FROM pg_class WHERE relnamespace=(SELECT oid FROM pg_namespace WHERE nspname=%s))",(schema,)).fetchone()[0]==additional["target_triggers"]
-        conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+        if not keep:conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
     return {"ordinary_tables":len(data),"columns":len(rows),"primary_key_columns":len(keys),
             "column_shape_and_pk_match":True,"production_rows_loaded":0,"source_inventory":stats,
             "candidate_constraints":mapped,"p3_candidates":additional,

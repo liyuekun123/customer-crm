@@ -21,6 +21,7 @@ import customer_intake as INTAKE
 import services as AUDIT
 from taxonomy import STOP_DEVELOPMENT_REASONS
 from db import IdGen,now_str
+from crm_business_repository import BusinessRepository
 
 
 class CustomerEdit(BaseModel):
@@ -141,138 +142,138 @@ def revoke_agent_token(database:Path,uid:str,token_id:str):
     return _tx(database,work)
 
 
+def edit_customer_in_tx(store,uid,customer_id,payload):
+    store.active_owner(uid,customer_id,update=True)
+    values={k:str(v).strip() for k,v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if not values or any(len(v)>4000 for v in values.values()):
+        raise HTTPException(422,"可编辑内容为空或过长")
+    old=store.customer_edit_fields(customer_id)
+    if {"stop_reason","stop_note"} & set(values):
+        if old.get("status")!="不再开发":
+            raise HTTPException(409,"只有已停止开发的客户才能维护停止开发记录")
+        stop_reason=values.get("stop_reason",old.get("stop_reason"))
+        if stop_reason not in STOP_DEVELOPMENT_REASONS:
+            raise HTTPException(422,"请选择有效的停止开发原因")
+    changes={key:value for key,value in values.items() if (old[key] or "")!=value}
+    if not changes:return {"ok":True,"changed":0,"customer_id":customer_id}
+    if store.edit_customer(customer_id,uid,changes,now_str())!=1:
+        raise HTTPException(409,"客户归属已变化")
+    for k,v in changes.items():
+        store.audit("customers",customer_id,k,old[k],v,reason="员工本人客户资料维护",actor=uid)
+    return {"ok":True,"changed":len(changes),"customer_id":customer_id}
+
+
 def edit_customer(database:Path,uid:str,customer_id:str,payload:CustomerEdit):
-    def work(conn):
-        _active_owner(conn,uid,customer_id)
-        values={k:str(v).strip() for k,v in payload.model_dump(exclude_unset=True).items()
-                if v is not None}
-        if not values or any(len(v)>4000 for v in values.values()):
-            raise HTTPException(422,"可编辑内容为空或过长")
-        old=dict(conn.execute("SELECT notes,country,region,status,stop_reason,stop_note FROM customers WHERE id=?",
-                              (customer_id,)).fetchone())
-        if {"stop_reason","stop_note"} & set(values):
-            if old.get("status")!="不再开发":
-                raise HTTPException(409,"只有已停止开发的客户才能维护停止开发记录")
-            stop_reason=values.get("stop_reason",old.get("stop_reason"))
-            if stop_reason not in STOP_DEVELOPMENT_REASONS:
-                raise HTTPException(422,"请选择有效的停止开发原因")
-        changes={key:value for key,value in values.items() if (old[key] or "")!=value}
-        if not changes:return {"ok":True,"changed":0,"customer_id":customer_id}
-        conn.execute("UPDATE customers SET "+",".join(k+"=?" for k in changes)+
-                     ",updated_at=? WHERE id=? AND owner_user_id=?",
-                     [*changes.values(),now_str(),customer_id,uid])
-        AUDIT.log_changes(conn,"customers",customer_id,old,changes,
-                          reason="员工本人客户资料维护",actor=uid)
-        return {"ok":True,"changed":len(changes),"customer_id":customer_id}
-    return _tx(database,work)
+    return _tx(database,lambda c:edit_customer_in_tx(BusinessRepository(c),uid,customer_id,payload))
+
+
+def add_contact_in_tx(store,uid,customer_id,payload):
+    store.active_owner(uid,customer_id)
+    name=payload.name.strip()
+    if not name:raise HTTPException(422,"联系人姓名必填")
+    email=(payload.email or "").strip().lower()
+    if email and not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+",email):
+        raise HTTPException(422,"联系邮箱格式不正确")
+    cid=store.next_id("contacts")
+    store.insert("contacts",dict(id=cid,customer_id=customer_id,name=name,email=email or None,role=payload.role,phone=payload.phone))
+    store.audit("contacts",cid,"name",None,name,reason="员工添加客户联系人",actor=uid)
+    return {"ok":True,"id":cid,"customer_id":customer_id,"can_send":False}
 
 
 def add_contact(database:Path,uid:str,customer_id:str,payload:ContactCreate):
-    def work(conn):
-        _active_owner(conn,uid,customer_id)
-        name=payload.name.strip()
-        if not name:raise HTTPException(422,"联系人姓名必填")
-        email=(payload.email or "").strip().lower()
-        if email and (not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+",email)):
-            raise HTTPException(422,"联系邮箱格式不正确")
-        cid=IdGen(conn,"contacts","CON").next()
-        conn.execute("""INSERT INTO contacts(id,customer_id,name,email,role,phone)
-                        VALUES(?,?,?,?,?,?)""",
-                     (cid,customer_id,name,email or None,payload.role,payload.phone))
-        AUDIT.log_change(conn,"contacts",cid,"name",None,name,
-                         reason="员工添加客户联系人",actor=uid)
-        # Email is unverified, no implied outbound permission.
-        return {"ok":True,"id":cid,"customer_id":customer_id,"can_send":False}
-    return _tx(database,work)
+    return _tx(database,lambda c:add_contact_in_tx(BusinessRepository(c),uid,customer_id,payload))
+
+
+def add_quote_in_tx(store,uid,customer_id,payload):
+    store.active_owner(uid,customer_id)
+    if not payload.product_name.strip():raise HTTPException(422,"报价产品不能为空")
+    qid=store.next_id("quotes")
+    vals=dict(product_name=payload.product_name.strip(),product_code=payload.product_code,
+              price=payload.price,currency=payload.currency,incoterm=payload.incoterm,qty=payload.qty,note=payload.note)
+    store.insert("quotes",dict(id=qid,customer_id=customer_id,**vals,created_at=now_str()))
+    store.audit("quotes",qid,"product_name",None,vals["product_name"],reason="员工登记报价台账（未发送）",actor=uid)
+    return {"ok":True,"id":qid,"customer_id":customer_id,"email_sent":False}
 
 
 def add_quote(database:Path,uid:str,customer_id:str,payload:QuoteCreate):
-    def work(conn):
-        _active_owner(conn,uid,customer_id)
-        if not payload.product_name.strip():raise HTTPException(422,"报价产品不能为空")
-        qid=IdGen(conn,"quotes","QUO").next()
-        vals=dict(product_name=payload.product_name.strip(),product_code=payload.product_code,
-                  price=payload.price,currency=payload.currency,incoterm=payload.incoterm,
-                  qty=payload.qty,note=payload.note)
-        conn.execute("""INSERT INTO quotes(id,customer_id,product_name,product_code,price,
-                       currency,incoterm,qty,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                     (qid,customer_id,*vals.values(),now_str()))
-        AUDIT.log_change(conn,"quotes",qid,"product_name",None,vals["product_name"],
-                         reason="员工登记报价台账（未发送）",actor=uid)
-        return {"ok":True,"id":qid,"customer_id":customer_id,"email_sent":False}
-    return _tx(database,work)
+    return _tx(database,lambda c:add_quote_in_tx(BusinessRepository(c),uid,customer_id,payload))
+
+
+def add_task_in_tx(store,uid,customer_id,payload):
+    store.active_owner(uid,customer_id)
+    import datetime
+    try:datetime.date.fromisoformat(payload.due_date)
+    except ValueError as exc:raise HTTPException(422,"任务日期必须为 YYYY-MM-DD") from exc
+    if not payload.action.strip():raise HTTPException(422,"下一动作不能为空")
+    tid=store.next_id("tasks")
+    now=now_str()
+    store.insert("tasks",dict(id=tid,customer_id=customer_id,action=payload.action.strip(),
+        due_date=payload.due_date,priority=payload.priority,note=payload.note,
+        kind="action",status="open",created_at=now,updated_at=now,is_send=0,
+        assigned_user_id=uid,created_by_user_id=uid,worker_state="manual_only"))
+    store.audit("tasks",tid,"action",None,payload.action.strip(),
+        reason="员工新建人工跟进任务",actor=uid)
+    return {"ok":True,"id":tid,"customer_id":customer_id,"auto_send":False}
 
 
 def add_task(database:Path,uid:str,customer_id:str,payload:TaskCreate):
-    def work(conn):
-        _active_owner(conn,uid,customer_id)
-        import datetime
-        try:datetime.date.fromisoformat(payload.due_date)
-        except ValueError as exc:raise HTTPException(422,"任务日期必须为 YYYY-MM-DD") from exc
-        if not payload.action.strip():raise HTTPException(422,"下一动作不能为空")
-        tid=IdGen(conn,"tasks","TSK").next()
-        now=now_str()
-        conn.execute("""INSERT INTO tasks(id,customer_id,action,due_date,priority,note,
-                     kind,status,created_at,updated_at,is_send,assigned_user_id,
-                     created_by_user_id,worker_state)
-                     VALUES(?,?,?,?,?,?,'action','open',?,?,0,?,?,'manual_only')""",
-                     (tid,customer_id,payload.action.strip(),payload.due_date,
-                      payload.priority,payload.note,now,now,uid,uid))
-        AUDIT.log_change(conn,"tasks",tid,"action",None,payload.action.strip(),
-                         reason="员工新建人工跟进任务",actor=uid)
-        return {"ok":True,"id":tid,"customer_id":customer_id,"auto_send":False}
-    return _tx(database,work)
+    return _tx(database,lambda c:add_task_in_tx(BusinessRepository(c),uid,customer_id,payload))
+
+
+def _owned_task(store,uid,task_id):
+    # PostgreSQL locks parent before task, matching the ownership-transfer
+    # ordering. Re-read the task after locking and reject reassignment.
+    pg=store.dialect=="postgresql"
+    if pg:store.actor(uid,write=True)
+    task=store.task_for_update(task_id,lock=not pg)
+    if not task:raise HTTPException(404,"任务不存在")
+    store.active_owner(uid,task[0])
+    if pg:
+        current=store.task_for_update(task_id)
+        if not current or current[0]!=task[0]:
+            raise HTTPException(409,"任务归属已变化")
+        task=current
+    return task
+
+
+def complete_task_in_tx(store,uid,task_id):
+    # Keep legacy SQLite completion semantics. PG RLS permits manual tasks
+    # only; outbound/worker state is not yet ported.
+    task=_owned_task(store,uid,task_id)
+    if task[2] not in (None,uid):raise HTTPException(403,"该任务指派给其他员工")
+    if task[1]!="open":raise HTTPException(409,"任务不处于待完成状态")
+    if store.complete_task(task_id,now_str(),now_str())!=1:raise HTTPException(409,"任务状态已变化")
+    store.audit("tasks",task_id,"status","open","done",reason="员工手动完成任务",actor=uid)
+    return {"ok":True,"id":task_id,"status":"done"}
 
 
 def complete_task(database:Path,uid:str,task_id:str):
-    def work(conn):
-        task=conn.execute("SELECT customer_id,status,assigned_user_id FROM tasks WHERE id=?",
-                          (task_id,)).fetchone()
-        if not task:raise HTTPException(404,"任务不存在")
-        _active_owner(conn,uid,task[0])
-        if task[2] not in (None,uid):
-            raise HTTPException(403,"该任务指派给其他员工")
-        if task[1]!="open":raise HTTPException(409,"任务不处于待完成状态")
-        if conn.execute("""UPDATE tasks SET status='done',done_at=?,updated_at=?
-                         WHERE id=? AND status='open'""",
-                        (now_str(),now_str(),task_id)).rowcount!=1:
-            raise HTTPException(409,"任务状态已变化")
-        AUDIT.log_change(conn,"tasks",task_id,"status","open","done",
-                         reason="员工手动完成任务",actor=uid)
-        return {"ok":True,"id":task_id,"status":"done"}
-    return _tx(database,work)
+    return _tx(database,lambda c:complete_task_in_tx(BusinessRepository(c),uid,task_id))
+
+
+def _validate_task_date(payload):
+    import datetime
+    try:
+        if datetime.date.fromisoformat(payload.due_date).isoformat()!=payload.due_date:raise ValueError("bad date")
+    except ValueError as exc:raise HTTPException(422,"任务日期应为 YYYY-MM-DD") from exc
+
+
+def reschedule_task_in_tx(store,uid,task_id,payload):
+    _validate_task_date(payload)
+    task=_owned_task(store,uid,task_id)
+    if task[2] not in (None,uid) or task[1]!="open":raise HTTPException(403,"只能修改本人开放任务")
+    if task[5] or task[6]!="manual_only":raise HTTPException(403,"自动发信任务必须走原审批/排程系统")
+    changes={"due_date":payload.due_date}
+    if payload.note is not None:changes["note"]=payload.note.strip()
+    old={"due_date":task[3],"note":task[4]}
+    changes={k:v for k,v in changes.items() if (old.get(k) or "")!=v}
+    if changes:
+        store.reschedule_task(task_id,changes,now_str())
+        for k,v in changes.items():
+            store.audit("tasks",task_id,k,old[k],v,reason="员工重新安排人工任务",actor=uid)
+    return {"ok":True,"id":task_id,"changed":bool(changes),"auto_send":False}
 
 
 def reschedule_task(database:Path,uid:str,task_id:str,payload:TaskReschedule):
-    """Employee may reschedule an open manual task on their owned customer.
-
-    Worker-controlled sending tasks must stay with Alex's scheduler; this
-    endpoint never modifies worker leases or changes an outbound send time.
-    """
-    import datetime
-    try:
-        if datetime.date.fromisoformat(payload.due_date).isoformat()!=payload.due_date:
-            raise ValueError('bad date')
-    except ValueError as exc:
-        raise HTTPException(422,"任务日期应为 YYYY-MM-DD") from exc
-    def work(conn):
-        task=conn.execute("""SELECT t.customer_id,t.assigned_user_id,t.status,
-            t.due_date,t.note,t.is_send,t.worker_state
-            FROM tasks t WHERE t.id=?""",(task_id,)).fetchone()
-        if not task:raise HTTPException(404,"任务不存在")
-        _active_owner(conn,uid,task[0])
-        if task[1] not in (None,uid) or task[2]!="open":
-            raise HTTPException(403,"只能修改本人开放任务")
-        if task[5] or task[6]!="manual_only":
-            raise HTTPException(403,"自动发信任务必须走原审批/排程系统")
-        changes={"due_date":payload.due_date}
-        if payload.note is not None:changes["note"]=payload.note.strip()
-        old={"due_date":task[3],"note":task[4]}
-        changes={k:v for k,v in changes.items() if (old.get(k) or "")!=v}
-        if changes:
-            conn.execute("UPDATE tasks SET "+",".join(k+"=?" for k in changes)+
-                ",updated_at=? WHERE id=?",(*changes.values(),now_str(),task_id))
-            AUDIT.log_changes(conn,"tasks",task_id,old,changes,
-                reason="员工重新安排人工任务",actor=uid)
-        return {"ok":True,"id":task_id,"changed":bool(changes),"auto_send":False}
-    return _tx(database,work)
+    _validate_task_date(payload)
+    return _tx(database,lambda c:reschedule_task_in_tx(BusinessRepository(c),uid,task_id,payload))

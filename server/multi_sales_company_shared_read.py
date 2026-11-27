@@ -7,6 +7,7 @@ match. Legacy unbound mail belongs only to the original Alex account.
 """
 from __future__ import annotations
 import sqlite3
+from crm_business_repository import BusinessRepository
 import email_engagement_service as ENG
 import multi_sales_pilot_workspace as OLD
 import multi_sales_private_channels as PRIVATE
@@ -121,15 +122,18 @@ def directory(conn:sqlite3.Connection,uid:str,*,limit:int=100,
               offset:int=0,external_actor=None)->dict:
     verified_user(conn,uid,external_actor)
     limit=max(1,min(int(limit),100));offset=max(0,min(int(offset),100000))
-    stmt="""SELECT c.id,c.name,c.country,c.owner_user_id,
-             COALESCE(u.display_name,'未分配') AS owner_name,c.excluded
-             FROM customers c LEFT JOIN crm_users u ON u.id=c.owner_user_id"""
-    items=[dict(x) for x in conn.execute(
-        stmt+" ORDER BY c.name COLLATE NOCASE,c.id LIMIT ? OFFSET ?",(limit,offset))]
-    total=conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+    items,total=BusinessRepository(conn).directory(limit,offset)
     return {"ok":True,"scope":"company_directory",
             "total":total,"items":items,"limit":limit,"offset":offset,
             "read_only":True}
+
+
+def directory_in_tx(store,uid,*,limit=100,offset=0):
+    store.actor(uid)
+    limit=max(1,min(int(limit),100));offset=max(0,min(int(offset),100000))
+    items,total=store.directory(limit,offset)
+    return {"ok":True,"scope":"company_directory","total":total,"items":items,
+            "limit":limit,"offset":offset,"read_only":True}
 
 
 def customer_detail(conn:sqlite3.Connection,uid:str,customer_id:str,*,

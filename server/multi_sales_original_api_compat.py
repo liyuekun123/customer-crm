@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import database_access as DB_ACCESS
+from crm_business_repository import BusinessRepository
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -63,50 +64,49 @@ class OriginalQuoteCreate(BaseModel):
         return self
 
 
-def create_contact(database,uid,cid:str,payload:OriginalContactCreate):
-    """Original form POST, full original contact fields, no email authorization."""
+def create_contact_in_tx(store,uid,cid,payload):
+    """Shared original-form business logic, caller owns transaction."""
     import re
-    def work(conn):
-        BUSINESS._active_owner(conn,uid,cid)
-        email=(payload.email or "").strip().lower()
-        if email and not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+",email):
-            raise HTTPException(422,"Invalid contact email")
-        contact_id=IdGen(conn,"contacts","CON").next()
-        conn.execute("""INSERT INTO contacts(
-            id,customer_id,name,role,email,phone,whatsapp,notes,level,
-            is_primary,is_fallback,is_do_not_send)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(contact_id,cid,payload.name.strip(),
-                payload.role,email or None,payload.phone,payload.whatsapp,payload.notes,
-                payload.level,payload.is_primary,payload.is_fallback,payload.is_do_not_send))
-        AUDIT.log_change(conn,"contacts",contact_id,"name",None,payload.name.strip(),
-                        reason="原版 CRM 员工新建本人客户联系人",actor=uid)
-        return {"id":contact_id,"ok":True,"can_send":False}
-    return BUSINESS._tx(database,work)
+    store.active_owner(uid,cid)
+    email=(payload.email or "").strip().lower()
+    if email and not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+",email):
+        raise HTTPException(422,"Invalid contact email")
+    contact_id=store.next_id("contacts")
+    store.insert("contacts",dict(id=contact_id,customer_id=cid,name=payload.name.strip(),
+        role=payload.role,email=email or None,phone=payload.phone,whatsapp=payload.whatsapp,
+        notes=payload.notes,level=payload.level,is_primary=payload.is_primary,
+        is_fallback=payload.is_fallback,is_do_not_send=payload.is_do_not_send))
+    store.audit("contacts",contact_id,"name",None,payload.name.strip(),
+        reason="原版 CRM 员工新建本人客户联系人",actor=uid)
+    return {"id":contact_id,"ok":True,"can_send":False}
 
 
-def create_quote(database,uid,cid:str,payload:OriginalQuoteCreate):
-    """Original quote form, preserving the exact fields already in the table."""
+def create_contact(database,uid,cid:str,payload:OriginalContactCreate):
+    return BUSINESS._tx(database,lambda c:create_contact_in_tx(BusinessRepository(c),uid,cid,payload))
+
+
+def _validate_quote(payload):
     from datetime import date
     if payload.valid_until:
         try:date.fromisoformat(payload.valid_until)
         except ValueError as exc:raise HTTPException(422,"Invalid quote expiry date") from exc
-    def work(conn):
-        BUSINESS._active_owner(conn,uid,cid)
-        if payload.opportunity_id:
-            found=conn.execute("""SELECT 1 FROM sales_opportunities
-                WHERE id=? AND customer_id=? LIMIT 1""",(payload.opportunity_id,cid)).fetchone()
-            if not found:raise HTTPException(422,"Opportunity must belong to this customer")
-        quote_id=IdGen(conn,"quotes","QUO").next()
-        row=payload.model_dump()
-        fields=list(row)
-        conn.execute("INSERT INTO quotes(id,customer_id,"+",".join(fields)+
-            ",created_at) VALUES("+",".join("?" for _ in range(len(fields)+3))+")",
-            [quote_id,cid,*row.values(),now_str()])
-        AUDIT.log_change(conn,"quotes",quote_id,"product_name",None,
-            payload.product_name or payload.product_code or "",
-            reason="原版 CRM 员工登记报价（仅台账，不外发）",actor=uid)
-        return {"id":quote_id,"ok":True,"email_sent":False}
-    return BUSINESS._tx(database,work)
+
+
+def create_quote_in_tx(store,uid,cid,payload):
+    _validate_quote(payload)
+    store.active_owner(uid,cid)
+    if payload.opportunity_id and not store.opportunity(cid,payload.opportunity_id):
+        raise HTTPException(422,"Opportunity must belong to this customer")
+    quote_id=store.next_id("quotes")
+    store.insert("quotes",dict(id=quote_id,customer_id=cid,**payload.model_dump(),created_at=now_str()))
+    store.audit("quotes",quote_id,"product_name",None,payload.product_name or payload.product_code or "",
+        reason="原版 CRM 员工登记报价（仅台账，不外发）",actor=uid)
+    return {"id":quote_id,"ok":True,"email_sent":False}
+
+
+def create_quote(database,uid,cid:str,payload:OriginalQuoteCreate):
+    _validate_quote(payload)
+    return BUSINESS._tx(database,lambda c:create_quote_in_tx(BusinessRepository(c),uid,cid,payload))
 
 
 def tax():
@@ -257,21 +257,25 @@ def timeline(conn:sqlite3.Connection,uid:str,cid:str):
             "read_scope":"company_shared_archived_email_private_mailbox_operations"}
 
 
+def quotes_in_tx(store,uid,*,customer_id=""):
+    store.actor(uid)
+    data=store.quotes(customer_id)
+    return {"total":len(data),"items":data,"by_product":[]}
+
+
 def quotes(conn:sqlite3.Connection,uid:str,*,customer_id:str=""):
     COMPANY.verified_user(conn,uid)
-    sql="""SELECT q.*,c.name AS customer_name,c.country
-        FROM quotes q JOIN customers c ON c.id=q.customer_id WHERE 1=1"""
-    args=[]
-    if customer_id:sql+=" AND q.customer_id=?";args.append(customer_id)
-    data=[dict(row) for row in conn.execute(sql+
-        " ORDER BY q.created_at DESC,q.id DESC LIMIT 300",args)]
+    data=BusinessRepository(conn).quotes(customer_id)
     return {"total":len(data),"items":data,"by_product":[]}
+
+
+def products_in_tx(store,uid,*,limit=600):
+    store.actor(uid)
+    data,cats=store.products(max(1,min(limit,600)))
+    return {"total":len(data),"items":data,"categories":cats}
 
 
 def products(conn:sqlite3.Connection,uid:str,*,limit:int=600):
     COMPANY.verified_user(conn,uid)
-    data=[dict(r) for r in conn.execute(
-        "SELECT * FROM products ORDER BY category,code LIMIT ?",(max(1,min(limit,600)),))]
-    cats=[dict(r) for r in conn.execute("""SELECT COALESCE(category,'未分类') category,
-        count(*) n FROM products GROUP BY category ORDER BY category""")]
+    data,cats=BusinessRepository(conn).products(max(1,min(limit,600)))
     return {"total":len(data),"items":data,"categories":cats}

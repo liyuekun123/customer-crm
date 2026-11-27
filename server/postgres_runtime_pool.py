@@ -12,6 +12,7 @@ from postgres_rehearsal_adapter import PORT, DATABASE, row_factory
 
 ROLES={
     "p3_alice":"p3_security","p3_iris":"p3_security",
+    "p3_business_alice":"p3_business","p3_business_iris":"p3_business",
     "p3_config":"p3_security","p3_queue_a":"p3_qa","p3_queue_b":"p3_qb",
 }
 

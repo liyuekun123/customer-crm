@@ -54,6 +54,7 @@ def log_change(
     conn, entity: str, entity_id: str, field: str,
     old, new, reason: Optional[str] = None, actor: str = "web",
     *, worker_run_id: str | None = None, evidence: dict | None = None,
+    write_row=None,
 ) -> None:
     """记录一条字段变更。值相同则跳过（避免噪音）。"""
     if (old or "") == (new or ""):
@@ -65,21 +66,17 @@ def log_change(
         **(ctx.get("evidence") or {}),
         **(evidence or {}),
     }
-    conn.execute(
-        """INSERT INTO change_log (
-             entity, entity_id, field, old_value, new_value,
-             actor, reason, worker_run_id, evidence_json, changed_at
-           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (
-            entity, entity_id, field,
-            None if old is None else str(old),
-            None if new is None else str(new),
-            actor, reason, effective_run_id,
-            json.dumps(merged_evidence, ensure_ascii=False, sort_keys=True)
-            if merged_evidence else None,
-            now_str(),
-        ),
-    )
+    record=dict(entity=entity,entity_id=entity_id,field=field,
+        old_value=None if old is None else str(old),new_value=None if new is None else str(new),
+        actor=actor,reason=reason,worker_run_id=effective_run_id,
+        evidence_json=json.dumps(merged_evidence,ensure_ascii=False,sort_keys=True) if merged_evidence else None,
+        changed_at=now_str())
+    if write_row is not None:
+        write_row(record)
+    else:
+        conn.execute("""INSERT INTO change_log (
+             entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at
+             ) VALUES (?,?,?,?,?,?,?,?,?,?)""",tuple(record.values()))
 
 
 def log_changes(
