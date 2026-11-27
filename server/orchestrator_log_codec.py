@@ -8,6 +8,7 @@ import binascii
 import hashlib
 import zlib
 import json
+import orchestrator_cold_store as COLD
 
 FORMAT = "orchestrator_step_refs_v1"
 STEP_FORMAT = "orchestrator_snapshot_zlib_v1"
@@ -25,7 +26,7 @@ def encode_step(name, raw):
         original = json.loads(raw)
     except (ValueError, TypeError):
         return raw
-    if not isinstance(original, dict) or original.get("_step_storage_format") == STEP_FORMAT:
+    if not isinstance(original, dict) or original.get("_step_storage_format") in (STEP_FORMAT, COLD.FORMAT):
         return raw
     packed = _json({"_step_storage_format": STEP_FORMAT,
                     "raw_bytes": len(body),
@@ -34,10 +35,14 @@ def encode_step(name, raw):
     return packed if len(packed.encode("utf-8")) < len(body) else raw
 
 
-def decode_step(name, raw):
+def decode_step(name, raw, *, conn=None):
     if name not in COMPRESSIBLE_STEPS or not raw:
         return raw
     data = json.loads(raw)
+    if isinstance(data, dict) and data.get("_step_storage_format") == COLD.FORMAT:
+        if conn is None:
+            raise ValueError("Cold archive requires database context")
+        return COLD.read(conn, name, data)
     if not isinstance(data, dict) or data.get("_step_storage_format") != STEP_FORMAT:
         return raw
     try:
@@ -79,7 +84,7 @@ def encode(conn, run_id, payload):
         row = rows.get(step.get("index"))
         if row and row[0] == step.get("name") and "result" in step:
             try:
-                value = json.loads(decode_step(row[0], row[1]))
+                value = json.loads(decode_step(row[0], row[1], conn=conn))
             except (ValueError, TypeError):
                 value = None
             if _json(value) == _json(step["result"]):
@@ -115,7 +120,7 @@ def decode(conn, run_id, raw):
         row = rows.get(idx)
         if not row or step.get("index") != idx or step.get("name") != row[0]:
             raise ValueError("Missing or mismatched orchestrator step reference")
-        value = json.loads(decode_step(row[0], row[1]))
+        value = json.loads(decode_step(row[0], row[1], conn=conn))
         if _digest(value) != digest:
             raise ValueError("Orchestrator step reference checksum mismatch")
         step["result"] = value

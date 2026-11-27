@@ -96,13 +96,13 @@ def compact_snapshot_batch(conn, archive, cutoff, *, after_id="", limit=100):
               "next_after_id":rows[-1][0] if rows else after_id,"done":not rows}
     changes = []
     for sid,name,raw in rows:
-        decoded = codec.decode_step(name,raw)
+        decoded = codec.decode_step(name,raw,conn=conn)
         if decoded != raw:
             continue
         packed = codec.encode_step(name,raw)
         if packed == raw:
             continue
-        if codec.decode_step(name,packed) != raw:
+        if codec.decode_step(name,packed,conn=conn) != raw:
             raise ValueError("Snapshot roundtrip mismatch")
         changes.append((sid,raw,packed))
     if not changes:

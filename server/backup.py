@@ -15,6 +15,9 @@ SQLite 在写入过程中，数据文件可能处于「日志已写、主文件�
 """
 import datetime
 import os
+import sqlite3
+import tempfile
+from contextlib import closing
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -56,12 +59,40 @@ def make_backup(keep: int = DEFAULT_KEEP) -> dict:
         raise SystemExit(f"数据库不存在：{DB_PATH}")
     os.makedirs(BACKUP_DIR, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    name, dest = _unique_dest(BACKUP_DIR, stamp)
-    conn = get_conn()
+    # Never expose a half-written or archive-dependent backup to rotation.
+    # The temporary file has private permissions and no .db suffix.
+    fd, pending = tempfile.mkstemp(prefix=".backup-pending-", dir=BACKUP_DIR)
+    os.close(fd)
     try:
-        conn.execute("VACUUM INTO ?", (dest,))
+        with closing(get_conn()) as conn:
+            conn.execute("VACUUM INTO ?", (pending,))
+            from orchestrator_log_lifecycle import hydrate_backup
+            with closing(sqlite3.connect(pending)) as snapshot:
+                hydrate_backup(conn, snapshot)
+                if snapshot.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise RuntimeError("Backup quick_check failed")
+        with open(pending, "rb") as handle:
+            os.fsync(handle.fileno())
+        for _ in range(100):
+            name, dest = _unique_dest(BACKUP_DIR, stamp)
+            try:
+                os.link(pending, dest)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise RuntimeError("Could not reserve a unique backup name")
+        dirfd = os.open(BACKUP_DIR, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
     finally:
-        conn.close()
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                os.unlink(pending + suffix)
+            except FileNotFoundError:
+                pass
 
     files = sorted(f for f in os.listdir(BACKUP_DIR) if f.endswith(".db"))
     removed = []

@@ -426,7 +426,7 @@ def entry_detail(conn, uid, source, entry_id):
                      FROM worker_orchestrator_steps WHERE run_id=?
                      ORDER BY step_index,id""", (entry_id,)):
             item = dict(step)
-            data = _parse(LOG_CODEC.decode_step(item["step_name"], item.pop("result_json")))
+            data = _parse(LOG_CODEC.decode_step(item["step_name"], item.pop("result_json"), conn=conn))
             item["label"] = STEP_LABELS.get(item["step_name"], item["step_name"])
             item["summary"] = _summary(item["step_name"], data, item["status"], item.get("error"))
             item["details"] = _safe(data)

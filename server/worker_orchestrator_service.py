@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from db import IdGen, get_conn, now_str
 import orchestrator_log_codec as LOG_CODEC
+import orchestrator_log_lifecycle as LOG_LIFECYCLE
 import approval_budget_service as ABS
 import approved_unscheduled_watchdog as APPROVED_UNSCHEDULED
 import scheduled_overdue_watchdog as SCHEDULED_OVERDUE
@@ -2553,7 +2554,7 @@ def recent_runs(*, limit: int = 20, include_details: bool = True) -> dict[str, A
                 )
             ]
             for step in row["steps"]:
-                step["result_json"] = LOG_CODEC.decode_step(step["step_name"], step["result_json"])
+                step["result_json"] = LOG_CODEC.decode_step(step["step_name"], step["result_json"], conn=conn)
         return {"ok": True, "items": rows, "count": len(rows)}
     finally:
         conn.close()
@@ -2589,6 +2590,7 @@ def _background_loop() -> None:
         return
     next_run_at = time.time()
     next_passive_sync_at = time.time()
+    lifecycle_preview = LOG_LIFECYCLE.DailyPreview()
     resume_pending = False
     resume_grace_applied = False
     while not _stop.is_set():
@@ -2640,6 +2642,12 @@ def _background_loop() -> None:
             continue
 
         if now >= next_run_at:
+            try:
+                inventory = DRAIN.run("crm", lifecycle_preview.maybe_run, LOG_LIFECYCLE.open_preview_connection)
+                if inventory is not None and inventory.get("mode") == "read_only":
+                    print("[worker-log-lifecycle-preview]", _json(inventory), flush=True)
+            except Exception as exc:
+                print("[worker-log-lifecycle-preview]", type(exc).__name__, flush=True)
             try:
                 DRAIN.run("crm",run_once,
                     limit=DEFAULT_LIMIT,
