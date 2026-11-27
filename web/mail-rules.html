@@ -1,0 +1,40 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澜晶 CRM · 邮件规则审计</title>
+<style>
+:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#273344;background:#f7f9fb}
+body{margin:0}main{margin:24px auto;max-width:1160px;padding:0 20px}h1{font-size:23px;margin:12px 0 8px}
+.sub{color:#657080;margin-bottom:20px;line-height:1.5}nav{background:white;border-bottom:1px solid #d9dfe8;padding:13px 20px}
+a{color:#315b92;text-decoration:none}.panel{border:1px solid #dfe5ec;background:white;border-radius:10px;padding:18px;margin:16px 0}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.metric{padding:13px;border:1px solid #e5e9ef;border-radius:8px}.metric strong{display:block;font-size:25px;padding-top:4px}
+input,select,button{font:inherit;padding:8px;border-radius:6px;border:1px solid #bdc8d8;background:#fff;color:inherit}
+button{cursor:pointer;background:#edf3fa}button:disabled{opacity:.45;cursor:auto}
+.tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 7px;border-bottom:1px solid #e9edf3;vertical-align:top}th{background:#f7f9fc;white-space:nowrap}
+.reason{min-width:190px;overflow-wrap:anywhere}.code{font-family:ui-monospace,monospace;font-size:12px}.muted{color:#697789}.error{color:#a43636}
+</style></head><body>
+<nav><a href="/">返回 CRM</a>　/　管理员工具　/　邮件规则审计</nav>
+<main><h1>邮件硬拦截规则审计</h1>
+<p class="sub">只读报表。旧拒稿原因是历史记录，不代表已经证实违规。文案风格建议不应阻止待审草稿；真实禁联、身份、报价、线程、批准和投递继续严格检查。</p>
+<div id="notice" class="muted" role="status">正在验证管理员权限并读取报表…</div>
+<section class="panel"><h2>邮件产出漏斗（选定窗口）</h2><div id="funnel" class="metrics"></div></section>
+<section class="panel"><h2>统一硬规则责任域</h2><div class="scroll"><table><thead><tr><th>Rule ID</th><th>范围</th><th>执行模块</th><th>验证证据</th><th>恢复方式</th></tr></thead><tbody id="rules"></tbody></table></div></section>
+<section class="panel"><h2>AI 写信校验失败日志（90天）</h2>
+<p class="muted">区分调用前、模型返回后、草稿入库失败。真实调用次数为空表示未能关联调用凭证，不代表0。搜索客户、员工、任务、校验原因或收据。只读，不保存正文、密钥。</p>
+<div class="tools"><label>时间 <select id="aiDays"><option value="1">今天</option><option value="7" selected>7天</option><option value="30">30天</option><option value="90">90天</option></select></label><input id="aiSearch" placeholder="客户 / 员工 / 失败原因" aria-label="AI校验日志搜索"><button id="aiApply">查询</button></div>
+<div id="aiNotice" class="muted"></div>
+<div class="scroll"><table><thead><tr><th>时间</th><th>客户 / 员工 / 任务</th><th>入口 / 阶段</th><th>实际调用</th><th>失败原因 / 审计收据</th></tr></thead><tbody id="aiFailures"></tbody></table></div>
+<div class="tools"><button id="aiPrev">上一页</button><span id="aiPage"></span><button id="aiNext">下一页</button></div></section>
+<section class="panel"><h2>真实审批 / 发送失败流水（保存7天）</h2>
+<p class="muted">只记录实际提交失败，不把只读预览算成拦截；一条记录对应一次尝试，保留原始原因、当前邮件版本、Rule ID 和恢复建议。</p>
+<div id="hitsNotice" class="muted">正在读取…</div>
+<div class="scroll"><table><thead><tr><th>时间</th><th>邮件编号</th><th>客户</th><th>检查阶段</th><th>Rule ID / 原因 / 恢复</th></tr></thead><tbody id="hits"></tbody></table></div>
+<div class="tools"><button id="hitsPrev">上一页</button><span id="hitsPageInfo"></span><button id="hitsNext">下一页</button><label>跳转 <input id="hitsGoPage" type="number" min="1" value="1" style="width:74px"></label><button id="hitsGo">确定</button></div></section>
+<section class="panel"><h2>历史拒稿和恢复记录</h2>
+<div class="tools"><label>时间范围 <select id="days"><option value="1">最近1天</option><option value="7" selected>最近7天</option><option value="30">最近30天</option></select></label>
+<input id="search" placeholder="客户编号 / 规则原因 / 任务入口" aria-label="搜索记录"><button id="apply">查询</button></div>
+<div class="scroll"><table><thead><tr><th>时间</th><th>客户</th><th>任务入口</th><th>最近结果</th><th>Rule ID（历史映射）</th><th>原始原因</th><th>次数</th></tr></thead><tbody id="records"></tbody></table></div>
+<div class="tools"><button id="prev">上一页</button><span id="pageInfo"></span><button id="next">下一页</button><label>跳转 <input id="goPage" type="number" min="1" value="1" style="width:74px"></label><button id="go">确定</button></div>
+<p class="muted">旧状态表仅保存每客户及入口最近的一条记录；真实生成和发送以 email_outbox 为准。报告没有写入权限。</p>
+</section></main><script src="/mail-rules.js?v=2"></script></body></html>

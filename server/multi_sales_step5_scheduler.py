@@ -1,0 +1,149 @@
+"""Single 4193 hub scheduler, explicit production cutover only.
+
+Enumerate current unique mailbox owners, send at most one already-approved
+due job per identity per tick using the original engine. No new drafts,
+bulk replay, automatic retry of failed/unknown SMTP or queue provisioning.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import release_drain as DRAIN
+import multi_sales_mail_hub_m658 as HUB
+import multi_sales_step3_outbound as OUTBOUND
+
+# Python caches imported timezone policy modules. Restarting the 4180 CRM
+# does NOT reload the independent, long-running 4193 sender. If a safety
+# dependency changes on disk, do not CONSUME any one-use queue claims with
+# the stale in-memory rules. The operator must reload 4193 first.
+_POLICY_DEPENDENCIES=(
+    Path(__file__).with_name('services.py'),
+    Path(__file__).with_name('email_local_hours_policy.py'),
+    Path(__file__).with_name('multi_sales_employee_smtp_worker.py'),
+    Path(__file__).with_name('multi_sales_iris_dispatch_proof.py'),
+    Path(__file__).with_name('sales_recipient_policy.py'),
+    Path(__file__).with_name('email_country_policy_exception.py'),
+    Path(__file__).with_name('lanjing_country_only_policy.py'),
+    Path(__file__).with_name('qev_delivery_policy.py'),
+    Path(__file__).with_name('temporary_delivery_policy.py'),
+    Path(__file__).with_name('quickemailverification_service.py'),
+    Path(__file__).with_name('lanjing_contact_priority.py'),
+)
+try:
+    _POLICY_LOADED_STAT=tuple((p.stat().st_mtime_ns,p.stat().st_size)
+                              for p in _POLICY_DEPENDENCIES)
+except OSError:
+    _POLICY_LOADED_STAT=None
+
+
+def runtime_policy_current()->bool:
+    """Fail closed if any 4193 sending/timezone policy changed post-import."""
+    if _POLICY_LOADED_STAT is None:
+        return False
+    try:
+        return tuple((p.stat().st_mtime_ns,p.stat().st_size)
+                     for p in _POLICY_DEPENDENCIES)==_POLICY_LOADED_STAT
+    except OSError:
+        return False
+
+
+ENV='LANJING_4193_STEP5_SCHEDULER_ENABLED'
+
+
+def commissioned():
+    # Startup flags are never a sender lease: the real host must still have
+    # both former KeepAlive launchd writers administratively disabled.
+    from multi_sales_step5_writer_stop import old_services_remain_disabled
+    return (os.environ.get('CRM_TEST_MODE')!='1'
+            and os.environ.get(ENV)=='1'
+            and os.environ.get('LANJING_UNIFIED_HUB_PORT')=='4193'
+            and os.environ.get(OUTBOUND.CUTOVER)=='1'
+            and os.environ.get(OUTBOUND.RELEASE)=='1'
+            and old_services_remain_disabled())
+
+
+def identities(database:Path,*,limit:int=16):
+    if not 1<=limit<=16:raise ValueError('Account scheduler cap violated')
+    with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',
+                                uri=True,timeout=5)) as conn:
+        conn.row_factory=sqlite3.Row
+        conn.execute('PRAGMA query_only=ON')
+        pairs=[(r[0],r[1]) for r in conn.execute('''
+          SELECT DISTINCT b.user_id,a.id FROM channel_accounts a
+          JOIN user_channel_bindings b ON b.account_id=a.id
+          JOIN crm_users u ON u.id=b.user_id
+          JOIN mailbox_transport_profiles p ON p.mailbox_account_id=a.id
+          WHERE a.company_id='LANJING' AND a.channel='email'
+            AND a.enabled=1 AND a.verification_status='verified'
+            AND p.transport_key='http://127.0.0.1:4193'
+            AND p.status='ready' AND b.permission='owner' AND b.active=1
+            AND u.status='active' AND u.role IN ('admin','sales')
+          ORDER BY a.id LIMIT ?''',(limit+1,))]
+        if len(pairs)>limit:raise ValueError('Too many commissioned mailboxes')
+        approved=[]
+        for actor,account in pairs:
+            try:
+                exact=HUB._mailbox(conn,actor,account)
+                if (exact['transport_key']=='http://127.0.0.1:4193'
+                        and exact['enabled']==1):
+                    approved.append((actor,account))
+            except (HUB.MailHubRegistryError,HUB.MailHubAuthError):
+                continue
+        return approved
+
+
+def one_tick(database:Path,runtime:Path,pool):
+    if not commissioned():
+        return {'ok':False,'status':'scheduler_not_commissioned',
+                'claimed':0,'smtp_sent':0}
+    if not runtime_policy_current():
+        # No queue claim. An unconfirmed SMTP outcome must never be created
+        # just because services.py has newer country/tz aliases.
+        return {'ok':False,'status':'policy_reload_required',
+                'claimed':0,'smtp_accepted':0,'smtp_sent':0}
+    counts={'attempted_accounts':0,'claimed':0,'smtp_accepted':0,
+            'held_or_uncommissioned':0}
+    for actor,account in identities(database):
+        if DRAIN.holding("hub"):
+            break
+        counts['attempted_accounts']+=1
+        try:
+            # One durable physical claim per account; receipt and SMTP
+            # proof are owned by the existing v2 queue and original engine.
+            result=OUTBOUND.dispatch_due(database,runtime,pool,actor,account)
+            if result.get('status')!='no_due_job':
+                counts['claimed']+=1
+            if result.get('smtp_accepted'):
+                counts['smtp_accepted']+=1
+        except (OUTBOUND.Stage3OutboundDenied,ValueError,
+                sqlite3.Error,OSError):
+            counts['held_or_uncommissioned']+=1
+    return {'ok':True,**counts,'unknown_never_retried':True}
+
+
+async def run(database:Path,runtime:Path,pool,*,interval:float=30.0):
+    if not 10<=interval<=300:raise ValueError('Unsafe mailbox polling interval')
+    while True:
+        if commissioned():
+            try:
+                await asyncio.to_thread(DRAIN.run,"hub",one_tick,database,runtime,pool)
+            except (sqlite3.Error,ValueError,OSError):
+                pass  # no retry of a claimed message; next tick sees queue
+        await asyncio.sleep(interval)
+
+
+async def run_archive_recovery(database:Path,runtime:Path,*,interval:float=300.0):
+    """A slow IMAP operation must never delay the separate SMTP scheduler."""
+    from email_sent_archive_recovery import run_pending
+    if not 60<=interval<=600: raise ValueError('Unsafe archive polling interval')
+    while True:
+        if commissioned():
+            try:
+                await asyncio.to_thread(DRAIN.run,"hub",run_pending,database,runtime)
+            except (sqlite3.Error,ValueError,OSError):
+                pass
+        await asyncio.sleep(interval)

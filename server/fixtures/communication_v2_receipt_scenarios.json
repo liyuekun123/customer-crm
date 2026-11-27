@@ -1,0 +1,62 @@
+{
+  "schema_version": "comm_v2_receipt_scenarios_v1",
+  "origin": "synthetic_unit_tests_only",
+  "cases": [
+    {
+      "id": "R01",
+      "scenario": "orphan_no_output_old_worker_dead",
+      "expected": "orphan_no_output_owner_review_required",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R02",
+      "scenario": "completed_task_with_uncertain_prior_receipt",
+      "expected": "terminal_task_do_not_requeue",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R03",
+      "scenario": "existing_outbox_and_ambiguous_receipt",
+      "expected": "existing_outbox_do_not_duplicate",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R04",
+      "scenario": "orphan_with_stored_cli_output",
+      "expected": "stored_output_needs_schema_verification",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R05",
+      "scenario": "loop_frozen_even_if_orphan",
+      "expected": "loop_frozen_requires_review",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R06",
+      "scenario": "missing_receipt_proof",
+      "expected": "no_receipt_proof_hold",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R07",
+      "scenario": "aggregate_records_hide_customer_identifiers",
+      "expected": "aggregate_only",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    },
+    {
+      "id": "R08",
+      "scenario": "same_inflight_error_category",
+      "expected": "same_request_in_flight",
+      "requires_new_paid_call": false,
+      "synthetic": true
+    }
+  ]
+}

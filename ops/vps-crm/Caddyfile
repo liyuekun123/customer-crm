@@ -1,0 +1,32 @@
+# Hostinger DNS: ONLY crm.lanjingchemical.com A -> 192.210.169.219.
+# This vhost MUST NOT listen on 443: Xray REALITY uses TCP/443.
+# HTTPS uses a temporary dedicated port until a safe SNI split is deployed.
+{
+  auto_https disable_redirects
+}
+
+crm.lanjingchemical.com:8443 {
+  tls {
+    issuer acme {
+      disable_tlsalpn_challenge
+    }
+  }
+  encode zstd gzip
+  header {
+    X-Content-Type-Options nosniff
+    X-Frame-Options DENY
+    Referrer-Policy same-origin
+    # Port 443 is reserved for the existing VPN; do not pin this host to 443.
+    -Strict-Transport-Security
+    -Server
+  }
+  reverse_proxy 127.0.0.1:14181 {
+    header_up Host {host}
+  }
+}
+
+# Browser convenience: one-hop HTTP redirect to the HTTPS protected port.
+# HTTP only redirects; never serves private content.
+http://crm.lanjingchemical.com {
+  redir https://crm.lanjingchemical.com:8443{uri} 308
+}

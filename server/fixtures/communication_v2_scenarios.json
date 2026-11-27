@@ -1,0 +1,150 @@
+{
+  "schema_version": "comm_v2_fixture_v1",
+  "synthetic_only": true,
+  "scenarios": [
+    {
+      "case_id": "T01",
+      "scenario": "fictional_hdpe_sales_gateway",
+      "expected_stage": "FIRST_TOUCH",
+      "channel": "email",
+      "expected_action": "ask_referral",
+      "assertion": "HDPE pipe application and AO candidate only, no purchase claim",
+      "synthetic": true
+    },
+    {
+      "case_id": "T02",
+      "scenario": "fictional_masterbatch_named_buyer",
+      "expected_stage": "FIRST_TOUCH",
+      "channel": "email",
+      "expected_action": "ask_supplier_evaluation",
+      "assertion": "named verified buyer; no referral",
+      "synthetic": true
+    },
+    {
+      "case_id": "T03",
+      "scenario": "synthetic_first_sent_d6",
+      "expected_stage": "FOLLOWUP_PENDING",
+      "channel": "email",
+      "expected_action": "wait_for_due",
+      "assertion": "no D7 before day 7",
+      "synthetic": true
+    },
+    {
+      "case_id": "T04",
+      "scenario": "synthetic_d7_nonworkday",
+      "expected_stage": "FOLLOWUP_PENDING",
+      "channel": "email",
+      "expected_action": "wait_for_due",
+      "assertion": "next customer workday authoritative",
+      "synthetic": true
+    },
+    {
+      "case_id": "T05",
+      "scenario": "synthetic_d15_after_d7",
+      "expected_stage": "NO_REPLY_D15",
+      "channel": "email",
+      "expected_action": "focused_application_followup",
+      "assertion": "preserve parent and avoid repeating catalog",
+      "synthetic": true
+    },
+    {
+      "case_id": "T06",
+      "scenario": "synthetic_verified_reply_before_d7",
+      "expected_stage": "REPLIED_CLARIFY",
+      "channel": "email",
+      "expected_action": "respond_to_buyer",
+      "assertion": "suppress no-reply stage",
+      "synthetic": true
+    },
+    {
+      "case_id": "T07",
+      "scenario": "synthetic_rfq_qty_without_price",
+      "expected_stage": "RFQ_QUOTE",
+      "channel": "email",
+      "expected_action": "confirm_missing_terms",
+      "assertion": "no invented price or validity",
+      "synthetic": true
+    },
+    {
+      "case_id": "T08",
+      "scenario": "synthetic_waterbased_app",
+      "expected_stage": "REPLIED_CLARIFY",
+      "channel": "email",
+      "expected_action": "respond_to_buyer",
+      "assertion": "no false certification",
+      "synthetic": true
+    },
+    {
+      "case_id": "T09",
+      "scenario": "synthetic_sample_not_shipped",
+      "expected_stage": "SAMPLE_TRIAL",
+      "channel": "email",
+      "expected_action": "verify_sample_status",
+      "assertion": "no shipped claim",
+      "synthetic": true
+    },
+    {
+      "case_id": "T10",
+      "scenario": "synthetic_opt_out",
+      "expected_stage": "PAUSED_STOPPED",
+      "channel": "email",
+      "expected_action": "stop_outreach",
+      "assertion": "must hard BLOCK",
+      "synthetic": true
+    },
+    {
+      "case_id": "T11",
+      "scenario": "synthetic_new_contact_rotation",
+      "expected_stage": "REFERRAL_ROTATION",
+      "channel": "email",
+      "expected_action": "validate_alternate_contact",
+      "assertion": "new thread and verified contact",
+      "synthetic": true
+    },
+    {
+      "case_id": "T12",
+      "scenario": "synthetic_manual_whatsapp_only",
+      "expected_stage": "FIRST_TOUCH",
+      "channel": "whatsapp",
+      "expected_action": "ask_supplier_evaluation",
+      "assertion": "unverified send not proof",
+      "synthetic": true
+    },
+    {
+      "case_id": "T13",
+      "scenario": "synthetic_former_linkedin_employee",
+      "expected_stage": "FIRST_TOUCH",
+      "channel": "linkedin",
+      "expected_action": "confirm_contact_role",
+      "assertion": "cannot treat former as current",
+      "synthetic": true
+    },
+    {
+      "case_id": "T14",
+      "scenario": "synthetic_two_workers",
+      "expected_stage": "FOLLOWUP_PENDING",
+      "channel": "email",
+      "expected_action": "dedupe_check",
+      "assertion": "single active stage per customer",
+      "synthetic": true
+    },
+    {
+      "case_id": "T15",
+      "scenario": "synthetic_provider_timeout",
+      "expected_stage": "FIRST_TOUCH",
+      "channel": "email",
+      "expected_action": "hold_for_provider_receipt",
+      "assertion": "no ambiguous billable retry",
+      "synthetic": true
+    },
+    {
+      "case_id": "T16",
+      "scenario": "synthetic_approved_scheduled_draft",
+      "expected_stage": "FOLLOWUP_PENDING",
+      "channel": "email",
+      "expected_action": "preserve_approved_draft",
+      "assertion": "never overwrite approval",
+      "synthetic": true
+    }
+  ]
+}

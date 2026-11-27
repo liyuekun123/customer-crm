@@ -1,0 +1,155 @@
+"""Owner-local limits. Atomic local configuration with administrator history.
+The database connection identifies its own config directory (including tests).
+"""
+from __future__ import annotations
+import contextvars
+import contextlib
+import sqlite3
+import datetime
+import fcntl
+import json
+import os
+import tempfile
+from pathlib import Path
+
+KEYS=("email","whatsapp","procurement_daily","prospect_daily")
+MODES=("company","per_account")
+PROCUREMENT_OWNER=contextvars.ContextVar("procurement_budget_owner",default=None)
+
+def path(conn):
+    if not isinstance(conn,sqlite3.Connection):return None
+    rows=conn.execute("PRAGMA database_list").fetchall()
+    file=next((r[2] for r in rows if r[1]=="main"),"")
+    if not file:return None
+    return Path(file).parent/"crm_account_limits.json"
+
+def defaults():
+    return {"email":max(1,int(os.getenv("CRM_EMAIL_PENDING_APPROVAL_CAP","10"))),
+            "whatsapp":max(1,int(os.getenv("CRM_WHATSAPP_PENDING_APPROVAL_CAP","8"))),
+            "procurement_daily":max(0,int(os.getenv("CRM_MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY","12"))),
+            "prospect_daily":50}
+
+def enabled(conn):
+    return (os.environ.get("CRM_NATIVE_EMPLOYEE_ROUTING")=="1" and
+            os.environ.get("CRM_ACTIVE_COMPANY")=="LANJING") or bool(path(conn) and path(conn).exists())
+
+def read(conn):
+    p=path(conn)
+    if p and p.exists():
+        d=json.loads(p.read_text(encoding="utf-8"))
+        d["defaults"]=validate({"prospect_daily":50,**{k:v for k,v in d["defaults"].items() if k!="total"}})
+        legacy=d.get("mode","per_account")
+        d["modes"]=validate_modes({"prospect_daily":"company",**{k:v for k,v in d.get("modes",{k:legacy for k in KEYS if k!="prospect_daily"}).items() if k!="total"}})
+        d["mode"]=uniform_mode(d["modes"])
+        return d
+    return {"version":5,"mode":"mixed","modes":{k:("company" if k=="prospect_daily" else "per_account") for k in KEYS},"defaults":defaults(),"history":[]}
+
+def validate_modes(value):
+    if not isinstance(value,dict) or set(value)!=set(KEYS) or any(v not in MODES for v in value.values()):
+        raise ValueError("每个功能必须选择全公司限额或员工个人限额")
+    return dict(value)
+
+def uniform_mode(modes):
+    return next(iter(modes.values())) if len(set(modes.values()))==1 else "mixed"
+
+def validate(value):
+    if not isinstance(value,dict) or set(value)!=set(KEYS):
+        raise ValueError("必须填写全部四项限额")
+    for key in KEYS:
+        if type(value[key]) is not int or not 0<=value[key]<=10000:
+            raise ValueError("限额必须是0至10000的整数")
+    return dict(value)
+
+def accounts(conn):
+    return [dict(r) for r in conn.execute("SELECT id,display_name,role,status FROM crm_users WHERE status='active' ORDER BY role,display_name,id")]
+
+def active_owner(conn,owner):
+    if not owner:return False
+    return bool(conn.execute("SELECT 1 FROM crm_users WHERE id=? AND status='active'",(owner,)).fetchone())
+
+def owner_for_customer(conn,cid):
+    row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(cid,)).fetchone()
+    return row[0] if row else None
+
+def per_account(conn,key=None):
+    if not enabled(conn):return False
+    modes=read(conn)["modes"]
+    return modes[key]=="per_account" if key else all(v=="per_account" for v in modes.values())
+
+def limits(conn,owner=None):
+    # One common set of numbers for all accounts, no individual overrides.
+    return dict(read(conn)["defaults"])
+
+def update(conn,actor,mode,values):
+    p=path(conn)
+    if p is None:raise ValueError("数据库配置目录不可用")
+    modes=validate_modes({k:mode for k in KEYS} if isinstance(mode,str) else mode)
+    values=validate(values)
+    fd=os.open(str(p)+".lock",os.O_CREAT|os.O_RDWR,0o600)
+    with os.fdopen(fd,"a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        d=read(conn)
+        before={"modes":d["modes"],"limits":d["defaults"]}
+        after={"modes":modes,"limits":values}
+        old_overrides=d.pop("overrides",{})
+        d.update(version=5,mode=uniform_mode(modes),modes=modes,defaults=values)
+        if before!=after or old_overrides:
+            event={"at":datetime.datetime.now().isoformat(timespec="seconds"),
+                "actor":actor,"action":"scope_and_limits","before":before,"after":after}
+            if old_overrides:event["retired_overrides"]=old_overrides
+            d.setdefault("history",[]).append(event)
+        f,tmp=tempfile.mkstemp(prefix=".account-limits-",dir=p.parent)
+        try:
+            with os.fdopen(f,"w",encoding="utf-8") as out:
+                json.dump(d,out,ensure_ascii=False,indent=2)
+                out.flush();os.fsync(out.fileno())
+            os.replace(tmp,p)
+        finally:
+            if os.path.exists(tmp):os.unlink(tmp)
+        return d
+
+
+@contextlib.contextmanager
+def procurement_lock(conn,owner):
+    """Serialize procurement admission across scope switches and processes."""
+    p=path(conn)
+    if not enabled(conn) or not p:
+        yield True
+        return
+    fd=os.open(str(p)+".procurement-shared.lock",os.O_CREAT|os.O_RDWR,0o600)
+    with os.fdopen(fd,"a") as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+def usage_snapshot(conn, *, day=None):
+    """Admin read-only usage; same accounting as admission, independent of mode."""
+    import approval_budget_service as B
+    import lanjing_procurement_contact_research_service as P
+    import prospect_research_continuity as R
+    from zoneinfo import ZoneInfo
+    stamp=datetime.datetime.now(ZoneInfo("Asia/Shanghai"))
+    day=day or stamp.date().isoformat()
+    config=read(conn)
+    modes=config["modes"]; caps=config["defaults"]
+    prospect=R.budget_snapshot(conn,day=day,timezone="Asia/Shanghai",hard_cap=caps["prospect_daily"])
+    total={"email":B._count(conn,"email_outbox"),"whatsapp":B._count(conn,"whatsapp_outbox"),
+           "procurement_daily":P._provider_research_budget(conn,day)["new_or_uncertain_calls"],
+           "prospect_daily":prospect["chargeable_research_events"]}
+    roster=[]
+    for a in accounts(conn):
+        uid=a["id"]
+        procurement=P._provider_research_budget(conn,day,owner_user_id=uid,usage_breakdown=True)
+        used={"email":B._count(conn,"email_outbox",owner_user_id=uid),
+              "whatsapp":B._count(conn,"whatsapp_outbox",owner_user_id=uid),
+              "procurement_daily":procurement["new_or_uncertain_calls"],
+              "prospect_daily":prospect["owner_usage"].get(uid,0)}
+        roster.append({"id":uid,"display_name":a["display_name"],"role":a["role"],
+                       "used":used,"procurement_legacy_estimate":procurement["legacy_current_owner_estimate"]})
+    other={k:total[k]-sum(a["used"][k] for a in roster) for k in KEYS}
+    return {"business_date":day,"timezone":"Asia/Shanghai","as_of":stamp.isoformat(timespec="seconds"),
+            "modes":modes,"limits":caps,"accounts":roster,"company_used":total,
+            "other_used":other,"prospect_historical_owner_estimates":prospect["historical_owner_estimates"],
+            "prospect_unallocated_events":prospect["unallocated_events"]}

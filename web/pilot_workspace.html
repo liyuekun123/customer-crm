@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澜晶客户开发 CRM · 员工试用工作台</title>
+<link rel="stylesheet" href="/workspace.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark">LJ</span><div><strong>澜晶客户开发 CRM</strong><span class="brand-sub">Qingdao Lanjing Chemical · 员工账号试用工作区</span></div></div>
+  <nav class="toplinks" aria-label="主要导航">
+    <button class="tab active" data-view="today">今日</button>
+    <button class="tab" data-view="approvals">待审批</button>
+    <button class="tab" data-view="customers">客户</button>
+    <button class="tab" data-view="prospects">潜客候选</button>
+    <button class="tab" data-view="tools">工具</button>
+    <button class="tab" data-view="notifications">消息</button>
+    <button class="tab" data-view="attention">异常</button>
+  </nav>
+  <div class="user-badge"><span class="avatar">I</span><span id="employee">验证中</span><a href="/_auth/logout" title="退出独立试用账号">退出</a></div>
+</header>
+<div class="shell">
+  <aside class="sidebar" aria-label="业务导航">
+    <div class="workspace-label">工作空间</div>
+    <button class="side active" data-view="today">◫ <span>我的工作台</span></button>
+    <button class="side" data-view="customers">▤ <span>客户管理</span></button>
+    <button class="side" data-view="directory">◈ <span>共享客户目录</span></button>
+    <button class="side" data-view="contacts">♧ <span>联系人</span></button>
+    <button class="side" data-view="tasks">☷ <span>跟进任务</span></button>
+    <button class="side" data-view="quotes">▣ <span>报价台账</span></button>
+    <button class="side" data-view="events">↺ <span>沟通时间线</span></button>
+    <button class="side" data-view="approvals">✉ <span>待审批邮件</span></button>
+    <button class="side" data-view="prospects">◎ <span>潜客候选</span></button>
+    <button class="side" data-view="notifications">♢ <span>消息与异常</span></button>
+    <button class="side" data-view="accounts">⚙ <span>个人账号</span></button>
+    <div class="sidebar-bottom"><div class="readonly">独立只读试用</div><p>只显示本人负责的业务。没有发信、审批或客户修改权限。</p></div>
+  </aside>
+  <main id="workspace" tabindex="-1" aria-live="polite">
+    <div class="page-top"><div><div class="eyebrow">LANJING · PERSONAL WORKSPACE</div><h1 id="page-title">我的工作台</h1><p id="page-subtitle">员工独立账号和客户权限验证</p></div><span class="mode-tag">只读测试环境</span></div>
+    <div id="content" class="content"><div class="skeleton">正在读取本人工作区…</div></div>
+  </main>
+</div>
+<script src="/workspace.js" defer></script>
+</body>
+</html>

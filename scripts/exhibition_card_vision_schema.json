@@ -1,0 +1,49 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "image_type", "records", "unassigned_notes", "issues"],
+  "properties": {
+    "image": {"type": "string"},
+    "image_type": {"type": "string", "enum": ["business_cards", "multi_company_roster", "notes_only", "reference", "other"]},
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["company_name", "country", "website", "address", "location_on_image", "company_notes", "interest_products", "contacts", "confidence", "issues"],
+        "properties": {
+          "company_name": {"type": "string"},
+          "country": {"type": "string"},
+          "website": {"type": "string"},
+          "address": {"type": "string"},
+          "location_on_image": {"type": "string"},
+          "company_notes": {"type": "string"},
+          "interest_products": {"type": "string"},
+          "contacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "role", "email", "phone", "mobile", "whatsapp", "wechat", "notes", "confidence"],
+              "properties": {
+                "name": {"type": "string"},
+                "role": {"type": "string"},
+                "email": {"type": "string"},
+                "phone": {"type": "string"},
+                "mobile": {"type": "string"},
+                "whatsapp": {"type": "string"},
+                "wechat": {"type": "string"},
+                "notes": {"type": "string"},
+                "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+              }
+            }
+          },
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "issues": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "unassigned_notes": {"type": "array", "items": {"type": "string"}},
+    "issues": {"type": "array", "items": {"type": "string"}}
+  }
+}

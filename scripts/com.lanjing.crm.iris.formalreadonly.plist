@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.lanjing.crm.iris.formalreadonly</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/liyuekun/chem_research/customer-crm/scripts/start_iris_formal_readonly.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/liyuekun/chem_research/customer-crm</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Users/liyuekun/chem_research/customer-crm/runtime/iris_formal_stdout.log</string>
+  <key>StandardErrorPath</key><string>/Users/liyuekun/chem_research/customer-crm/runtime/iris_formal_stderr.log</string>
+</dict>
+</plist>

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>洛可历史客户档案 · 只读</title>
+<style>
+:root{color-scheme:light;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#20304a;background:#f4f7fb}
+*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:0 auto;padding:18px 16px 60px}.head{display:flex;justify-content:space-between;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:18px}h1{font-size:clamp(22px,4vw,32px);margin:12px 0}h2{font-size:18px;margin:0 0 12px}h3{font-size:15px;margin:0 0 8px}.topline{font-size:13px;color:#526b89;font-weight:600;letter-spacing:.035em}.badge{padding:5px 10px;border:1px solid #abc4dd;border-radius:100px;font-size:12px}.warning{color:#905417;background:#fff8e9;border:1px solid #f2d3a0;padding:12px;border-radius:12px;margin:12px 0}.card{background:white;border:1px solid #dfe6ee;border-radius:14px;padding:18px;margin:12px 0;overflow-wrap:anywhere}p{line-height:1.65;margin:7px 0}small,.muted{color:#687d93}a{color:#215f9e;text-decoration:none}a:hover{text-decoration:underline}.back{display:inline-block;padding:10px 14px;border-radius:10px;border:1px solid #bed0e3;background:#fff}.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.facts b{display:block;margin-bottom:3px}.md{font-size:14px;line-height:1.7}.md h2{font-size:18px;margin-top:16px}.md h3{font-size:16px;margin-top:14px}.md ul{padding-left:25px}.md p{white-space:pre-wrap}.rec{padding:12px 0;border-top:1px solid #edf1f5}.rec:first-child{border-top:0}pre{white-space:pre-wrap;word-break:break-word;font:inherit;line-height:1.6;margin:8px 0}details{margin:10px 0}summary{cursor:pointer;font-weight:600;padding:4px 0}.texttiny{font-size:12px}.status{color:#88521d}#app{min-height:120px}
+</style>
+</head>
+<body><main>
+<div class="head"><div><div class="topline">QINGDAO LUOKE CHEMICAL · 历史档案</div><div class="badge">永久封存 · 只读 · 不代表澜晶已联系</div></div><a id="back" class="back" href="/">返回澜晶客户</a></div>
+<div id="app" aria-live="polite"><div class="card">正在读取已认证的洛可历史档案…</div></div>
+</main>
+<script>
+"use strict";
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function markdown(src){
+  const lines=String(src||"").split(/\r?\n/);
+  let out=[],list=false;
+  const inline=v=>esc(v).replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");
+  const close=()=>{if(list){out.push("</ul>");list=false;}};
+  for(const line of lines){
+    const h=line.match(/^(#{1,4})\s+(.+)$/),li=line.match(/^\s*(?:[-*]|\d+[.)])\s+(.+)$/);
+    if(h){close();let n=Math.min(4,h[1].length+1);out.push("<h"+n+">"+inline(h[2])+"</h"+n+">");}
+    else if(li){if(!list){out.push("<ul>");list=true;}out.push("<li>"+inline(li[1])+"</li>");}
+    else if(!line.trim()){close();}
+    else{close();out.push("<p>"+inline(line)+"</p>");}
+  }
+  close();return out.join("");
+}
+function records(rows,title,renderer){
+ return '<section class="card"><h2>'+esc(title)+' · '+rows.length+'</h2>'+
+ (rows.length?rows.map(renderer).join(""):'<p class="muted">无历史记录</p>')+'</section>';
+}
+(async()=>{
+ const q=new URLSearchParams(location.search);
+ const id=q.get("account");
+ if(!/^CUS-\d+$/.test(id||"")){document.querySelector("#app").innerHTML='<div class="warning">客户链接不完整。</div>';return;}
+ document.querySelector("#back").href="/?view=customers&customer="+encodeURIComponent(id);
+ try{
+  const response=await fetch("/api/lanjing/accounts/"+encodeURIComponent(id)+"/luoke-archive",{credentials:"same-origin",cache:"no-store"});
+  if(!response.ok)throw new Error(response.status===403?"当前访问网络未获准查看历史档案，请使用 CRM 已允许的本地网络。":response.status===404?"未建立可核实的洛可历史关联。":"档案查询失败："+response.status);
+  const p=await response.json();
+  if(!p.read_only||p.historical_source!=="LUOKE")throw new Error("历史档案校验失败");
+  const identity=p.customer_identity||{},state=p.legacy_business_status_only||{},sup=p.contact_suppression||{};
+  document.title="洛可历史 · "+(identity.name||p.legacy_customer_id);
+  const contacts=p.contact_evidence||[],events=p.recent_legacy_events||[],emails=p.legacy_actual_outbound_email_only||[],inbound=p.legacy_inbound_customer_email||[],quotes=p.legacy_quote_reference_only||[];
+  const restrictions=p.luoke_contact_restrictions||[];
+  const merged=p.archive_merge_target||null;
+  const mergeHint=merged ? (merged.lanjing_customer_id
+    ? '<div class="warning">洛可历史记录已明确合并至 <strong>'+esc(merged.name)+'</strong>。<a href="/luoke-history.html?account='+encodeURIComponent(merged.lanjing_customer_id)+'">查看合并后洛可历史主档（只读）</a>；不自动合并澜晶客户。</div>'
+    : '<div class="warning">洛可历史记录已明确合并至 '+esc(merged.name)+'；但没有可唯一对应的澜晶入口，需要核对。</div>') : '';
+  let view='<h1>'+esc(identity.name||p.legacy_customer_id)+'</h1>'+
+   '<div class="muted">'+esc(p.legacy_customer_id)+' · 澜晶对应 '+esc(id)+' · 历史数据不参与澜晶跟进状态</div>'+
+   (sup.legacy_customer_excluded?'<div class="warning">洛可历史已排除：'+esc(sup.legacy_customer_exclusion_reason||"未记录原因")+'</div>':"")+
+   mergeHint+
+   '<section class="card"><h2>洛可历史客户信息</h2><div class="facts">'+
+    [['客户名称',identity.name],['国家',identity.country],['官网域名',identity.domain],['业务类型',identity.customer_type],['历史状态',state.status],['历史最后联系',state.last_touch_at],['原优先级',state.priority]].map(x=>'<div><b>'+esc(x[0])+'</b><span>'+esc(x[1]||"—")+'</span></div>').join("")+
+   '</div>'+(identity.legacy_notes?'<p><b>历史备注：</b>'+esc(identity.legacy_notes)+'</p>':"")+'</section>'+
+   '<section class="card"><h2>完整历史背调资料</h2>'+
+     (identity.last_verified_company_profile?'<div class="md">'+markdown(identity.last_verified_company_profile)+'</div>':'<p class="muted">该历史编号没有独立背调正文；如备注提示已合并，请以合并后的主体档案为准，不自动关联。</p>')+'</section>'+
+   records(restrictions,'历史联系限制',x=>'<div class="rec"><strong>'+esc(x.severity||"")+' · '+esc(x.channel||"")+'</strong><p>'+esc(x.reason||"")+'</p></div>')+
+   records(contacts,'历史联系人',x=>'<div class="rec"><b>'+esc(x.name||"未标姓名")+'</b> · '+esc(x.role||x.role_class||"职责未知")+
+       '<p>'+esc(x.email||"")+(x.phone?' · '+esc(x.phone):"")+'</p>'+
+       (x.do_not_send?'<p class="status">此历史地址禁止发送</p>':'')+'</div>')+
+   records(quotes,'洛可历史报价',x=>'<div class="rec"><b>'+esc(x.product_code||x.product_name)+'</b> · '+esc(x.currency)+" "+esc(x.price)+
+       '<div class="muted">'+esc(x.created_at||"")+' · '+esc(x.incoterm||"")+'</div></div>')+
+   records(events,'洛可历史互动事件（最多65条）',x=>'<details class="rec"><summary>'+esc(x.occurred_at||"")+' · '+esc(x.subject||x.channel||x.legacy_event_id)+'</summary><p>'+esc(x.summary||x.outcome||"")+'</p><pre>'+esc(x.body_excerpt||"")+'</pre></details>')+
+   records(inbound,'洛可历史客户来信（最多15条）',x=>'<details class="rec"><summary>'+esc(x.received_at||"")+' · '+esc(x.subject||"客户来信")+'</summary><pre>'+esc(x.body_excerpt||"")+'</pre></details>')+
+   records(emails,'洛可历史已发邮件（最多15条）',x=>'<details class="rec"><summary>'+esc(x.sent_at||"")+' · '+esc(x.subject||"已发邮件")+'</summary><pre>'+esc(x.body_excerpt||"")+'</pre></details>');
+  document.querySelector("#app").innerHTML=view;
+ }catch(e){
+  document.querySelector("#app").innerHTML='<div class="warning">'+esc(e.message||"暂无法查看归档")+'</div>';
+ }
+})();
+</script></body></html>

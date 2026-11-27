@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvidenceSnapshot v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "customer_id",
+    "owner_user_id",
+    "customer",
+    "applications",
+    "supplier_options",
+    "timeline",
+    "restrictions",
+    "source_refs",
+    "snapshot_hash",
+    "send_permission",
+    "human_approval_required"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "evidence_snapshot_v1"
+    },
+    "customer_id": {
+      "type": "string"
+    },
+    "contact_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "owner_user_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "applications": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "value",
+          "tier",
+          "source_ref_id"
+        ]
+      }
+    },
+    "supplier_options": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "code",
+          "basis",
+          "buyer_purchase_confirmed"
+        ]
+      }
+    },
+    "restrictions": {
+      "type": "array"
+    },
+    "source_refs": {
+      "type": "array"
+    },
+    "snapshot_hash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "send_permission": {
+      "const": "none"
+    },
+    "human_approval_required": {
+      "const": true
+    }
+  },
+  "additionalProperties": true
+}

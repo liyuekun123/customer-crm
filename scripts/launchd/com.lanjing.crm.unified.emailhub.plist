@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.lanjing.crm.unified.emailhub</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/liyuekun/chem_research/customer-crm/.venv/bin/python</string>
+    <string>/Users/liyuekun/chem_research/customer-crm/scripts/run_step5_unified_mailhub.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/liyuekun/chem_research/customer-crm</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CRM_DB</key>
+    <string>/Users/liyuekun/chem_research/customer-crm/server/data/lanjing_crm.db</string>
+    <key>CRM_TEST_MODE</key>
+    <string>0</string>
+    <key>LANJING_UNIFIED_HUB_PORT</key>
+    <string>4193</string>
+    <!-- 4193 original SMTP DATA final reply needs >10 seconds. Does not
+         relax one-use physical claims or auto-retry policy. -->
+    <key>SMTP_TIMEOUT_SECONDS</key>
+    <string>45</string>
+    <key>LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED</key>
+    <string>1</string>
+    <key>LANJING_4193_STEP3_IMAP_READ_ENABLED</key>
+    <string>1</string>
+    <key>LANJING_4193_STEP3_SMTP_RELEASE_ENABLED</key>
+    <string>0</string>
+    <key>LANJING_4193_STEP5_SCHEDULER_ENABLED</key>
+    <string>0</string>
+  </dict>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>

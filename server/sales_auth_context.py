@@ -1,0 +1,158 @@
+"""M2 trusted gateway assertions for opt-in multi-user CRM.
+
+No client-supplied username, email, From address or WA number is trusted.
+Feature flag CRM_MULTI_USER_AUTH=1 stays OFF until gateway/backend and
+internal service callers are verified together. No production credentials here.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import sqlite3
+import subprocess
+import time
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HDR_USER = "x-crm-signed-user"
+HDR_TIME = "x-crm-auth-timestamp"
+HDR_MAC = "x-crm-auth-signature"
+TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC})
+MAX_SKEW_SECONDS = 45
+
+
+class IdentityAssertionError(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def shared_secret() -> str:
+    """Same macOS Keychain service/account as current gateway's session secret."""
+    secret = os.environ.get("CRM_GATEWAY_SESSION_SECRET", "")
+    if secret:
+        return secret
+    service = os.environ.get("CRM_GATEWAY_SESSION_KEYCHAIN_SERVICE", "com.luoke.crm.gateway.session")
+    account = os.environ.get("CRM_GATEWAY_SESSION_KEYCHAIN_ACCOUNT", "session")
+    try:
+        p = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", service,
+             "-a", account, "-w"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IdentityAssertionError("CRM identity secret unavailable") from exc
+    if p.returncode or not p.stdout.strip():
+        raise IdentityAssertionError("CRM identity secret missing")
+    return p.stdout.rstrip("\r\n")
+
+
+def enabled() -> bool:
+    return os.environ.get("CRM_MULTI_USER_AUTH", "") == "1"
+
+
+def _canonical(method: str, target: str, user_id: str,
+               timestamp: int, body: bytes) -> bytes:
+    if not target.startswith("/") or target.startswith("//"):
+        raise IdentityAssertionError("Invalid CRM request target")
+    return "\n".join((
+        method.upper(), target, user_id, str(timestamp),
+        hashlib.sha256(body).hexdigest(),
+    )).encode("utf-8")
+
+
+def make_headers(method: str, target: str, body: bytes, user_id: str,
+                 secret: str, *, timestamp: int | None = None) -> dict[str, str]:
+    if not secret or not user_id:
+        raise IdentityAssertionError("Missing trusted identity context")
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    msg = _canonical(method, target, user_id, ts, body)
+    return {
+        HDR_USER: user_id,
+        HDR_TIME: str(ts),
+        HDR_MAC: hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest(),
+    }
+
+
+def verify_headers(method: str, target: str, body: bytes, headers,
+                   secret: str, *, now: int | None = None) -> str:
+    user_id = str(headers.get(HDR_USER, "")).strip()
+    stamp = str(headers.get(HDR_TIME, "")).strip()
+    signature = str(headers.get(HDR_MAC, "")).strip()
+    if not user_id or len(user_id) > 128 or not signature or len(signature) != 64:
+        raise IdentityAssertionError("Missing or malformed identity assertion")
+    try:
+        ts = int(stamp)
+    except (TypeError, ValueError) as exc:
+        raise IdentityAssertionError("Invalid identity timestamp") from exc
+    if abs(int(time.time() if now is None else now) - ts) > MAX_SKEW_SECONDS:
+        raise IdentityAssertionError("Stale identity assertion")
+    expected = make_headers(method, target, body, user_id, secret, timestamp=ts)[HDR_MAC]
+    if not hmac.compare_digest(expected, signature):
+        raise IdentityAssertionError("Identity assertion does not match request")
+    return user_id
+
+
+def lookup_user(db_path: str, *, user_id: str | None = None,
+                username: str | None = None) -> dict | None:
+    """Read-only, never mutates the CRM business database."""
+    if bool(user_id) == bool(username):
+        raise ValueError("Exactly one user identifier required")
+    p = Path(db_path).expanduser().resolve()
+    if not p.is_file():
+        return None
+    with sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=8) as conn:
+        conn.row_factory = sqlite3.Row
+        if user_id:
+            row = conn.execute(
+                "SELECT id,username,display_name,role,status,session_version FROM crm_users WHERE id=?",
+                (user_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id,username,display_name,role,status,session_version FROM crm_users WHERE username=?",
+                (username,),
+            ).fetchone()
+        return dict(row) if row else None
+
+
+def get_verified_user(method: str, target: str, body: bytes, headers,
+                      db_path: str, *, secret: str | None = None,
+                      now: int | None = None) -> dict:
+    user_id = verify_headers(method, target, body, headers,
+                             shared_secret() if secret is None else secret, now=now)
+    user = lookup_user(db_path, user_id=user_id)
+    if not user or user["status"] != "active":
+        raise IdentityAssertionError("User not active")
+    return user
+
+
+def scoped_sales_login(db_path: str, person: dict) -> bool:
+    """Only active sales with one exclusively owned company email get scoped CRM entry."""
+    if not person or person.get("role")!="sales" or person.get("status")!="active":
+        return False
+    username=str(person.get("username") or "").lower()
+    if (not username.endswith("@lanjingchemical.com") or
+            username.count("@")!=1 or username.startswith("@")):
+        return False
+    try:
+        db=Path(db_path).expanduser().resolve()
+        with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=8) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            owners=conn.execute("""
+                SELECT b.user_id FROM channel_accounts a
+                JOIN user_channel_bindings b ON b.account_id=a.id
+                WHERE a.company_id='LANJING' AND a.channel='email'
+                  AND lower(a.address_normalized)=? AND b.permission='owner'
+            """,(username,)).fetchall()
+    except (sqlite3.Error,OSError):
+        return False
+    return len(owners)==1 and owners[0][0]==person["id"]
+
+
+def target_from_request(request) -> str:
+    target = request.url.path
+    if request.url.query:
+        target += "?" + request.url.query
+    return target

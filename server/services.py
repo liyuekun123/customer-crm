@@ -1,0 +1,443 @@
+"""跨接口共享的业务逻辑：变更审计、跟进节奏、时区与推荐发送时间。
+
+放在这里而不是 app.py，是为了让「写接口」与「归一脚本」共用同一套规则。
+"""
+import datetime
+import contextvars
+import json
+from contextlib import contextmanager
+from typing import Dict, List, Optional, Tuple
+
+try:                                    # Python 3.9+ 标准库，无需第三方依赖
+    from zoneinfo import ZoneInfo
+except ImportError:                     # pragma: no cover
+    ZoneInfo = None
+
+try:
+    import holidays as _holidays        # 可选依赖，没有则只避开周末
+except ImportError:                     # pragma: no cover
+    _holidays = None
+
+CN = "Asia/Shanghai"
+
+
+_AUDIT_RUN_ID = contextvars.ContextVar("crm_audit_run_id", default=None)
+_AUDIT_EVIDENCE = contextvars.ContextVar("crm_audit_evidence", default=None)
+
+
+@contextmanager
+def audit_scope(*, run_id: str | None = None, evidence: dict | None = None):
+    """Attach audit metadata to nested automatic writes in this execution context."""
+    parent_evidence = _AUDIT_EVIDENCE.get() or {}
+    merged_evidence = {
+        **parent_evidence,
+        **(evidence or {}),
+    }
+    run_token = _AUDIT_RUN_ID.set(run_id or _AUDIT_RUN_ID.get())
+    evidence_token = _AUDIT_EVIDENCE.set(merged_evidence or None)
+    try:
+        yield
+    finally:
+        _AUDIT_EVIDENCE.reset(evidence_token)
+        _AUDIT_RUN_ID.reset(run_token)
+
+
+def current_audit_context() -> dict:
+    return {
+        "worker_run_id": _AUDIT_RUN_ID.get(),
+        "evidence": _AUDIT_EVIDENCE.get(),
+    }
+
+
+# ---------------------------------------------------------------- 变更审计
+def log_change(
+    conn, entity: str, entity_id: str, field: str,
+    old, new, reason: Optional[str] = None, actor: str = "web",
+    *, worker_run_id: str | None = None, evidence: dict | None = None,
+) -> None:
+    """记录一条字段变更。值相同则跳过（避免噪音）。"""
+    if (old or "") == (new or ""):
+        return
+    from db import now_str
+    ctx = current_audit_context()
+    effective_run_id = worker_run_id or ctx.get("worker_run_id")
+    merged_evidence = {
+        **(ctx.get("evidence") or {}),
+        **(evidence or {}),
+    }
+    conn.execute(
+        """INSERT INTO change_log (
+             entity, entity_id, field, old_value, new_value,
+             actor, reason, worker_run_id, evidence_json, changed_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (
+            entity, entity_id, field,
+            None if old is None else str(old),
+            None if new is None else str(new),
+            actor, reason, effective_run_id,
+            json.dumps(merged_evidence, ensure_ascii=False, sort_keys=True)
+            if merged_evidence else None,
+            now_str(),
+        ),
+    )
+
+
+def log_changes(
+    conn, entity: str, entity_id: str, before: Dict, after: Dict,
+    reason: Optional[str] = None, actor: str = "web",
+    *, worker_run_id: str | None = None, evidence: dict | None = None,
+) -> int:
+    """按字段批量比对并记录，返回记录条数。"""
+    n = 0
+    for k, new in after.items():
+        old = before.get(k)
+        if (old or "") != (new or ""):
+            log_change(
+                conn, entity, entity_id, k, old, new, reason, actor,
+                worker_run_id=worker_run_id, evidence=evidence,
+            )
+            n += 1
+    return n
+
+
+def changes_of(conn, entity: str, entity_id: str, limit: int = 200) -> List[dict]:
+    return [dict(r) for r in conn.execute(
+        """SELECT * FROM change_log WHERE entity=? AND entity_id=?
+           ORDER BY id DESC LIMIT ?""", (entity, entity_id, limit))]
+
+
+# ---------------------------------------------------------------- 跟进节奏
+# SOP §9：第0天首轮 → 第3-5天确认采购范围 → 第7-10天跟进3个产品
+#         → 第14-21天给资料 → 第30天安静收尾
+CADENCE: List[Tuple[int, int, str, str]] = [
+    (0, 3, "静默期", "等客户回复，不催"),
+    (3, 7, "第3-5天", "确认是否属于其采购范围"),
+    (7, 14, "第7-10天", "只跟进最相关的 3 个产品"),
+    (14, 30, "第14-21天", "提供匹配表 / TDS / 应用资料"),
+    (30, 10 ** 6, "第30天", "安静收尾，保留未来备用供应商定位"),
+]
+
+# 这些状态说明还在等回复，才需要算节奏；已回复/报价中/已停止不算
+CADENCE_STATUSES = {"已发邮件", "已发WhatsApp", "已双渠道发送"}
+
+
+def _days_between(a: Optional[str], b: Optional[str]) -> Optional[int]:
+    if not a or not b:
+        return None
+    try:
+        da = datetime.datetime.fromisoformat(str(a)[:19])
+        db = datetime.datetime.fromisoformat(str(b)[:19])
+    except ValueError:
+        return None
+    return (db.date() - da.date()).days
+
+
+def cadence(days_first: Optional[int], days_last_out: Optional[int]) -> Optional[dict]:
+    """返回当前节奏阶段与「该做什么」。days_first=距首次触达天数。"""
+    if days_first is None:
+        return None
+    step = CADENCE[-1]
+    for lo, hi, label, action in CADENCE:
+        if lo <= days_first < hi:
+            step = (lo, hi, label, action)
+            break
+    lo, hi, label, action = step
+    logged = days_last_out if days_last_out is not None else days_first
+    # 已经过了这一步的起始日、但最后一次外发还停在更早 → 到点该做了
+    due = logged >= lo if lo > 0 else False
+    return {
+        "stage": label,
+        "action": action,
+        "days_since_first": days_first,
+        "days_since_last_out": logged,
+        "due": bool(due),
+        "closing": days_first >= 30,
+    }
+
+
+# ---------------------------------------------------------------- 时区 / 发送时间
+COUNTRY_TZ: Dict[str, str] = {
+    "中国": "Asia/Shanghai", "印度": "Asia/Kolkata", "韩国": "Asia/Seoul",
+    "日本": "Asia/Tokyo", "越南": "Asia/Ho_Chi_Minh", "泰国": "Asia/Bangkok",
+    "印尼": "Asia/Jakarta", "印度尼西亚": "Asia/Jakarta", "马来西亚": "Asia/Kuala_Lumpur",
+    "新加坡": "Asia/Singapore", "菲律宾": "Asia/Manila", "巴基斯坦": "Asia/Karachi",
+    "孟加拉": "Asia/Dhaka", "斯里兰卡": "Asia/Colombo", "阿联酋": "Asia/Dubai",
+    "沙特": "Asia/Riyadh", "沙特阿拉伯": "Asia/Riyadh", "以色列": "Asia/Jerusalem",
+    # Official IANA zones: West Bank and Gaza observe identical offsets over
+    # the planned outreach horizon; individual cities can override this.
+    "科威特": "Asia/Kuwait", "巴勒斯坦": "Asia/Hebron",
+    "约旦": "Asia/Amman", "Jordan": "Asia/Amman",
+    "伊朗": "Asia/Tehran", "俄罗斯": "Europe/Moscow", "土耳其": "Europe/Istanbul",
+    "意大利": "Europe/Rome", "德国": "Europe/Berlin", "法国": "Europe/Paris",
+    "西班牙": "Europe/Madrid", "葡萄牙": "Europe/Lisbon", "荷兰": "Europe/Amsterdam",
+    "比利时": "Europe/Brussels", "波兰": "Europe/Warsaw", "捷克": "Europe/Prague",
+    # Poland and Germany share CET/CEST rules. The multi-country CRM
+    # profile uses the Polish trading site as its primary domain.
+    "波兰/德国": "Europe/Warsaw",
+    "奥地利": "Europe/Vienna", "瑞士": "Europe/Zurich", "英国": "Europe/London",
+    "希腊": "Europe/Athens", "罗马尼亚": "Europe/Bucharest", "保加利亚": "Europe/Sofia",
+    "匈牙利": "Europe/Budapest", "塞尔维亚": "Europe/Belgrade", "克罗地亚": "Europe/Zagreb",
+    "斯洛文尼亚": "Europe/Ljubljana", "斯洛伐克": "Europe/Bratislava",
+    "乌克兰": "Europe/Kyiv", "瑞典": "Europe/Stockholm", "丹麦": "Europe/Copenhagen",
+    "芬兰": "Europe/Helsinki", "挪威": "Europe/Oslo", "爱尔兰": "Europe/Dublin",
+    "美国": "America/New_York", "加拿大": "America/Toronto", "墨西哥": "America/Mexico_City",
+    "巴西": "America/Sao_Paulo", "阿根廷": "America/Argentina/Buenos_Aires",
+    "智利": "America/Santiago", "哥伦比亚": "America/Bogota", "秘鲁": "America/Lima",
+    "澳大利亚": "Australia/Sydney", "新西兰": "Pacific/Auckland",
+    "南非": "Africa/Johannesburg", "埃及": "Africa/Cairo", "摩洛哥": "Africa/Casablanca",
+    "尼日利亚": "Africa/Lagos", "肯尼亚": "Africa/Nairobi", "突尼斯": "Africa/Tunis",
+    # Additional single-zone countries resolve from installed IANA zone.tab.
+    "几内亚": "Africa/Conakry",
+    "委内瑞拉": "America/Caracas", "厄瓜多尔": "America/Guayaquil",
+    "乌拉圭": "America/Montevideo", "巴拉圭": "America/Asuncion",
+    "中国台湾": "Asia/Taipei", "台湾": "Asia/Taipei",
+    "中国香港": "Asia/Hong_Kong", "香港": "Asia/Hong_Kong",
+}
+
+# 客户当地默认发送时刻（SOP §8.2）
+EMAIL_LOCAL_HHMM = (9, 0)
+EMAIL_LATEST_LOCAL_HHMM = (16, 0)   # 尽量至少早于 17:00 下班 1 小时
+EMAIL_MIN_LEAD_MINUTES = 15       # 给审批/派发留最小缓冲
+EMAIL_ROUND_MINUTES = 5           # 推荐时间向上取整到 5 分钟
+WA_LOCAL_HHMM = (10, 30)
+WA_MIN_GAP_MINUTES = 90          # WhatsApp 不得早于邮件后 90 分钟
+
+# 客户当地「工作时间」窗口：周一–周五 [09:00, 17:00)。用于「现在能不能打扰客户」的判定。
+WORK_WINDOW_HHMM = (9, 17)
+WORK_WEEKDAYS = (0, 1, 2, 3, 4)          # Mon=0 … Fri=4
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=256)
+def _iana_country_zone(country: str) -> Optional[str]:
+    """System tzdata country lookup, independent of CRM's hand-written list.
+
+    ISO 3166 country names -> IANA zone.tab territorial zones. For a
+    single-zone country, this is exact; a multi-zone territory without a
+    narrower locality is intentionally left to the existing country default
+    or explicit zone so we do not assume an island's time.
+    """
+    from functools import lru_cache
+    from pathlib import Path
+
+    @lru_cache(maxsize=1)
+    def indices():
+        try:
+            names={}
+            for line in Path("/usr/share/zoneinfo/iso3166.tab").read_text(
+                    encoding="utf-8").splitlines():
+                if line and not line.startswith("#"):
+                    code,description=line.split("\t",1)
+                    names[description.casefold().strip()]=code
+            zones={}
+            for line in Path("/usr/share/zoneinfo/zone.tab").read_text(
+                    encoding="utf-8").splitlines():
+                if not line or line.startswith("#"):
+                    continue
+                code,_,zone,*_=line.split("\t")
+                zones.setdefault(code,[]).append(zone)
+            return names,zones
+        except (OSError,ValueError):
+            return {},{}
+
+    names,zones=indices()
+    key=str(country or "").strip().casefold()
+    code=key.upper() if len(key)==2 and key.isalpha() else names.get(key)
+    candidates=zones.get(code) or []
+    return candidates[0] if len(candidates)==1 else None
+
+
+def tz_for(country: Optional[str], explicit: Optional[str] = None) -> Optional[str]:
+    if explicit:
+        return explicit
+    if not country:
+        return None
+    raw = country.strip()
+    zone = COUNTRY_TZ.get(raw)
+    if zone:
+        return zone
+    # CRM historical/imported data contains both Chinese and English country
+    # names. Reuse the canonical import normalization rather than silently
+    # treating an English country such as Brazil/UAE as "missing timezone".
+    try:
+        from importers import common as _C
+        normalized = _C.normalize_country(raw)
+    except Exception:
+        normalized = None
+    zone=(COUNTRY_TZ.get(normalized or "")
+          or _iana_country_zone(raw)
+          or _iana_country_zone(normalized or ""))
+    if not zone and normalized:
+        try:
+            aliases=(k for k,v in _C.COUNTRY_MAP.items() if v==normalized)
+            zone=next((z for a in aliases if (z:=_iana_country_zone(a))),None)
+        except (NameError,AttributeError):
+            pass
+    return zone
+
+
+def _local_ok(d: datetime.date, country: Optional[str]) -> bool:
+    if d.weekday() >= 5:                       # 周六日
+        return False
+    if _holidays is None or not country:
+        return True
+    try:
+        return d not in _holidays(country=None, years=[d.year])   # 仅周末兜底
+    except Exception:
+        return True
+
+
+def add_workdays(d: datetime.date, days: int, country: Optional[str] = None) -> datetime.date:
+    """Count business days after the anchor date (exclusive)."""
+    remaining = int(days)
+    if remaining < 0:
+        raise ValueError("business day offset must be nonnegative")
+    if not remaining:
+        return next_workday(d, country)
+    cursor = d
+    while remaining:
+        cursor += datetime.timedelta(days=1)
+        if _local_ok(cursor, country):
+            remaining -= 1
+    return cursor
+
+
+def next_workday(d: datetime.date, country: Optional[str] = None) -> datetime.date:
+    for _ in range(10):
+        if _local_ok(d, country):
+            return d
+        d += datetime.timedelta(days=1)
+    return d
+
+
+def _to_bj(local_dt: datetime.datetime, tz: str) -> str:
+    zone = ZoneInfo(tz)
+    aware = local_dt if local_dt.tzinfo else local_dt.replace(tzinfo=zone)
+    return aware.astimezone(ZoneInfo(CN)).strftime("%Y-%m-%d %H:%M")
+
+
+def _as_bj(ref: Optional[datetime.datetime]) -> Optional[datetime.datetime]:
+    """把外部传入的时间统一成带时区的北京时间。
+
+    ⚠️ 幼稚（naive）时间一律按**北京时间**解释：本系统库里所有时间戳都是北京时间，
+    外部传 `ref` 时不带时区也应同义。否则 `naive.astimezone()` 会按**运行机器的
+    系统时区**解释，换个环境算出的当地时间就变了。
+    """
+    if ref is None:
+        return None
+    if ref.tzinfo is None:
+        return ref.replace(tzinfo=ZoneInfo(CN)) if ZoneInfo else ref
+    return ref
+
+
+def send_plan(country: Optional[str], tz: Optional[str] = None,
+              ref: Optional[datetime.datetime] = None) -> dict:
+    """算出推荐邮件 / WhatsApp 的客户当地时间与北京时间（自动处理夏令时）。"""
+    zone = tz_for(country, tz)
+    out = {
+        "tz": zone, "country": country,
+        "email_local": None, "email_bj": None,
+        "wa_local": None, "wa_bj": None,
+        "note": None,
+    }
+    if not zone or ZoneInfo is None:
+        out["note"] = "未识别客户时区，无法换算（请在客户资料里补时区）"
+        return out
+    try:
+        now_local = datetime.datetime.now(ZoneInfo(zone))
+    except Exception as e:
+        out["note"] = f"时区无效：{e}"
+        return out
+
+    base = _as_bj(ref)
+    base = base.astimezone(ZoneInfo(zone)) if base else now_local
+    zoneinfo = ZoneInfo(zone)
+    day = next_workday(base.date(), country)
+
+    e_h, e_m = EMAIL_LOCAL_HHMM
+    start = datetime.datetime.combine(day, datetime.time(e_h, e_m), zoneinfo)
+    end_h, end_m = EMAIL_LATEST_LOCAL_HHMM
+    cutoff = datetime.datetime.combine(day, datetime.time(end_h, end_m), zoneinfo)
+
+    if day != base.date() or base < start:
+        email_local = start
+    elif base >= cutoff:
+        day = next_workday(day + datetime.timedelta(days=1), country)
+        email_local = datetime.datetime.combine(day, datetime.time(e_h, e_m), zoneinfo)
+    else:
+        # 用户规则：如果当前仍在客户工作窗口，不因为默认 09:00 已过而顺延到明天；
+        # 给审批/系统派发留一点缓冲后，取今天最早可执行时间。
+        target = base + datetime.timedelta(minutes=EMAIL_MIN_LEAD_MINUTES)
+        remainder = target.minute % EMAIL_ROUND_MINUTES
+        if remainder:
+            target += datetime.timedelta(minutes=EMAIL_ROUND_MINUTES - remainder)
+        target = target.replace(second=0, microsecond=0)
+        if target > cutoff:
+            day = next_workday(day + datetime.timedelta(days=1), country)
+            email_local = datetime.datetime.combine(day, datetime.time(e_h, e_m), zoneinfo)
+        else:
+            email_local = target
+
+    w_h, w_m = WA_LOCAL_HHMM
+    wa_local = datetime.datetime.combine(email_local.date(), datetime.time(w_h, w_m), zoneinfo)
+    if (wa_local - email_local).total_seconds() < WA_MIN_GAP_MINUTES * 60:
+        wa_local = email_local + datetime.timedelta(minutes=WA_MIN_GAP_MINUTES)
+
+    out["email_local"] = email_local.strftime("%Y-%m-%d %H:%M")
+    out["wa_local"] = wa_local.strftime("%Y-%m-%d %H:%M")
+    out["email_bj"] = _to_bj(email_local, zone)
+    out["wa_bj"] = _to_bj(wa_local, zone)
+    out["note"] = (
+        f"按 {zone} 当地工作日计算，已含夏令时；工作窗口内取当前最早安全时刻，"
+        "超过当地16:00才顺延下一工作日09:00"
+    )
+    return out
+
+
+def bj_now_str() -> str:
+    return datetime.datetime.now(ZoneInfo(CN) if ZoneInfo else None).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def local_of_bj(bj: Optional[str], tz: Optional[str]) -> Optional[str]:
+    """北京时间 → 客户当地时间字符串。"""
+    if not bj or not tz or ZoneInfo is None:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(bj)[:19]).replace(tzinfo=ZoneInfo(CN))
+        return dt.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 工作时间窗口
+def local_state(tz: Optional[str], ref: Optional[datetime.datetime] = None,
+                window: Tuple[int, int] = WORK_WINDOW_HHMM) -> Optional[dict]:
+    """客户当地时间此刻的状态：当地日期/时刻、是否工作日、是否在时间窗口内。
+
+    `in_hours`   当地周一–周五且在 [09:00, 17:00) 内 → 可以打电话/发消息
+    `wa_open`    在 `in_hours` 基础上、且已过当地 WhatsApp 发送时刻（10:30）
+    """
+    if not tz or ZoneInfo is None:
+        return None
+    try:
+        zone = ZoneInfo(tz)
+        base = _as_bj(ref)
+        now = base.astimezone(zone) if base else datetime.datetime.now(zone)
+    except Exception:
+        return None
+    lo, hi = window
+    minutes = now.hour * 60 + now.minute
+    in_day = now.weekday() in WORK_WEEKDAYS
+    return {
+        "tz": tz,
+        "local": now.strftime("%Y-%m-%d %H:%M"),
+        "local_hm": now.strftime("%H:%M"),
+        "local_date": now.date().isoformat(),
+        "weekday": now.weekday(),
+        "in_day": in_day,
+        "in_hours": bool(in_day and lo * 60 <= minutes < hi * 60),
+        "wa_open": bool(in_day and minutes >= WA_LOCAL_HHMM[0] * 60 + WA_LOCAL_HHMM[1]
+                        and minutes < hi * 60),
+    }

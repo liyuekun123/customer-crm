@@ -1,0 +1,356 @@
+"""M720 shared acquisition funnel for every active Lanjing salesperson.
+
+Company discovery candidates and evidence are shared. Existing CRM customer
+engagement and drafts are not: do not return another owner's promoted customer
+names/IDs or private messages in a shared prospect report.
+"""
+from __future__ import annotations
+
+from fastapi import HTTPException
+import json
+
+import acquisition_business_workbench as FUNNEL
+import multi_sales_original_views_m631 as VIEWS
+import prospect_promotion_service as PPS
+import prospect_category_promotion_service as CATEGORY
+import qg07_commercial_review as REVIEW
+import qg07_ai_review as AI_REVIEW
+import prospect_purchase_application_evidence as EVIDENCE
+import prospect_score_service as SCORE
+import prospect_discovery_service as DISCOVERY
+import multi_sales_private_channels as PRIVATE
+
+
+def report(conn, actor_user_id:str)->dict:
+    VIEWS._verified(conn,actor_user_id)
+    full=FUNNEL.report(conn)
+    # This is company-wide discovery volume, NOT employee production. Only
+    # the promoted customer detail list is personal; aggregate company stats
+    # retain precisely the same denominators as the Alex Today dashboard.
+    converted=full["discovery_outreach"]
+    items=converted.get("customers") or []
+    promoted_ids=[str(r.get("customer_id")) for r in items if r.get("customer_id")]
+    allowed=set()
+    if promoted_ids:
+        marks=",".join("?" for _ in promoted_ids)
+        allowed={row[0] for row in conn.execute(
+            "SELECT id FROM customers WHERE owner_user_id=? AND id IN ("+
+            marks+")",(actor_user_id,*promoted_ids))}
+    converted["customers"]=[
+        entry for entry in items if entry.get("customer_id") in allowed
+    ]
+    # Only authenticated employee mailbox provenance can contribute to
+    # personal actionable email counts. A shared customer directory alone
+    # does not authorize reading another employee's outbound records.
+    predicate,params=PRIVATE.email_row(conn,actor_user_id,"e","email_outbox")
+    statuses={r[0]:int(r[1]) for r in conn.execute(
+        """SELECT e.status,COUNT(*)
+           FROM email_outbox e JOIN customers c ON c.id=e.customer_id
+           WHERE c.owner_user_id=? AND """+predicate+
+        " GROUP BY e.status",(actor_user_id,*params))}
+    full["mail_crm"]={
+        **{key:statuses.get(key,0) for key in (
+            "awaiting_approval","scheduled","sent","delivery_unconfirmed")},
+        "customers_with_reply_status":int(conn.execute(
+            """SELECT COUNT(*) FROM customers WHERE owner_user_id=?
+               AND status='已回复'""",(actor_user_id,)).fetchone()[0]),
+        "population":"Current employee's own customers and authenticated mailboxes",
+    }
+    return {
+        **full,
+        "scope":"company_shared_prospect_pipeline",
+        "aggregate_metrics_scope":"company_not_personal_performance",
+        "promoted_customer_detail_scope":"current_employee_only",
+        "mail_crm_scope":"own_mailbox_only",
+        "can_trigger_discovery":False,
+        "can_auto_approve_or_send":False,
+    }
+
+
+def _local_duplicate_check(conn,actor_user_id:str,candidate:dict,
+                           linked_crm_customer_id:str|None=None)->dict:
+    """Check local exact identity only; never count the candidate itself.
+
+    Does not fetch public websites, rerun research or change CRM state.
+    A matching CRM ID owned by another salesperson is never disclosed.
+    """
+    cid=candidate["id"]
+    identity=DISCOVERY.normalize_candidate_identity(
+        candidate.get("company_name"),
+        candidate.get("domain") or candidate.get("website"))
+    domain=identity["domain"]
+    normalized=identity["normalized_name"]
+    if domain:
+        row=conn.execute(
+            """SELECT id FROM prospect_candidates WHERE id<>? AND domain=?
+               ORDER BY id LIMIT 1""",(cid,domain)).fetchone()
+        if row:
+            return {"status":"possible_duplicate","prospect_id":row["id"],
+                    "crm_customer_id":None,"check_scope":"local_exact_readonly"}
+    if normalized:
+        row=conn.execute(
+            """SELECT id FROM prospect_candidates WHERE id<>? AND normalized_name=?
+               ORDER BY id LIMIT 1""",(cid,normalized)).fetchone()
+        if row:
+            return {"status":"possible_duplicate","prospect_id":row["id"],
+                    "crm_customer_id":None,"check_scope":"local_exact_readonly"}
+    crm_id=DISCOVERY.find_customer(
+        conn,name=candidate.get("company_name"),domain=domain)
+    if crm_id and crm_id!=linked_crm_customer_id:
+        owner=conn.execute(
+            "SELECT owner_user_id FROM customers WHERE id=?",(crm_id,)
+        ).fetchone()
+        visible=bool(owner and owner["owner_user_id"]==actor_user_id)
+        return {"status":"existing_crm_customer",
+                "crm_customer_id":crm_id if visible else None,
+                "prospect_id":None,"check_scope":"local_exact_readonly"}
+    return {"status":"new","crm_customer_id":None,
+            "prospect_id":None,"check_scope":"local_exact_readonly"}
+
+
+def prospects(conn,actor_user_id:str,*,compact:int=0,summary_only:int=1,
+              **query)->dict:
+    """Company-shared candidate research, with private CRM links redacted.
+
+    The original app issues a light summary request and then one compact
+    detail request for selected candidates. Do not replace the selected
+    cards with a bare 14-field stub, which hides the real official evidence
+    and mistakenly shows researched candidates as not yet researched.
+    """
+    data=VIEWS.prospect_summaries(conn,actor_user_id,**query)
+    result=[]
+    for entry in data["items"]:
+        row=conn.execute(
+            "SELECT * FROM prospect_candidates WHERE id=?",(entry["id"],)
+        ).fetchone()
+        if not row:continue
+        candidate=dict(row)
+        crm_id=candidate.get("crm_customer_id")
+        if crm_id:
+            owner=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",
+                               (crm_id,)).fetchone()
+            if not owner or owner[0]!=actor_user_id:
+                # The fact that the prospect has been converted is company
+                # shared; another employee's customer record is not.
+                candidate["crm_customer_id"]=None
+                entry["crm_customer_id"]=None
+                entry["promoted_customer_owned_by_other"]=True
+        if summary_only and not query.get("ids"):
+            result.append(entry)
+            continue
+        item={**candidate,**entry}
+        item["matches"]=[dict(r) for r in conn.execute(
+            """SELECT product_code,match_type,match_score,reason,evidence_count
+               FROM prospect_product_matches WHERE candidate_id=?
+               ORDER BY match_score DESC,product_code""",(entry["id"],))]
+        item["product_match_count"]=len(item["matches"])
+        categories={}
+        for ev in conn.execute(
+            """SELECT source_title,metadata_json,raw_text
+               FROM prospect_evidence WHERE candidate_id=?
+                 AND evidence_type='category_opportunity'
+               ORDER BY created_at DESC,id DESC""",(entry["id"],)):
+            try:meta=json.loads(ev["metadata_json"] or "{}")
+            except (TypeError,ValueError):meta={}
+            cat=str(meta.get("category") or ev["source_title"] or "").strip()
+            if cat and cat not in categories:
+                categories[cat]={"category":cat,
+                                 "reason":str(ev["raw_text"] or "")[:300]}
+        item["category_opportunities"]=list(categories.values())
+        item["evidence_urls"]=[r[0] for r in conn.execute(
+            """SELECT DISTINCT source_url FROM prospect_evidence
+               WHERE candidate_id=? AND source_url IS NOT NULL
+               ORDER BY source_url LIMIT 5""",(entry["id"],))]
+        item["evidence_details"]=[]
+        for ev in conn.execute(
+            """SELECT evidence_type,source_url,metadata_json
+               FROM prospect_evidence WHERE candidate_id=?
+                 AND evidence_type IN ('importyeti_trade','manual_trade_public')
+               ORDER BY created_at DESC,id DESC LIMIT 8""",(entry["id"],)):
+            try:meta=json.loads(ev["metadata_json"] or "{}")
+            except (ValueError,TypeError):meta={}
+            item["evidence_details"].append({
+                "evidence_type":ev["evidence_type"],
+                "source_url":ev["source_url"],"metadata":meta})
+        item["v2_score"]=SCORE.get_score(
+            conn,entry["id"],recalculate_if_missing=False) or {}
+        item["evidence_profile"]=EVIDENCE.read_profile(conn,entry["id"])
+        item["v3_quality_score"]=EVIDENCE.get_v3(
+            conn,entry["id"],recalculate_if_missing=False) or {}
+        contacts=[dict(r) for r in conn.execute(
+            """SELECT id,name,job_title,department,role_type,email,phone,
+                  whatsapp,linkedin,is_gateway,confidence,
+                  verification_status,is_primary,is_fallback
+               FROM prospect_contacts WHERE candidate_id=?
+               ORDER BY is_primary DESC,confidence DESC,id""",(entry["id"],))]
+        accepted=[c for c in contacts if c["verification_status"]=="accepted"]
+        relevant=[c for c in accepted if c.get("role_type") in (
+            "procurement","supply_chain","rd","technical","product",
+            "management")]
+        gateway=[c for c in contacts if c.get("is_gateway")]
+        accepted_gateway=[c for c in accepted if c.get("is_gateway")]
+        item["contact_summary"]={
+            "total":len(contacts),"accepted":len(accepted),
+            "gateway":len(gateway),"accepted_gateway":len(accepted_gateway),
+            "accepted_relevant":len(relevant),
+            "primary_relevant":next(iter(relevant),None),
+            "primary_gateway":next(iter(accepted_gateway),None),
+            "primary":next(iter(accepted),None),
+        }
+        item["contacts"]=contacts
+        item["duplicate"]=_local_duplicate_check(
+            conn,actor_user_id,candidate,linked_crm_customer_id=crm_id)
+        result.append(item)
+    return {**data,"items":result,"scope":"company_shared_prospect_facts",
+            "customer_links":"current_employee_only",
+            "no_research_triggered":True}
+
+
+def discovery_runs(conn,actor_user_id:str,*,limit:int=30)->dict:
+    """Shared automatic discovery progress without full internal settings.
+
+    Never reveal provider configuration, error stack traces, private keys or
+    other staff's customer communications through company run metadata.
+    """
+    VIEWS._verified(conn,actor_user_id)
+    lim=max(1,min(100,int(limit)))
+    rows=conn.execute(
+        """SELECT id,status,started_at,completed_at,
+                  product_scope,country_scope,queries_json,
+                  progress_json,funnel_stats_json,new_candidates,
+                  qualified_candidates,created_by
+           FROM discovery_runs
+           ORDER BY started_at DESC,id DESC LIMIT ?""",(lim,)).fetchall()
+    result=[]
+    for row in rows:
+        d=dict(row)
+        def parsed(key,default):
+            try:return json.loads(d.get(key) or json.dumps(default))
+            except (TypeError,ValueError):return default
+        funnel=parsed("funnel_stats_json",{})
+        result.append({
+            "id":d["id"],"status":d["status"],
+            "started_at":d["started_at"],
+            "completed_at":d["completed_at"],
+            "product_scope":parsed("product_scope",[]),
+            "country_scope":parsed("country_scope",[]),
+            "queries":[{
+                "query_type":str(x.get("query_type") or "")[:40],
+                "query":str(x.get("query") or "")[:200],
+            } for x in parsed("queries_json",[])[:60]
+              if isinstance(x,dict)],
+            "progress":parsed("progress_json",{}),
+            "new_candidates":int(d["new_candidates"] or 0),
+            "summary":{
+                "new_candidates":int(d["new_candidates"] or 0),
+                "qualified_created":int(d["qualified_candidates"] or 0),
+                "existing_prospect_enriched":int(funnel.get(
+                    "existing_prospect_enriched") or 0),
+                "filtered_count":sum(int(funnel.get(k) or 0) for k in (
+                    "excluded_host","duplicate_domain_in_run",
+                    "noncommercial_result","existing_prospect_or_crm",
+                    "website_fetch_failed","directory_or_portal",
+                    "nonbuyer_service","country_mismatch",
+                    "supplier_peer","no_worthy_product_match",
+                    "research_budget_skipped","final_duplicate")),
+            },
+            "created_by":d["created_by"],
+        })
+    return {"ok":True,"items":result,
+            "scope":"company_shared_discovery_run_status",
+            "no_new_discovery_triggered":True}
+
+
+def category_preflight(conn,actor_user_id:str,candidate_id:str)->dict:
+    VIEWS._verified(conn,actor_user_id)
+    try:
+        return PPS.category_promotion_preflight(conn,candidate_id)
+    except PPS.PromotionError:
+        raise HTTPException(404,"潜客不存在或无法读取审核条件")
+
+
+def commercial_review_queue(conn,actor_user_id:str)->dict:
+    """Company-shared candidate evidence, not private customer replies."""
+    VIEWS._verified(conn,actor_user_id)
+    report=REVIEW.report(conn)
+    report["ai_summary"]=AI_REVIEW.summary(conn)
+    for candidate in report.get("candidates") or []:
+        review=AI_REVIEW.lookup(
+            conn,candidate["candidate_id"],candidate["review_hash"])
+        if review:
+            review["provider_error_present"]=bool(review.pop("provider_error",None))
+        candidate["ai_review"]=review
+    report["scope"]="company_shared_candidate_evidence"
+    return report
+
+
+def commercial_review_detail(conn,actor_user_id:str,candidate_id:str)->dict:
+    VIEWS._verified(conn,actor_user_id)
+    try:
+        return REVIEW.preflight(conn,candidate_id)
+    except ValueError as exc:
+        raise HTTPException(404,"潜客不存在或无法复核") from exc
+
+
+def record_commercial_review(conn,actor_user_id:str,candidate_id:str,
+                             *,decision:str,review_hash:str,note:str)->dict:
+    VIEWS._verified(conn,actor_user_id)
+    try:
+        result=REVIEW.record(conn,candidate_id,decision=decision,
+                             review_hash=review_hash,note=note,
+                             actor="web_human")
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+    # The legacy QG07 actor column is the constant web_human.
+    # Keep the signed employee in the ordinary field-level audit.
+    if result.get("created"):
+        import services as AUDIT
+        AUDIT.log_change(conn,"prospect_candidates",candidate_id,
+                         "commercial_review",None,decision,
+                         reason="签名员工人工商业证据复核（非客户晋升和发信）",
+                         actor=actor_user_id)
+    return result
+
+
+def add_to_customer_pool(conn,actor_user_id:str,candidate_id:str)->dict:
+    """Explicit employee click, same production human policy as Alex.
+
+    Caller holds BEGIN IMMEDIATE. Never auto-approve drafts or send email.
+    The newly promoted customer belongs to the employee who clicked, not
+    implicitly to Alex. A promoted customer owned by another employee is
+    intentionally not treated as an idempotent self-owned customer.
+    """
+    VIEWS._verified(conn,actor_user_id)
+    row=conn.execute(
+        "SELECT discovery_status,crm_customer_id FROM prospect_candidates WHERE id=?",
+        (candidate_id,)).fetchone()
+    if not row:
+        raise HTTPException(404,"潜客不存在")
+    if row[0]=="promoted_to_crm":
+        existing=conn.execute(
+            """SELECT c.id FROM customers c
+               WHERE c.id=? AND c.owner_user_id=?
+                 AND c.source_primary='Prospect Discovery'
+                 AND c.source_ref=?""",
+            (row[1],actor_user_id,candidate_id)).fetchone()
+        if existing:
+            return {"ok":True,"created":False,"already_in_pool":True,
+                    "customer_id":existing[0],"outbound_authorized":False}
+        raise HTTPException(409,"潜客已进入 CRM，请通过客户共享或归属调整流程处理")
+    try:
+        gate=PPS.category_promotion_preflight(conn,candidate_id)
+        if not gate["eligible"]:
+            raise PPS.PromotionError(
+                "暂不能加入客户池："+"；".join(gate.get("reasons") or []))
+        result=PPS.promote_candidate(
+            conn,candidate_id,actor="human_category_review",
+            actor_user_id=actor_user_id,
+            category_review_hash=gate["review_hash"],
+            category_confirmation=CATEGORY.REQUIRED_CONFIRMATION,
+            category_note="员工亲自点击加入 CRM；系统重新核对企业主体、类别、官网联系人及重复记录。"
+                          "不代表具体牌号采购，也不批准或发送任何开发邮件。",
+        )
+    except PPS.PromotionError as exc:
+        raise HTTPException(409,str(exc)) from exc
+    return {**result,"already_in_pool":False,
+            "outbound_authorized":False,"sent":False}

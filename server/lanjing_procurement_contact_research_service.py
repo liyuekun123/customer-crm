@@ -1,0 +1,1973 @@
+"""Bounded, independently auditable PUBLIC procurement-contact discovery.
+
+This stage is research only. Search indexing != verified employment, mailbox
+ownership, purchasing demand, or permission to send. No CRM email mutations.
+"""
+from __future__ import annotations
+from contact_identity_policy import mailbox_kind
+
+import datetime as dt
+import io
+import ipaddress
+import json
+import re
+from urllib.parse import urlparse,urljoin
+
+import httpx
+
+import prospect_web_search as SEARCH
+import prospect_website_research as PWR
+import lanjing_contact_research_context as RESEARCH_CONTEXT
+import lanjing_contact_priority as PURPOSE
+from db import IdGen, now_str
+from importers.common import role_class_of
+
+VERSION="public-procurement-evidence-v3-ai-pdf-rosters"
+SOURCE_PREFIX="External Agent API:public_procurement_research:"
+MAX_QUERIES=6
+MAX_RESULTS_PER_QUERY=4
+MAX_DOCUMENT_FETCH=3
+# Replaying a prior completed Provider receipt must not consume a second
+# *new-model-execution* research slot. Unknown or failed outcomes still count:
+# ambiguity must never be an excuse to bypass the owner's daily budget.
+MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY=12
+NO_NEW_PROVIDER_EXECUTION_SOURCES=frozenset({
+    "cached","verified_prior_provider_receipt_replay","deduplicated_no_call",
+})
+BUYER=re.compile(r"\b(?:procurement|purchasing|purchase|sourcing|buyer|buying|"
+                 r"supply[\s_-]?chain|commercial[\s_-]?(?:head|manager)|"
+                 r"head of (?:materials|purchase|procurement)|"
+                 r"raw.material (?:procurement|purchasing))\b",re.I)
+NAME_ROLE=re.compile(
+    r"\b([A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)"
+    r"\s*[,;:\-\u2014]?\s*(?:\b(?:group\s+)?(?:head\s+of\s+)?"
+    r"(?:purchase|procurement|purchasing|sourcing|supply\s+chain|commercial)"
+    r"(?:\s+(?:head|manager|director|officer))?\b)",re.I)
+# Detection is broad; sender eligibility is a separate independent gate.
+# In particular, a manager in R&D, production or general management is a
+# valuable *lead* even without a published personal mailbox.
+NAMED_RELEVANT_ROLE=re.compile(
+    r"\b(?P<name>(?-i:[A-Z][a-z]{1,}(?:\s+[A-Z][a-z]{1,}){1,3}))"
+    r"\s*[,;:\-–—]?\s*"
+    r"(?P<role>(?:(?:Group|Senior|Chief|Head|Assistant|Deputy)\s+)?"
+    r"(?:Procurement|Purchasing|Purchase|Sourcing|Supply Chain|"
+    r"Raw Materials|Technical|Technology|R\s*&\s*D|Research and Development|"
+    r"Research|Production|Manufacturing|Operations|Quality|"
+    r"Business|Commercial|Managing|General|Sales\s*&\s*Marketing|"
+    r"Sales and Marketing|Marketing|Sales)"
+    r"(?:\s+(?:Department|Manager|Director|Head|Lead|Officer|"
+    r"Engineer|Executive|Specialist|Coordinator))?)\b",re.I)
+_NON_PERSON_PREFIX={"LTD","LIMITED","PRIVATE","PVT","MR","MRS","MS",
+                    "COMPANY","INDUSTRIAL","SDN","BHD","GROUP"}
+# Page labels, cookie controls, titles and subject headings are not personal
+# names. These only suppress false positives in regex fallback; AI's literal
+# multilingual original-source evidence path does not depend on them.
+_NON_PERSON_WORDS={
+    "position","contact","person","business","enquiry","inquiry",
+    "managing","director","sales","marketing","technical","research",
+    "development","production","manager","executive","chief","office",
+    "preferences","statistics","functional","essential","necessary",
+    "cookies","cookie","policy","consent","legitimate","interest",
+    "services","service","flexible","packaging","global","newsletter",
+    "read","more","privacy","the","our","company","website","group",
+    "purchase","procurement","department","customer","account","settings",
+}
+_LABELLED_DIRECTORY_PERSON=re.compile(
+    r"\b(?:Chief Executive|Business Enquiry|Business Contact Person|Contact Person)"
+    r"\s+(?P<name>(?-i:[A-Z][a-z]{1,}(?:\s+[A-Z][a-z]{1,}){1,2}))"
+    r"\s+(?:CEO\s+Position|Business\s+Contact\s+Person\s+Position|Position)"
+    r"\s+(?P<role>Managing Director|Business Director|"
+    r"Sales\s*(?:&|and)\s*Marketing\s*Manager|"
+    r"Procurement Manager|Purchasing Manager|Technical Director|"
+    r"Production Manager|R\s*&\s*D\s*Manager)\b",re.I)
+_UPPERCASE_PERSON_ROLE=re.compile(
+    r"\b(?:Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+)?"
+    r"(?P<name>(?:[A-Z]{2,}\s+){1,3}[A-Z]{2,})\s+"
+    r"(?P<role>(?:Business|Technical|Managing|General|Production|"
+    r"Commercial|Procurement|Purchasing|R\s*&\s*D|Sales)\s+"
+    r"(?:Director|Manager|Head|Lead))\b",re.I)
+_OFFICIAL_FOUNDER_NAME=re.compile(
+    r"\b(?:was\s+)?(?:established|founded)\s+"
+    r"(?:in\s+(?:19|20)\d{2}\s+)?by\s+"
+    r"(?:Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+)?"
+    r"(?P<name>(?-i:[A-Z][a-z]{1,}(?:\s+[A-Z][a-z]{1,}){2,4}))"
+    r"(?:\s+and\b|\s*[,.;]|\s*$)",re.I)
+DEPT=re.compile(r"^(?:purchase|purchasing|procurement|sourcing|buyer|buying|"
+                r"supply[._-]?chain)(?:[._-].*)?$",re.I)
+BAD_LOCAL=re.compile(r"^(?:grievance(?:cell)?|complaints?|privacy|gdpr|legal|"
+                     r"noreply|no-reply|abuse|jobs?|recruitment|hr)(?:[._-].*)?$",re.I)
+_BAD_NAME={"Group Purchase","Purchase Manager","Company Limited","Private Limited",
+           "Customer Service","Managing Director","Group Head","Human Resources",
+           "Raw Materials","Materials Purchase","Raw Material"}
+LEGAL=re.compile(r"\b(?:PRIVATE|PVT|LTD|LIMITED|INC|LLC|CO|COMPANY|"
+                 r"CORPORATION|CORP|PT|PLC|GMBH|SA|PTE)\b",re.I)
+
+
+def ensure_schema(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS crm_procurement_research (
+       customer_id TEXT PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
+       version TEXT NOT NULL, status TEXT NOT NULL,
+       attempt_count INTEGER NOT NULL DEFAULT 0,
+       next_due_at TEXT, queries_json TEXT NOT NULL DEFAULT '[]',
+       findings_json TEXT NOT NULL DEFAULT '[]',
+       covered_sources_json TEXT NOT NULL DEFAULT '[]',
+       last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    )""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_crm_procurement_research_due
+                    ON crm_procurement_research(status,next_due_at)""")
+
+
+def _normalized(s):
+    return re.sub(r"[^a-z0-9]+","",str(s or "").lower())
+
+
+def _identity_keys(name):
+    core=LEGAL.sub(" ",str(name or ""))
+    words=re.findall(r"[A-Za-z0-9]+",core.lower())
+    return {_normalized(core),_normalized(" ".join(words[:3]))} - {""}
+
+
+def _company_mentioned(text, name):
+    norm=_normalized(text)
+    return any(len(k)>=8 and k in norm for k in _identity_keys(name))
+
+
+def _company_attributed(text, customer, source_url="", fetched=False):
+    if _company_mentioned(text, customer.get("name") or ""):
+        return True
+    if any(_company_mentioned(text, alias)
+           for alias in customer.get("research_aliases") or []):
+        return True
+    # An original company-controlled page is itself evidence of affiliation;
+    # an unrelated index result hosted elsewhere never gets this exception.
+    return bool(fetched and not customer.get("research_domain_unconfirmed") and RESEARCH_CONTEXT.domain_match(
+        source_url,customer.get("domain") or ""))
+
+
+def _role_class(role):
+    r=str(role or "").lower()
+    # Multilingual hints are ONLY for ordering surfaced leads. Candidate
+    # discovery and source admission do not depend on this vocabulary.
+    if BUYER.search(r) or any(x in r for x in (
+            "satın alma","zakupy","achiziții","achizitii","compras",
+            "achat","achats","acquisti","pengadaan","purchasing",
+            "采购","購買","구매","مشتريات")):
+        return "采购"
+    if any(x in r for x in ("r&d","research","technical","technology","quality")):
+        return "技术研发"
+    if any(x in r for x in ("production","manufacturing","operations")):
+        return "生产"
+    if any(x in r for x in ("director","managing","general","chief",
+                           "ceo","founder","president","owner")):
+        return "管理层"
+    return "商务"
+
+
+def _looks_like_navigation_not_person(source_url, excerpt, *, direct_email=False):
+    """Reject a *layout artifact*, never an unfamiliar person's job title.
+
+    Old parser created 'Care Medical Pharmaceutical' + 'Manufacturing' from
+    the Palmer Holland homepage market menu. A homepage category menu is not
+    an attributable staff biography. Dedicated person/team pages, literal
+    nearby business emails and independently opened profiles remain eligible.
+    """
+    page=urlparse(str(source_url or "")).path.lower().strip("/")
+    home=page in ("","index","index.html","home")
+    context=str(excerpt or "")
+    navigation=bool(re.search(
+        r"(?:View All Markets|Menu Close|Explore All Markets|"
+        r"Cookie Preferences|All Markets|View All Products)",context,re.I))
+    # A long horizontal category menu also has repeated ampersand-separated
+    # vertical names, not a person's name/title/email block.
+    category_strip=(context.count(" & ")>=4 and
+        bool(re.search(r"(?:Healthcare|Agricultural|Industrial|Pharma|"
+                       r"Nutrition|Personal Care|Landscape)",context,re.I)))
+    return home and not direct_email and (navigation or category_strip)
+
+
+def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
+    source=str(text or "")[:120000]
+    if not _company_attributed(source,customer,source_url,fetched):
+        return []
+    domain=str(customer.get("domain") or "").lower().removeprefix("www.")
+    result=[]
+    for match in NAMED_RELEVANT_ROLE.finditer(source):
+        # 'Purchase Department purchase@...' is NOT a named person and the
+        # local part of an email is NOT a person's title.
+        if source[match.end():match.end()+1] == "@":
+            continue
+        tokens=match.group("name").split()
+        if any(token.lower() in _NON_PERSON_WORDS for token in tokens):
+            continue
+        while tokens and tokens[0].upper() in _NON_PERSON_PREFIX:
+            tokens.pop(0)
+        if not 2<=len(tokens)<=3:continue
+        person=" ".join(tokens)
+        if person in _BAD_NAME or person.lower() in (
+                "purchase department","procurement department","sales department",
+                "customer service","other company","public directory"):
+            continue
+        role=match.group("role").strip()
+        # Link a personal mailbox only if literal and adjacent to this
+        # person's role on the same original page, never infer an address.
+        trailing=source[match.end():match.end()+110]
+        following_email=PWR.EMAIL_RE.search(trailing)
+        # A role line with another person's name before the email is not an
+        # attributable personal mailbox.
+        email=(following_email.group(0).lower()
+               if following_email and
+               not re.search(r"\b[A-Z][a-z]+\s+[A-Z][a-z]+\b",
+                             trailing[:following_email.start()]) else None)
+        if email and BAD_LOCAL.match(email.split("@")[0]):email=None
+        # A shared gateway printed after a person's title belongs to the
+        # company, NOT to that individual. Keep the sourced person as a
+        # name-only lead rather than fabricate a direct mailbox.
+        if email and PURPOSE.is_shared_mailbox(email):
+            email=None
+        host=email.rpartition("@")[2] if email else ""
+        excerpt=source[max(0,match.start()-130):min(len(source),match.end()+150)]
+        if _looks_like_navigation_not_person(
+                source_url,source[max(0,match.start()-330):
+                                  min(len(source),match.end()+390)],
+                direct_email=bool(email)):
+            continue
+        result.append({
+            "name":person,"email":email,"role":role,
+            "role_class":_role_class(role),
+            "source_url":source_url,"category":category,"fetched":bool(fetched),
+            "publication_status":"historical_or_date_unconfirmed",
+            "company_association":(
+                "same_domain" if (email and RESEARCH_CONTEXT.domain_match(
+                    "https://"+host,domain)) or
+                RESEARCH_CONTEXT.domain_match(source_url,domain)
+                else "cross_domain_requires_verification" if email
+                else "identity_unverified"),
+            "excerpt":excerpt[:600]})
+        if len(result)>=10:break
+    # Member rosters may put 'contact type' BEFORE the name and actual job
+    # AFTER another label. Capture explicit source structure instead of
+    # misreading 'Position Managing Director' as a human name.
+    for match in _LABELLED_DIRECTORY_PERSON.finditer(source):
+        name=match.group("name").strip()
+        if any(t.lower() in _NON_PERSON_WORDS for t in name.split()):
+            continue
+        if any(x["name"].casefold()==name.casefold() for x in result):
+            continue
+        role=match.group("role").strip()
+        result.append({
+            "name":name,"email":None,"role":role,
+            "role_class":_role_class(role),"source_url":source_url,
+            "category":category,"fetched":bool(fetched),
+            "publication_status":"historical_or_date_unconfirmed",
+            "company_association":"identity_unverified",
+            "excerpt":source[max(0,match.start()-125):
+                             min(len(source),match.end()+160)][:600]})
+    # First-party About pages may print staff names in ALL CAPS. This is a
+    # literal name + literal role pair, not a guessed name or inferred email.
+    for match in _UPPERCASE_PERSON_ROLE.finditer(source):
+        raw=match.group("name")
+        tokens=raw.split()
+        if (not 2<=len(tokens)<=4 or
+                any(t.lower() in _NON_PERSON_WORDS for t in tokens) or
+                any(len(t)<2 or not t.isupper() for t in tokens)):
+            continue
+        name=" ".join(t.title() for t in tokens)
+        if any(x["name"].casefold()==name.casefold() for x in result):
+            continue
+        role=match.group("role").strip()
+        result.append({
+            "name":name,"email":None,"role":role,
+            "role_class":_role_class(role),"source_url":source_url,
+            "category":category,"fetched":bool(fetched),
+            "publication_status":"historical_or_date_unconfirmed",
+            "company_association":"identity_unverified",
+            "excerpt":source[max(0,match.start()-130):
+                             min(len(source),match.end()+155)][:600]})
+    if fetched and RESEARCH_CONTEXT.domain_match(
+            source_url,customer.get("domain") or ""):
+        # "Established in 2024 by Mr X" is independent official evidence of
+        # a historical founder. It does NOT verify a current appointment or
+        # any right to receive purchasing mail.
+        for match in _OFFICIAL_FOUNDER_NAME.finditer(source):
+            name=match.group("name").strip()
+            if (any(word.lower() in _NON_PERSON_WORDS for word in name.split())
+                    or any(x.get("name","").casefold()==name.casefold()
+                           for x in result)):
+                continue
+            result.append({
+                "name":name,"email":None,
+                "role":"Founder (historical; current job unverified)",
+                "role_class":"管理层","source_url":source_url,
+                "category":category,"fetched":True,
+                "publication_status":"historical_founder_current_role_unverified",
+                "company_association":"same_domain",
+                "excerpt":source[max(0,match.start()-160):
+                                 min(len(source),match.end()+150)][:600]})
+            if len(result)>=12:break
+    if not (fetched and RESEARCH_CONTEXT.domain_match(source_url,domain)):
+        result=[lead for lead in result if _company_attributed(
+            lead.get("excerpt") or "",customer,source_url,False)]
+    return result
+
+
+def _independently_supported_ai_person(original, customer, url, proposed):
+    """Check model-suggested people by LITERAL original text, not a job whitelist.
+
+    The model may discover Turkish, Polish, Malay or other functions not
+    enumerated by an English regex. This only establishes a sourced historical
+    lead. It NEVER proves current affiliation, mailbox ownership or authority.
+    """
+    if not _safe_url(url):
+        return None
+    text=" ".join(str(original or "").split())[:160000]
+    if not _company_attributed(text,customer,url,True):
+        return None
+    name=" ".join(str(proposed.get("name") or "").split())
+    role=" ".join(str(proposed.get("job_title") or "").split())
+    email=str(proposed.get("email") or "").strip().lower()
+    if (not name or not role or len(name)>110 or len(role)>110
+            or not (len(name.split())>=2 or re.search(r"[\u4e00-\u9fff]{2,}",name))):
+        return None
+    if email and (not PWR.EMAIL_RE.fullmatch(email)
+                  or BAD_LOCAL.match(email.partition("@")[0])):
+        return None
+    # On a shared third-party directory, another company's name elsewhere on
+    # the same page MUST NOT make this person belong to our target company.
+    for match in re.finditer(re.escape(name),text,re.I):
+        window=text[max(0,match.start()-520):min(len(text),match.end()+390)]
+        literal_role=role
+        if role.casefold() not in window.casefold():
+            # The Provider may translate a job title (业务董事) while the
+            # official original says "Business Director". Re-check the
+            # original page with the existing literal name/role extractor.
+            # A model translation alone never establishes a job title.
+            corroborated=next((lead for lead in _extract(
+                text,customer,url,"ai_original_role_recheck",fetched=True)
+                if str(lead.get("name") or "").casefold()==name.casefold()
+                and lead.get("role")
+                and str(lead["role"]).casefold() in window.casefold()),None)
+            if not corroborated:
+                continue
+            literal_role=str(corroborated["role"])
+        if not _company_attributed(window,customer,url,True):
+            continue
+        # Missing or separately published mail must NEVER erase an otherwise
+        # independently verified person and job. Preserve name + literal
+        # source title as a non-sendable lead; separately re-check mailbox
+        # association through the dedicated verification process.
+        if email and email not in window.lower():
+            email=None
+        if email and PURPOSE.is_shared_mailbox(email):
+            # Shared mailbox can be a company contact but NEVER the personal
+            # mailbox of the CEO/production manager listed on the page.
+            email=None
+        email=email or None
+        domain=str(customer.get("domain") or "").lower().removeprefix("www.")
+        return {
+            "name":name,"email":email,"role":literal_role,
+            "role_class":_role_class(literal_role),"source_url":url,
+            "category":"ai_original_source","fetched":True,
+            "publication_status":"ai_cited_historical_current_role_unverified",
+            "company_association":(
+                "same_domain" if (email and domain and (email.rpartition("@")[2]==domain or email.rpartition("@")[2].endswith("."+domain)))
+                or (not email and RESEARCH_CONTEXT.domain_match(url,domain))
+                else "cross_domain_requires_verification" if email
+                else "identity_unverified"),
+            "excerpt":window[:600]}
+    return None
+
+
+def queries(customer):
+    name=" ".join(str(customer.get("name") or "").split())[:95]
+    country=str(customer.get("country") or "").strip()[:35]
+    country_org=("PLEXCONCIL" if country.lower() in {"india","印度"}
+                 else "plastics industry association")
+    # Removing "Co., Ltd." leaves orphan punctuation otherwise (e.g.
+    # Korea PTG ., .), poisoning exact-phrase queries. Preserve meaningful
+    # words and Hangul; strip punctuation from the DISCOVERY term only.
+    legal_free=" ".join(re.findall(
+        r"[A-Za-z0-9\uac00-\ud7a3]+",LEGAL.sub(" ",name)))
+    compound=re.sub(r"(?i)master\s+batches", "masterbatches",legal_free)
+    variants=list(dict.fromkeys(x for x in (legal_free,compound)
+        if len(x)>=6))[:2]
+    company=("("+" OR ".join(f'"{x}"' for x in variants)+")"
+             if variants else f'"{name}"')
+    return [
+        ("purchase_roles",f'{company} {country} procurement purchasing head buyer email'),
+        ("association_roster",f'{company} {country_org} association directory purchase email'),
+        ("import_export",f'{company} customs import exporter importer purchase contact'),
+        ("exhibitor_catalogue",f'{company} plastics expo exhibitor catalogue contact buyer'),
+        ("professional_profiles",f'{company} {country} purchasing sourcing manager LinkedIn'),
+        ("purchase_department",f'{company} purchase@ procurement@ purchasing sourcing email'),
+    ]
+
+
+def _safe_url(url):
+    try:
+        parsed=urlparse(str(url or ""))
+        host=str(parsed.hostname or "").lower()
+        if (parsed.scheme!="https" or not host or parsed.username or parsed.password
+                or len(host)>250 or host in {"localhost","localhost.localdomain"}
+                or host.endswith((".local",".internal",".test",".invalid",".example"))
+                or host.endswith(".onion")):return False
+        try:
+            return ipaddress.ip_address(host).is_global
+        except ValueError:
+            return "." in host
+    except ValueError:
+        return False
+
+
+def _pdf_company_text(raw,company_name=""):
+    """Find the exact company in a long public association PDF (not page 1).
+
+    Fast PDFium text iteration uses a strict page cap and returns only relevant
+    pages, including their neighboring text. A document with no matching
+    company is not accepted as proof just because an indexed snippet claimed
+    a match. No OCR or PDF rendering is required.
+    """
+    try:
+        import pypdfium2
+        document=pypdfium2.PdfDocument(io.BytesIO(raw))
+        try:
+            page_count=min(len(document),350)
+            selected=[];fallback=[]
+            for number in range(page_count):
+                page=document[number]
+                try:
+                    text=page.get_textpage().get_text_range()
+                finally:
+                    page.close()
+                if number<2:fallback.append(text[:18000])
+                if company_name and _company_mentioned(text,company_name):
+                    selected.append(text[:65000])
+                    if len(selected)>=3:break
+            return "\n".join(selected or ([] if company_name else fallback))[:170000]
+        finally:
+            document.close()
+    except ImportError:
+        from pdfminer.high_level import extract_text
+        raw_text=str(extract_text(io.BytesIO(raw),maxpages=150) or "")
+        return raw_text[:170000]
+
+
+def _safe_fetch(url,company_name="",_redirect_count=0):
+    """Small HTTPS public document; allow at most one safe www-only redirect."""
+    if not _safe_url(url):raise ValueError("invalid_external_document_url")
+    import shared_business_transport as TRANSPORT
+    if TRANSPORT.enabled():
+        raw,kind=TRANSPORT.fetch(url,document=True)
+        if raw.startswith(b"%PDF"):return _pdf_company_text(raw,company_name)
+        if ".pdf" in urlparse(url).path.lower() or "application/pdf" in kind:
+            raise ValueError("invalid_pdf_original")
+        decoded=raw.decode("utf-8",errors="replace")
+        if "<html" in decoded[:1200].lower() or "text/html" in kind or "application/xhtml+xml" in kind:
+            return PWR._parse_html(decoded)[0][:160000]
+        if "text/plain" not in kind:raise ValueError("not_public_text_document")
+        return decoded[:160000]
+    host=urlparse(url).hostname
+    PWR._assert_safe_browser_dns(host)  # DNS rebinding / FakeIP guard
+    with httpx.Client(timeout=httpx.Timeout(7,connect=4),
+                      follow_redirects=False,
+                      headers={"User-Agent":"LanjingCRM-PublicBuyerResearch/1.0"}) as client:
+        with client.stream("GET",url) as response:
+            if response.is_redirect:
+                target=urljoin(url,str(response.headers.get("location") or ""))
+                old_host=str(urlparse(url).hostname or "").lower().removeprefix("www.")
+                new_host=str(urlparse(target).hostname or "").lower().removeprefix("www.")
+                if (_redirect_count>=1 or not _safe_url(target)
+                        or new_host!=old_host):
+                    raise ValueError("cross_host_redirect_not_followed")
+                return _safe_fetch(target,company_name,_redirect_count+1)
+            response.raise_for_status()
+            kind=str(response.headers.get("content-type") or "").lower()
+            if not any(s in kind for s in ("html","pdf","text/plain","octet-stream")):
+                raise ValueError("not_public_text_document")
+            raw=b""
+            for chunk in response.iter_bytes(32768):
+                raw+=chunk
+                if len(raw)>2_200_000:raise ValueError("document_exceeds_cap")
+    if ("%PDF" in raw[:12].decode("latin1",errors="ignore")
+            or ".pdf" in urlparse(url).path.lower()):
+        return _pdf_company_text(raw,company_name)
+    decoded=raw.decode("utf-8",errors="replace")
+    if "<html" in decoded[:1200].lower() or "text/html" in kind:
+        return PWR._parse_html(decoded)[0][:160000]
+    return decoded[:160000]
+
+
+def _evidence_window(text,name,email=None):
+    cleaned=" ".join(str(text or "").split())[:160000]
+    if not _company_mentioned(cleaned,name):return ""
+    key=_normalized(LEGAL.sub(" ",name))
+    if not key:return ""
+    # Company may be tokenized differently in annual PDF records; search
+    # nearest appearance using compact rolling text, then bound to that row.
+    span=min(len(cleaned),max(600,len(name)*20))
+    for m in re.finditer(re.escape(str(name).split()[0]),cleaned,re.I):
+        excerpt=cleaned[max(0,m.start()-130):min(len(cleaned),m.start()+span)]
+        if _company_mentioned(excerpt,name):
+            if not email or email.lower() in excerpt.lower():
+                return excerpt[:950]
+    if email:
+        j=cleaned.lower().find(email.lower())
+        if j>=0:
+            excerpt=cleaned[max(0,j-450):min(len(cleaned),j+230)]
+            if _company_mentioned(excerpt,name):return excerpt
+    return ""
+
+
+def _extract(text,customer,source_url,category,*,fetched):
+    """Extract only literal addresses/identities present in source text."""
+    name=customer["name"]
+    candidates=[]
+    if not _company_attributed(text,customer,source_url,fetched):return candidates
+    emails=list(dict.fromkeys(x.group(0).lower() for x in PWR.EMAIL_RE.finditer(text)))[:150]
+    domain=str(customer.get("domain") or "").lower().removeprefix("www.")
+    for email in emails:
+        local,_,host=email.partition("@")
+        if BAD_LOCAL.match(local) or not PURPOSE.cold_referral_eligible({"email":email}):continue
+        excerpt=_evidence_window(text,name,email)
+        if not excerpt:continue
+        idx=excerpt.lower().find(email)
+        before=excerpt[max(0,idx-180):idx] if idx>=0 else excerpt
+        after=excerpt[idx+len(email):idx+len(email)+90] if idx>=0 else ""
+        role_match=BUYER.search(before[-170:]+ " " +after[:55])
+        department=bool(DEPT.match(local))
+        person=NAME_ROLE.search(before[-165:]) if role_match else None
+        contact_name=person.group(1).strip() if person else None
+        if contact_name:
+            # A directory row often reads 'PRIVATE LTD Ajit Singh Group
+            # Purchase Head'. Do not call 'LTD Ajit Singh' a person's name.
+            tokens=contact_name.split()
+            while tokens and tokens[0].upper() in {
+                    "LTD","LIMITED","PRIVATE","PVT","MR","MRS","MS"}:
+                tokens.pop(0)
+            while tokens and tokens[-1].lower() in {
+                    "group","purchase","procurement","commercial","head"}:
+                tokens.pop()
+            contact_name=" ".join(tokens) if 2<=len(tokens)<=3 else None
+        if contact_name in _BAD_NAME: contact_name=None
+        # Email belonging to a different directory row must NOT become a
+        # buyer just because an earlier procurement title is nearby.
+        # Require either the literal departmental address, or a properly
+        # anchored named-role pair near that personal address.
+        if department:
+            contact_name=None
+        if not department:
+            if not (role_match and contact_name):
+                continue
+            before_role=BUYER.search(before)
+            if (not before_role or
+                # If another literal email follows the purported buyer role,
+                # this target email belongs to a different directory row.
+                PWR.EMAIL_RE.search(before[before_role.end():])):
+                continue
+        role=("Procurement department" if department else role_match.group(0).strip())
+        # A search-result snippet is weak evidence; never label as verified.
+        candidates.append({
+            "name":contact_name,"email":email,"role":role,"role_class":"采购",
+            "source_url":source_url,"category":category,"fetched":bool(fetched),
+            "publication_status":"historical_or_date_unconfirmed",
+            "company_association":"same_domain" if host==domain or host.endswith("."+domain)
+                else "cross_domain_requires_verification",
+            "excerpt":excerpt[:600],
+        })
+    # Do not require a buyer keyword or email just to RETAIN a sourced lead.
+    # The existing purchasing/email parser above remains the strict channel
+    # for actual departmental buyer addresses and cross-domain checks.
+    for lead in _extract_name_role_pairs(
+            text,customer,source_url,fetched=fetched,category=category):
+        if any(x.get("name")==lead["name"] and
+               x.get("email")==lead["email"] for x in candidates):
+            continue
+        candidates.append(lead)
+    return candidates[:12]
+
+
+def _sourced_buyer_route(item):
+    """Completion means a literal original purchasing route, not MX or a title."""
+    email=str(item.get("email") or "").strip().lower()
+    purpose=PURPOSE.classification(item)
+    return bool(item.get("fetched") and email
+                and email in str(item.get("excerpt") or "").lower()
+                and purpose in ("named_procurement","procurement_department")
+                and item.get("company_association")=="same_domain"
+                and item.get("identity_unconfirmed") is not True)
+
+
+def investigate(customer,*,search_fn=None,fetch_fn=None,
+                provider_fn=None,ai_allowed=True,research_context=None):
+    def relevant_search(q,cap):
+        return SEARCH.search(q,cap,relevance=lambda hit: (
+            _company_attributed(str(hit.get("title") or "")+" "+str(hit.get("description") or ""),customer,hit.get("url") or "",False)
+            or RESEARCH_CONTEXT.domain_match(hit.get("url") or "",customer.get("domain") or "")))
+    searcher=search_fn or relevant_search
+    fetcher=fetch_fn or (lambda url: _safe_fetch(
+        url,company_name=customer.get("name") or ""))
+    findings=[];attempts=[];seen=set();fetch_count=0
+    # The free Duck/Bing endpoint has repeatedly returned dictionary,
+    # election and celebrity results for exact corporate searches. Two
+    # independent off-topic lanes are enough evidence that THIS backend
+    # is unreliable for the present request. Keep this guard limited to
+    # the real keyless adapter; injected/known-good searchers still get all
+    # six categories. Native AI live web search remains the fallback.
+    unreliable_keyless_lanes=0
+    keyless_backend_degraded=False
+    # Revisit already-known original sources and the company-controlled site
+    # BEFORE generic search. This lane is only active when the orchestration
+    # passes a sourced, bounded context; old synthetic direct callers stay
+    # compatible. Original HTML, not search snippets, is the evidence.
+    if research_context is not None:
+        customer=dict(customer)
+        identity=research_context.get("official_identity") or {}
+        identity_confirmed=identity.get("status")=="official_alias_for_research"
+        customer["research_domain_unconfirmed"]=not identity_confirmed
+        domain=str(customer.get("domain") or "").strip().lower().removeprefix("www.")
+        official_home=(["https://"+domain+"/"]
+                       if domain and re.fullmatch(r"[a-z0-9.-]+",domain) else [])
+        official_fallbacks=(
+            ["https://"+domain+"/about-us/",
+             "https://"+domain+"/contact/",
+             "https://"+domain+"/contact"]
+            if official_home else [])
+        known=list(research_context.get("existing_source_urls") or [])[:6]
+        # Explicit previously identified source URLs outrank guessed page
+        # slugs. One original association lead is more useful than four
+        # 404s when the research request is budget- and time-bounded.
+        source_urls=list(dict.fromkeys(official_home+known+official_fallbacks))[:8]
+        checked=0;matches=0;failures=0
+        for url in source_urls:
+            if checked>=5:break
+            if not _safe_url(url) or url in seen:continue
+            seen.add(url);checked+=1
+            try:
+                body=fetcher(url)
+                if (RESEARCH_CONTEXT.domain_match(url,domain) and
+                    (_company_mentioned(body,customer.get("name") or "") or
+                     any(_company_mentioned(body,alias) for alias in customer.get("research_aliases") or []))):
+                    customer["research_domain_unconfirmed"]=False
+                    identity_confirmed=True
+                source_entries=_extract(
+                    body,customer,url,"first_party_or_known_source",fetched=True)
+                if source_entries:
+                    matches+=1
+                    for item in source_entries:
+                        key=(item.get("name") or "").strip().casefold()
+                        address=(item.get("email") or "").strip().lower()
+                        previous=next((v for v in findings if
+                            (key and str(v.get("name") or "").strip().casefold()==key
+                             and (not address or not v.get("email") or
+                                  str(v.get("email")).lower()==address))
+                            or (not key and address and not v.get("name")
+                                and str(v.get("email") or "").lower()==address)),None)
+                        if previous:
+                            other=previous.setdefault("corroborating_source_urls",[])
+                            if url!=previous["source_url"] and url not in other:
+                                other.append(url)
+                            if address and not previous.get("email"):
+                                previous["email"]=address
+                        elif key or address:
+                            findings.append(item)
+            except Exception:
+                failures+=1
+        attempts.append({"category":"first_party_or_known_sources",
+                         "status":"fetched" if checked else "no_eligible_sources",
+                         "checked":checked,"matching_sources":matches,
+                         "document_failures":failures,"results":len(findings),
+                         "company_identity_corroborated":identity_confirmed})
+    for category,query in queries(customer)[:MAX_QUERIES]:
+        if search_fn is None and unreliable_keyless_lanes>=2:
+            keyless_backend_degraded=True
+            attempts.append({
+                "category":category,"query":query,
+                "status":"skipped_unreliable_search_backend","results":0,
+                "reason":"two_off_topic_or_unavailable_search_lanes",
+                "source_urls":[]})
+            continue
+        try:
+            hits=searcher(query,MAX_RESULTS_PER_QUERY) or []
+            if not isinstance(hits,list):raise ValueError("search_result_not_list")
+            rec={"category":category,"query":query,"status":"searched",
+                 "results":min(len(hits),MAX_RESULTS_PER_QUERY),"source_urls":[]}
+            for hit in hits[:MAX_RESULTS_PER_QUERY]:
+                if not isinstance(hit,dict):continue
+                url=str(hit.get("url") or "").strip()
+                if not _safe_url(url) or url in seen:continue
+                seen.add(url)
+                title=str(hit.get("title") or "")[:200]
+                snippet=str(hit.get("description") or hit.get("snippet") or "")[:1000]
+                indexed=title+" "+snippet
+                if not _company_attributed(indexed,customer,url,False) and not (
+                        RESEARCH_CONTEXT.domain_match(url,customer.get("domain") or "")):
+                    continue
+                rec["source_urls"].append(url)
+                # Search metadata alone is not source-verified evidence.
+                entries=_extract(indexed,customer,url,category,fetched=False)
+                # Prefer retrieving source text, especially association/PDF
+                # roster pages; never pretend unavailable documents were read.
+                if fetch_count<MAX_DOCUMENT_FETCH and (
+                        category in {"association_roster","import_export","exhibitor_catalogue","purchase_roles","professional_profiles","purchase_department"}
+                        or bool(entries)):
+                    fetch_count+=1
+                    try:
+                        body=fetcher(url)
+                        if body:
+                            source_entries=_extract(body,customer,url,category,fetched=True)
+                            if source_entries:entries=source_entries
+                            else:rec.setdefault("document_failures",[]).append("no_matching_company_contact")
+                    except Exception as exc:
+                        from shared_business_transport import error_class
+                        rec.setdefault("document_failures",[]).append(type(exc).__name__+":"+error_class(exc))
+                for item in entries:
+                    key=(item.get("email") or item.get("name") or "",url)
+                    if not key[0] or key in {(x.get("email") or x.get("name") or "",x["source_url"]) for x in findings}:continue
+                    findings.append(item)
+                    if len(findings)>=16:break
+                if len(findings)>=16:break
+            if rec["results"] and not rec["source_urls"]:
+                rec["status"]="off_topic_results_not_company_evidence"
+            if (search_fn is None and rec["status"]==
+                    "off_topic_results_not_company_evidence"):
+                unreliable_keyless_lanes+=1
+            attempts.append(rec)
+        except Exception as exc:
+            attempts.append({"category":category,"query":query,
+                             "status":"unavailable","error":type(exc).__name__})
+            if search_fn is None:
+                unreliable_keyless_lanes+=1
+    ai_status="not_needed"
+    ai_unverified_candidates=0
+    weak_original_unavailable=[]
+    ai_candidate_audit=[]
+    # A management/R&D/name-only lead is useful, but it does not establish
+    # that the procurement contact search is exhausted. Continue to
+    # independent AI research when the full current worker context is present
+    # and no sourced purchasing address was found.
+    if customer.get("research_domain_unconfirmed"):
+        for x in findings:x["identity_unconfirmed"]=True
+    buyer_address_found=any(_sourced_buyer_route(x) for x in findings)
+    if not findings or (research_context is not None and not buyer_address_found):
+        if provider_fn is None and search_fn is None and ai_allowed:
+            # Public source research is the only context sent to the live AI.
+            # Private CRM conversations, prices and contact notes are absent.
+            try:
+                import email_ai_provider as AIP
+                if (AIP.provider_status().get("callable")
+                        and AIP.current_mode() not in ("disabled","fake","none","off")):
+                    provider_fn=AIP.discover_procurement_contacts
+            except Exception:
+                provider_fn=None
+        if not ai_allowed:
+            ai_status="daily_budget_deferred"
+        elif provider_fn is None:
+            import email_ai_provider as AIP
+            ai_status="provider_quota_wait" if AIP.quota_wait_state("discover_procurement_contacts_v1") else "not_configured_or_mock_search"
+        else:
+            try:
+                payload={
+                    "customer_id": (research_context or {}).get("customer_id"),
+                    "public_company":{"name":customer.get("name"),
+                        "domain":customer.get("domain"),
+                        "country":customer.get("country"),
+                        "official_identity_aliases":customer.get("research_aliases") or [],
+                        "stored_domain_identity_corroborated":not customer.get("research_domain_unconfirmed",True)},
+                    "known_contacts":(research_context or {}).get("known_contacts") or [],
+                    "prior_prospect_contact_hints":(research_context or {}).get("prior_prospect_contact_hints") or [],
+                    "existing_source_urls":(research_context or {}).get("existing_source_urls") or [],
+                    "unresolved_questions":(research_context or {}).get("unresolved_questions") or [],
+                    "prior_source_discovery":{"fetched_sources":sum(
+                        x.get("matching_sources",0) for x in attempts
+                        if x.get("category")=="first_party_or_known_sources"),
+                        "named_leads":sum(bool(x.get("name")) for x in findings)},
+                    "business_contact_relevance_review":{
+                        "supplier":"Qingdao Lanjing Chemical",
+                        "supplier_product_families":"antioxidants, UV absorbers, HALS, flame retardants, rubber additives and actual in-stock polymer additives",
+                        "buyer_company_type":("specialty chemicals distributor"
+                            if str(customer.get("type") or "").lower() in
+                            ("distributor","distribution","trader") else
+                            "verify from this customer's original official business pages"),
+                        "evaluate_for_each_person":[
+                            "exact business segment (compounding/film/packaging/engineering resin/adhesives/coatings/other)",
+                            "relevance of that segment to specific Lanjing product groups",
+                            "what ORIGINAL evidence actually establishes about current job and supplier selection authority",
+                            "distinguish supplier partnership/portfolio manager vs operational buyer vs sales account manager vs unrelated technical expert",
+                            "credible reason to contact or only a possible referral; do not assume purchase of any grade",
+                            "quote first-party original person-profile evidence, not generic site menu or market-navigation terms",
+                        ],
+                        "selection_policy":"Recommend in business-fit order with evidence, not simply the first real employee. For a distributor, supplier relationship or portfolio market managers can be legitimate P2 cooperation leads without being labelled procurement P0.",
+                        "confidence_boundary":"A valid personal mailbox proves neither purchasing role nor interest. No fabricated email format, product demand, sector, direct purchasing authority or current employment.",
+                    },
+                    "original_source_leads":[{
+                        "name":str(x.get("name") or ""),
+                        "literal_email":str(x.get("email") or ""),
+                        "role":str(x.get("role") or ""),
+                        "source_url":str(x.get("source_url") or ""),
+                        "source_is_original":bool(x.get("fetched")),
+                        "source_excerpt":str(x.get("excerpt") or "")[:360],
+                        "contact_purpose":PURPOSE.classification(x),
+                        "current_employment_confirmed":False,
+                    } for x in findings[:10]],
+                    "prior_unopened_leads":(
+                        (research_context or {}).get("prior_unopened_leads") or [])[:12],
+                    "keyless_search_degraded":keyless_backend_degraded,
+                    "research_objective":(
+                        "Verify known leads first. Find the BEST relevant buyers, "
+                        "supplier-onboarding decision-makers and category/portfolio "
+                        "managers for this specific company's polymer-additives "
+                        "business, then adjacent technical/R&D and management "
+                        "referrals only where supported. Evaluate role, business "
+                        "vertical, Lanjing fit and supplier-introduction evidence. "
+                        "An unrelated named employee is not a buyer. A distributor's "
+                        "supplier-relationship market manager may be relevant even "
+                        "without a literal Procurement title."),
+                    "source_categories":[x["category"] for x in attempts],
+                    "source_statuses":[{"type":x["category"],
+                            "status":x.get("status"),"hits":x.get("results",0)}
+                            for x in attempts],
+                    "constraints":[
+                        "Only legal company identity and publicly accessible materials",
+                        "All emails and names must be printed literally in a cited original source",
+                        "Homepage navigation, markets, products or taxonomy labels are not person names; verify a real individual on an original staff page or organization directory",
+                        "No guessing names, positions, email formats, current employment, or purchases",
+                        "Do not use sales/export or product sales inquiry inboxes as procurement referral routes",
+                        "MX never proves current job or elevates mailbox purpose; distinguish a named person from department and generic mailbox",
+                        "Keep name-only leads as unverified research evidence, do not infer addresses",
+                        "Report person and corporate source verbatim, not only guessed email patterns",
+                        "Research only. No communications or CRM writes"],
+                }
+                report=provider_fn(payload)
+                ai_status="completed" if isinstance(report,dict) else "invalid_json"
+                # Do not silently drop the model's 13th+ named lead.
+                # Original-page network verification remains independently
+                # bounded by MAX_DOCUMENT_FETCH; every returned candidate
+                # still gets a durable, non-sendable evidence disposition.
+                for row in (report.get("contacts") or []) if isinstance(report,dict) else []:
+                    if not isinstance(row,dict):continue
+                    url=str(row.get("source_url") or "").strip()
+                    excerpt=str(row.get("evidence_excerpt") or "")[:1800]
+                    email=str(row.get("email") or "").strip().lower()
+                    name=" ".join(str(row.get("name") or "").split())[:100]
+                    title=" ".join(str(row.get("job_title") or "").split())[:100]
+                    candidate_log={
+                        "name":name,"reported_role":title,
+                        "source_url":url[:550],
+                        "model_claimed_email_unverified":email[:180],
+                        "model_excerpt":excerpt[:360],
+                        "evidence_grade":"model_claim_unchecked",
+                        "may_create_outreach":False,
+                        "role_business_fit_model_note":str(
+                            row.get("business_relevance_reason") or
+                            row.get("business_fit") or "")[:380],
+                        "supplier_authority_model_note":str(
+                            row.get("supplier_relationship_evidence") or
+                            row.get("procurement_authority_evidence") or "")[:380],
+                    }
+                    ai_candidate_audit.append(candidate_log)
+                    # Do not treat the model's EXCERPT as an independent
+                    # source, or reject a real source just because its quote
+                    # omits the company header. Independently fetch and
+                    # check the ORIGINAL page's company+person+role instead.
+                    if not _safe_url(url):
+                        candidate_log.update(
+                            disposition="rejected_invalid_source_url",
+                            reason="no_safe_public_original_url")
+                        continue
+                    # The model's own quoted excerpt is NOT independent
+                    # evidence: it may be fabricated. Never insert contact
+                    # rows from model-only snippets. Require a successful
+                    # trusted fetch of the original URL with the actual
+                    # literal buyer + company + email shown in its body.
+                    entries=[]
+                    if fetch_count<MAX_DOCUMENT_FETCH:
+                        fetch_count+=1
+                        try:
+                            actual=fetcher(url)
+                            person=_independently_supported_ai_person(
+                                actual,customer,url,row)
+                            if person is not None:
+                                entries=[person]
+                            elif not str(row.get("name") or "").strip():
+                                # Literal departmental buyer address without a
+                                # person's name still follows the strict
+                                # indexed corporate contact extractor.
+                                entries=_extract(
+                                    actual,customer,url,
+                                    "ai_live_public_source",fetched=True)
+                        except Exception:
+                            pass
+                    if not entries:
+                        ai_unverified_candidates+=1
+                        # IMPORTANT: Preserve a blocked original (e.g. a
+                        # professional profile returning 403) ONLY as a
+                        # non-sendable, non-verified RESEARCH hint. The
+                        # model's citation is NOT independently verified.
+                        # No email is promoted and no contact is inserted.
+                        joined=" ".join(excerpt.split()).casefold()
+                        attributable=(name and len(name.split())>=2
+                                and not any(
+                                    str(lead.get("name") or "").casefold()
+                                    ==name.casefold() and lead.get("fetched")
+                                    for lead in findings)
+                                and name.casefold() in joined
+                                and (_company_mentioned(
+                                    joined,customer.get("name") or "")
+                                    or RESEARCH_CONTEXT.domain_match(
+                                        url,customer.get("domain") or "")))
+                        already_shortlisted=any(
+                                    hint["name"].casefold()==name.casefold()
+                                    and hint["source_url"]==url
+                                    for hint in weak_original_unavailable)
+                        if attributable:
+                            if (len(weak_original_unavailable)<12
+                                    and not already_shortlisted):
+                                weak_original_unavailable.append({
+                                    "name":name,"reported_role":title,
+                                    "source_url":url,
+                                    "evidence_grade":"model_citation_unopened",
+                                    "source_opened":False,
+                                    "mailbox_verified":False,
+                                    "may_create_outreach":False,
+                                    "reason":"original_person_role_not_independently_confirmed",
+                                    "model_excerpt_for_followup":excerpt[:320],
+                                })
+                            candidate_log.update(
+                                disposition="research_hint_unverified",
+                                reason=("queued_in_shortlist"
+                                        if len(weak_original_unavailable)<12
+                                        or already_shortlisted else
+                                        "saved_in_full_ledger_beyond_context_shortlist"))
+                        else:
+                            candidate_log.update(
+                                disposition="audit_only_unattributed",
+                                reason="missing_corroborated_name_company_or_source")
+                    else:
+                        candidate_log.update(
+                            disposition="original_person_source_confirmed",
+                            reason="independent_original_page_recheck")
+                    for item in entries:
+                        if email and str(item.get("email") or "").lower()!=email:
+                            # A real original page may confirm NAME + ROLE
+                            # while the model attaches a separately printed
+                            # email to the person. Retain the independently
+                            # sourced name WITHOUT that unlinked mailbox.
+                            if (not item.get("email") and row.get("name")
+                                    and str(item.get("name") or "").casefold()
+                                    ==str(row["name"]).casefold()):
+                                item["email_association_unverified"]=True
+                            else:
+                                continue
+                        if not email and row.get("name") and str(
+                                item.get("name") or "").casefold()!=str(
+                                row["name"]).casefold():
+                            continue
+                        key=((item.get("email") or item.get("name") or "").casefold(),url)
+                        if not key[0] or any(
+                            ((x.get("email") or x.get("name") or "").casefold(),
+                             x["source_url"])==key
+                            for x in findings):continue
+                        item["publication_status"]="ai_cited_historical_current_role_unverified"
+                        # These are unverified model interpretations,
+                        # preserved for a human decision, not employment or
+                        # purchase authority evidence.
+                        item["ai_business_fit_hypothesis"]=candidate_log.get(
+                            "role_business_fit_model_note") or ""
+                        item["ai_supplier_authority_hypothesis"]=candidate_log.get(
+                            "supplier_authority_model_note") or ""
+                        findings.append(item)
+                attempts.append({"category":"ai_live_public_source",
+                    "status":ai_status,"results":len(findings),
+                    "unverified_source_claims":ai_unverified_candidates,
+                    "unopened_research_hints":weak_original_unavailable,
+                    "candidate_dispositions":ai_candidate_audit})
+            except Exception as exc:
+                import email_ai_provider as AIP
+                ai_status="provider_quota_wait" if isinstance(exc,AIP.ProviderQuotaError) else "unavailable:"+type(exc).__name__
+                attempts.append({"category":"ai_live_public_source",
+                                 "status":ai_status,"results":0})
+    if customer.get("research_domain_unconfirmed"):
+        for x in findings:x["identity_unconfirmed"]=True
+    return {"version":VERSION,"coverage":attempts,"findings":findings[:16],
+            "sources_checked":[x["category"] for x in attempts],
+            "ai_fallback_status":ai_status,
+            "research_metrics":{
+                "named_leads":sum(bool(x.get("name")) for x in findings),
+                "literal_emails":sum(bool(x.get("email")) for x in findings),
+                "fetched_source_leads":sum(bool(x.get("fetched")) for x in findings),
+                "mailbox_mx_verified_here":0,
+                "unopened_named_research_hints":len(weak_original_unavailable),
+                "model_candidates_audited":len(ai_candidate_audit),
+                "keyless_search_degraded":keyless_backend_degraded,
+                "search_result_count":sum(int(x.get("results") or 0)
+                    for x in attempts if x.get("category") not in (
+                        "first_party_or_known_sources","ai_live_public_source")),
+            },
+            "has_procurement_candidate":any(_sourced_buyer_route(x) for x in findings),
+            "other_relevant_business_leads":sum(
+                bool(x.get("name")) and _role_class(x.get("role"))!="采购"
+                for x in findings),
+            "all_channels_attempted":len(attempts)>=MAX_QUERIES,
+            "research_only":True,"sent":False}
+
+
+def persist(conn,customer,result):
+    """Only tentative contacts with preserved citations. Never unlock DNC."""
+    created=[];existing=[];conflicts=[];enriched=[]
+    idgen=IdGen(conn,"contacts","CON")
+    for item in (result.get("findings") or [])[:16]:
+        email=str(item.get("email") or "").strip().lower() or None
+        name=str(item.get("name") or "").strip() or None
+        url=str(item.get("source_url") or "")
+        if (name and _looks_like_navigation_not_person(
+                url,item.get("excerpt") or "",direct_email=bool(email))):
+            result.setdefault("rejected_navigation_contacts",[]).append({
+                "name":name,"role":item.get("role"),"source_url":url,
+                "reason":"homepage_market_navigation_is_not_person_profile",
+                "outreach_eligible":False})
+            continue
+        if name and email and PURPOSE.is_shared_mailbox(email):
+            if not DEPT.match(email.partition("@")[0]):email=None
+            else:name=None
+        if email and not any(m.group(0).lower()==email for m in PWR.EMAIL_RE.finditer(str(item.get("excerpt") or ""))):
+            email=None
+        if not _safe_url(url) or not (email or name):continue
+        if email:
+            duplicate=conn.execute("SELECT id,customer_id FROM contacts WHERE lower(email)=?",
+                                   (email,)).fetchall()
+        else:
+            duplicate=conn.execute(
+                "SELECT id,customer_id FROM contacts WHERE customer_id=? "
+                "AND lower(trim(name))=lower(trim(?))",
+                (customer["id"],name)).fetchall()
+        if any(x["customer_id"]!=customer["id"] for x in duplicate):
+            conflicts.append({"email":email,"reason":"other_customer_email_or_identity"})
+            continue
+        if duplicate:
+            # A strong, literal FIRST-PARTY source can fill a blank historical
+            # name/role for the same exact email. It cannot change MX,
+            # verify_result, DNC, approval, or a different recorded identity.
+            if (email and name and item.get("fetched")
+                    and RESEARCH_CONTEXT.domain_match(
+                        url,customer.get("domain") or "")):
+                old=conn.execute(
+                    "SELECT * FROM contacts WHERE id=? AND customer_id=?",
+                    (duplicate[0]["id"],customer["id"])).fetchone()
+                if old:
+                    old=dict(old)
+                    if (not old.get("name") or
+                            str(old.get("name") or "").casefold()==name.casefold()):
+                        weak_role=str(old.get("role") or "").lower().strip()
+                        update_role=not weak_role or weak_role in (
+                            "sales","sales / referral","sales/referral","other")
+                        changed=(not old.get("name") or update_role)
+                        evidence="【官方页面新线索·任职待核】"+url[:450]+"；"+str(
+                            item.get("excerpt") or "")[:340]
+                        if changed and evidence not in str(old.get("notes") or ""):
+                            conn.execute(
+                                """UPDATE contacts SET name=?,
+                                   role=?,role_class=?,notes=?
+                                   WHERE id=? AND customer_id=?
+                                     AND is_do_not_send=0
+                                     AND (name IS NULL OR trim(name)='' OR lower(name)=lower(?))""",
+                                (name,
+                                 item.get("role") if update_role else old.get("role"),
+                                 item.get("role_class") if update_role else old.get("role_class"),
+                                 (str(old.get("notes") or "")+"\n"+evidence)[-4000:],
+                                 old["id"],customer["id"],name))
+                            enriched.append({"id":old["id"],"source_url":url,
+                                             "identity_verified":False,
+                                             "email_verified_here":False})
+            existing.append(duplicate[0]["id"]);continue
+        note=("【公开相关业务联系人研究·候选，尚未验证】\n"
+              "渠道："+str(item.get("category") or "")+"\n"
+              "来源："+url[:550]+"\n"
+              "证据："+str(item.get("excerpt") or "")[:600]+"\n"
+              "证据等级："+("已读取源页面" if item.get("fetched") else "仅搜索索引摘录")+"\n"
+              "当前任职、岗位、邮箱归属与采购需求均未独立确认；"
+              "跨域邮箱必须核验企业关联；不自动发送。")
+        if item.get("identity_unconfirmed"):
+            note+="\n企业主体待核（官网未独立确认）"
+        fit=" ".join(str(item.get("ai_business_fit_hypothesis") or "").split())[:360]
+        authority=" ".join(str(item.get("ai_supplier_authority_hypothesis") or "").split())[:360]
+        if fit or authority:
+            note+="\n【AI 商务相关性假设，未独立核实】"
+            if fit:note+="\n产品线匹配判断："+fit
+            if authority:note+="\n供应商引入职责假设："+authority
+        cid=idgen.next()
+        conn.execute("""INSERT INTO contacts(
+          id,customer_id,name,role,role_class,email,email_type,
+          is_primary,is_fallback,is_do_not_send,source,verify_result,
+          verify_note,verified_at,email_mx,notes)
+          VALUES(?,?,?,?,?,?,?,0,0,0,?,'待核验',?,NULL,NULL,?)""",
+          (cid,customer["id"],name,item.get("role"),
+           item.get("role_class") or _role_class(item.get("role")),
+           email,mailbox_kind(email,name),SOURCE_PREFIX+url[:550],
+           ("external_agent_unverified_needs_research"
+            if item.get("company_association")=="same_domain" and not item.get("identity_unconfirmed") else
+            "public_cross_domain_or_identity_unverified_needs_research"),
+           note))
+        created.append({"id":cid,"email":email,"name":name,
+                        "source_url":url,"verified":False})
+    return {"created":created,"existing":existing,"conflicts":conflicts,
+            "enriched":enriched}
+
+
+
+def _next_customer(conn,current):
+    due=str(current or now_str())
+    import procurement_schedule_policy as SCHED
+    manual=SCHED.next_manual(conn,due)
+    if manual:return manual
+    # QEV Invalid recovery jobs get priority BEFORE generic acquisition, but
+    # only while the SAME bounded procurement-research worker is actually
+    # due. Reuse its customer quota, daily research ceiling and evidence
+    # checks; recovery never licenses a separate paid AI call.
+    has_recovery=bool(conn.execute(
+        """SELECT 1 FROM sqlite_master
+           WHERE type='table' AND name='crm_contact_recovery_jobs'"""
+    ).fetchone())
+    if has_recovery:
+        urgent=conn.execute(
+            """SELECT c.* FROM crm_contact_recovery_jobs j
+               JOIN customers c ON c.id=j.customer_id
+               JOIN crm_procurement_research r ON r.customer_id=c.id
+               WHERE j.state='researching'
+                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')
+                 AND coalesce(c.excluded,0)=0
+                 AND coalesce(c.merged_into,'')=''
+                 AND coalesce(c.domain,'')<>''
+                 AND r.status IN ('deferred','retry','done_no_buyer',
+                                  'identity_hold')
+                 AND (r.next_due_at IS NULL OR r.next_due_at<=?)
+                 AND r.attempt_count<
+                     coalesce(j.research_attempts_at_start,r.attempt_count)+3
+                 AND (SELECT count(*) FROM provider_call_audit pa
+                      WHERE pa.customer_id=c.id
+                        AND pa.task_name='discover_procurement_contacts_v1'
+                        AND substr(pa.started_at,1,10)=substr(?,1,10))<2
+               ORDER BY j.created_at,j.id LIMIT 1""",
+            (due,due)).fetchone()
+        if urgent:
+            return urgent
+    # Both historical held-EML reviews AND new pre-AI contact reviews
+    # prioritize research. The latter does not waste a first-touch writing
+    # call merely to create an EML/hold. Neither may bypass daily budget.
+    from lanjing_generic_recipient_review import ensure_schema
+    ensure_schema(conn)
+    # Old synthetic and migrated provider audit tables may not have receipt
+    # provenance. In that case count all records conservatively; only known
+    # no-execution receipt sources are excluded when the column exists.
+    audit_fields={str(r["name"]) for r in conn.execute(
+        "PRAGMA table_info(provider_call_audit)")}
+    proven_reuse_clause=(
+        """ AND COALESCE(a.receipt_source,'') NOT IN
+                       ('cached','verified_prior_provider_receipt_replay',
+                        'deduplicated_no_call')"""
+        if "receipt_source" in audit_fields else "")
+    new_receipt_clause=(
+        "AND pa.receipt_source='new_codex_execution'"
+        if "receipt_source" in audit_fields else "")
+    import account_limit_config as LIMIT
+    eligible=[]
+    if LIMIT.per_account(conn,"procurement_daily"):
+        eligible=[x["id"] for x in LIMIT.accounts(conn)
+                  if SCHED.reserve_budget(_provider_research_budget(conn,due,owner_user_id=x["id"]),False)["eligible"]]
+    owner_order=("CASE WHEN c.owner_user_id IN ("+",".join("?" for _ in eligible)+") THEN 0 ELSE 1 END," if eligible else "")
+    import prospect_procurement_first_v3 as STAGE
+    prospect_order=("WHEN c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm') AND NOT EXISTS(SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id AND m.sent_at IS NOT NULL) THEN 1" if STAGE.enabled() else "")
+    import prospect_post_promotion_v3 as POST
+    capacity_owners=[]
+    if POST.enabled() and eligible:
+        import approval_budget_service as ABS
+        capacity_owners=[u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
+    conversion_order=("WHEN c.owner_user_id IN ("+",".join("?" for _ in capacity_owners)+") AND EXISTS(SELECT 1 FROM tasks vt WHERE vt.customer_id=c.id AND vt.status='open' AND vt.task_type='prospect_post_promotion_v3' AND vt.processing_state='v3_procurement_wait') THEN 0" if capacity_owners else "")
+    business_gate=("AND NOT EXISTS (SELECT 1 FROM tasks bt WHERE bt.customer_id=c.id AND bt.status='open' AND bt.task_type='prospect_post_promotion_v3' AND bt.processing_state IN ('v3_business_evidence_due','v3_business_evidence_running','v3_business_evidence_review'))" if POST.enabled() else "")
+    import lanjing_intake_dependency_recovery as DEP
+    if DEP.enabled():
+        business_gate+=""" AND (c.excluded=0 OR (
+             c.source_primary='Customer Intake' AND c.status='待背调'
+             AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除'
+             AND EXISTS(SELECT 1 FROM crm_intake_trial_jobs it WHERE it.customer_id=c.id
+                 AND it.stage NOT IN ('category_evidence_waiting','domain_research_pending','auto_deferred_no_domain'))
+             AND COALESCE(trim(c.country),'')<>'')) """
+    prospect_done_due=("OR (r.status='done' AND r.next_due_at<=? AND c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if STAGE.enabled() else "")
+    return conn.execute(
+        f"""SELECT c.* FROM customers c
+           LEFT JOIN crm_procurement_research r ON r.customer_id=c.id
+           WHERE IFNULL(c.merged_into,'')=''
+             AND COALESCE(r.status,'')<>'result_review'
+             {business_gate}
+             AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')
+             AND COALESCE(c.domain,'')<>''
+             AND (c.excluded=0 OR (
+                  c.source_primary='Customer Intake' AND c.status='待背调'))
+             AND c.status IN ('待开发','待背调','已发邮件','已发WhatsApp','已双渠道发送')
+             -- A single customer must never burn every new-AI research slot
+             -- in the same day, even if another pipeline reopens its review.
+             AND (SELECT COUNT(*) FROM provider_call_audit a
+                  WHERE a.task_name='discover_procurement_contacts_v1'
+                    AND a.customer_id=c.id
+                    AND substr(a.started_at,1,10)=substr(?,1,10)
+                    {proven_reuse_clause})<2
+             AND (
+                  r.customer_id IS NULL
+                  OR r.version<>?
+                  OR (r.status='retry' AND r.attempt_count<3
+                      AND r.next_due_at<=?)
+                  OR (r.status='deferred' AND r.next_due_at<=?)
+                  OR (r.status='identity_hold' AND r.next_due_at<=?)
+                  OR (r.status='done_no_buyer'
+                      AND r.next_due_at<=?)
+                  {prospect_done_due}
+                  -- One bounded recovery for *previously persisted* malformed
+                  -- legal-suffix queries that exhausted every source lane.
+                  -- Do not reset the audit/count or retry proper no-buyer
+                  -- records before their normal cooldown.
+                  OR (r.status='done_no_buyer' AND r.attempt_count=1
+                      AND json_valid(r.queries_json)
+                      AND EXISTS (
+                        SELECT 1 FROM json_each(r.queries_json) q
+                        WHERE instr(coalesce(
+                            json_extract(q.value,'$.query'),''),' ., .')>0
+                          AND json_extract(q.value,'$.status')=
+                              'off_topic_results_not_company_evidence'))
+                  OR (r.status='running' AND r.updated_at<?)
+                  OR EXISTS (
+                    SELECT 1 FROM lanjing_generic_prewrite_reviews pw
+                    WHERE pw.customer_id=c.id AND pw.state='research'
+                      AND pw.deadline_date>=substr(?,1,10)
+                      AND (SELECT COUNT(DISTINCT pa.id)
+                           FROM provider_call_audit pa
+                           WHERE pa.customer_id=c.id
+                             AND pa.task_name='discover_procurement_contacts_v1'
+                             AND pa.started_at>=pw.started_at
+                             AND pa.status='completed'
+                             {new_receipt_clause})<2
+                      AND (r.customer_id IS NULL
+                        OR (r.status IN ('retry','deferred','identity_hold',
+                                        'done_no_buyer')
+                            AND r.next_due_at<=?)
+                        OR (r.status IN ('deferred','done_no_buyer')
+                            AND r.updated_at<pw.started_at))
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM lanjing_generic_draft_reviews g
+                    JOIN email_outbox m ON m.id=g.email_id
+                    WHERE g.customer_id=c.id AND g.state IN
+                        ('research','waiting_qualified_contact')
+                      AND m.status='awaiting_approval'
+                      AND m.approval_status='awaiting_approval'
+                      AND m.review_held_at IS NOT NULL
+                      AND g.deadline_date>=substr(?,1,10)
+                      AND g.research_attempts<2
+                      AND (r.customer_id IS NULL
+                           OR (r.status IN
+                                ('retry','deferred','identity_hold','done_no_buyer')
+                               AND r.next_due_at<=?)
+                           OR (r.status='deferred'
+                               AND substr(r.next_due_at,1,10)<=substr(?,1,10))
+                           OR (r.status='done_no_buyer'
+                               AND r.updated_at < g.started_at
+                               AND g.research_attempts=0))
+                  )
+             )
+           ORDER BY {owner_order}
+             CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM lanjing_generic_prewrite_reviews pw
+                 WHERE pw.customer_id=c.id AND pw.state='research'
+                   AND pw.deadline_date>=substr(?,1,10)
+                   AND (SELECT COUNT(DISTINCT pa.id)
+                        FROM provider_call_audit pa
+                        WHERE pa.customer_id=c.id
+                          AND pa.task_name='discover_procurement_contacts_v1'
+                          AND pa.started_at>=pw.started_at
+                          AND pa.status='completed'
+                          {new_receipt_clause})<2
+                   AND (r.customer_id IS NULL
+                     OR (r.status IN ('retry','deferred','identity_hold',
+                                     'done_no_buyer') AND r.next_due_at<=?)
+                     OR (r.status IN ('deferred','done_no_buyer')
+                         AND r.updated_at<pw.started_at))
+               ) THEN -2
+               WHEN EXISTS (
+                 SELECT 1 FROM lanjing_generic_draft_reviews g
+                 JOIN email_outbox m ON m.id=g.email_id
+                 WHERE g.customer_id=c.id AND g.state IN
+                        ('research','waiting_qualified_contact')
+                   AND m.status='awaiting_approval'
+                   AND m.approval_status='awaiting_approval'
+                   AND m.review_held_at IS NOT NULL
+                   AND g.deadline_date>=substr(?,1,10)
+                   AND g.research_attempts<2
+                   AND (r.customer_id IS NULL
+                        OR (r.status IN
+                             ('retry','deferred','identity_hold','done_no_buyer')
+                            AND r.next_due_at<=?)
+                        OR (r.status='deferred'
+                            AND substr(r.next_due_at,1,10)<=substr(?,1,10))
+                        OR (r.status='done_no_buyer'
+                            AND r.updated_at < g.started_at
+                            AND g.research_attempts=0))
+               ) THEN -1
+               -- Phone-only cards with completed first-party identity are
+               -- otherwise trapped in intake research-deferred. Prioritize
+               -- their bounded independent buyer search over generic leads;
+               -- this is research priority, not contact/send eligibility.
+               WHEN EXISTS (
+                 SELECT 1 FROM crm_intake_trial_jobs t
+                 JOIN crm_intake_research_jobs j ON j.customer_id=t.customer_id
+                 WHERE t.customer_id=c.id
+                   AND t.stage='card_phone_research_deferred'
+                   AND t.outbox_id IS NULL AND j.status='done'
+                   AND json_valid(j.result_json)
+                   AND CAST(json_extract(j.result_json,'$.official_evidence')
+                            AS INTEGER)>0
+               ) THEN 0
+               {conversion_order}
+               {prospect_order}
+               WHEN EXISTS (
+                 SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id
+                   AND m.status IN ('draft','awaiting_approval')
+               ) THEN 1 ELSE 2 END,
+             c.created_at DESC
+           LIMIT 1""",(due,VERSION,due,due,due,due,
+                         *((due,) if STAGE.enabled() else ()),
+                         (dt.datetime.strptime(due[:19],"%Y-%m-%d %H:%M:%S")-
+                          dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                         due,due,
+                         due,due,due,
+                         *eligible,
+                         due,due,
+                         due,due,due,
+                         *capacity_owners)
+    ).fetchone()
+
+
+def _resolve_official_identity(customer, *, fetch_fn=None):
+    domain=str(customer.get("domain") or "").lower().removeprefix("www.")
+    if not domain or not re.fullmatch(r"[a-z0-9.-]+",domain):
+        return {"status":"identity_unresolved","reason":"missing_official_domain"}
+    fetcher=fetch_fn or (lambda url: _safe_fetch(url,company_name=""))
+    pages=[]
+    for suffix in ("/","/about"):
+        url="https://"+domain+suffix
+        if not _safe_url(url):continue
+        try:
+            text=fetcher(url)
+            if text:pages.append({"url":url,"text":str(text)[:12000]})
+        except (ValueError,OSError,httpx.HTTPError):
+            continue
+    return RESEARCH_CONTEXT.official_alias(customer,pages)
+
+
+def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakdown=False):
+    """Count new/uncertain model attempts, not proven cached receipt replays.
+
+    This is the CRM-local 12/day guard, unrelated to ChatGPT account UI
+    five-hour/weekly usage limits. Never infer remaining platform capacity
+    from the CRM database or a user screenshot.
+    """
+    day=str(current or now_str())[:10]
+    import provider_efficiency_guard as EFFICIENCY
+    import account_limit_config as LIMIT
+    configured=LIMIT.enabled(conn)
+    per_owner=LIMIT.per_account(conn,"procurement_daily")
+    maximum=(LIMIT.limits(conn)["procurement_daily"] if configured
+             else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY)
+    owners={}
+    historical=0
+    if per_owner or usage_breakdown:
+        for a in conn.execute("""SELECT a.id,a.skill_routing_json,c.owner_user_id
+               FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id
+               WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?""",(day,)):
+            try: recorded=(json.loads(a[1] or "{}") or {}).get("procurement_budget_owner")
+            except (ValueError,TypeError,AttributeError):recorded=None
+            owners[a[0]]=(recorded or a[2],bool(recorded))
+    new_or_uncertain=0
+    proven_no_call=0
+    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1"):
+        if str(row["started_at"])[:10]!=day:continue
+        if (per_owner or usage_breakdown) and owner_user_id:
+            attributed,recorded=owners.get(row["id"],(None,False))
+            if attributed!=owner_user_id:continue
+            if not recorded:historical+=1
+        if row["receipt_source"] in NO_NEW_PROVIDER_EXECUTION_SOURCES or row["status"] in ("quota_exhausted","quota_paused","deduplicated_no_call","provider_quota_wait"):
+            proven_no_call+=1
+        else:
+            new_or_uncertain+=1
+    return {
+        "day":day,
+        "max_new_provider_calls":maximum,
+        "new_or_uncertain_calls":new_or_uncertain,
+        "proven_receipt_reuses":proven_no_call,
+        "owner_user_id":owner_user_id,
+        "scope":"owner" if per_owner and owner_user_id else ("company" if configured and not per_owner else "legacy"),
+        "legacy_current_owner_estimate":historical,
+        "eligible":new_or_uncertain<maximum and (not configured or LIMIT.active_owner(conn,owner_user_id) or (not per_owner and owner_user_id is None)),
+    }
+
+
+def _merge_research_lead_audit(existing_json, latest_coverage, latest_findings):
+    """Never overwrite still-unverified named evidence on the next run.
+
+    Reuse the existing procurement-research JSON column; no live schema
+    migration. Record all model candidate dispositions, including rejected
+    citations, for diagnosis. Only corroborated weak-name hints can enter
+    the next AI research context, never the sendable contacts table.
+    """
+    try:
+        old=json.loads(existing_json or "[]")
+        if not isinstance(old,list):old=[]
+    except (ValueError,TypeError):
+        old=[]
+    old_ledger=[]
+    for step in old:
+        if isinstance(step,dict):
+            old_ledger.extend(x for x in step.get("candidate_dispositions") or []
+                              if isinstance(x,dict))
+            # The original production review ledger stored some name-only
+            # source hints BEFORE candidate_dispositions was introduced.
+            # Preserve those older research results on the very next retry
+            # rather than quietly discarding the pre-upgrade cohort.
+            for hint in step.get("unopened_research_hints") or []:
+                if not isinstance(hint,dict):continue
+                name=str(hint.get("name") or "").strip()
+                url=str(hint.get("source_url") or "").strip()
+                if not name or not _safe_url(url):continue
+                if any(str(x.get("name") or "").casefold()==name.casefold()
+                       and x.get("source_url")==url
+                       for x in step.get("candidate_dispositions") or []
+                       if isinstance(x,dict)):
+                    continue
+                old_ledger.append({
+                    "name":name,"reported_role":str(hint.get("reported_role") or "")[:100],
+                    "source_url":url,
+                    "model_excerpt":str(hint.get(
+                        "model_excerpt_for_followup") or "")[:360],
+                    "disposition":"research_hint_unverified",
+                    "reason":"carried_from_prior_review_ledger",
+                    "may_create_outreach":False})
+    new_ledger=[
+        x for step in latest_coverage if isinstance(step,dict)
+        for x in step.get("candidate_dispositions") or []
+        if isinstance(x,dict)]
+    combined={}
+    for entry in old_ledger+new_ledger:
+        name=str(entry.get("name") or "").strip()
+        url=str(entry.get("source_url") or "").strip()
+        if not name and not url:continue
+        key=(name.casefold(),url)
+        # Preserve most recent disposition and earlier evidence if absent.
+        prior=combined.get(key) or {}
+        combined[key]={**prior,**entry}
+    history=list(combined.values())
+    accepted={str(x.get("name") or "").casefold()
+              for x in latest_findings if x.get("name") and x.get("fetched")}
+    hints=[]
+    for item in history:
+        name=str(item.get("name") or "").strip()
+        if (not name or name.casefold() in accepted
+                or item.get("disposition")!="research_hint_unverified"
+                or not _safe_url(item.get("source_url") or "")):
+            continue
+        hints.append({
+            "name":name,
+            "reported_role":str(item.get("reported_role") or "")[:100],
+            "source_url":str(item["source_url"])[:550],
+            "evidence_grade":"model_citation_unopened",
+            "source_opened":False,"mailbox_verified":False,
+            "may_create_outreach":False,
+            "model_excerpt_for_followup":str(item.get("model_excerpt") or "")[:320],
+        })
+    # The complete candidate disposition ledger is preserved as bounded
+    # diagnostic evidence; only a short shortlist is sent to the model.
+    result=list(latest_coverage[:MAX_QUERIES+2])
+    result.append({
+        "category":"carryforward_ai_lead_audit",
+        "status":"research_only_non_sendable",
+        "candidate_dispositions":history,
+        "unopened_research_hints":hints,
+        "candidate_total":len(history),
+    })
+    return result[:MAX_QUERIES+3]
+
+
+def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,diagnostic=None):
+    """Research only; never changes existing email, scheduled job or approval."""
+    import dispatch_dependency_state as DS
+    diagnostic=diagnostic if diagnostic is not None else {}
+    diagnostic.update(phase="schema_and_selection",customer_id=None)
+    ensure_schema(conn)
+    conn.commit()
+    now=str(current or now_str())
+    # Global procurement worker lock protects selection. No reserved SQLite
+    # writer while scanning, reading evidence or building model context.
+    customer_row=_next_customer(conn,now)
+    if not customer_row:
+        conn.commit()
+        return {"action":"idle","research_only":True,"sent":False}
+    customer=dict(customer_row)
+    diagnostic.update(phase="admission_and_context",customer_id=customer["id"])
+    import procurement_schedule_policy as SCHED
+    manual=customer["id"] in SCHED.manual_requests(conn,now)
+    import prospect_procurement_first_v3 as STAGE
+    if STAGE.enabled() and not manual and STAGE.linked(conn,customer["id"]):
+        stage=STAGE.assessment(conn,customer["id"])
+        recovery=conn.execute("SELECT 1 FROM crm_contact_recovery_jobs WHERE customer_id=? AND state='researching'",(customer["id"],)).fetchone() if STAGE.table(conn,"crm_contact_recovery_jobs") else None
+        if stage["state"]=="buyer_route_ready" and not recovery:
+            next_due=(dt.datetime.fromisoformat(now)+dt.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute("""INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at)
+               VALUES(?,?,'done',0,?,'reused_verified_buyer_route',?,?)
+               ON CONFLICT(customer_id) DO UPDATE SET version=excluded.version,status='done',next_due_at=excluded.next_due_at,last_error=excluded.last_error,updated_at=excluded.updated_at""",
+               (customer["id"],VERSION,next_due,now,now))
+            conn.commit()
+            return {"action":"reused_verified_buyer_route","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False}
+    import lanjing_intake_dependency_recovery as DEP
+    if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
+        e=DEP.business_evidence(conn,customer["id"])
+        if not e["ready"]:
+            # Existing independently approved card route remains a draft-only
+            # exception, not a grant to spend procurement AI without evidence.
+            SCHED.defer(conn,customer["id"],now,e["reason"],SCHED.next_day(now))
+            conn.execute("""UPDATE crm_intake_trial_jobs SET stage='category_evidence_waiting',
+                last_error='insufficient_verified_business_category',updated_at=?
+                WHERE customer_id=? AND outbox_id IS NULL AND stage IN ('pending','retry','contact_research_pending')""",(now,customer["id"]))
+            conn.commit()
+            return {"action":"business_evidence_wait","customer_id":customer["id"],"reason":e["reason"],"provider_called":False,"sent":False}
+    admission=SCHED.reserve_budget(_provider_research_budget(conn,now,owner_user_id=customer.get("owner_user_id")),manual)
+    if not admission["eligible"]:
+        due=SCHED.next_day(now)
+        SCHED.defer(conn,customer["id"],now,admission["reason"],due)
+        conn.commit()
+        return {"action":"deferred","customer_id":customer["id"],"provider_budget":admission,
+                "next_due_at":due,"research_only":True,"sent":False,"provider_called":False}
+    original_name=customer["name"]
+    context=RESEARCH_CONTEXT.compact_context(conn,customer)
+    # Identity first. Product-grade labels such as 'ao-168' MUST NOT become
+    # search terms. Official-domain evidence can furnish a research alias,
+    # but never silently renames a production CRM customer.
+    conn.commit()
+    if RESEARCH_CONTEXT.suspicious_name(original_name):
+        identity=_resolve_official_identity(customer,fetch_fn=fetch_fn)
+        if identity.get("status")!="official_alias_for_research":
+            current_row=conn.execute(
+                "SELECT attempt_count FROM crm_procurement_research WHERE customer_id=?",
+                (customer["id"],)).fetchone()
+            attempt_count=int(current_row["attempt_count"]) if current_row else 0
+            next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
+                      dt.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                """INSERT INTO crm_procurement_research
+                   (customer_id,version,status,attempt_count,next_due_at,
+                    last_error,created_at,updated_at)
+                   VALUES (?,?,'identity_hold',?,?,?, ?,?)
+                   ON CONFLICT(customer_id) DO UPDATE SET
+                     version=excluded.version,status='identity_hold',
+                     next_due_at=excluded.next_due_at,
+                     last_error=excluded.last_error,updated_at=excluded.updated_at""",
+                (customer["id"],VERSION,attempt_count,next_due,
+                 "identity_presearch:"+str(identity.get("reason") or "unresolved"),
+                 now,now_str()))
+            conn.commit()
+            return {"action":"identity_hold","customer_id":customer["id"],
+                    "reason":identity.get("reason"),
+                    "provider_called":False,"search_credits_used":0,
+                    "sent":False,"research_only":True}
+        customer["research_aliases"]=[identity["name"]]
+        customer["name"]=identity["name"]
+        context["official_identity"]=identity
+        context["public_company"]["name"]=identity["name"]
+        context["public_company"]["stored_name"]=original_name
+        context["existing_source_urls"]=[identity["url"]]+[
+            u for u in context["existing_source_urls"] if u!=identity["url"]]
+    diagnostic["phase"]="claim_before_external_research"
+    DS.begin_immediate(conn)
+    live=conn.execute("SELECT name,domain,owner_user_id,excluded,merged_into FROM customers WHERE id=?",(customer["id"],)).fetchone()
+    if (not live or live["merged_into"] or live["name"]!=original_name or live["domain"]!=customer["domain"]
+        or live["owner_user_id"]!=customer.get("owner_user_id") or live["excluded"]!=customer.get("excluded")):
+        conn.rollback()
+        return {"action":"superseded","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False}
+    old=conn.execute("SELECT attempt_count FROM crm_procurement_research "
+                     "WHERE customer_id=?",(customer["id"],)).fetchone()
+    attempts=int(old["attempt_count"]) if old else 0
+    if old:
+        conn.execute(
+            """UPDATE crm_procurement_research
+               SET version=?,status='running',attempt_count=?,updated_at=?
+               WHERE customer_id=?""",
+            (VERSION,attempts+1,now,customer["id"]))
+    else:
+        conn.execute(
+            """INSERT INTO crm_procurement_research(
+                customer_id,version,status,attempt_count,created_at,updated_at)
+               VALUES(?,?,'running',1,?,?)""",(customer["id"],VERSION,now,now))
+    conn.commit()
+    # Max 12 *new* public-source AI research invocations per local day,
+    # plus independently enforced Provider circuit/usage limits.
+    import account_limit_config as LIMIT
+    owner=customer.get("owner_user_id")
+    diagnostic["phase"]="external_research"
+    with LIMIT.procurement_lock(conn,owner) as acquired:
+        budget=SCHED.reserve_budget(_provider_research_budget(conn,now,owner_user_id=owner),manual)
+        if not acquired:
+            budget["eligible"]=False
+            budget["reason"]="account_research_in_flight"
+        token=LIMIT.PROCUREMENT_OWNER.set(owner)
+        try:
+            result=investigate(customer,search_fn=search_fn,fetch_fn=fetch_fn,
+                               provider_fn=provider_fn,ai_allowed=budget["eligible"],
+                               research_context=context)
+        except Exception as exc:
+            # Unexpected infrastructure failure is not a no-buyer finding.
+            diagnostic["external_error"]=DS.error_detail(exc,"external_research",customer["id"])
+            raise
+        finally:LIMIT.PROCUREMENT_OWNER.reset(token)
+    diagnostic["phase"]="persist_research_result"
+    DS.begin_immediate(conn)
+    fresh=conn.execute(
+        "SELECT name,domain,merged_into,owner_user_id,excluded FROM customers WHERE id=?",
+        (customer["id"],)).fetchone()
+    if not fresh or fresh["merged_into"] or (
+            fresh["name"]!=original_name or fresh["domain"]!=customer["domain"]
+            or fresh["owner_user_id"]!=customer.get("owner_user_id") or fresh["excluded"]!=customer.get("excluded")):
+        conn.execute(
+            """UPDATE crm_procurement_research SET status='superseded',
+                 last_error='company_identity_changed',updated_at=?
+               WHERE customer_id=?""",(now_str(),customer["id"]))
+        conn.commit()
+        return {"action":"superseded","customer_id":customer["id"],
+                "research_only":True,"sent":False}
+    saved=persist(conn,customer,result)
+    unavailable=sum(x.get("status")=="unavailable"
+                    for x in result.get("coverage") or [])
+    no_matching_search_evidence=not any(
+        x.get("source_urls") or x.get("matching_sources")
+        for x in result.get("coverage") or []
+        if x.get("category")!="ai_live_public_source")
+    # A named R&D, technical or management lead (especially one with no
+    # literal email) is NOT completion of a purchasing-contact investigation.
+    # The former "any original page was fetched" completion condition marked
+    # the first Highgrade person as success while the AI buyer investigation
+    # was still daily-budget-deferred.
+    buyer=any(_sourced_buyer_route(x) for x in result.get("findings") or [])
+    # Off-topic hits are NOT a meaningful no-buyer finding. Even if an AI
+    # fallback returned successfully, zero independently attributable
+    # company sources plus zero buyer evidence deserves a bounded retry.
+    # Three attempts maximum before a 30-day cooldown, no infinite loop.
+    unreliable=(unavailable>=MAX_QUERIES or no_matching_search_evidence)
+    ai_status=str(result.get("ai_fallback_status") or "")
+    quota_wait=not buyer and ai_status=="provider_quota_wait"
+    status=("done" if buyer
+            else "deferred" if ai_status in ("daily_budget_deferred","provider_quota_wait")
+            else "retry" if unreliable and attempts<2
+            else "done_no_buyer")
+    # The no-buyer watch recurs monthly with the most recent evidence retained.
+    next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
+              dt.timedelta(days=1 if status in ("retry","deferred") else 30)
+              ).strftime("%Y-%m-%d %H:%M:%S")
+    if manual and status in ("done","done_no_buyer","retry") and SCHED.table(conn,"lanjing_manual_info_followup_requests"):
+        active_parallel=conn.execute("""SELECT 1 FROM lanjing_manual_info_followup_requests
+            WHERE customer_id=? AND mode='parallel' AND state IN ('research','verifying','drafted_partial')
+            AND deadline_date>=substr(?,1,10) LIMIT 1""",(customer["id"],SCHED.next_day(now))).fetchone()
+        if active_parallel and customer["id"] in SCHED.manual_requests(conn,now):
+            next_due=SCHED.next_day(now)
+    if ai_status=="daily_budget_deferred":
+        next_due=SCHED.next_day(now)
+    if quota_wait:
+        import email_ai_provider as AIP
+        state=AIP.quota_wait_state("discover_procurement_contacts_v1") or {}
+        reset=state.get("probe_after")
+        if reset:
+            next_due=dt.datetime.fromisoformat(reset).astimezone(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+    previous=conn.execute(
+        "SELECT queries_json FROM crm_procurement_research WHERE customer_id=?",
+        (customer["id"],)).fetchone()
+    combined_coverage=_merge_research_lead_audit(
+        previous["queries_json"] if previous else None,
+        result.get("coverage") or [],result.get("findings") or [])
+    conn.execute(
+        """UPDATE crm_procurement_research
+           SET status=?,next_due_at=?,queries_json=?,findings_json=?,
+               covered_sources_json=?,last_error=?,updated_at=?,
+               attempt_count=CASE WHEN ? THEN MAX(0,attempt_count-1) ELSE attempt_count END
+           WHERE customer_id=? AND version=? AND status='running'""",
+        (status,next_due,
+         json.dumps(combined_coverage,ensure_ascii=False),
+         json.dumps((result.get("findings") or [])[:16],ensure_ascii=False),
+         json.dumps(result.get("sources_checked") or [],ensure_ascii=False),
+         "provider_quota_wait" if quota_wait else budget.get("reason","daily_budget_exhausted") if ai_status=="daily_budget_deferred" else "public_sources_off_topic_or_unavailable" if status=="retry" else
+         "research_coverage_incomplete_low_frequency" if STAGE.enabled() and STAGE.linked(conn,customer["id"]) and status=="done_no_buyer" and (unreliable or ai_status!="completed") else None,
+         now_str(),int(quota_wait),customer["id"],VERSION))
+    conn.commit()
+    return {"action":status,"customer_id":customer["id"],"sources_checked":
+            result.get("sources_checked") or [],"new_contact_candidates":len(saved["created"]),
+            "provider_budget":budget,
+            "named_candidates":sum(bool(x["name"]) for x in saved["created"]),
+            "existing_contacts_enriched":len(saved.get("enriched") or []),
+            "research_metrics":result.get("research_metrics") or {},
+            "identity_source":context.get("official_identity"),
+            "cross_domain_requires_review":sum(
+                x.get("company_association")=="cross_domain_requires_verification"
+                for x in result.get("findings") or []),
+            "research_only":True,"sent":False,"email_mutations":0}
+
+
+def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
+              provider_fn=None,current=None):
+    from db import get_conn
+    import company_runtime_scope as SCOPE
+    import email_ai_provider as AIP
+    if SCOPE.active_company()!="LANJING":
+        return {"action":"wrong_company","researched":0,"sent":False}
+    if provider_fn is None and search_fn is None and AIP.quota_wait_state("discover_procurement_contacts_v1"):
+        return {"ok":True,"action":"provider_quota_wait","researched":0,"results":[],"sent":False,"outbound_created":False}
+    # Never touch live public search when a full orchestrator regression uses
+    # an isolated synthetic database but did not inject a fake searcher.
+    from db import _running_test_process
+    if _running_test_process() and search_fn is None:
+        return {"ok":True,"action":"mock_search_required_in_tests",
+                "researched":0,"sent":False}
+    import dispatch_dependency_state as DS
+    diagnostic={"phase":"connection","customer_id":None}
+    conn=None
+    try:
+        conn=get_conn()
+        diagnostic["phase"]="worker_lock_and_recovery"
+        import procurement_schedule_policy as SCHED
+        with SCHED.worker_lock(conn) as acquired:
+            if not acquired:return {"ok":True,"action":"worker_busy","researched":0,"sent":False}
+            ensure_schema(conn)
+            recovered=SCHED.recover_interrupted(conn,current)
+            import lanjing_intake_dependency_recovery as DEP
+            DEP.release_old_reservations(conn,current)
+            conn.commit()
+            items=[]
+            for _ in range(max(1,min(int(limit),2))):
+                item=_run_one(conn,search_fn=search_fn,fetch_fn=fetch_fn,
+                              provider_fn=provider_fn,current=current,diagnostic=diagnostic)
+                items.append(item)
+                if item["action"]=="idle":break
+            return {"ok":True,"version":VERSION,"researched":sum(
+                x["action"] not in ("idle","wrong_company") for x in items),
+                "results":items,"sent":False,"outbound_created":False}
+    except Exception as exc:
+        if conn is not None:conn.rollback()
+        detail=DS.error_detail(exc,diagnostic["phase"],diagnostic["customer_id"])
+        import logging
+        logging.getLogger(__name__).error("Procurement research failed: %s",json.dumps(detail,ensure_ascii=False))
+        return {"ok":False,**detail,"research_only":True,"sent":False,"outbound_created":False}
+    finally:
+        if conn is not None:conn.close()
+
+
+
+def _first_party_published_related_domain(conn,customer_id,company_domain,mail_host):
+    """Cross-domain procurement alias is usable only with two independent ties.
+
+    (1) Original association/exhibitor source explicitly lists the buying
+    company's procurement address (checked by _extract+persist).
+    (2) The customer's OWN official website publicly lists at least one
+    company contact on that same email domain, independently captured by
+    the first-party CRM crawler. This is company-domain association, NOT
+    proof of employment/mailbox owner.
+    """
+    expected=str(company_domain or "").lower().removeprefix("www.")
+    host=str(mail_host or "").lower().strip()
+    if not expected or not host:return False
+    for row in conn.execute(
+        """SELECT source,email FROM contacts
+           WHERE customer_id=? AND source LIKE 'Agent官网研究:%'
+             AND email IS NOT NULL AND verify_result NOT IN
+                  ('退信','无MX','语法非法','封禁')""",(customer_id,)).fetchall():
+        source=str(row["source"] or "")
+        origin=source.split("Agent官网研究:",1)[-1]
+        origin_host=str(urlparse(origin).hostname or "").lower().removeprefix("www.")
+        email_host=str(row["email"] or "").lower().rpartition("@")[2]
+        if ((origin_host==expected or origin_host.endswith("."+expected))
+                and email_host==host):
+            return True
+    return False
+
+
+def verify_pending_departments(conn, *, check_fn=None, limit=2):
+    """MX-only check for sourced purchase-department aliases.
+
+    Same-domain mailboxes or separately corroborated cross-domain corporate
+    aliases can be MX-checked; unresolved cross-domain, search-index-only
+    leads and explicit DNC/bounces remain held. MX never proves mailbox owner.
+    """
+    import emailcheck as EC
+    from db import _running_test_process
+    if _running_test_process() and check_fn is None:
+        return {"checked":0,"verified":0,"reason":"no_real_mx_in_tests"}
+    check=check_fn or EC.check
+    rows=conn.execute(
+        """SELECT ct.*, c.domain AS company_domain
+           FROM contacts ct JOIN customers c ON c.id=ct.customer_id
+           WHERE ct.source LIKE ?
+             AND ct.verify_result='待核验'
+             AND ct.email IS NOT NULL
+             AND ct.is_do_not_send=0
+             AND ct.verify_note IN ('external_agent_unverified_needs_research', 'public_cross_domain_or_identity_unverified_needs_research')
+             AND IFNULL(c.merged_into,'')=''
+           ORDER BY ct.id LIMIT 30""",(SOURCE_PREFIX+"%",)).fetchall()
+    checked=0;verified=0
+    for raw in rows:
+        if checked>=max(1,min(limit,4)):break
+        row=dict(raw);email=str(row["email"]).strip().lower()
+        if not PURPOSE.cold_referral_eligible(row):continue
+        if "企业主体待核（官网未独立确认）" in str(row.get("notes") or ""):continue
+        local,_,host=email.partition("@")
+        domain=str(row["company_domain"] or "").lower().removeprefix("www.")
+        supported_domain=bool(host==domain or host.endswith("."+domain))
+        first_party_link=(
+            _first_party_published_related_domain(
+                conn,row["customer_id"],domain,host)
+            if not supported_domain else False)
+        if (not DEPT.match(local) or not domain
+            or not (supported_domain or first_party_link)
+            or "证据等级：已读取源页面" not in str(row.get("notes") or "")):
+            continue
+        # Never retry a known bounced address via the department lane.
+        if conn.execute(
+            "SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? "
+            "LIMIT 1",(email,)).fetchone():continue
+        checked+=1
+        try:
+            result=check(email,check_mx=True)
+            if str(result.get("result") or "")!="通过" or (
+                    str(result.get("mx_status") or "")!="ok"):
+                continue
+            changed=conn.execute(
+                """UPDATE contacts SET email_mx=1,verify_result='通过',
+                   verified_at=?,verify_note=?
+                   WHERE id=? AND verify_result='待核验' AND is_do_not_send=0""",
+                (now_str(),
+                 ("公开名录采购部门邮箱MX技术通过"
+                  + ("；官网关联域名得到额外佐证" if first_party_link else "")
+                  + "；不证明具体邮箱收件人、当前职务或购买意向"),
+                 row["id"])).rowcount
+            if changed:verified+=1
+        except Exception:
+            continue
+    return {"checked":checked,"verified":verified,
+            "sent":False,"outbound_created":False}
+
+
+GENERIC_NAMED_VERIFY_NOTE = "current_first_party_named_role_and_mx_verified"
+
+
+def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
+                                            check_fn=None, limit=2):
+    """Verify sourced named buyers for the finite 2026-11-23 review cohort.
+
+    Re-fetch a live FIRST-PARTY company page containing the actual company,
+    person's full name, purchase role and literal email. Then separately
+    verify MX. An indexed snippet/PDF, AI citation or MX alone is insufficient.
+    Does not approve, send, or create any email.
+    """
+    from db import _running_test_process
+    if _running_test_process() and (fetch_fn is None or check_fn is None):
+        return {"checked":0,"verified":0,"reason":"mock_required_in_tests"}
+    import emailcheck as EC
+    fetch=fetch_fn or _safe_fetch
+    check=check_fn or EC.check
+    manual_exists=bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='lanjing_manual_info_followup_requests'").fetchone())
+    manual_clause=(
+        """ OR EXISTS(
+            SELECT 1 FROM lanjing_manual_info_followup_requests mr
+            WHERE mr.customer_id=ct.customer_id
+              AND mr.state IN ('research','verifying','ready',
+                               'generation_retry','drafted_partial'))"""
+        if manual_exists else "")
+    import prospect_procurement_first_v3 as STAGE
+    prospect_clause=(" OR (c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if STAGE.enabled() else "")
+    rows=conn.execute(
+        f"""SELECT ct.*,c.name company_name,c.domain company_domain
+           FROM contacts ct JOIN customers c ON c.id=ct.customer_id
+           WHERE ct.source LIKE ? AND ct.verify_result='待核验'
+             AND ct.name IS NOT NULL AND ct.email IS NOT NULL
+             AND ct.role IS NOT NULL AND ct.is_do_not_send=0
+             AND IFNULL(c.merged_into,'')='' AND c.excluded=0
+             AND (EXISTS(SELECT 1 FROM lanjing_generic_draft_reviews g
+                        WHERE g.customer_id=ct.customer_id
+                          AND g.state IN ('research','waiting_qualified_contact'))
+                 {manual_clause} {prospect_clause})
+            ORDER BY ct.id LIMIT 200""",(SOURCE_PREFIX+"%",)).fetchall()
+    checked=0;verified=0;skipped_same_day=0;recheck_deferred=0
+    day=now_str()[:10]
+    for raw in rows:
+        if checked>=max(1,min(int(limit),3)):break
+        contact=dict(raw)
+        if not PURPOSE.cold_referral_eligible(contact):continue
+        if str(contact.get("verify_note") or "").startswith(
+                "named_source_recheck_deferred:"+day+":"):
+            skipped_same_day+=1
+            continue
+        email=str(contact.get("email") or "").strip().lower()
+        domain=str(contact.get("company_domain") or "").lower().removeprefix("www.")
+        host=email.rpartition("@")[2]
+        url=str(contact.get("source") or "")[len(SOURCE_PREFIX):]
+        source_host=str(urlparse(url).hostname or "").lower().removeprefix("www.")
+        path=urlparse(url).path.lower()
+        if (not domain or not host or not (host==domain or host.endswith("."+domain))
+                or not source_host or not
+                (source_host==domain or source_host.endswith("."+domain))
+                or not _safe_url(url) or
+                path.endswith(".pdf") or any(x in path for x in (
+                    "/archive","/old-","/past-","/events/","/exhibitions/"))
+                or "证据等级：已读取源页面" not in str(contact.get("notes") or "")
+                or str(contact.get("role_class") or "") not in (
+                    "采购","技术研发","生产","管理层","商务")):
+            continue
+        if conn.execute(
+                """SELECT 1 FROM events WHERE
+                   lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1""",
+                (email,)).fetchone():
+            continue
+        checked+=1
+        verified_now=False
+        failure_reason="source_name_role_email_not_together"
+        try:
+            body=fetch(url,contact["company_name"])
+            supported=_independently_supported_ai_person(
+                body,{"name":contact["company_name"],"domain":domain,
+                      "research_domain_unconfirmed":"企业主体待核（官网未独立确认）" in str(contact.get("notes") or "")},
+                url,{"name":contact["name"],"email":email,
+                     "job_title":contact["role"]})
+            if not supported or supported.get("email")!=email:
+                continue
+            mx=check(email,check_mx=True)
+            if (mx.get("result")!="通过" or mx.get("mx_status")!="ok"):
+                failure_reason="mail_domain_mx_not_passed"
+                continue
+            changed=conn.execute(
+                """UPDATE contacts SET verify_result='通过',email_mx=1,
+                   verified_at=?,verify_note=?
+                   WHERE id=? AND verify_result='待核验'
+                     AND is_do_not_send=0 AND email=?""",
+                (now_str(),GENERIC_NAMED_VERIFY_NOTE,contact["id"],email)).rowcount
+            if changed:
+                verified+=1
+                verified_now=True
+        except Exception as exc:
+            failure_reason="original_fetch_or_mx_error_"+type(exc).__name__
+        finally:
+            if not verified_now:
+                # Failed original-page verification must NEVER be promoted.
+                # Record the precise failure and avoid repeatedly consuming
+                # the 3-minute orchestrator lane with the same two people.
+                conn.execute(
+                    """UPDATE contacts SET verify_note=?
+                       WHERE id=? AND verify_result='待核验'
+                         AND is_do_not_send=0""",
+                    ("named_source_recheck_deferred:"+day+":"+
+                     failure_reason,contact["id"]))
+                recheck_deferred+=1
+    return {"checked":checked,"verified":verified,
+            "recheck_deferred":recheck_deferred,
+            "skipped_same_day":skipped_same_day,
+            "sent":False,"outbound_created":False}

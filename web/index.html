@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>澜晶客户开发 CRM</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#161a21" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="澜晶 CRM" />
+  <script>
+    (() => {
+      try {
+        if (localStorage.getItem("luoke-crm-theme") === "light") {
+          document.documentElement.dataset.theme = "light";
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css?v=80" />
+  <link rel="stylesheet" href="/knowledge.css?v=1" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">澜晶客户开发 CRM<span class="sub">Qingdao Lanjing Chemical · 唯一活跃工作区</span></div>
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-view="today">今日 <span class="dot" id="tabDot"></span><span class="tab-count" id="todayAiAnswerCount" aria-label="AI 待回答问题数量"></span></button>
+      <button class="tab" data-view="agentlog" id="agentLogTab" style="display:none">Agent 日志</button>
+      <button class="tab" data-view="approvals">待审批 <span class="dot" id="approvalDot"></span><span class="tab-count" id="approvalPulseCount"></span></button>
+      <button class="tab" data-view="held">已挂起</button>
+      <button class="tab" data-view="customers">客户</button>
+      <button class="tab" data-view="prospects">潜客候选</button>
+      <button class="tab" data-view="tools">工具</button>
+      <button class="tab" data-view="notifications">消息 <span class="dot" id="notificationDot"></span></button>
+      <button class="tab" data-view="attention">异常 <span class="dot" id="attentionDot"></span></button>
+      <button class="tab" data-view="wa-inbox">WA消息 <span class="dot" id="waInboxDot"></span></button>
+      <button class="tab" data-view="board">看板</button>
+      <button class="tab" data-view="search">检索</button>
+      <button class="tab" data-view="knowledge">洛可历史知识</button>
+    </nav>
+    <div class="top-right">
+      <div class="stats" id="stats"></div>
+      <div class="top-actions">
+        <span class="session-identity" id="sessionIdentity" hidden aria-live="polite" title="当前 CRM 登录账号"></span>
+        <a class="session-logout" id="sessionLogout" href="/_auth/logout" hidden title="退出当前账号，返回统一登录页面">退出</a>
+        <button class="theme-toggle push-toggle" id="crmRunToggle" type="button" title="暂停或恢复 CRM 后台自动任务">● CRM 运行中</button>
+        <button class="theme-toggle push-toggle" id="pushToggle" type="button" title="iPhone 实时通知">🔔 通知</button>
+        <button class="theme-toggle refresh-toggle" id="refreshApp" type="button" aria-label="强制刷新页面" title="强制刷新页面">↻</button>
+        <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换为浅色主题" title="切换为浅色主题">
+          <span class="theme-icon" aria-hidden="true">☀</span>
+          <span class="theme-label">浅色</span>
+        </button>
+        <button class="access" id="accessChip" title="手机访问地址（点击复制）"></button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============ 双公司 / 共享客户知识 ============ -->
+  <main class="layout view" id="view-knowledge">
+    <div class="wide-pane knowledge-workbench">
+      <section class="knowledge-intro">
+        <div>
+          <p class="knowledge-eyebrow">共享客户知识（洛可永久只读）</p>
+          <h2>洛可历史客户知识 · 澜晶可引用</h2>
+          <p>客户认识过洛可，并不等于认识澜晶。历史采购需求和沟通偏好可用，澜晶首次开发、报价及样品全部独立计算。</p>
+        </div>
+        <div class="knowledge-lock-mark">首次发信尚未开启</div>
+      </section>
+      <div id="knowledgeStatus" class="knowledge-company-cards">
+        <div class="card">正在检查两家公司工作区…</div>
+      </div>
+      <section class="card knowledge-search-section">
+        <header>
+          <h3>共享客户知识库</h3>
+          <span>仅查历史事实 · 不会创建客户或发送邮件</span>
+        </header>
+        <div class="knowledge-search-bar">
+          <input id="knowledgeQ" type="search" placeholder="输入客户企业名、域名或 CUS-编号，如 Plexchem…" autocomplete="off">
+          <button id="knowledgeSearchBtn" class="primary" type="button">查询历史</button>
+        </div>
+        <div id="knowledgeResults" class="knowledge-results">
+          <div class="empty compact">搜索客户后，可以查看洛可历史采购需求、联系人和沟通偏好。</div>
+        </div>
+      </section>
+      <section id="knowledgeDetail" class="card knowledge-detail" hidden></section>
+    </div>
+  </main>
+
+  <!-- ============ 客户 ============ -->
+  <main class="layout view" id="view-customers">
+    <aside class="pane list-pane customer-list-v2">
+      <div class="filters customer-list-filters">
+        <input id="q" type="search" placeholder="搜索客户编号 / 公司 / 别名 / 域名…" />
+        <div class="row">
+          <select id="priority">
+            <option value="">全部优先级</option>
+            <option>A</option><option>B</option><option>C</option><option>D</option>
+          </select>
+          <select id="stage">
+            <option value="">全部阶段</option>
+            <option>准备</option><option>待发送</option><option>待回复</option>
+            <option>跟进中</option><option>已停止</option>
+          </select>
+        </div>
+        <div class="row">
+          <select id="excluded">
+            <option value="all">全部目标客户</option>
+            <option value="0">可准备开发</option>
+            <option value="1">历史限制 / 待复核</option>
+          </select>
+          <select id="order">
+            <option value="priority">按优先级</option>
+            <option value="recent">按最近互动</option>
+            <option value="name">按名称</option>
+            <option value="country">按国家</option>
+          </select>
+        </div>
+        <div class="row">
+          <button class="primary wide" id="btnNewCustomer" title="新建客户（同名/同域名会自动去重命中已有客户）">＋ 新增客户</button>
+        </div>
+        <button type="button" class="intake-guide-shortcut" id="btnCustomerIntakeGuide" title="四种添加客户方式及可复制的外部 AI Agent API 提示词">？添加客户教程 · 4 种方式 / Agent 提示词</button>
+      </div>
+      <div class="list" id="list"></div>
+      <div class="list-foot" id="listFoot"></div>
+    </aside>
+
+    <section class="pane detail-pane" id="detail">
+      <div class="empty">从左侧选择客户查看时间线</div>
+    </section>
+  </main>
+
+  <!-- ============ 潜客候选 ============ -->
+  <main class="layout view" id="view-prospects">
+    <div class="wide-pane prospect-workbench-v2">
+      <div class="card prospect-workbench-head">
+        <h3>潜客工作台 <span class="n">按业务动作处理，不需要先理解评分；加入 CRM 后再进入正式开发流程</span></h3>
+        <details class="prospect-guide">
+          <summary><b>第一次使用：按业务缺口处理</b> <span class="faint">先做最值得推进的，不用从“开始发现”开始</span></summary>
+          <div class="prospect-guide-grid">
+            <div><b>① 推荐开发</b><span>买家、产品和联系人基础证据都已成立，优先核对后加入 CRM。</span></div>
+            <div><b>② 买家明确 · 待产品证据</b><span>公司本身值得开发，但还不能确认具体牌号需求；先补应用/采购证据，不要硬推产品。</span></div>
+            <div><b>③ 有官网入口先转介</b><span>info、Sales/Management 等可以先请求转采购/技术负责人。</span></div>
+            <div><b>④ 缺联系人再研究</b><span>已有买家和产品证据时才优先找联系人；证据不清楚的放“待人工判断”。</span></div>
+          </div>
+          <div class="prospect-guide-note"><b>日常不用点“开始发现”：</b>只有现有队列不够、要开发新国家或新产品时才展开“寻找新潜客”。V2 Score、Source ROI 等只用于排查，不是日常操作入口。加入 CRM 也不会自动发送 Email/WhatsApp。</div>
+        </details>
+        <details class="discovery-results-panel" id="discoveryResultsPanel">
+          <summary>
+            <b>Discovery 筛选结果</b>
+            <span class="faint" id="discoveryResultsHeadline">查看本次 Run 与历史成果</span>
+          </summary>
+          <div class="discovery-results-toolbar">
+            <button type="button" class="mini primary" data-discovery-results-mode="current">本次筛选结果</button>
+            <button type="button" class="mini ghost" data-discovery-results-mode="history">Discovery 成果</button>
+            <span class="faint" id="discoveryResultsScope"></span>
+          </div>
+          <div class="discovery-achievement-filters" id="discoveryAchievementFilters" hidden>
+            <button type="button" class="mini primary" data-discovery-achievement-view="all">全部 <b data-discovery-achievement-count="all">0</b></button>
+            <button type="button" class="mini ghost" data-discovery-achievement-view="high">高价值 <b data-discovery-achievement-count="high">0</b></button>
+            <button type="button" class="mini ghost" data-discovery-achievement-view="promoted">已转 CRM <b data-discovery-achievement-count="promoted">0</b></button>
+            <button type="button" class="mini ghost" data-discovery-achievement-view="research">待研究 <b data-discovery-achievement-count="research">0</b></button>
+            <button type="button" class="mini ghost" data-discovery-achievement-view="excluded">已排除 <b data-discovery-achievement-count="excluded">0</b></button>
+          </div>
+          <div id="discoveryResultsSummary" class="faint" style="margin-top:8px">加载中…</div>
+          <div id="discoveryResultsBody" class="discovery-results-grid">
+            <div class="empty compact">暂无 Discovery 结果</div>
+          </div>
+        </details>
+        <div class="prospect-queue-strip" id="prospectQueueStrip">
+          <button class="prospect-queue-btn active" data-prospect-view="priority">
+            <span>优先处理</span><b data-prospect-count="priority">—</b><small>推荐 + 转介 + 找联系人</small>
+          </button>
+          <button class="prospect-queue-btn recommended" data-prospect-view="recommended">
+            <span>推荐开发</span><b data-prospect-count="recommended">—</b><small>优先加入 CRM</small>
+          </button>
+          <button class="prospect-queue-btn gateway" data-prospect-view="gateway">
+            <span>可转介开发</span><b data-prospect-count="gateway">—</b><small>已有官网入口，请求转采购/技术</small>
+          </button>
+          <button class="prospect-queue-btn buyer-evidence" data-prospect-view="buyer_evidence">
+            <span>买家明确 · 待产品证据</span><b data-prospect-count="buyer_evidence">—</b><small>Buyer ICP 已成立，具体牌号待验证</small>
+          </button>
+          <button class="prospect-queue-btn contacts" data-prospect-view="contacts">
+            <span>待找联系人</span><b data-prospect-count="contacts">—</b><small>先研究采购/技术</small>
+          </button>
+          <button class="prospect-queue-btn review" data-prospect-view="review">
+            <span>待人工判断</span><b data-prospect-count="review">—</b><small>补证据再决定</small>
+          </button>
+          <button class="prospect-queue-btn deferred" data-prospect-view="deferred">
+            <span>待复查</span><b data-prospect-count="deferred">—</b><small>暂缓中，到期自动回流</small>
+          </button>
+          <button class="prospect-queue-btn processed" data-prospect-view="processed">
+            <span>已处理</span><b data-prospect-count="processed">—</b><small>通常不用再管</small>
+          </button>
+          <button class="prospect-queue-btn all" data-prospect-view="all">
+            <span>全部候选</span><b data-prospect-count="all">—</b><small>含已处理</small>
+          </button>
+        </div>
+        <div class="prospect-business-toolbar">
+          <input id="prospectQ" type="search" placeholder="搜索公司名或域名…" />
+          <select id="prospectSourceFilter" aria-label="按潜客来源筛选">
+            <option value="all">全部来源</option>
+          </select>
+          <input id="prospectWorkView" type="hidden" value="priority" />
+          <span class="faint" id="prospectWorkSummary">加载中…</span>
+        </div>
+        <section class="source-quality-dashboard" aria-label="AQ-03C 真实获客转化">
+          <div class="row-flex" style="justify-content:space-between;align-items:center">
+            <span class="faint">AQ-03C · 按证据核对发现 → 人工晋升 → 商业进展</span>
+            <label class="faint" for="aq03ConversionDate">新发现日期
+              <input type="date" id="aq03ConversionDate" aria-label="AQ-03C 新发现日期（北京时间）" />
+            </label>
+          </div>
+          <div id="aq03ConversionDashboard"><span class="faint">正在读取真实转化…</span></div>
+        </section>
+        <section id="sourceQualityDashboard" class="source-quality-dashboard">
+          <div class="source-quality-head">
+            <div><b>来源质量与运行状态</b><span class="pill">V3</span></div>
+            <span class="faint">累计扫描记录 → 预筛 → 官网 → Research → Buyer ICP → Contactable → Qualified → Promoted</span>
+          </div>
+          <div class="empty">正在加载来源质量与运行状态…</div>
+        </section>
+        <details class="prospect-discovery-panel">
+          <summary><b>没有合适候选？再寻找新潜客</b> <span class="faint">高级功能 · 现有队列不够、要开发新国家或新产品时再用</span></summary>
+          <div class="discovery-product-presets">
+            <span class="faint">常用查询组合：</span>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="ao">AO 基础包</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="hals">HALS 常用包</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="uv">UV Absorber</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="fr">阻燃剂包</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="cable">Cable / Polyolefin</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="dbdpe">DBDPE</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="ao168">AO-168</button>
+            <button type="button" class="mini discovery-product-preset" data-product-preset="hals770">HALS-770</button>
+            <span class="faint" id="prospectProductPresetHint">点击后替换当前产品选择，可继续手工增减</span>
+          </div>
+          <div class="row-flex" style="margin-top:10px">
+            <select id="prospectProducts" multiple size="8" style="min-width:220px"></select>
+            <select id="prospectCountry" style="min-width:170px"></select>
+            <span class="faint" id="prospectMarketReference">市场参考：暂无</span>
+            <select id="prospectBuyerFitFilter">
+              <option value="all">全部 Buyer Fit</option>
+              <option value="reviewable">值得人工审核</option>
+              <option value="target_buyer">下游潜在买家</option>
+              <option value="distributor_buyer">分销/贸易买家</option>
+              <option value="mixed_peer_buyer">混合型：同行 + 潜在买家</option>
+              <option value="supplier_peer">同行供应商</option>
+            </select>
+            <button class="primary" id="btnStartDiscovery">开始发现</button>
+            <select id="prospectRunScope">
+              <option value="all">全部历史候选</option>
+              <option value="current">仅本次 Run 新发现</option>
+            </select>
+            <span class="muted" id="discoveryRunStatus">尚未启动</span>
+          </div>
+          <div class="faint" id="discoveryRunSummary" style="margin-top:8px"></div>
+          <div id="discoveryTaskQueue" class="discovery-task-queue" hidden></div>
+          <details class="prospect-system-details" style="margin-top:10px">
+            <summary><b>系统验证指标 / Source ROI / 设置</b> <span class="faint">日常开发可忽略</span></summary>
+            <div id="discoveryRoiSummary" style="margin-top:10px"></div>
+            <div id="tradeDataDecisionSummary" style="margin-top:10px"></div>
+            <div id="strategyProgressSummary" style="margin-top:10px"></div>
+            <details id="discoverySettingsPanel" style="margin-top:10px">
+              <summary><b>Discovery Settings</b> <span class="faint">只影响新建 Run，不会改已有候选/客户</span></summary>
+              <div id="discoverySettingsBody" style="margin-top:10px"><span class="faint">展开后加载设置…</span></div>
+            </details>
+          </details>
+        </details>
+      </div>
+      <div id="prospectsBody"><div class="empty">加载中…</div></div>
+    </div>
+  </main>
+
+  <!-- ============ 今日 ============ -->
+  <main class="layout view active" id="view-today">
+    <div class="wide-pane">
+      <div id="todayBody"><div class="empty">加载中…</div></div>
+    </div>
+  </main>
+
+  <!-- ============ 管理员：全公司 Agent 日志 ============ -->
+  <main class="layout view" id="view-agentlog">
+    <div class="wide-pane">
+      <section class="card agent-audit-page" id="agentExecutionAudit" hidden>
+        <div class="agent-audit-page-head">
+          <h2>全公司 Agent 任务日志</h2>
+          <p>管理员查看所有员工及后台 Agent 的执行记录。先看做了什么、实际结果和未推进原因；需要排查时再展开步骤与技术明细。</p>
+          <p class="faint">北京时间 · 仅查看最近 7 天运行日志 · 只读查询。完成检查不等于新增客户，也不等于生成或发送邮件。</p>
+        </div>
+        <div class="agent-audit-toolbar">
+          <label>日期 <input type="date" id="agentAuditDate"></label>
+          <label>记录类别 <select id="agentAuditSource">
+            <option value="all">全部执行记录</option>
+            <option value="orchestrator">定时检查与各步骤</option>
+            <option value="discovery">潜客搜索</option>
+            <option value="research">潜客研究与证据复核</option>
+            <option value="provider">AI 服务调用</option>
+            <option value="first_touch">首封准备与受阻原因</option>
+            <option value="acquisition">每日获客累计进度</option>
+            <option value="change">客户／任务真实变更</option>
+          </select></label>
+          <button type="button" class="mini primary" id="agentAuditApply">查询</button>
+          <button type="button" class="mini ghost" id="agentAuditRefresh">刷新本页</button>
+        </div>
+        <div id="agentAuditLoaded" class="faint" aria-live="polite"></div>
+        <div id="agentAuditRows" class="agent-audit-rows"></div>
+        <div class="agent-audit-pager">
+          <button type="button" class="mini ghost" id="agentAuditPrev">上一页</button>
+          <span id="agentAuditPageStatus" aria-live="polite">第 1 页</span>
+          <button type="button" class="mini ghost" id="agentAuditNext">下一页</button>
+          <label for="agentAuditPageNumber">跳转到第</label>
+          <input type="number" id="agentAuditPageNumber" min="1" step="1" value="1" aria-label="要跳转的页码">
+          <span>页</span>
+          <button type="button" class="mini primary" id="agentAuditJump">跳转</button>
+        </div>
+      </section>
+      <div id="agentLogNoAccess" class="empty">此页面仅供管理员查看。</div>
+    </div>
+  </main>
+
+  <!-- ============ 站内消息 ============ -->
+  <main class="layout view" id="view-notifications">
+    <div class="wide-pane operational-page-v2">
+      <div id="notificationsBody"><div class="empty">加载中…</div></div>
+    </div>
+  </main>
+
+  <!-- ============ 看板 ============ -->
+
+  <!-- ============ 异常处理中心 ============ -->
+  <main class="layout view" id="view-attention">
+    <div class="wide-pane operational-page-v2"><div id="attentionBody"><div class="empty">加载中…</div></div></div>
+  </main>
+
+  <!-- ============ 待审批邮件 ============ -->
+  <main class="layout view" id="view-approvals">
+    <div class="wide-pane operational-page-v2">
+      <div id="approvalsBody"><div class="empty">加载中…</div></div>
+    </div>
+  </main>
+  <!-- 独立挂起工作区：只读查看，不计入待审批、不自动恢复 -->
+  <main class="layout view" id="view-held">
+    <div class="wide-pane operational-page-v2">
+      <div id="heldEmailsBody"><div class="empty">加载挂起邮件…</div></div>
+    </div>
+  </main>
+
+  <!-- ============ WhatsApp 未关联消息 ============ -->
+  <main class="layout view" id="view-wa-inbox">
+    <div class="wide-pane operational-page-v2"><div id="waInboxBody"><div class="empty">加载中…</div></div></div>
+  </main>
+
+  <!-- ============ 看板 ============ -->
+  <main class="layout view" id="view-board">
+    <div class="wide-pane workspace-page-v2 board-page-v2">
+      <div class="board-page-body" id="boardBody"></div>
+    </div>
+  </main>
+
+  <!-- ============ 检索 ============ -->
+  <main class="layout view" id="view-search">
+    <div class="wide-pane workspace-page-v2 search-page-v2">
+      <div class="filters search-bar">
+        <input id="sq" type="search" placeholder="全文检索事件正文 / 主题 / 客户名，支持中文（如：碳氢树脂、AO-1010、MOQ）" />
+      </div>
+      <div id="searchBody"><div class="empty">输入关键字开始检索（正文、主题、客户名都在索引里）</div></div>
+    </div>
+  </main>
+
+  <!-- ============ 工具 ============ -->
+  <main class="layout view" id="view-tools">
+    <div class="wide-pane workspace-page-v2 tools-page-v2">
+      <nav class="subtabs" id="subtabs">
+        <button class="subtab" data-tool="website-inquiries">官网询盘监控</button>
+        <button class="subtab active" data-tool="dossier">资料台账</button>
+        <button class="subtab" data-tool="quotes">报价台账</button>
+        <button class="subtab" data-tool="gaps">字段补全</button>
+        <button class="subtab" data-tool="dups">重复合并</button>
+        <button class="subtab" data-tool="country-admission">国家准入</button>
+        <button class="subtab" data-tool="products">产品库</button>
+        <button class="subtab" data-tool="imports">导入审计</button>
+        <button class="subtab" data-tool="customer-intake">客户接入</button>
+        <button class="subtab" data-tool="email-address-check">邮箱地址检查</button>
+        <button class="subtab" data-tool="email-engagement-ops" style="display:none">邮件追踪运维</button>
+        <button class="subtab" data-tool="bounces">退信同步</button>
+        <button class="subtab" data-tool="replies">客户回复</button>
+        <button class="subtab" data-tool="ai-replies">AI回复分析</button>
+        <button class="subtab" data-tool="ai-provider">AI Provider</button>
+        <a class="subtab" id="mailRulesAuditLink" href="/mail-rules.html" style="display:none">邮件规则审计（管理员）</a>
+        <button class="subtab" data-tool="email-signature">邮件签名</button>
+        <button class="subtab" data-tool="followups">半自动跟进</button>
+        <button class="subtab" data-tool="p1-history">P1 风险历史</button>
+        <button class="subtab" data-tool="backups">备份</button>
+      </nav>
+      <div id="toolsBody"><div class="empty">加载中…</div></div>
+    </div>
+  </main>
+
+  <div id="modal" class="modal hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/knowledge.js?v=1"></script>
+  <script src="/customer_intake_guide.js?v=4"></script>
+  <script src="/admin_mailbox_m677.js?v=15"></script>
+  <script src="/smtp_settings_m736.js?v=4"></script>
+  <script src="/login_password_m683.js?v=2"></script>
+  <script src="/app.js?v=370"></script>
+  <script src="/mail-rules-nav.js?v=1"></script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>加入澜晶 CRM</title>
+  <style>
+    *{box-sizing:border-box}body{width:350px;margin:0;padding:17px;background:#f6f9fb;color:#172638;font:13px/1.5 system-ui,sans-serif}
+    h1{font-size:18px;margin:0 0 6px;color:#075d80}p{margin:4px 0 14px;color:#526172}
+    label{display:block;font-weight:600;margin:10px 0 3px}
+    input,textarea{width:100%;border:1px solid #cbd5df;border-radius:8px;padding:9px;background:white;font:inherit;outline-color:#0088b8}
+    button{width:100%;padding:11px;margin-top:14px;background:#067da5;border:0;border-radius:8px;color:white;font-weight:700;cursor:pointer}
+    button:disabled{opacity:.5;cursor:default}
+    #status{margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere}
+    .note{font-size:11px;color:#627384;margin-top:12px}
+  </style>
+</head>
+<body>
+  <h1>加入澜晶 CRM</h1>
+  <p>将当前浏览器打开的客户官网加入接入队列。</p>
+  <label for="crmUrl">CRM 公网地址（首次设置）</label>
+  <input id="crmUrl" type="url" placeholder="https://你的CRM域名" spellcheck="false">
+  <label for="token">专属 Agent Token（首次设置）</label>
+  <input id="token" type="password" placeholder="ljint_..." spellcheck="false" autocomplete="off">
+  <label for="company">公司名称（选填，需有可靠依据）</label>
+  <input id="company" placeholder="不确定则留空">
+  <label for="notes">备注（选填）</label>
+  <textarea id="notes" rows="2" placeholder="产品线、客户需求等"></textarea>
+  <label for="officialEmail">官网公开邮箱（选填）</label>
+  <input id="officialEmail" type="email" placeholder="info@客户官网域名">
+  <button id="submit">提交当前官网</button>
+  <div id="status" role="status" aria-live="polite"></div>
+  <div class="note">在官网联系页面发现邮箱时填写，可优先核查当前页面。邮箱尚未被系统证实；必须经过官网及 MX 核验，绝不自动发信。无名称线索仍需审核。</div>
+  <script src="popup.js"></script>
+</body>
+</html>

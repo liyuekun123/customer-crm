@@ -1,0 +1,31 @@
+name = "lanjing-email-engagement"
+main = "index.mjs"
+compatibility_date = "2026-11-01"
+workers_dev = false
+# Custom Domain creates/owns its DNS record on deploy; check for an existing
+# conflicting track CNAME first. Deploy ONLY after Cloudflare access and
+# tracking privacy policy are approved. Do not attach to crm.* or the website.
+[[routes]]
+pattern = "track.lanjingchemical.com"
+custom_domain = true
+# Create KV, queue, consumer, and secrets in the correct Cloudflare account.
+# No secret values are committed. Never reuse CRM user API tokens.
+[[kv_namespaces]]
+binding = "TRACKING_ROUTES"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[queues.producers]]
+binding = "EVENT_QUEUE"
+queue = "lanjing-email-engagement-events"
+
+[[queues.consumers]]
+queue = "lanjing-email-engagement-events"
+max_batch_size = 10
+max_retries = 10
+dead_letter_queue = "lanjing-email-engagement-dead"
+
+[vars]
+CRM_INGEST_URL = "https://crm.lanjingchemical.com/track/internal/ingest"
+
+# Secrets, set independently: PUBLISH_SECRET and INGEST_SECRET (>=32 chars).
+# Turn on CRM_EMAIL_ENGAGEMENT_MODE=live only after privacy and consent review.
