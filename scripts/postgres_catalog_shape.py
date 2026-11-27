@@ -6,6 +6,7 @@ runtime semantics require separately reviewed mappings before any real load.
 """
 from collections import Counter, defaultdict
 import hashlib
+import json
 import re
 from contextlib import closing
 from pathlib import Path
@@ -22,7 +23,7 @@ def source_catalog():
         c.execute("PRAGMA query_only=ON");c.execute("BEGIN")
         tables=sorted(r[1] for r in c.execute("PRAGMA main.table_list")
             if r[0]=="main" and r[2]=="table" and not r[1].startswith("sqlite_"))
-        data={};stats=Counter();details={"indexes":[],"fks":[],"defaults":[]}
+        data={};stats=Counter();details={"indexes":[],"fks":[],"defaults":[],"table_ddl":{},"special_indexes":[]}
         for t in tables:
             cols=c.execute("PRAGMA table_xinfo("+quote(t)+")").fetchall()
             if any(r[6] for r in cols):raise RuntimeError("Generated/hidden column requires mapping")
@@ -44,15 +45,21 @@ def source_catalog():
                     x=[v for v in c.execute("PRAGMA index_xinfo("+quote(r[1])+")") if v[5]]
                     if not r[4] and all(v[1]>=0 and v[4].upper()=="BINARY" for v in x):
                         details["indexes"].append((t,r[1],bool(r[2]),[(v[2],bool(v[3])) for v in x]))
+                    else:
+                        index_ddl=c.execute("SELECT sql FROM sqlite_schema WHERE name=?",(r[1],)).fetchone()[0]
+                        details["special_indexes"].append((t,r[1],bool(r[2]),[(v[2],bool(v[3]),v[4]) for v in x],bool(r[4]),index_ddl))
                 if r[4]:stats["partial_indexes"]+=1
             ddl=c.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(t,)).fetchone()[0]
+            details["table_ddl"][t]=ddl
             stats["autoincrement_tables"]+=int("AUTOINCREMENT" in ddl.upper())
-        stats["triggers"]=c.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]
+        trigger_rows=[tuple(r) for r in c.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' ORDER BY name")]
+        stats["triggers"]=len(trigger_rows)
+        details["trigger_digest"]=hashlib.sha256(json.dumps(trigger_rows,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
         c.rollback()
         return data,dict(stats),details
 
 
-def verify_shape(conn):
+def verify_shape(conn,*,extended=False):
     from psycopg import sql
     data,stats,details=source_catalog()
     schema="catalog_shape_only"
@@ -80,15 +87,24 @@ def verify_shape(conn):
         expected_pk=[(t,x["name"],x["pk"]) for t,cols in data.items() for x in sorted(cols,key=lambda x:x["pk"]) if x["pk"]]
         assert [tuple(r) for r in keys]==expected_pk
         mapped=verify_constraints(conn,schema,data,details)
+        additional={}
+        if extended:
+            from postgres_schema_p3 import install_remaining
+            additional=install_remaining(conn,schema,data,details)
+            assert additional["special_indexes"]+mapped["mapped"]["plain_indexes"]==stats["non_pk_indexes"]
+            assert additional["utc_text_defaults"]+mapped["mapped"]["literal_defaults"]==stats["defaults"]
+            assert additional["identity_columns"]==stats["autoincrement_tables"]
+            assert conn.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema=%s AND is_identity='YES'",(schema,)).fetchone()[0]==additional["identity_columns"]
+            assert conn.execute("SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgrelid IN (SELECT oid FROM pg_class WHERE relnamespace=(SELECT oid FROM pg_namespace WHERE nspname=%s))",(schema,)).fetchone()[0]==additional["target_triggers"]
         conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
     return {"ordinary_tables":len(data),"columns":len(rows),"primary_key_columns":len(keys),
             "column_shape_and_pk_match":True,"production_rows_loaded":0,"source_inventory":stats,
-            "candidate_constraints":mapped,
+            "candidate_constraints":mapped,"p3_candidates":additional,
             "remaining_unmapped":{
-                "non_pk_indexes":stats["non_pk_indexes"]-mapped["mapped"].get("plain_indexes",0),
+                "non_pk_indexes":stats["non_pk_indexes"]-mapped["mapped"].get("plain_indexes",0)-additional.get("special_indexes",0),
                 "fk_column_refs":stats["fk_column_refs"]-mapped["mapped"].get("fk_column_refs",0),
-                "defaults":stats["defaults"]-mapped["mapped"].get("literal_defaults",0),
-                "autoincrement_tables":stats["autoincrement_tables"],"triggers":stats["triggers"],
+                "defaults":stats["defaults"]-mapped["mapped"].get("literal_defaults",0)-additional.get("utc_text_defaults",0),
+                "autoincrement_tables":stats["autoincrement_tables"]-additional.get("identity_columns",0),"triggers":stats["triggers"]-additional.get("source_trigger_contracts",0),
                 "declared_nullable_pk_columns_for_data_audit":stats["declared_nullable_pk_columns"]},
             "complete_schema_mapping":False}
 
@@ -104,7 +120,7 @@ def verify_constraints(conn,schema,data,details):
         idx=name("idx_",table,index)
         stmt=sql.SQL("CREATE {}INDEX {} ON {} ({})").format(
             sql.SQL("UNIQUE " if unique else ""),ident(idx),obj(table),
-            sql.SQL(",").join(sql.SQL("{} {}").format(ident(c),sql.SQL("DESC" if desc else "ASC")) for c,desc in columns))
+            sql.SQL(",").join(sql.SQL("{} {}").format(ident(c),sql.SQL("DESC NULLS LAST" if desc else "ASC NULLS FIRST")) for c,desc in columns))
         with conn.transaction():conn.execute(stmt)
         r=conn.execute("""SELECT i.indisunique,i.indisvalid,i.indnkeyatts
             FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
