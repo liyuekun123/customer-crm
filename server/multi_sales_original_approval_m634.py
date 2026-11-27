@@ -24,6 +24,38 @@ import multi_sales_personal_release_m672 as PERSONAL_RELEASE
 import multi_sales_sent_parent_proof as SENT_PARENT
 
 
+def thread_errors(conn,row,*,repository=None):
+    """Original thread gates, independent of transport or approval authority."""
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    reasons=[]
+    def append(items):reasons.extend(x for x in items if x not in reasons)
+    if (not row.get('reply_to_inbound_id') and
+            (row.get('in_reply_to') or
+             row.get('references_json') not in (None,'','[]'))
+            and not SENT_PARENT.exact_parent(conn,row,repository=store)):
+        append(['邮件回复引用未匹配同一客户、联系人及本人邮箱的真实已发送邮件；禁止批准'])
+    if row.get("reply_to_inbound_id"):
+        parent=store.inbound_parent(row["reply_to_inbound_id"])
+        if not parent:
+            append(["回复的原始来信不存在"])
+        else:
+            inbound=dict(parent)
+            if (inbound.get("mailbox_account_id")!=row["mailbox_account_id"] or
+                inbound.get("customer_id")!=row["customer_id"] or
+                inbound.get("message_id")!=row.get("in_reply_to")):
+                append(["原线程与当前员工邮箱/客户/Message-ID 不匹配"])
+            if not THREAD.has_matching_parent_quote(row.get("body_text"),row.get("body_html"),inbound):
+                append(["回复正文缺少与真实父邮件一致的可见引用"])
+            message_id,refs=THREAD.reply_thread_fields(inbound)
+            try:stored=json.loads(row.get("references_json") or "[]")
+            except (ValueError,TypeError):stored=[]
+            if not message_id or stored!=refs:
+                append(["References 未严格对应原始父邮件"])
+
+    return reasons
+
+
 def inspect(conn,uid,email_id,expected_content_hash:str=""):
     row,account=DRAFT._mine(conn,uid,email_id)
     reasons=[]
@@ -65,29 +97,7 @@ def inspect(conn,uid,email_id,expected_content_hash:str=""):
     if not row.get("sender_identity_hash") or not row.get("signature_snapshot_hash"):
         append(["邮件缺少发件身份或签名版本锁定信息"])
 
-    if (not row.get('reply_to_inbound_id') and
-            (row.get('in_reply_to') or
-             row.get('references_json') not in (None,'','[]'))
-            and not SENT_PARENT.exact_parent(conn,row)):
-        append(['邮件回复引用未匹配同一客户、联系人及本人邮箱的真实已发送邮件；禁止批准'])
-    if row.get("reply_to_inbound_id"):
-        parent=conn.execute("SELECT * FROM email_inbound WHERE id=?",
-                            (row["reply_to_inbound_id"],)).fetchone()
-        if not parent:
-            append(["回复的原始来信不存在"])
-        else:
-            inbound=dict(parent)
-            if (inbound.get("mailbox_account_id")!=row["mailbox_account_id"] or
-                inbound.get("customer_id")!=row["customer_id"] or
-                inbound.get("message_id")!=row.get("in_reply_to")):
-                append(["原线程与当前员工邮箱/客户/Message-ID 不匹配"])
-            if not THREAD.has_matching_parent_quote(row.get("body_text"),row.get("body_html"),inbound):
-                append(["回复正文缺少与真实父邮件一致的可见引用"])
-            message_id,refs=THREAD.reply_thread_fields(inbound)
-            try:stored=json.loads(row.get("references_json") or "[]")
-            except (ValueError,TypeError):stored=[]
-            if not message_id or stored!=refs:
-                append(["References 未严格对应原始父邮件"])
+    append(thread_errors(conn,row))
 
     # All existing original approval rule families, not a custom shortcut.
     checks=(

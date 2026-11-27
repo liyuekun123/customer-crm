@@ -49,12 +49,15 @@ def next_plan(customer, ref=None):
     return PLAN.proposed(customer.get("country"),customer.get("tz"),ref=ref)
 
 
-def plan_errors(conn,row,action,ref=None):
+def plan_errors(conn,row,action,ref=None,*,repository=None):
     """Safety gate to run before approval and SMTP handoff."""
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     if not is_development(row):
         return []
     import lanjing_internal_delivery_selftest as SELFTEST
     if SELFTEST.is_selftest(row):
+        if store.dialect=="postgresql":return ["PG owner-test evidence not ported"]
         # Only a future scheduled test is allowed.  No send-now shortcut.
         if action in ('send_now','send_now_expired'):
             return ['内部投递测试必须人工批准并定时发送']
@@ -75,7 +78,7 @@ def plan_errors(conn,row,action,ref=None):
     # country/time zone merely to approve a reply. Still require an
     # explicit future Beijing-local schedule, and never allow send-now.
     import lanjing_web_form_reply_evidence as WEB_REPLY
-    if WEB_REPLY.verified_manual_form_response(conn,row):
+    if WEB_REPLY.verified_manual_form_response(conn,row,repository=store):
         if action in ("send_now","send_now_expired"):
             return ["官网询盘回复须由本人审批并确认定时，禁止立即发送"]
         raw=str(row.get("send_at_beijing") or "").strip()
@@ -110,7 +113,7 @@ def plan_errors(conn,row,action,ref=None):
         except (ValueError,TypeError,OverflowError):
             return ["人工指定的北京时间格式无效"]
         return []
-    cust=conn.execute("SELECT country,tz FROM customers WHERE id=?",(row.get("customer_id"),)).fetchone()
+    cust=store.country(row.get("customer_id"))
     if not cust:
         return ["开发邮件缺少客户国家/时区，禁止发送"]
     zone=SV.tz_for(cust["country"],cust["tz"])

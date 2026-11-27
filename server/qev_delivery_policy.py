@@ -9,34 +9,37 @@ def addresses(row):
 def available(conn):
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone())
 
-def errors(conn,row,*,require_missing=False):
+def errors(conn,row,*,require_missing=False,repository=None):
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     row=dict(row)
-    if not available(conn):
+    if not store.available("crm_qev_verifications"):
         return ["QEV 核验数据不可用"] if require_missing or Q.required() else []
     from sales_recipient_policy import actual_reply
     from lanjing_internal_delivery_selftest import is_selftest
-    if is_selftest(row):return []
+    if is_selftest(row):
+        if store.dialect=="postgresql":return ["PG owner-test evidence not ported"]
+        return []
     # Once QEV is commissioned (at least one paid audit), missing cached
     # proof is not an exception for the separate 4193 process, which does
     # not carry the QEV API key or CRM's AI-writing environment switch.
-    require_missing=require_missing or Q.required() or bool(conn.execute(
-        "SELECT 1 FROM crm_qev_api_audit LIMIT 1").fetchone())
+    require_missing=store.dialect=="postgresql" or require_missing or Q.required() or store.commissioned()
     issues=[]
     for addr in addresses(row):
-        raw=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(Q.normalize(addr),)).fetchone()
+        raw=store.qev(Q.normalize(addr))
         if raw and raw["verdict"]=="invalid":
             issues.append("QEV 已核实邮箱无效："+addr);continue
         from temporary_delivery_policy import cooldown
-        wait=cooldown(conn,addr)
+        wait=cooldown(conn,addr,repository=store)
         if wait:
             issues.append("临时投递失败，复核前暂停触达："+addr+"；最早 "+wait["until"]);continue
         if not raw and not require_missing:continue
-        a=Q.assess_cached(conn,raw,addr,customer_id=row.get("customer_id"),contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None)
+        a=Q.assess_cached(conn,raw,addr,customer_id=row.get("customer_id"),contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None,repository=store)
         if not a["allowed"]:issues.append("QEV 收件人待复核："+addr+" ("+str(a["reason"])+")")
     return issues
 
-def invalid_addresses(conn,row):
-    return [a for a in addresses(dict(row)) if Q.explicitly_invalid(conn,a)]
+def invalid_addresses(conn,row,*,repository=None):
+    return [a for a in addresses(dict(row)) if Q.explicitly_invalid(conn,a,repository=repository)]
 
 def hold_unapproved(conn,only_id=None):
     """Only unapproved, never handed off drafts; preserve content and thread."""

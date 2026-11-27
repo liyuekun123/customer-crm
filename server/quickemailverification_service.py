@@ -112,7 +112,7 @@ def normalize(email):
     return address
 
 
-def explicitly_invalid(conn,email):
+def explicitly_invalid(conn,email,*,repository=None):
     """Read-only exact-address QEV Invalid check for human approval gates.
 
     A third-party invalid verdict alone never permanently marks a person
@@ -121,12 +121,10 @@ def explicitly_invalid(conn,email):
     """
     addr=normalize(email)
     if not addr:return False
-    if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                     AND name='crm_qev_verifications'""").fetchone():
-        return False
-    row=conn.execute(
-        "SELECT status,verdict FROM crm_qev_verifications WHERE email=?",
-        (addr,)).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if not store.available("crm_qev_verifications"):return False
+    row=store.qev(addr)
     return bool(row and row["verdict"]=="invalid")
 
 
@@ -291,14 +289,12 @@ def _fresh(row, now):
                 (row["valid_until"] and row["valid_until"] > now)))
 
 
-def _contact_evidence(conn,email,customer_id=None,contact_id=None):
+def _contact_evidence(conn,email,customer_id=None,contact_id=None,*,repository=None):
     """Exact current CRM address and first-party/card evidence, not MX alone."""
-    import lanjing_contact_priority as P
-    clauses=["lower(trim(email))=?"];args=[normalize(email)]
-    if customer_id:clauses.append("customer_id=?");args.append(customer_id)
-    if contact_id:clauses.append("id=?");args.append(contact_id)
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     try:
-        rows=conn.execute("SELECT * FROM contacts WHERE "+" AND ".join(clauses),args).fetchall()
+        rows=store.exact_contacts(normalize(email),customer_id,contact_id)
         if len(rows)!=1:return None,"contact_missing_or_ambiguous"
         c=dict(rows[0])
     except sqlite3.Error:return None,"contact_evidence_unavailable"
@@ -307,10 +303,12 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None):
     if c.get("verify_result")!="通过" or c.get("email_mx")!=1 or not c.get("verified_at"):
         return c,"contact_technical_verification_pending"
     try:
-        if P.original_card_route(conn,c["customer_id"],c):
+        if store.original_card(c["customer_id"],c):
             return c,"original_card"
     except (sqlite3.Error,ValueError,KeyError,TypeError):pass
     source=str(c.get("source") or "")
+    if store.dialect=="postgresql" and source.startswith(("Customer Intake business card:","External Agent API:")):
+        return c,"card_evidence_not_ported"
     notes=str(c.get("notes") or "")
     verify=str(c.get("verify_note") or "")
     if source.startswith(("Agent官网研究:","Prospect Discovery / company_")):
@@ -323,52 +321,33 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None):
                 or "personal email printed in official profile" in verify and "current_first_party" in verify):
             return c,"official_independent_exact_verification"
     try:
-        if conn.execute("""SELECT 1 FROM email_inbound WHERE customer_id=?
-            AND lower(trim(from_addr))=? AND kind='reply' AND match_status='applied'
-            AND received_at_bj IS NOT NULL LIMIT 1""",(c["customer_id"],normalize(email))).fetchone():
+        if store.contact_reply(c["customer_id"],normalize(email)):
             return c,"actual_customer_reply"
     except sqlite3.Error:pass
     return c,"exact_address_evidence_missing"
 
-def historical_reachability(conn,email,*,customer_id=None):
+def historical_reachability(conn,email,*,customer_id=None,repository=None):
     """Exact-address observed correspondence, NOT a QEV vendor verdict.
     SMTP accepted without later failure is operational evidence, not proof of
     inbox delivery. Never override a later negative delivery event.
     """
     addr=normalize(email)
     if not addr:return None
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     try:
-        tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('email_outbox','email_inbound','email_bounces','email_temporary_delivery_failures')")}
+        tables=store.tables(("email_outbox","email_inbound","email_bounces","email_temporary_delivery_failures"))
         positive=[]
         if "email_outbox" in tables:
-            sql="""SELECT id,sent_at,delivery_status FROM email_outbox
-                WHERE lower(trim(to_addr))=? AND status='sent'
-                AND sent_at IS NOT NULL AND trim(IFNULL(smtp_message_id,''))<>''
-                AND (delivery_status='provider_delivered_correlated'
-                  OR (smtp_status='sent' AND delivery_status='smtp_accepted_all'))
-                AND last_bounce_at IS NULL"""
-            args=[addr]
-            if customer_id:sql+=" AND customer_id=?";args.append(customer_id)
-            row=conn.execute(sql+" ORDER BY sent_at DESC LIMIT 1",args).fetchone()
+            row=store.positive_sent(addr,customer_id)
             if row:positive.append((row["sent_at"],"smtp_accepted_no_observed_bounce" if row["delivery_status"]=="smtp_accepted_all" else "provider_delivered",row["id"]))
         if "email_inbound" in tables:
-            sql="""SELECT id,received_at_bj FROM email_inbound
-                WHERE lower(trim(from_addr))=? AND kind='reply' AND match_status='applied'
-                AND received_at_bj IS NOT NULL AND trim(IFNULL(message_id,''))<>''
-                AND ai_ignored_at IS NULL"""
-            args=[addr]
-            if customer_id:sql+=" AND customer_id=?";args.append(customer_id)
-            row=conn.execute(sql+" ORDER BY received_at_bj DESC LIMIT 1",args).fetchone()
+            row=store.positive_reply(addr,customer_id)
             if row:positive.append((row["received_at_bj"],"actual_customer_reply",row["id"]))
         if not positive:return None
         at,source,ref=max(positive)
-        # Later DSN evidence always wins, including policy/temporary errors.
-        if "email_bounces" in tables and conn.execute(
-            "SELECT 1 FROM email_bounces WHERE lower(trim(recipient))=? AND match_status='applied' AND bounced_at>=? LIMIT 1",(addr,at)).fetchone():return None
-        if "email_temporary_delivery_failures" in tables and conn.execute(
-            "SELECT 1 FROM email_temporary_delivery_failures WHERE lower(trim(recipient))=? AND occurred_at>=? LIMIT 1",(addr,at)).fetchone():return None
-        if "email_outbox" in tables and conn.execute(
-            "SELECT 1 FROM email_outbox WHERE lower(trim(to_addr))=? AND last_bounce_at>=? LIMIT 1",(addr,at)).fetchone():return None
+        for table in ("email_bounces","email_temporary_delivery_failures","email_outbox"):
+            if table in tables and store.later_negative(table,addr,at):return None
         return {"allowed":True,"reason":"historical_email_reachable","risk_level":"historical_reachability","evidence":source,"evidence_id":ref,"checked_at":at,"provider_called":False}
     except sqlite3.Error:
         return None
@@ -391,15 +370,15 @@ def _mark_historical(conn,addr,proof):
         (addr,proof["evidence"]+":"+proof["evidence_id"],proof["checked_at"],now))
 
 
-def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None):
+def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,repository=None):
     """QEV transport risk only; existing independent business route/approval
     policies remain authoritative, including sales-desk prohibition."""
     stamp=now or _now().strftime("%Y-%m-%d %H:%M:%S")
     from temporary_delivery_policy import cooldown
-    temporary=cooldown(conn,normalize(email),stamp)
+    temporary=cooldown(conn,normalize(email),stamp,repository=repository)
     if temporary:return {"allowed":False,**temporary}
     if row and row["verdict"]=="invalid":return {"allowed":False,"reason":"qev_blocked"}
-    history=historical_reachability(conn,email,customer_id=customer_id)
+    history=historical_reachability(conn,email,customer_id=customer_id,repository=repository)
     if history:return history
     if not _fresh(row,stamp):return {"allowed":False,"reason":"qev_verification_pending"}
     r=dict(row)
@@ -415,7 +394,7 @@ def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None):
         return result(True,None,risk_level="safe")
     if r.get("accept_all")!=1 and r.get("role_email")!=1:
         return result(False,"qev_uncertain",risk_reason="unexplained_provider_risk")
-    c,evidence=_contact_evidence(conn,email,customer_id,contact_id)
+    c,evidence=_contact_evidence(conn,email,customer_id,contact_id,repository=repository)
     if evidence in {"original_card","official_exact_address","official_independent_exact_verification","actual_customer_reply"}:
         return result(True,None,risk_level="evidence_supported",evidence=evidence)
     return result(False,"qev_uncertain",risk_reason=evidence)

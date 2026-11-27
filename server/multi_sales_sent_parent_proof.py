@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from approval_evidence_repository import EvidenceRepository
 
 _MID = re.compile(r"^<[A-Za-z0-9._%+@-]{3,250}>$")
 _QUOTE_TEXT = "------------------ Original Message ------------------"
@@ -24,16 +25,12 @@ def _conversation_subject(value: str) -> str:
 
 
 def verified_current_alex_account(
-    conn: sqlite3.Connection, owner_user_id: str, mailbox_account_id: str
+    conn: sqlite3.Connection, owner_user_id: str, mailbox_account_id: str, *, repository=None
 ) -> bool:
     """Confirm the REAL mailbox address, not a numeric 4192/4193 internal ID."""
     if owner_user_id!="usr_alex" or not mailbox_account_id:
         return False
-    account=conn.execute(
-        """SELECT address_normalized,company_id,channel,
-                  verification_status,enabled
-           FROM channel_accounts WHERE id=?""",(mailbox_account_id,)
-    ).fetchone()
+    account=(repository or EvidenceRepository(conn)).alex_account(mailbox_account_id)
     return bool(account
         and str(account["address_normalized"] or "").strip().casefold()
             =="alex@lanjingchemical.com"
@@ -44,7 +41,7 @@ def verified_current_alex_account(
 def verified_legacy_alex_source(
     conn: sqlite3.Connection, source: dict, *,
     customer_id: str, contact_id: str, to_addr: str,
-    owner_user_id: str, mailbox_account_id: str,
+    owner_user_id: str, mailbox_account_id: str, repository=None,
 ) -> bool:
     """A 4192 Alex SMTP success can parent a 4193 Alex reply.
 
@@ -55,7 +52,7 @@ def verified_legacy_alex_source(
     """
     mid=str(source.get("smtp_message_id") or "").strip()
     if not (verified_current_alex_account(
-                conn,owner_user_id,mailbox_account_id)
+                conn,owner_user_id,mailbox_account_id,repository=repository)
             and source.get("mailbox_account_id") is None
             and source.get("sales_owner_user_id") in (None,"usr_alex")
             and source.get("customer_id")==customer_id
@@ -74,12 +71,11 @@ def verified_legacy_alex_source(
         return False
     # The Message-ID must be unique across the whole outbox, not merely
     # within one customer.
-    rows=conn.execute("SELECT id FROM email_outbox WHERE smtp_message_id=?",
-                      (mid,)).fetchall()
+    rows=(repository or EvidenceRepository(conn)).message_ids(mid)
     return len(rows)==1 and rows[0]["id"]==source.get("id")
 
 
-def exact_parent(conn:sqlite3.Connection, row:dict)->dict|None:
+def exact_parent(conn:sqlite3.Connection, row:dict,*,repository=None)->dict|None:
     mid=str(row.get("in_reply_to") or "")
     if (not _MID.fullmatch(mid) or row.get("reply_to_inbound_id")
             or not row.get("customer_id") or not row.get("mailbox_account_id")
@@ -92,9 +88,7 @@ def exact_parent(conn:sqlite3.Connection, row:dict)->dict|None:
         return None
     if not isinstance(refs,list) or not refs:
         return None
-    parents=conn.execute("""SELECT * FROM email_outbox
-          WHERE smtp_message_id=? AND customer_id=?""",
-          (mid,row["customer_id"])).fetchall()
+    parents=(repository or EvidenceRepository(conn)).parent_rows(mid,row["customer_id"])
     if len(parents)!=1:
         return None
     p=dict(parents[0])
@@ -123,7 +117,7 @@ def exact_parent(conn:sqlite3.Connection, row:dict)->dict|None:
                 conn,p,customer_id=row["customer_id"],
                 contact_id=row.get("contact_id"),to_addr=row.get("to_addr"),
                 owner_user_id=row["sales_owner_user_id"],
-                mailbox_account_id=row["mailbox_account_id"]):
+                mailbox_account_id=row["mailbox_account_id"],repository=repository):
             return None
     elif (p["mailbox_account_id"] != row["mailbox_account_id"]
           or p.get("sales_owner_user_id")!=row["sales_owner_user_id"]):

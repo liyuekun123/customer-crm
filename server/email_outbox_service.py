@@ -336,7 +336,7 @@ def successful_sibling_dispatch(conn, row: Mapping[str, Any]) -> dict[str, Any] 
     return dict(hit) if hit else None
 
 
-def _verified_user_editor_origin(conn, row: Mapping[str, Any]) -> bool:
+def _verified_user_editor_origin(conn, row: Mapping[str, Any],*,repository=None) -> bool:
     """Classify authentic CRM editor drafts for recipient MX/form evidence.
 
     This is NOT an email approval/AI-provenance requirement. Manual editor
@@ -356,15 +356,8 @@ def _verified_user_editor_origin(conn, row: Mapping[str, Any]) -> bool:
         auth=meta.get("manual_recipient_authorization")
         if not isinstance(auth,dict) or auth.get("source")!="crm_user_editor":
             return False
-        created=conn.execute(
-            """SELECT 1 FROM change_log
-               WHERE entity='email_outbox' AND entity_id=?
-                 AND field='created' AND actor='web'
-                 AND old_value IS NULL
-                 AND new_value IN ('draft','awaiting_approval')
-                 AND changed_at=? LIMIT 1""",
-            (row["id"],row["created_at"]),
-        ).fetchone()
+        from approval_evidence_repository import EvidenceRepository
+        created=(repository or EvidenceRepository(conn)).editor_origin(row["id"],row["created_at"])
         return bool(created)
     except (TypeError,ValueError,sqlite3.DatabaseError):
         return False

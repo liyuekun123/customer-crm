@@ -17,16 +17,18 @@ def category(status,diagnostic=""):
 def available(conn):
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='email_temporary_delivery_failures' AND type='table'").fetchone())
 
-def cooldown(conn,address,now=None):
-    if not available(conn):return None
-    row=conn.execute("SELECT status_code,occurred_at,outbox_id FROM email_temporary_delivery_failures WHERE recipient=? ORDER BY occurred_at DESC,id DESC LIMIT 1",(str(address or "").strip().lower(),)).fetchone()
+def cooldown(conn,address,now=None,*,repository=None):
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if not store.available("email_temporary_delivery_failures"):return None
+    row=store.temporary(str(address or "").strip().lower())
     if not row:return None
     try:
         at=dt.datetime.fromisoformat(row[1]); current=dt.datetime.fromisoformat(now or now_str())
         due=at+dt.timedelta(days=7 if category(row[0])=="mailbox_full" else 2)
         if current>=due:return None
     except (TypeError,ValueError):return None
-    if conn.execute("SELECT 1 FROM email_inbound WHERE lower(trim(from_addr))=? AND kind='reply' AND match_status='applied' AND received_at_bj>? LIMIT 1",(str(address).strip().lower(),row[1])).fetchone():return None
+    if store.reply_after(str(address).strip().lower(),row[1]):return None
     return {"reason":"temporary_delivery_cooldown","category":category(row[0]),"until":due.strftime("%Y-%m-%d %H:%M:%S"),"outbox_id":row[2]}
 
 def research_paused(conn,cid):

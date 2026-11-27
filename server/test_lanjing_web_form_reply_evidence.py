@@ -51,9 +51,14 @@ class WebsiteReplyApprovalGateTests(unittest.TestCase):
         return dict(self.conn.execute("SELECT * FROM email_outbox WHERE id='EML-WEB'").fetchone())
 
     def test_proven_website_inquiry_skips_only_cold_copy_and_unknown_timezone(self):
+        # The V3 copy policy no longer requires a country word. Prove the
+        # actual surviving cold-thread rule would reject a Re: subject,
+        # while genuine first-party form evidence permits the reply.
+        self.conn.execute("UPDATE email_outbox SET subject='Re: test' WHERE id='EML-WEB'")
+        self.conn.commit()
         row=self.item()
         self.assertTrue(WEB.verified_manual_form_response(self.conn,row))
-        self.assertTrue(any("China" in x for x in FIRST.copy_errors(row['subject'],row['body_text'])))
+        self.assertIn("首次开发不能伪造 Re/Fw 邮件线程",FIRST.copy_errors(row['subject'],row['body_text']))
         with (patch.object(FIRST.LBC,'PUBLIC_BRAND','lanjing'),
               patch.object(FIRST,'_facts',return_value=({'id':'CUS-WEB','country':None},{})),
               patch.object(FIRST,'_restriction_errors',return_value=[]),

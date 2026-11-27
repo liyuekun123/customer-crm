@@ -93,3 +93,16 @@ PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runt
 PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_manual_draft_rehearsal.py --bin /path/to/private/install/bin
 ```
 - [x] 最终扩大414/414回归通过（71.713s；包含M651实际SQLite批准writer、M656诊断及所有本批相关业务链；初轮回归不累加）。B-2a核心验收通过，B-2总项仍未完成。
+
+### P3-3B-2b-1 审批证据读取与规则对账（2026-11-28）
+- [x] approval_evidence_repository.py 明确双库只读查询契约，SQLite仍为生产入口。PG仅隔离p3_evidence_reader受信任内部服务角色，REPEATABLE READ READ ONLY、固定schema及必需表存在性检查，无批准/草稿/证据写权限；跨邮箱历史证据只能由可信内部服务使用，尚非员工可访问接口。未移植完整角色授权与事务内批准重验，不能将独立读快照当作批准凭证。
+- [x] 原QEV缓存、无效To/CC、缺证据、accept-all/role安全判定、历史可达性、较晚退信否决、临时投递冷却、联系证据复用原实际Python规则；PG缺失表拒绝，缓存未开通不豁免。原始名片source-ledger证明仍未移植，PG风险地址只凭该类来源时fail closed；owner-test特例仍拒绝。原SQLite规则未改变，未调用付费QEV/DNS/SMTP。
+- [x] 原批准预览拆出共享thread_errors，复用已有已发父邮件校验及来信引用，Alex 4192→4193历史线程精确证明仍保留；不允许跨邮箱、客户、联系人或错引用。官网表单回复证据、人工编辑来源审计、客户country/tz及DST、人工指定时间原规则共用；恢复待审仅迁读资格（替代联系研究、QEV invalid、人工挂起审计、info偏好挂起与sales禁止），实际PG恢复写仍禁用。
+- [x] 真PG17.12全映射154表合成fixture专项：23 QEV及退信、17线程、20工作时间（含韩/美及DST）、7官网询盘、9恢复资格，共76业务结果对账；5只读权限/缺表负例，81/81；0真实业务数据、0批准写、临时PG清理。夹具曾有重复回执及SQLite默认Alex身份唯一键冲突，修正fixture，未削弱约束。生产SQLite只读同快照51待审/已批准邮件×4结果、41挂起资格，共245/245一致，无匹配异常。扩大最终507/507回归通过(82.441s)，专项69项含过时China文案断言：改用原仍有效的Re/Fw首次开发结构限制测试真实官网询盘例外，不更改业务门禁。
+- [ ] B-2b剩余：原始名片source ledger、完整INITIAL客户/国家/联系限制及MX证据、EOS技术主张/用途/落款、客户澄清、商业覆盖、附件安全/凭证/追踪、个人release/身份策略、正式批准/恢复写入的共同事务锁与受控角色、审核列表/私有投影、admin alias，真实端到端批准及撤销/交接一致性。B-2仍未完成，不提前进入C，不授权生产PG。
+- 生产发布保护：本轮06:38只读核验Alex两签名流age1920/1915s，Iris健康，ORC-011499~011501均inbound_sync失败；06:44 CRM/4193 HTTP正常、PID未变、未drain/hold。旧M672独立monitor退出记录最后日志11-23，不能据此认定当前Alex根因；生产收件恢复未完成，暂不发布A+B-1+B-2a/B-2b-1，不强制重启、不修改生产DB/schema、不新备份。
+
+复现：
+```bash
+PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_approval_evidence_rehearsal.py --bin /path/to/private/install/bin
+```
