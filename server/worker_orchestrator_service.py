@@ -2088,6 +2088,8 @@ def _step_notification_cleanup(_limit: int) -> dict:
     conn = get_conn()
     try:
         incidents = SCHEDULER_INCIDENTS.reconcile(conn)
+        import sqlite_performance_monitor as DB_METRICS
+        performance=DB_METRICS.reconcile_notifications(conn)
         import dispatch_dependency_state as DEP
         repeats=DEP.repeat_incidents(conn)
         import outreach_conversion_recovery as CONV
@@ -2098,7 +2100,7 @@ def _step_notification_cleanup(_limit: int) -> dict:
         raise
     finally:
         conn.close()
-    return {**cleaned, "scheduler_incidents": incidents,"dispatch_repeat_incidents":repeats,"account_zero_yield":zero_yield}
+    return {**cleaned, "scheduler_incidents": incidents,"dispatch_repeat_incidents":repeats,"account_zero_yield":zero_yield,"database_performance":performance}
 
 
 def _step_recalculate_today(_limit: int) -> dict:

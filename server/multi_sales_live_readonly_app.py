@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
 
 from fastapi import FastAPI,HTTPException,Request
 from pydantic import BaseModel,Field
@@ -140,10 +141,7 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
     app.include_router(ENGAGEMENT_API.router)
 
     def open_business():
-        conn=sqlite3.connect(business.as_uri()+"?mode=ro",uri=True,timeout=7)
-        conn.row_factory=sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        return conn
+        return SQLITE.read_only(business,timeout=7,rows=True)
 
     def current(request):
         return request.state.verified_person

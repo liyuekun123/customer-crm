@@ -459,6 +459,8 @@ def _startup():
         print("[startup] LUOKE ARCHIVED; all schema writes and worker loops skipped")
         # Do not run migrate/init_db/reconciliation/startup recovery on archived DB.
         return
+    import sqlite_performance_monitor as DB_METRICS
+    DB_METRICS.start_reporter(DB_PATH)
     conn = get_conn()
     # 现有表必须先补列，再执行 schema.sql 中引用新列的索引；全新库则由 init_db 一次创建。
     try:
@@ -580,6 +582,8 @@ def prepare_bounce_stored_contact(recovery_id: str, payload: BounceStoredContact
 
 @app.on_event("shutdown")
 def _shutdown():
+    import sqlite_performance_monitor as DB_METRICS
+    DB_METRICS.stop_reporter()
     _stop_background_workers()
     PROCESS_RECOVERY.mark_shutdown()
 

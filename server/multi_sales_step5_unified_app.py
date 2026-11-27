@@ -51,6 +51,8 @@ def create_app(*,database:Path|None=None,runtime_root:Path|None=None,
 
     @asynccontextmanager
     async def lifespan(app):
+        import sqlite_performance_monitor as DB_METRICS
+        DB_METRICS.start_reporter(database,role="hub")
         # Deliberately NO old Iris scheduler, email_service.init() or
         # automatic SMTP enable. The scheduler may only be separately started
         # after the per-account stop-writer proofs and release gate pass.
@@ -71,6 +73,7 @@ def create_app(*,database:Path|None=None,runtime_root:Path|None=None,
                     try:await task
                     except asyncio.CancelledError:pass
             worker_pool.close_all()
+            DB_METRICS.stop_reporter()
 
     async def health(request:Request):
         if request.client and request.client.host not in (

@@ -8,6 +8,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import sqlite_performance_monitor as METRICS
 
 CRM_TIMEOUT = 20
 MAIL_QUEUE_TIMEOUT = 8
@@ -27,7 +28,7 @@ def open_connection(path, *, mode, timeout, rows=False, foreign_keys=False,
             raise PermissionError("Frozen database is read-only")
     target = os.fspath(path) if mode == "create" else Path(path).resolve().as_uri() + "?mode=" + mode
     conn = sqlite3.connect(target, uri=mode != "create", timeout=timeout,
-                           isolation_level=isolation_level)
+                           isolation_level=isolation_level, factory=METRICS.factory_for(path))
     try:
         if rows:
             conn.row_factory = sqlite3.Row
