@@ -39,3 +39,11 @@ class VacuumTests(unittest.TestCase):
                 return {"ok":True}
             self.assertEqual(v.run_held(c,op),{"ok":True})
             self.assertFalse(any(v.RELEASE.DRAIN.holding(s,root) for s in pids))
+
+    def test_wait_without_hold_and_bounded_timeout(self):
+        now=[0]; observations=iter((True,True,False))
+        v.wait_for_idle(lambda:next(observations),seconds=10,clock=lambda:now[0],sleep=lambda n:now.__setitem__(0,now[0]+n))
+        self.assertEqual(now[0],4)
+        now[0]=0
+        with self.assertRaisesRegex(RuntimeError,"No idle window"):
+            v.wait_for_idle(lambda:True,seconds=4,clock=lambda:now[0],sleep=lambda n:now.__setitem__(0,now[0]+n))

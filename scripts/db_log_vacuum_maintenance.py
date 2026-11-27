@@ -131,10 +131,20 @@ def run_held(controller, operation, *, drain_timeout=60):
             controller.fds.clear()
 
 
+def wait_for_idle(read_active, *, seconds=240, clock=time.monotonic, sleep=time.sleep):
+    """Wait without holding either service; only drain after a natural gap."""
+    deadline=clock()+seconds
+    while read_active():
+        if clock()>=deadline:
+            raise RuntimeError("No idle window; services were not held")
+        sleep(2)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--backup", required=True)
     p.add_argument("--apply", action="store_true", required=True)
+    p.add_argument("--wait-idle", type=int, default=240)
     args = p.parse_args()
     directory, _ = MAINT.verify_backup(args.backup)
     if shutil.disk_usage(MAINT.PRODUCTION.parent).free < 3 * MAINT.PRODUCTION.stat().st_size:
@@ -143,12 +153,18 @@ def main():
     import fcntl
     with (directory / "compaction.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def read_active():
+            from contextlib import closing
+            with closing(sqlite3.connect(MAINT.PRODUCTION.as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+                return bool(conn.execute("SELECT 1 FROM worker_orchestrator_runs WHERE status='running' LIMIT 1").fetchone())
+        print(json.dumps({"phase":"waiting_for_natural_idle","holds":False}),flush=True)
+        wait_for_idle(read_active,seconds=max(1,min(args.wait_idle,600)))
         def operation():
             with sqlite3.connect(MAINT.PRODUCTION.as_uri() + "?mode=rw", uri=True,
                                  timeout=3) as conn:
                 conn.execute("PRAGMA busy_timeout=3000")
                 return reclaim(conn)
-        result = run_held(RELEASE.Controller(hub_policy=RELEASE.hub_policy_health), operation)
+        result = run_held(RELEASE.Controller(hub_policy=RELEASE.hub_policy_health), operation,drain_timeout=30)
         print(json.dumps(result), flush=True)
 
 
