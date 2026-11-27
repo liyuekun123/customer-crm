@@ -5,7 +5,7 @@ const start=source.indexOf('// Today-only GET recovery.');
 const end=source.indexOf('async function renderToday()',start);
 assert(start>=0&&end>start);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const ctx={esc,setTimeout};
+const ctx={esc,setTimeout,clearTimeout,AbortController};
 vm.createContext(ctx);
 vm.runInContext(source.slice(start,end),ctx);
 function failure(status,message){return Object.assign(new Error(message),{status});}
@@ -46,13 +46,35 @@ test('partial display shows real counts, missing data, retry and escaped custome
   assert.match(html,/&lt;sample&gt;/);
   assert.match(html,/data-today-retry/);
 });
-test('render uses core and secondary reads, with recoverable finally and no old Promise.all batch',()=>{
- const render=source.slice(end,source.indexOf('let boardCommercialKey',end));
- assert.match(render,/primary=await readTodayModules\(core.slice\(0,2\)\)/);
- assert.match(render,/primary=primary.concat\(await readTodayModules\(core.slice\(2\)\)\)/);
- assert.match(render,/primary.slice\(0,3\).some/);
- assert.match(render,/todayPartialHtml\(core,primary,true\)/);
- assert.match(render,/const secondary=await readTodayModules\(optional\)/);
- assert.match(render,/\} finally \{\s*todayRenderBusy=false;/);
- assert.doesNotMatch(render,/await Promise\.all\(\[/);
+test('a hung GET has a deadline, aborts the request, and never retries',async()=>{
+ let signal,calls=0;
+ const t=Date.now();
+ const r=await ctx.readTodayModule('/api/agent-work/queue',async(url,opts)=>{calls++;signal=opts.signal;return new Promise(()=>{});},async()=>{},25);
+ assert.equal(r.error.status,408);assert.equal(signal.aborted,true);assert.equal(calls,1);
+ assert.ok(Date.now()-t<500);
+});
+test('normal workbench paints before slow modules resolve and remains visible on timeout',async()=>{
+ const render=source.slice(end,source.indexOf('function renderTodayContent',end));
+ const paints=[];
+ const body={querySelector:()=>null,innerHTML:'',insertAdjacentHTML(){throw Error('unexpected global error');}};
+ const local={...ctx,todayRenderBusy:false,todayRenderPending:false,currentView:'today',currentSignedActorId:'usr_test',waFilter:{inHours:true,waWindow:true},todayEngineExpanded:false,
+   $:()=>body,window:{scrollY:0},bindTodayLoadControls:()=>{},readTodayModules:ctx.readTodayModules,
+   renderTodayContent:(el,had,y,primary,secondary,notice)=>paints.push({counts:primary[0].value.counts,agent:primary[2]?.value,notice}),
+   readTodayModule:async(url)=>{
+    if(url.startsWith('/api/workbench?'))return {value:{counts:{overdue:21}},error:null};
+    if(url.startsWith('/api/task-work/'))return {value:{counts:{human:3}},error:null};
+    if(url.startsWith('/api/agent-work/')){await new Promise(resolve=>setTimeout(resolve,35));return {value:null,error:failure(408,'timeout')};}
+    return {value:{counts:{}},error:null};
+   }};
+ vm.createContext(local);vm.runInContext(render,local);
+ const pending=local.renderToday();
+ await new Promise(resolve=>setTimeout(resolve,5));
+ assert.ok(paints.length>0);assert.equal(paints[0].counts.overdue,21);assert.equal(paints[0].agent,undefined);
+ await pending;
+ assert.ok(paints.at(-1).notice.includes('Agent 工作队列'));assert.equal(paints.at(-1).counts.overdue,21);assert.equal(local.todayRenderBusy,false);
+ const full=source.slice(source.indexOf('function renderTodayContent',end),source.indexOf('let boardCommercialKey',end));
+ assert.match(full,/knownFocus\?todayFocusTotal:"—"/);
+ assert.match(full,/agentKnown&&taskKnown\?humanGateTotal:"—"/);
+ assert.match(full,/modulePlaceholder\("Agent 工作队列",primary\[2\]\)/);
+ assert.doesNotMatch(render,/todayPartialHtml\(core,primary,true\)/);
 });

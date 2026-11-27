@@ -8552,6 +8552,7 @@ function dailyAcquisitionCardHtml(da) {
   </section>`;
 }
 let todayRenderBusy = false;
+let todayRenderPending = false;
 let agentAuditDate = beijingNowParts().date;
 let agentAuditSource = "all";
 let agentAuditRows = [];
@@ -9184,21 +9185,33 @@ function aiHumanClarificationHtml(items) {
     cards+'</section>';
 }
 
-// Today-only GET recovery. Never retry mutations or a generic authorization denial.
-async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))) {
-  try { return {value:await read(url),error:null}; }
-  catch (error) {
-    const retryable=(error?.status===401 && error.message==="Invalid employee signature")
-      || [502,503,504].includes(error?.status);
-    if (!retryable) return {value:null,error};
-    await pause(450);
-    try { return {value:await read(url),error:null}; }
-    catch (last) { return {value:null,error:last}; }
-  }
+// Today-only GET recovery. A browser deadline bounds each read (including
+// any retry), and aborts its fetch rather than allowing an endless spinner.
+async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),timeoutMs=8000) {
+  const controller=new AbortController();
+  const timeoutError=Object.assign(new Error("读取超时"),{status:408});
+  let timer;
+  const attempt=async()=>{
+    try { return {value:await read(url,{signal:controller.signal}),error:null}; }
+    catch (error) {
+      const retryable=(error?.status===401 && error.message==="Invalid employee signature")
+        || [502,503,504].includes(error?.status);
+      if (!retryable || controller.signal.aborted) return {value:null,error};
+      await pause(450);
+      if (controller.signal.aborted) return {value:null,error:timeoutError};
+      try { return {value:await read(url,{signal:controller.signal}),error:null}; }
+      catch (last) { return {value:null,error:last}; }
+    }
+  };
+  try {
+    return await Promise.race([attempt(),new Promise(resolve=>{
+      timer=setTimeout(()=>{controller.abort();resolve({value:null,error:timeoutError});},timeoutMs);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
-// Bound requests to two at once; preserve result order without rejecting siblings.
-async function readTodayModules(entries, read=readTodayModule) {
+// Bound requests to two at once and report each result independently.
+async function readTodayModules(entries, read=readTodayModule, onSettled=()=>{}) {
   const results=new Array(entries.length);
   let next=0;
   async function lane() {
@@ -9209,8 +9222,8 @@ async function readTodayModules(entries, read=readTodayModule) {
       try {
         results[i]=await read(entry.url);
         if (!results[i]?.error && results[i]?.value==null) results[i]={value:null,error:new Error("Empty module response")};
-      }
-      catch (error) { results[i]={value:null,error}; }
+      } catch (error) { results[i]={value:null,error}; }
+      onSettled(i,results[i]);
     }
   }
   await Promise.all([lane(),lane()]);
@@ -9253,39 +9266,21 @@ function bindTodayLoadControls(body) {
 }
 
 async function renderToday() {
-  if (todayRenderBusy) return;
-  todayRenderBusy = true;
-  const body = $("#todayBody");
+  if (todayRenderBusy) { todayRenderPending=true; return; }
+  todayRenderBusy=true;
+  const body=$("#todayBody");
   if (!body) { todayRenderBusy=false; return; }
-  const hadContent = !!body.querySelector(".today-focus-card, .today-supply-card, .today-acquisition-card, .today-kpi, .wt-grid");
-  const savedScrollY = window.scrollY;
-  if (!hadContent) body.innerHTML = `<div class="empty">加载中…</div>`;
-  let core=null,primary=null;
-  try {
-  let w, aw, tw, oh, ad, da, supplySlo, poolResearch, sourceAudit, qualityConversion, commercialPriority, readiness, qg04Quality, qg05Feedback, qg06Novelty, qg07Review, qg08Routing, qg09Evidence, qg10Checks, qg11Supply, qg12Conversion, qg13Held, businessPipeline, aiQuestions;
-  const qs = `?wa_in_hours=${waFilter.inHours ? 1 : 0}&wa_window=${waFilter.waWindow ? 1 : 0}`;
-  core=[
+  const hadContent=!!body.querySelector(".today-kpi");
+  if (!hadContent) body.innerHTML='<div class="empty">加载今日业务数据…</div>';
+  const actor=currentSignedActorId;
+  const stillCurrent=()=>currentView==="today" && (!actor || currentSignedActorId===actor);
+  const qs=`?wa_in_hours=${waFilter.inHours?1:0}&wa_window=${waFilter.waWindow?1:0}`;
+  const core=[
     {url:"/api/workbench"+qs+"&compact=1",label:"今日工作总览"},
     {url:"/api/task-work/overview?limit=8",label:"人工任务总览"},
     {url:"/api/agent-work/queue?limit=12&compact=1",label:"Agent 工作队列"},
     {url:"/api/ai-reply/clarifications",label:"AI 待答问题"},
   ];
-  primary=await readTodayModules(core.slice(0,2));
-  if (currentView!=="today") return;
-  if (!hadContent || body.querySelector(".today-partial")) {
-    body.innerHTML=todayPartialHtml(core,primary,true);
-    bindTodayLoadControls(body);
-  }
-  primary=primary.concat(await readTodayModules(core.slice(2)));
-  [w,tw,aw,aiQuestions]=primary.map(x=>x.value);
-  if (currentView!=="today") return;
-  // Never substitute empty counts for a failed core module, or reuse data
-  // from a previous account or refresh as if it were current.
-  if (primary.slice(0,3).some(x=>x.error || x.value==null)) {
-    body.innerHTML=todayPartialHtml(core,primary);
-    bindTodayLoadControls(body);
-    return;
-  }
   const optional=[
     {url:"/api/orchestrator/operational-health?hours=24",label:"运行健康"},
     {url:"/api/agent-daily-activity?limit=30",label:"Agent 今日活动"},
@@ -9310,15 +9305,56 @@ async function renderToday() {
       ["/api/daily-acquisition/held-independent-watch","暂停观察"],
     ].map(([url,label])=>({url:todayEngineExpanded?url:null,label})),
   ];
-  // Show real core data while secondary reports load; no all-or-nothing wait.
-  if (!hadContent || body.querySelector(".today-partial")) {
-    body.innerHTML=todayPartialHtml(core,primary,true);
-    bindTodayLoadControls(body);
+  const primary=new Array(core.length);
+  const secondary=new Array(optional.length);
+  let rendered=false;
+  function paint() {
+    if (!stillCurrent()) return;
+    if (!primary[0]?.value?.counts) return;
+    const savedScrollY=window.scrollY;
+    const partialNotice=todayLoadNotice(core,primary)+todayLoadNotice(optional,secondary);
+    renderTodayContent(body,rendered||hadContent,savedScrollY,primary,secondary,partialNotice);
+    rendered=true;
   }
-  const secondary=await readTodayModules(optional);
-  if (currentView!=="today") return;
-  [oh,ad,businessPipeline,da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=secondary.map(x=>x.value);
-  const partialNotice=todayLoadNotice(core,primary)+todayLoadNotice(optional,secondary);
+  try {
+    await readTodayModules(core.slice(0,2),readTodayModule,(i,result)=>{
+      primary[i]=result;
+      // The normal layout appears as soon as the workbench itself returns.
+      paint();
+    });
+    if (!stillCurrent()) return;
+    if (!primary[0]?.value?.counts) {
+      body.innerHTML=todayPartialHtml(core,Array.from(primary));
+      bindTodayLoadControls(body);
+      return;
+    }
+    await readTodayModules(core.slice(2),readTodayModule,(i,result)=>{
+      primary[i+2]=result; paint();
+    });
+    if (!stillCurrent()) return;
+    // Slow diagnostics never replace or block the already usable workbench.
+    await readTodayModules(optional,readTodayModule,(i,result)=>{
+      secondary[i]=result; paint();
+    });
+  } catch (error) {
+    if (stillCurrent()) {
+      if (!rendered) body.innerHTML=todayPartialHtml(core,Array.from(primary));
+      body.insertAdjacentHTML("afterbegin",`<div class="alert warn">今日部分数据读取失败：${esc(error.message||error)}。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
+      bindTodayLoadControls(body);
+    }
+  } finally {
+    todayRenderBusy=false;
+    if (todayRenderPending) { todayRenderPending=false; if (stillCurrent()) void renderToday(); }
+  }
+}
+
+function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,partialNotice) {
+  const [w,taskData,agentData,aiQuestions]=Array.from(primary,x=>x?.value);
+  const [oh,ad,businessPipeline,da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=Array.from(secondary,x=>x?.value);
+  const aw=agentData||{},tw=taskData||{};
+  const agentKnown=!!agentData,taskKnown=!!taskData;
+  const knownFocus=agentKnown&&taskKnown&&!!aiQuestions;
+  const modulePlaceholder=(title,result)=>`<section class="card"><h3>${esc(title)}</h3><div class="faint">${result?.error?"暂未取得数据":"正在读取此模块…"} · 不影响今日业务操作</div></section>`;
   const c = w.counts;
   const aiKnown=aiQuestions!=null;
   const aiPending=Array.isArray(aiQuestions?.items) ? aiQuestions.items : [];
@@ -9402,6 +9438,7 @@ async function renderToday() {
     dispatch_stuck: "存在发送中状态卡住",
   };
   const opsBlockers = (opsAcceptance.blockers || []).map(x => opsBlockerLabels[x] || x);
+  const automationOpen=!!body.querySelector("#todayAutomationDetails")?.open;
   body.innerHTML = `
     ${partialNotice}
     <div class="kpi today-kpi">
@@ -9429,14 +9466,14 @@ async function renderToday() {
           <h2>先处理需要你决定的事情</h2>
           <div class="faint">客户回复、逾期、今日到期和人工门禁优先；自动化后台默认收起，不抢占工作区。</div>
         </div>
-        <div class="today-focus-total"><b>${todayFocusTotal}</b><span>${aiKnown?"需要关注":"已知待关注（AI 未加载）"}</span></div>
+        <div class="today-focus-total"><b>${knownFocus?todayFocusTotal:"—"}</b><span>${knownFocus?"需要关注":"部分统计未齐"}</span></div>
       </div>
       <div class="today-focus-grid">
         <button class="today-focus-item ${Number(c.reply_pending || 0) ? "hot" : ""}" data-today-target="todayReplyCard"><b>${c.reply_pending || 0}</b><span>客户新回复</span></button>
         <button class="today-focus-item ${Number(c.overdue || 0) ? "hot" : ""}" data-today-target="todayOverdueCard"><b>${c.overdue || 0}</b><span>逾期待办</span></button>
         <button class="today-focus-item ${Number(c.due_today || 0) ? "warm" : ""}" data-today-target="todayDueCard"><b>${c.due_today || 0}</b><span>今日到期</span></button>
-        <button class="today-focus-item ${humanGateTotal ? "warm" : ""}" data-today-target="todayHumanGateList"><b>${humanGateTotal}</b><span>人工工作</span></button>
-        <button class="today-focus-item" data-today-view="approvals"><b>${approvalFocusTotal}</b><span>待审批</span></button>
+        <button class="today-focus-item ${humanGateTotal ? "warm" : ""}" data-today-target="todayHumanGateList"><b>${agentKnown&&taskKnown?humanGateTotal:"—"}</b><span>人工工作</span></button>
+        <button class="today-focus-item" data-today-view="approvals"><b>${agentKnown&&taskKnown?approvalFocusTotal:"—"}</b><span>待审批</span></button>
         <button class="today-focus-item ${aiPending.length ? "hot" : ""}" data-today-target="todayAiClarifications"><b>${aiKnown?aiPending.length:"—"}</b><span>AI 待答问题</span></button>
       </div>
       ${(twHuman.length || humanItems.length) ? `<div class="today-human-gates" id="todayHumanGateList">
@@ -9446,7 +9483,7 @@ async function renderToday() {
           ${humanItems.slice(0,5).map(x => humanWorkCardHtml(x, "agent")).join("")}
         </div>
         ${(twHuman.length + humanItems.length) > 15 ? `<div class="faint human-work-more">还有 ${twHuman.length + humanItems.length - 15} 项，请在自动化后台查看完整人工队列。</div>` : ""}
-      </div>` : `<div class="today-focus-clear">当前没有需要你亲自处理的人工工作，优先处理客户回复和到期待办。</div>`}
+      </div>` : `<div class="today-focus-clear">${agentKnown&&taskKnown?"当前没有需要你亲自处理的人工工作，优先处理客户回复和到期待办。":"人工工作统计尚未齐全，客户待办仍可正常处理。"}</div>`}
     </section>
 
     ${aiKnown?aiHumanClarificationHtml(aiPending):""}
@@ -9537,7 +9574,7 @@ async function renderToday() {
           </div>`).join("")||'<div class="faint">暂无可操作的潜客，后台仍按既有策略寻找买家。</div>'}
         <div class="faint">类别审核已面向符合来源和安全条件的企业。正式入库需要人工确认；类别适配不是采购证明，也不自动发送邮件。</div>
         <div class="faint">${businessPipeline.mail_crm_scope === "own_mailbox_only" ? "本人客户与邮箱" : "现有 CRM 全部客户邮件"}：待审批 ${Number(businessPipeline.mail_crm?.awaiting_approval||0)} · 已排程 ${Number(businessPipeline.mail_crm?.scheduled||0)} · 已发送 ${Number(businessPipeline.mail_crm?.sent||0)} · 状态为已回复的客户 ${Number(businessPipeline.mail_crm?.customers_with_reply_status||0)}。这组数字包含原有客户，不能算作上方新潜客的转化。</div>
-      ` : '<div class="alert warn">潜客转化统计暂不可用，可打开潜客工作台继续业务操作。</div>'}
+      ` : modulePlaceholder("潜客转化统计",secondary[2])}
     </section>
 
     <details class="today-automation" id="todayAcquisitionEngineDiagnostics" ${todayEngineExpanded?"open":""}>
@@ -10014,7 +10051,7 @@ async function renderToday() {
       </div>
     </details>
 
-    <section class="today-agent-done-card">
+    ${ad?`    <section class="today-agent-done-card">
       <div class="today-agent-done-head">
         <div>
           <div class="today-focus-eyebrow">AGENT SUMMARY</div>
@@ -10034,10 +10071,10 @@ async function renderToday() {
       <div class="faint today-agent-done-more">${agentDay.scope === "employee_changes_and_shared_company_orchestrator"
         ? "上方后台完成周期属于公司共享运行状态；本人的自动业务变更只统计自己有权访问的客户，不包含其他员工客户资料。完整公司日志仅管理员可查看。"
         : "以上为管理员汇总指标；逐项任务和原始证据请在独立 Agent 日志页面查看。"}</div>
-    </section>
+    </section>` : modulePlaceholder("今日自动化概览",secondary[1])}
 
-    <details class="today-automation">
-      <summary><span><b>自动化后台</b> · Orchestrator ${esc(orchestratorLabel)} · Task ${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)} · 潜客自动 ${ac.auto || 0}</span><span class="faint">${oh ? `稳定 ${opsStableHours.toFixed(1)}h/24h · ${esc(opsLabel)} · ` : ""}AI 相关待办 ${aiRelatedCount} · 点击展开技术状态</span></summary>
+    <details class="today-automation" id="todayAutomationDetails" ${automationOpen?"open":""}>
+      <summary><span><b>自动化后台</b> · Orchestrator ${esc(orchestratorLabel)} · Task ${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)} · 潜客自动 ${agentKnown?(ac.auto||0):"—"}</span><span class="faint">${oh ? `稳定 ${opsStableHours.toFixed(1)}h/24h · ${esc(opsLabel)} · ` : ""}AI 相关待办 ${taskKnown?aiRelatedCount:"—"} · 点击展开技术状态</span></summary>
       <div class="today-automation-body">
       ${opsQuota.paused || opsQuota.phase === "half_open" || opsQuota.recovery_ramp ? `<div class="alert warn"><b>AI 额度状态：</b>${esc(opsQuota.recovery_ramp ? "已恢复，分级限流中" : opsQuota.phase === "half_open" ? "等待单实例业务探测" : opsQuota.phase === "state_unreadable" ? "状态异常，安全暂停" : "额度耗尽，等待恢复")} ${opsQuota.probe_after ? " · 下次探测 " + esc(opsQuota.probe_after) : ""}。额度熔断不关闭收信、退信同步及人工审批。</div>` : ""}
       ${oh ? `<div class="automation-health-strip ${esc(opsStatus)}">
@@ -10059,7 +10096,7 @@ async function renderToday() {
           <span>审批占用 <b>${Number(opsBudgetCounts.total || 0)}${opsBudget.scope==="accounts_aggregate"&&opsBudgetCaps.total==null?"（公司总量不限额）":`/${opsBudgetCaps.total ?? "—"}`}</b></span>
         </div>
       </div>` : ""}
-    <div class="card task-worker-card today-system-card">
+    ${taskKnown?`    <div class="card task-worker-card today-system-card">
       <div class="agent-work-head">
         <div>
           <h3>General Task Worker <span class="pill ${taskWorkerManaged ? "ok" : "info"}">${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)}</span></h3>
@@ -10111,7 +10148,8 @@ async function renderToday() {
         </div>`).join("") : '<div class="empty compact">暂无正式自动维护记录；无业务变更的 Orchestrator 周期不会写业务日志。</div>'}
       </div>
     </div>
-    <div class="card agent-work-card today-agent-card">
+` : modulePlaceholder("General Task Worker",primary[1])}
+    ${agentKnown?`    <div class="card agent-work-card today-agent-card">
       <div class="agent-work-head">
         <div>
           <h3>Agent 工作队列 <span class="n">CRM 决定下一步，Agent 处理到人工门禁为止</span></h3>
@@ -10151,6 +10189,7 @@ async function renderToday() {
       </div>` : ""}
       ${lastSummary ? `<div class="agent-last-run faint">最近一轮：处理 ${lastSummary.selected || 0} · 成功推进 ${lastSummary.processed || 0} · 仅研究 ${lastSummary.researched || 0} · 转人工 ${lastSummary.needs_human || 0} · 新增待审批 ${lastSummary.approval_delta || 0} · 剩余自动队列 ${lastSummary.auto_after || 0}</div>` : ""}
     </div>
+` : modulePlaceholder("Agent 工作队列",primary[2])}
       </div>
     </details>
     <div class="wt-grid">
@@ -10492,14 +10531,7 @@ async function renderToday() {
     $("#dcopy").addEventListener("click", () => copy($("#dtext").value));
     $("#dclose").addEventListener("click", closeModal);
   });
-  } catch (error) {
-    if (currentView==="today") {
-      body.innerHTML=(primary&&core?todayPartialHtml(core,primary):"")+`<div class="alert warn">今日页面暂时无法完成展示：${esc(error.message||error)}。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`;
-      bindTodayLoadControls(body);
-    }
-  } finally {
-    todayRenderBusy=false;
-  }
+
 }
 
 /* ============================================================
