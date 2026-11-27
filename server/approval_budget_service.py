@@ -13,6 +13,7 @@ All values are environment-configurable.
 from __future__ import annotations
 
 import os
+import sqlite_connection_policy as SQLITE
 import account_limit_config as CONFIG
 from typing import Any
 
@@ -51,11 +52,41 @@ def _count(conn, table: str, *, owner_user_id: str | None = None) -> int:
     ).fetchone()[0])
 
 
-def _single_snapshot(conn, *, owner_user_id: str | None = None, configured=False) -> dict[str, Any]:
-    email = _count(conn, "email_outbox",owner_user_id=owner_user_id)
-    whatsapp = _count(conn, "whatsapp_outbox",owner_user_id=owner_user_id)
+def pending_usage(conn):
+    """One live aggregate per channel; preserve global/orphan and owner counts.
+
+    Request/transaction-local only. Do not persist this object or reuse it
+    across mutations, admissions, databases, or processes.
+    """
+    total={"email":0,"whatsapp":0}
+    owners={}
+    for channel,table,owner_sql in (
+        ("email","email_outbox","COALESCE(NULLIF(e.sales_owner_user_id,''),c.owner_user_id)"),
+        ("whatsapp","whatsapp_outbox","c.owner_user_id")):
+        held=" AND e.review_held_at IS NULL" if channel=="email" else ""
+        for cid,owner,n in conn.execute(
+            f"""SELECT CASE WHEN c.id IS NULL THEN 0 ELSE 1 END,
+                       {owner_sql},COUNT(*)
+                FROM {table} e LEFT JOIN customers c ON c.id=e.customer_id
+                WHERE e.approval_status='awaiting_approval'
+                  AND e.status NOT IN ('sent','cancelled'){held}
+                GROUP BY 1,2"""):
+            total[channel]+=n
+            if cid and owner:
+                owners.setdefault(owner,{"email":0,"whatsapp":0})[channel]+=n
+    return {"company":total,"owners":owners}
+
+
+def _single_snapshot(conn, *, owner_user_id: str | None = None, configured=False,
+                     usage=None, config=None) -> dict[str, Any]:
+    if usage is None:
+        email = _count(conn, "email_outbox",owner_user_id=owner_user_id)
+        whatsapp = _count(conn, "whatsapp_outbox",owner_user_id=owner_user_id)
+    else:
+        counts=usage["owners"].get(owner_user_id,{}) if owner_user_id else usage["company"]
+        email,whatsapp=counts.get("email",0),counts.get("whatsapp",0)
     total = email + whatsapp
-    caps={**CONFIG.limits(conn,owner_user_id),"total":None} if configured else {"total":TOTAL_CAP,"email":EMAIL_CAP,"whatsapp":WHATSAPP_CAP}
+    caps={**(config["defaults"] if config is not None else CONFIG.limits(conn,owner_user_id)),"total":None} if configured else {"total":TOTAL_CAP,"email":EMAIL_CAP,"whatsapp":WHATSAPP_CAP}
     remaining_email=max(0,caps["email"]-email)
     remaining_whatsapp=max(0,caps["whatsapp"]-whatsapp)
     remaining_total=(remaining_email+remaining_whatsapp if caps["total"] is None else max(0,caps["total"]-total))
@@ -88,19 +119,25 @@ def _single_snapshot(conn, *, owner_user_id: str | None = None, configured=False
 
 
 def snapshot(conn, *, owner_user_id=None):
+    with SQLITE.read_snapshot(conn):
+        return _snapshot(conn,owner_user_id=owner_user_id)
+
+
+def _snapshot(conn, *, owner_user_id=None):
     if not CONFIG.enabled(conn):
         return _single_snapshot(conn,owner_user_id=owner_user_id)
     config=CONFIG.read(conn)
     keys=("email","whatsapp")
     modes={k:config["modes"][k] for k in keys}
     caps={k:config["defaults"][k] for k in keys}
-    shared=_single_snapshot(conn,configured=True)
+    usage=pending_usage(conn)
+    shared=_single_snapshot(conn,configured=True,usage=usage,config=config)
     global_counts=shared["counts"]
     global_remaining={k:max(0,caps[k]-global_counts[k]) for k in keys}
     company_caps={**{k:caps[k] if modes[k]=="company" else None for k in keys},"total":None}
     any_personal=any(v=="per_account" for v in modes.values())
     def owner_snapshot(uid):
-        local=_single_snapshot(conn,owner_user_id=uid,configured=True)
+        local=_single_snapshot(conn,owner_user_id=uid,configured=True,usage=usage,config=config)
         own_counts=local["counts"]
         used={k:own_counts[k] if modes[k]=="per_account" else global_counts[k] for k in keys}
         rem={k:max(0,caps[k]-used[k]) for k in keys}

@@ -5,6 +5,7 @@ own it or use contextlib.closing. Preserve caller-specific isolation/timeout;
 do not set journal mode, synchronous, or retry any transaction body/commit.
 """
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 
@@ -66,3 +67,20 @@ def require_no_transaction(conn):
     """Fail closed before invoking a network-capable step on this connection."""
     if conn.in_transaction:
         raise RuntimeError("External work forbidden inside open SQLite transaction")
+
+@contextmanager
+def read_snapshot(conn):
+    """Short coherent read across multiple queries; never commit caller work.
+
+    Only for pure read projections. Reuse the caller's transaction when one
+    exists (notably an atomic write admission). Otherwise own a deferred
+    read transaction and release it even on exceptions.
+    """
+    owned=not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owned:
+            conn.rollback()

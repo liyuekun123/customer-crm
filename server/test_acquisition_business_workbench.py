@@ -36,7 +36,7 @@ class BusinessPipelineTests(unittest.TestCase):
             """INSERT INTO prospect_contacts(
                id,candidate_id,email,role_type,is_gateway,source_type,source_url,
                verification_status,confidence,created_at,updated_at)
-               VALUES('BC-1','PRO-BIZ-1','sales@realpolymer.example','unknown',
+               VALUES('BC-1','PRO-BIZ-1','procurement@realpolymer.example','procurement',
                  1,'company_contact_page','https://realpolymer.example/contact',
                  'accepted',0.93,?,?)""",(stamp,stamp),
         )
@@ -170,6 +170,16 @@ class BusinessPipelineTests(unittest.TestCase):
         self.assertEqual(data["promoted_customer_sent"],1)
         self.assertEqual(data["promoted_customer_waiting_approval"],1)
         self.assertEqual(data["customers"][0]["outreach_status"],"待审批")
+
+    def test_sales_desk_is_research_evidence_not_review_ready(self):
+        self.conn.execute("UPDATE prospect_contacts SET email='sales@realpolymer.example',role_type='unknown' WHERE id='BC-1'")
+        self.conn.commit()
+        data=BW.report(self.conn)
+        self.assertEqual(data["headline"]["category_human_review"],0)
+        item=next(x for x in data["most_actionable"] if x["id"]=="PRO-BIZ-1")
+        self.assertEqual(item["state"],"active_research")
+        # No deletion or automatic DNC mutation of the observed contact.
+        self.assertEqual(self.conn.execute("SELECT verification_status FROM prospect_contacts WHERE id='BC-1'").fetchone()[0],"accepted")
 
     def test_action_order_places_active_category_before_hold(self):
         actions=BW.report(self.conn)["most_actionable"]

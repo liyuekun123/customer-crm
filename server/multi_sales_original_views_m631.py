@@ -627,16 +627,7 @@ HUMAN_ACTION_WHERE = """t.status='open' AND t.is_send=0
             AND e.channel IN ('email','wa','whatsapp'))"""
 
 
-def original_workbench(conn,uid):
-    """Original today's exact top-level keys, real owner-bound manual tasks.
-
-    Never copy the global Alex Q.workbench projection (private email and WA
-    facts are interleaved there). Worker/Agent controls remain uninitialized.
-    """
-    _verified(conn,uid)
-    today_date=datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    today=today_date.isoformat()
-    seven_day_end=(today_date+timedelta(days=7)).isoformat()
+def _manual_action_items(conn,uid):
     # This is the real *human action* pane, not the entire open task table.
     # Existing first_touch waiting-for-approval, follow-up cadence records,
     # and suspended technical research are separately represented in the
@@ -653,6 +644,20 @@ def original_workbench(conn,uid):
                  is_p1_attention=False,p1_latest_conclusion=None,
                  p1_latest_checked_at=None,p1_latest_checked_by=None,
                  opportunity_context=None)
+    return items
+
+
+def original_workbench(conn,uid):
+    """Original today's exact top-level keys, real owner-bound manual tasks.
+
+    Never copy the global Alex Q.workbench projection (private email and WA
+    facts are interleaved there). Worker/Agent controls remain uninitialized.
+    """
+    _verified(conn,uid)
+    today_date=datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    today=today_date.isoformat()
+    seven_day_end=(today_date+timedelta(days=7)).isoformat()
+    items=_manual_action_items(conn,uid)
     overdue=[r for r in items if r.get("due_date") and r["due_date"][:10]<today]
     due_today=[r for r in items if str(r.get("due_date") or "")[:10]==today]
     # Exact seven-day plan window: tomorrow through day 7, inclusive.
@@ -740,8 +745,11 @@ def _real_reply_tasks(conn,uid,*,limit:int=250):
 
 
 def original_task_worker(conn,uid):
-    work=original_workbench(conn,uid)
-    tasks=work["overdue"]+work["due_today"]
+    _verified(conn,uid)
+    today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    items=_manual_action_items(conn,uid)
+    tasks=([r for r in items if r.get("due_date") and r["due_date"][:10]<today]+
+           [r for r in items if str(r.get("due_date") or "")[:10]==today])
     mode=(os.environ.get("CRM_TASK_WORK_ORCHESTRATOR_MODE","disabled")
           if os.environ.get("CRM_ORCHESTRATOR_ENABLED")=="1" else "disabled")
     mail_load=_private_mail_workload(conn,uid)
@@ -772,25 +780,24 @@ def _private_mail_workload(conn,uid):
 
 def _intake_progress(conn,uid):
     """Owner-bound genuine research outcomes, never shared customer/prospect stats."""
-    rows=conn.execute("""SELECT j.status,j.due_at,j.updated_at
+    today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    # Reduce the job ledger to one row in SQL; do not materialize historical
+    # research jobs merely to count them. Preserve date-prefix semantics.
+    row=conn.execute("""SELECT COUNT(*),
+        COALESCE(SUM(j.status='done'),0),
+        COALESCE(SUM(j.status='needs_human'),0),
+        COALESCE(SUM(j.status='pending'),0),
+        COALESCE(SUM(j.status='retry'),0),
+        COALESCE(SUM(j.status IN ('pending','retry','running')),0),
+        COALESCE(SUM(CASE WHEN j.status IN ('pending','retry','running')
+            AND COALESCE(j.due_at,'')<>'' AND substr(j.due_at,1,10)<=? THEN 1 ELSE 0 END),0),
+        COALESCE(SUM(CASE WHEN j.status='done' AND substr(j.updated_at,1,10)=? THEN 1 ELSE 0 END),0)
         FROM crm_intake_research_jobs j
         JOIN crm_customer_intake i ON i.id=j.intake_id
         JOIN customers c ON c.id=j.customer_id
         WHERE i.owner_user_id=? AND c.owner_user_id=?
-          AND i.status='created_hold'""",(uid,uid)).fetchall()
-    today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    states=[dict(r) for r in rows]
-    queued=[r for r in states if r["status"] in ("pending","retry","running")]
-    return {"total":len(states),
-        "done":sum(r["status"]=="done" for r in states),
-        "needs_evidence":sum(r["status"]=="needs_human" for r in states),
-        "pending":sum(r["status"]=="pending" for r in states),
-        "retry":sum(r["status"]=="retry" for r in states),
-        "queued":len(queued),
-        "due_now":sum(bool(r.get("due_at") and r["due_at"][:10]<=today)
-                      for r in queued),
-        "done_today":sum(r["status"]=="done"
-                         and str(r.get("updated_at") or "")[:10]==today for r in states),
+          AND i.status='created_hold'""",(today,today,uid,uid)).fetchone()
+    return {**dict(zip(("total","done","needs_evidence","pending","retry","queued","due_now","done_today"),row)),
         "drafts_today":conn.execute("""SELECT COUNT(*) FROM email_outbox e
             WHERE e.sales_owner_user_id=? AND e.mailbox_account_id IN (
                 SELECT b.account_id FROM user_channel_bindings b

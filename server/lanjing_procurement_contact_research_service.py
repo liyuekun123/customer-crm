@@ -1361,6 +1361,46 @@ def _resolve_official_identity(customer, *, fetch_fn=None):
     return RESEARCH_CONTEXT.official_alias(customer,pages)
 
 
+def _procurement_no_new_call(row):
+    return (row["receipt_source"] in NO_NEW_PROVIDER_EXECUTION_SOURCES or
+            row["status"] in ("quota_exhausted","quota_paused","deduplicated_no_call","provider_quota_wait"))
+
+
+def provider_research_usage(conn, day, *, attribute=True):
+    """Single daily read of audit facts, including historical owner estimates.
+
+    Keep the same outcome normalizer as the live admission guard. Unknown
+    executions count; only proven no-call outcomes are excluded. Do not cache.
+    """
+    import provider_efficiency_guard as EFFICIENCY
+    owners={}
+    if attribute:
+        for a in conn.execute("""SELECT a.id,a.skill_routing_json,c.owner_user_id
+               FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id
+               WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?""",(day,)):
+            try: recorded=(json.loads(a[1] or "{}") or {}).get("procurement_budget_owner")
+            except (ValueError,TypeError,AttributeError):recorded=None
+            owners[a[0]]=(recorded or a[2],bool(recorded))
+    def empty():
+        return {"new_or_uncertain_calls":0,"proven_receipt_reuses":0,
+                "legacy_current_owner_estimate":0}
+    total=empty()
+    by_owner={}
+    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1"):
+        if str(row["started_at"])[:10]!=day:continue
+        key="proven_receipt_reuses" if _procurement_no_new_call(row) else "new_or_uncertain_calls"
+        total[key]+=1
+        attributed,recorded=owners.get(row["id"],(None,False))
+        # Only named owners have a personal ledger. Unallocated calls remain
+        # in the company count. Older malformed owner metadata must not make
+        # the reporting path fail or accidentally allocate a call.
+        if isinstance(attributed,str) and attributed:
+            bucket=by_owner.setdefault(attributed,empty())
+            bucket[key]+=1
+            if not recorded:bucket["legacy_current_owner_estimate"]+=1
+    return {"company":total,"owners":by_owner}
+
+
 def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakdown=False):
     """Count new/uncertain model attempts, not proven cached receipt replays.
 
@@ -1392,7 +1432,7 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
             attributed,recorded=owners.get(row["id"],(None,False))
             if attributed!=owner_user_id:continue
             if not recorded:historical+=1
-        if row["receipt_source"] in NO_NEW_PROVIDER_EXECUTION_SOURCES or row["status"] in ("quota_exhausted","quota_paused","deduplicated_no_call","provider_quota_wait"):
+        if _procurement_no_new_call(row):
             proven_no_call+=1
         else:
             new_or_uncertain+=1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import contextlib
 import sqlite3
+import sqlite_connection_policy as SQLITE
 import datetime
 import fcntl
 import json
@@ -125,7 +126,12 @@ def procurement_lock(conn,owner):
         yield True
 
 def usage_snapshot(conn, *, day=None):
-    """Admin read-only usage; same accounting as admission, independent of mode."""
+    """Admin read-only usage; coherent ledger snapshot, independent of mode."""
+    with SQLITE.read_snapshot(conn):
+        return _usage_snapshot(conn,day=day)
+
+
+def _usage_snapshot(conn, *, day=None):
     import approval_budget_service as B
     import lanjing_procurement_contact_research_service as P
     import prospect_research_continuity as R
@@ -135,19 +141,22 @@ def usage_snapshot(conn, *, day=None):
     config=read(conn)
     modes=config["modes"]; caps=config["defaults"]
     prospect=R.budget_snapshot(conn,day=day,timezone="Asia/Shanghai",hard_cap=caps["prospect_daily"])
-    total={"email":B._count(conn,"email_outbox"),"whatsapp":B._count(conn,"whatsapp_outbox"),
-           "procurement_daily":P._provider_research_budget(conn,day)["new_or_uncertain_calls"],
+    pending=B.pending_usage(conn)
+    research=P.provider_research_usage(conn,day)
+    total={**pending["company"],
+           "procurement_daily":research["company"]["new_or_uncertain_calls"],
            "prospect_daily":prospect["chargeable_research_events"]}
     roster=[]
     for a in accounts(conn):
         uid=a["id"]
-        procurement=P._provider_research_budget(conn,day,owner_user_id=uid,usage_breakdown=True)
-        used={"email":B._count(conn,"email_outbox",owner_user_id=uid),
-              "whatsapp":B._count(conn,"whatsapp_outbox",owner_user_id=uid),
-              "procurement_daily":procurement["new_or_uncertain_calls"],
+        procurement=research["owners"].get(uid,{})
+        personal=pending["owners"].get(uid,{})
+        used={"email":personal.get("email",0),
+              "whatsapp":personal.get("whatsapp",0),
+              "procurement_daily":procurement.get("new_or_uncertain_calls",0),
               "prospect_daily":prospect["owner_usage"].get(uid,0)}
         roster.append({"id":uid,"display_name":a["display_name"],"role":a["role"],
-                       "used":used,"procurement_legacy_estimate":procurement["legacy_current_owner_estimate"]})
+                       "used":used,"procurement_legacy_estimate":procurement.get("legacy_current_owner_estimate",0)})
     other={k:total[k]-sum(a["used"][k] for a in roster) for k in KEYS}
     return {"business_date":day,"timezone":"Asia/Shanghai","as_of":stamp.isoformat(timespec="seconds"),
             "modes":modes,"limits":caps,"accounts":roster,"company_used":total,
