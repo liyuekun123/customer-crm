@@ -8,6 +8,7 @@ endpoints remain 404/405, never fallback to the unscoped Alex backend.
 from __future__ import annotations
 
 import sqlite3
+import database_access as DB_ACCESS
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -152,16 +153,12 @@ def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
     if priority:source+=" AND c.priority=?";bind.append(priority)
     if stage:source+=" AND c.status=?";bind.append(stage)
     if excluded!="all":source+=" AND c.excluded=?";bind.append(int(excluded))
-    orders={"priority":"c.priority ASC,c.name COLLATE NOCASE",
-            "recent":"c.updated_at DESC,c.name COLLATE NOCASE",
-            "name":"c.name COLLATE NOCASE",
-            "country":"c.country COLLATE NOCASE,c.name COLLATE NOCASE"}
     total=conn.execute("SELECT count(*) "+source,bind).fetchone()[0]
     safe_limit=max(1,min(int(limit),500))
     rows=conn.execute("""SELECT c.id,c.name,c.country,c.region,c.domain,c.priority,
         c.status,c.excluded,c.exclude_reason,c.source_primary,c.owner_user_id,
         c.merged_into,c.updated_at,c.created_at,u.display_name AS owner_name """+source+
-        " ORDER BY "+orders[order]+",c.id LIMIT ? OFFSET ?",(*bind,safe_limit,min(total,max(0,int(offset))))).fetchall()
+        " ORDER BY "+DB_ACCESS.CUSTOMER_ORDERS[order]+",c.id LIMIT ? OFFSET ?",(*bind,safe_limit,min(total,max(0,int(offset))))).fetchall()
     # Show real due work for one's OWN active customers. Company-wide browsing
     # must not expose another employee's assigned-task schedule or action.
     own_ids=[r["id"] for r in rows if r["owner_user_id"]==uid
@@ -172,8 +169,7 @@ def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
         due_rows=conn.execute(
             """SELECT t.customer_id,MIN(t.due_date) AS next_due
                FROM tasks t WHERE t.customer_id IN ("""+slots+""")
-                 AND t.due_date IS NOT NULL
-                 AND date(t.due_date) IS NOT NULL
+                 AND """+DB_ACCESS.VALID_TASK_DUE_DATE_SQL+"""
                  AND (t.assigned_user_id=? OR t.assigned_user_id IS NULL)
                  AND """+WORKBENCH.HUMAN_ACTION_WHERE+
                  " GROUP BY t.customer_id",

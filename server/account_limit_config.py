@@ -4,25 +4,20 @@ The database connection identifies its own config directory (including tests).
 from __future__ import annotations
 import contextvars
 import contextlib
-import sqlite3
-import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS
 import datetime
 import fcntl
 import json
 import os
 import tempfile
-from pathlib import Path
 
 KEYS=("email","whatsapp","procurement_daily","prospect_daily")
 MODES=("company","per_account")
 PROCUREMENT_OWNER=contextvars.ContextVar("procurement_budget_owner",default=None)
 
 def path(conn):
-    if not isinstance(conn,sqlite3.Connection):return None
-    rows=conn.execute("PRAGMA database_list").fetchall()
-    file=next((r[2] for r in rows if r[1]=="main"),"")
-    if not file:return None
-    return Path(file).parent/"crm_account_limits.json"
+    file=DB_ACCESS.main_database_path(conn)
+    return file.parent/"crm_account_limits.json" if file else None
 
 def defaults():
     return {"email":max(1,int(os.getenv("CRM_EMAIL_PENDING_APPROVAL_CAP","10"))),
@@ -127,7 +122,7 @@ def procurement_lock(conn,owner):
 
 def usage_snapshot(conn, *, day=None):
     """Admin read-only usage; coherent ledger snapshot, independent of mode."""
-    with SQLITE.read_snapshot(conn):
+    with DB_ACCESS.read_snapshot(conn):
         return _usage_snapshot(conn,day=day)
 
 

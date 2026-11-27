@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS
 from contextlib import closing
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
@@ -34,8 +35,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
     _verified(conn,uid)
     import multi_sales_employee_content_review_m691 as CONTENT_REVIEW
     reviewed_rows={}
-    if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-           AND name='personal_email_content_reviews'""").fetchone():
+    if DB_ACCESS.table_exists(conn,"personal_email_content_reviews"):
         reviewed_rows={r["email_id"]:dict(r) for r in conn.execute(
             """SELECT * FROM personal_email_content_reviews
                WHERE reviewed_by_user_id=?""",(uid,))}
@@ -51,15 +51,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
          c.excluded AS customer_excluded,c.merged_into AS customer_merged_into,
          ct.name AS contact_name,ct.email AS contact_email,
          ct.is_do_not_send AS contact_do_not_send,
-         (SELECT a.risk_flags_json FROM email_reply_analysis a
-           WHERE a.reply_outbox_id=e.id ORDER BY a.rowid DESC LIMIT 1)
-           AS ai_risk_flags_json,
-         (SELECT a.status FROM email_reply_analysis a
-           WHERE a.reply_outbox_id=e.id ORDER BY a.rowid DESC LIMIT 1)
-           AS ai_analysis_status,
-         (SELECT f.risk_flags_json FROM email_followup_generation f
-           WHERE f.outbox_id=e.id ORDER BY f.rowid DESC LIMIT 1)
-           AS followup_risk_flags_json,
+         """+DB_ACCESS.LATEST_APPROVAL_ANALYSIS_SQL+""",
          t.action AS task_action,t.status AS task_status,
          (SELECT l.reason FROM change_log l
           WHERE l.entity='email_outbox' AND l.entity_id=e.id
@@ -73,10 +65,8 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
     terminal_history=TERMINAL_REVIEW.history(conn,where,args)
     items=[]
     release_by_account={}
-    has_handoffs=bool(conn.execute("""SELECT 1 FROM sqlite_master
-        WHERE type='table' AND name='personal_email_handoff_intents'""").fetchone())
-    has_immediates=bool(conn.execute("""SELECT 1 FROM sqlite_master
-        WHERE type='table' AND name='personal_email_immediate_intents'""").fetchone())
+    has_handoffs=bool(DB_ACCESS.table_exists(conn,"personal_email_handoff_intents"))
+    has_immediates=bool(DB_ACCESS.table_exists(conn,"personal_email_immediate_intents"))
     import lanjing_web_form_reply_evidence as WEB_FORM_REPLY
     for row in rows:
         # Preserve original immutable metadata before converting fields to
@@ -242,9 +232,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
             for path in (d.get("attachments") or [])
         ]
         items.append(d)
-    if items and conn.execute("""SELECT 1 FROM sqlite_master
-               WHERE type='table' AND name='lanjing_generic_draft_reviews'"""
-               ).fetchone():
+    if items and DB_ACCESS.table_exists(conn,"lanjing_generic_draft_reviews"):
         # Personal-scoped rows only: never fetch a different employee's
         # private drafts merely to show reason on the held page.
         reviews={}
@@ -260,9 +248,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
         for item in items:
             if item["id"] in reviews:
                 item["generic_mailbox_review"]=reviews[item["id"]]
-    if items and conn.execute(
-            """SELECT 1 FROM sqlite_master WHERE type='table'
-               AND name='lanjing_manual_info_followup_requests'""").fetchone():
+    if items and DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_requests"):
         # Include the live-thread mode in the normal approval list, not just
         # held drafts. The items are already owner/mailbox-scoped above.
         manual_ids=[x["id"] for x in items]
@@ -280,9 +266,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                     if item["id"]==mr["email_id"]:
                         item["manual_info_handoff"]=dict(mr)
                         break
-            if conn.execute("""SELECT 1 FROM sqlite_master
-                WHERE type='table' AND
-                      name='lanjing_manual_info_followup_targets'""").fetchone():
+            if DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_targets"):
                 for target in conn.execute(
                         """SELECT t.email_id,t.contact_id,t.new_email_id,
                                   t.state,t.reason,t.attempts,t.updated_at,
@@ -304,17 +288,14 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
             # email rows; historical attempt_count is NOT this request's.
             relevant=[item for item in items if item["id"] in batch
                       and item.get("manual_info_handoff",{}).get("mode")=="parallel"]
-            if relevant and conn.execute("""SELECT 1 FROM sqlite_master
-                       WHERE type='table' AND name='crm_procurement_research'"""
-                       ).fetchone():
+            if relevant and DB_ACCESS.table_exists(conn,"crm_procurement_research"):
                 by_customer={r["customer_id"]:dict(r) for r in conn.execute(
                     """SELECT customer_id,status,next_due_at,last_error,
                               updated_at FROM crm_procurement_research
                        WHERE customer_id IN ("""+
                     ",".join("?" for _ in relevant)+")",
                     [item["customer_id"] for item in relevant])}
-                has_provider=bool(conn.execute("""SELECT 1 FROM sqlite_master
-                    WHERE type='table' AND name='provider_call_audit'""").fetchone())
+                has_provider=bool(DB_ACCESS.table_exists(conn,"provider_call_audit"))
                 for item in relevant:
                     progress=item["manual_info_handoff"]
                     from procurement_schedule_policy import worker_snapshot
@@ -358,8 +339,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
     # the source info email leaves the approval list and moves to Sent, while
     # enforcing EXACTLY the same employee/customer scope as the mail list.
     parallel_research=[]
-    if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-           AND name='lanjing_manual_info_followup_requests'""").fetchone():
+    if DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_requests"):
         source_rows=conn.execute(
             """SELECT r.email_id,r.mode,r.max_contacts,r.state,r.requested_at,
                       r.original_recipient,r.deadline_date,r.last_reason,
@@ -378,8 +358,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                 "email_id","mode","max_contacts","state","requested_at",
                 "original_recipient","deadline_date","last_reason","updated_at")}
             progress["targets"]=[]
-            if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                    AND name='lanjing_manual_info_followup_targets'""").fetchone():
+            if DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_targets"):
                 progress["targets"]=[dict(t) for t in conn.execute(
                     """SELECT t.contact_id,t.new_email_id,t.state,t.reason,
                               t.attempts,c.name AS contact_name,
@@ -388,16 +367,14 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                        LEFT JOIN contacts c ON c.id=t.contact_id
                        WHERE t.email_id=? ORDER BY t.updated_at,t.contact_id""",
                     (record["email_id"],))]
-            if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                    AND name='crm_procurement_research'""").fetchone():
+            if DB_ACCESS.table_exists(conn,"crm_procurement_research"):
                 row=conn.execute(
                     """SELECT status,next_due_at,last_error,updated_at
                        FROM crm_procurement_research WHERE customer_id=?""",
                     (record["customer_id"],)).fetchone()
                 from procurement_schedule_policy import worker_snapshot
                 progress["research_worker"]=worker_snapshot(conn,record["customer_id"],row)
-            if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                    AND name='provider_call_audit'""").fetchone():
+            if DB_ACCESS.table_exists(conn,"provider_call_audit"):
                 audit=conn.execute(
                     """SELECT COUNT(*) AS attempts,
                               COALESCE(SUM(CASE WHEN status='completed'
@@ -784,11 +761,11 @@ def _intake_progress(conn,uid):
     # Reduce the job ledger to one row in SQL; do not materialize historical
     # research jobs merely to count them. Preserve date-prefix semantics.
     row=conn.execute("""SELECT COUNT(*),
-        COALESCE(SUM(j.status='done'),0),
-        COALESCE(SUM(j.status='needs_human'),0),
-        COALESCE(SUM(j.status='pending'),0),
-        COALESCE(SUM(j.status='retry'),0),
-        COALESCE(SUM(j.status IN ('pending','retry','running')),0),
+        COALESCE(SUM(CASE WHEN j.status='done' THEN 1 ELSE 0 END),0),
+        COALESCE(SUM(CASE WHEN j.status='needs_human' THEN 1 ELSE 0 END),0),
+        COALESCE(SUM(CASE WHEN j.status='pending' THEN 1 ELSE 0 END),0),
+        COALESCE(SUM(CASE WHEN j.status='retry' THEN 1 ELSE 0 END),0),
+        COALESCE(SUM(CASE WHEN j.status IN ('pending','retry','running') THEN 1 ELSE 0 END),0),
         COALESCE(SUM(CASE WHEN j.status IN ('pending','retry','running')
             AND COALESCE(j.due_at,'')<>'' AND substr(j.due_at,1,10)<=? THEN 1 ELSE 0 END),0),
         COALESCE(SUM(CASE WHEN j.status='done' AND substr(j.updated_at,1,10)=? THEN 1 ELSE 0 END),0)

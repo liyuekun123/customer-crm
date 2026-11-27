@@ -185,9 +185,11 @@ class AccountInboxAndSignatureTests(unittest.TestCase):
         before_c=SIGN.get(self.c,"usr_c","mail_c")
         with self.assertRaises(SIGN.PersonalSignatureError):
             SIGN.save(self.c,"usr_c","mail_b",signature_text="Wrong update",show_logo=True)
+        with self.assertRaisesRegex(SIGN.PersonalSignatureError,"centrally managed"):
+            SIGN.save(self.c,"usr_b","mail_b",signature_text="Forbidden logo removal",show_logo=False)
         change=SIGN.save(self.c,"usr_b","mail_b",
                          signature_text="B updated signature\nEmail: b@lanjingchemical.com",
-                         show_logo=False)
+                         show_logo=True)
         self.assertTrue(change["changed"])
         self.assertEqual(change["approvals_revoked"],1)
         after=SIGN.get(self.c,"usr_b","mail_b")
@@ -202,7 +204,7 @@ class AccountInboxAndSignatureTests(unittest.TestCase):
         self.assertEqual(tuple(b),("scheduled","fake-scheduled-job"))
         again=SIGN.save(self.c,"usr_b","mail_b",
                         signature_text="B updated signature\nEmail: b@lanjingchemical.com",
-                        show_logo=False)
+                        show_logo=True)
         self.assertFalse(again["changed"])
 
     def test_old_global_inbox_workers_blocked_only_when_multi_mode(self):

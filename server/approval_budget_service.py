@@ -13,7 +13,7 @@ All values are environment-configurable.
 from __future__ import annotations
 
 import os
-import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS
 import account_limit_config as CONFIG
 from typing import Any
 
@@ -31,26 +31,7 @@ class ApprovalBudgetExceeded(RuntimeError):
 
 
 def _count(conn, table: str, *, owner_user_id: str | None = None) -> int:
-    active_only = " AND review_held_at IS NULL" if table == "email_outbox" else ""
-    if owner_user_id:
-        alias="e"
-        if table=="email_outbox":
-            owner_sql="COALESCE(NULLIF(e.sales_owner_user_id,''),c.owner_user_id)=?"
-        else:
-            owner_sql="c.owner_user_id=?"
-        return int(conn.execute(
-            f"""SELECT COUNT(*) FROM {table} e
-                JOIN customers c ON c.id=e.customer_id
-                WHERE e.approval_status='awaiting_approval'
-                  AND e.status NOT IN ('sent','cancelled')
-                  {('AND e.review_held_at IS NULL' if table=='email_outbox' else '')}
-                  AND {owner_sql}""",(owner_user_id,)).fetchone()[0])
-    return int(conn.execute(
-        f"""SELECT COUNT(*) FROM {table}
-            WHERE approval_status='awaiting_approval'
-              AND status NOT IN ('sent','cancelled'){active_only}"""
-    ).fetchone()[0])
-
+    return DB_ACCESS.pending_approval_count(conn,table,owner_user_id=owner_user_id)
 
 def pending_usage(conn):
     """One live aggregate per channel; preserve global/orphan and owner counts.
@@ -60,17 +41,8 @@ def pending_usage(conn):
     """
     total={"email":0,"whatsapp":0}
     owners={}
-    for channel,table,owner_sql in (
-        ("email","email_outbox","COALESCE(NULLIF(e.sales_owner_user_id,''),c.owner_user_id)"),
-        ("whatsapp","whatsapp_outbox","c.owner_user_id")):
-        held=" AND e.review_held_at IS NULL" if channel=="email" else ""
-        for cid,owner,n in conn.execute(
-            f"""SELECT CASE WHEN c.id IS NULL THEN 0 ELSE 1 END,
-                       {owner_sql},COUNT(*)
-                FROM {table} e LEFT JOIN customers c ON c.id=e.customer_id
-                WHERE e.approval_status='awaiting_approval'
-                  AND e.status NOT IN ('sent','cancelled'){held}
-                GROUP BY 1,2"""):
+    for channel in ("email","whatsapp"):
+        for cid,owner,n in DB_ACCESS.pending_approval_groups(conn,channel):
             total[channel]+=n
             if cid and owner:
                 owners.setdefault(owner,{"email":0,"whatsapp":0})[channel]+=n
@@ -119,7 +91,7 @@ def _single_snapshot(conn, *, owner_user_id: str | None = None, configured=False
 
 
 def snapshot(conn, *, owner_user_id=None):
-    with SQLITE.read_snapshot(conn):
+    with DB_ACCESS.read_snapshot(conn):
         return _snapshot(conn,owner_user_id=owner_user_id)
 
 
@@ -204,8 +176,8 @@ def check(conn, channel: str, *, acquire_write_lock: bool = False,
     # A last-moment automatic draft check may acquire SQLite's write lock so
     # count + insert happen inside one writer transaction.  If the caller
     # already has a transaction, it already owns/participates in that boundary.
-    if acquire_write_lock and not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
+    if acquire_write_lock:
+        DB_ACCESS.reserve_approval_write(conn)
     configured=CONFIG.enabled(conn)
     unresolved=False
     if customer_id is not None:

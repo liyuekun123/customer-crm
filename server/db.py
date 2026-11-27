@@ -6,6 +6,7 @@
 import os
 import sqlite3
 import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS
 import datetime
 import sys
 
@@ -318,11 +319,7 @@ class IdGen:
         self.prefix = prefix
         self.width = width
         self._used: set[str] = set()
-        row = conn.execute(
-            f"SELECT id FROM {table} WHERE id LIKE ? "
-            f"ORDER BY LENGTH(id) DESC, id DESC LIMIT 1",
-            (f"{prefix}-%",),
-        ).fetchone()
+        row = DB_ACCESS.last_display_id(conn,table,prefix)
         self.n = 0
         if row:
             try:
@@ -336,9 +333,7 @@ class IdGen:
             cand = f"{self.prefix}-{self.n:0{self.width}d}"
             if cand in self._used:
                 continue
-            hit = self.conn.execute(
-                f"SELECT 1 FROM {self.table} WHERE id=?", (cand,)).fetchone()
-            if hit:
+            if DB_ACCESS.display_id_exists(self.conn,self.table,cand):
                 continue
             self._used.add(cand)
             return cand

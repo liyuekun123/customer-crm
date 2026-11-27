@@ -173,3 +173,12 @@
 - [x] 两份实际历史文件隔离重放版本1/2，预演与提交同结构hash 6398bdc2e11840596f6f276e35da3e7b850e7b4d3e02ac0ebfefdb8d8fe29fce，重复应用0版本；生产11/11结构对应。初轮12专项、88合并通过；新增真实子进程强制退出后原子恢复及生产CLI拒绝测试，首轮90项因测试夹具未传timeout失败，修正后最终90/90通过(14.647s)，含15新增版本管理测试、旧schema/迁移/连接回归。双进程竞争同一计划仅一成功，脚本篡改/漂移/旧计划/已有对象拒绝，批次失败保留原schema/ledger，WAL进程退出无半迁移；全为合成库。
 - [x] docs/SCHEMA_MIGRATION_RUNBOOK.md 记录命令、版本契约、失败回滚及生产启用门禁；不新建生产表、不新增备份、不触发真实业务。生产启动legacy init_db/ensure_schema及回填仍保留，未自动切换verify-only。工具不属于服务运行路径，无需重启；当前CRM22090/Hub22069健康。下一阶段P2-2完整方言/访问层审计；P2-3隔离PG对比。
 - [ ] 生产版本账本安装、完整旧启动/懒迁移接管、复杂回填/FTS/DDL支持、已提交生产迁移的恢复演练：独立审计并向owner说明具体风险及备份决定后实施；不能跳过legacy init_db导致缺失初始化，不得把隔离回归等同生产迁移完成。核心版本管理及回滚机制已交付。
+
+## P2-2 数据库访问层解耦首批（2026-11-27）
+- [x] 静态审计 scripts/database_portability_audit.py：改造前715跟踪非test Python，qmark候选4526/485文件、PRAGMA257/137、BEGIN IMMEDIATE173/93、catalog125/77、INSERT OR60/40、UPSERT54/40、rowid9/8、日期23/16、JSON42/18、NOCASE5/3、GLOB3/2、group_concat10/3。AST字符串候选而非完整SQL解析/运行频次；不盲目替换。
+- [x] 生产只读catalog与独立init_db合成库差异：154普通+1虚表+5shadow vs92普通+同FTS结构，生产额外62普通表/17显式索引/4触发器，共有265对象原SQL相同、7定义不同（contacts、crm_integration_tokens、crm_prospect_research_snapshots、customers、email_outbox、idx_crm_prospect_research_candidate、provider_call_audit）。脚本输出差异对象名，未读/复制生产业务记录。raw SQL差异待语义对账，不随意删除历史表，不直接搬运FTS影子数据。
+- [x] database_access.py 集中显式命名参数绑定/候选PG SQL、SQLite catalog/main文件身份、读快照/审批写边界、待审count/group、inbound租约条件领取、私有队列scheduled/immediate一次性CAS、原业务编号查询、客户NOCASE/date验证、审批历史rowid查询；员工工作台12处catalog调用抽离、5个布尔SUM改标准CASE。实际执行只用SQLite，保留原权限、状态、提交和外部工作边界；IdGen并非无锁全局分配器，不宣称已解决PG主键并发。sqlite_search_repository.py隔离原FTS SQL，保留CJK、snippet、作者隔离、索引重建和原提交语义；不提供静默PG或SQLite回退。
+- [x] 新增6专项测试（命名绑定、标识符、回滚、租约过期、队列CAS、CJK与私有作者）；114项初批、112项后续回归均通过。扩大291项首次有1项旧签名夹具失败，Git基线5fbb63b独立归档重现，旧测试要求关闭公司Logo与当前规则冲突；仅改夹具启用Logo并添加拒绝关闭断言，未修改签名生产规则。最终291/291回归全部通过(76.096s)，包含入站、队列、权限、迁移、额度、列表、时间线。测试组重叠不累加。生产同一只读事务两个员工的公司/个人额度、客户4种排序（100条）、工作台、任务总览、Agent队列、审批列表逐字段相等。
+- [x] P1-4复测：5员工+4Worker 540操作/1.32s，零BUSY/LOCKED，20草稿上限/60唯一领取，连接0/GC0，WAL关闭后0；故障注入200ms超时实测218.16ms，WAL读取4.43ms，4租约竞争仅1胜，旧token不能释放、错误owner拒绝。均合成，无网络/真实邮件。
+- [x] docs/DATABASE_PORTABILITY_CONTRACT.md 记录PG隔离验证门槛：共享额度同锁域、队列SKIP LOCKED与明确ID语义、事务及异常、NULL/类型/排序/日期/rowid、原子编号、JSON/FTS/DDL及完整对象对账。PG模板未运行，未改变生产引擎/schema，未复制生产数据，未新增备份。
+- [ ] P2-2核心首批完成；剩余大量原始SQL、连接类型、隐式runtime DDL、全量schema差异及真实PG驱动尚未迁移。P2-3首先隔离验证已抽离契约，再逐模块完成剩余适配，不能声称全部兼容。生产发布及自然终态待验收。

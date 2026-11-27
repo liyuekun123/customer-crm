@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS
 import stat
 from contextlib import closing
 from datetime import datetime
@@ -311,23 +312,14 @@ def claim_due(identity,path,*,now=None,email_id=None,mode="scheduled"):
     with closing(_open(identity,path)) as c:
         SQLITE.begin_write(c)
         try:
-            row=c.execute("""SELECT * FROM outbox
-                WHERE status='scheduled' AND send_at_cst<=? AND mode=?
-                  AND (? IS NULL OR external_id=?)
-                ORDER BY send_at_cst,external_id LIMIT 1""",
-                (at,mode,email_id,email_id)).fetchone()
+            row=DB_ACCESS.due_queue_row(c,at=at,mode=mode,email_id=email_id)
             if not row:
                 c.commit()
                 return None
-            changed=c.execute("""UPDATE outbox SET
-                status='sending',attempt_count=1,
-                smtp_message_id=msgid,last_attempt_at=?,updated_at=?
-                WHERE external_id=? AND status='scheduled'
-                  AND mode=? AND attempt_count=0""",
-                (_stamp(),_stamp(),row["external_id"],mode)).rowcount
+            changed=DB_ACCESS.claim_queue_row(c,email_id=row["external_id"],mode=mode,
+                attempt_at=_stamp(),updated_at=_stamp())
             if changed!=1:raise QueueRefused("Concurrent or previously attempted job")
-            current=dict(c.execute("SELECT * FROM outbox WHERE external_id=?",
-                                   (row["external_id"],)).fetchone())
+            current=dict(DB_ACCESS.queue_row(c,row["external_id"]))
             c.commit()
             return current
         except BaseException:

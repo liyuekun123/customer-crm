@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS
 import threading
 import time
 import uuid
@@ -108,18 +109,8 @@ def _acquire(conn_factory, owner: str, account: str, stream: str,
             conn.rollback()
             return None, "mailbox_ownership_ambiguous"
         now = int(time.time())
-        conn.execute(
-            """INSERT OR IGNORE INTO email_account_sync_leases
-               (account_id,stream,folder,lease_expires_at) VALUES(?,?,?,0)""",
-            (account,stream,folder),
-        )
-        updated = conn.execute(
-            """UPDATE email_account_sync_leases
-               SET lease_token=?,worker_id=?,lease_expires_at=?
-               WHERE account_id=? AND stream=? AND folder=?
-                 AND (lease_token IS NULL OR lease_expires_at<=?)""",
-            (token,worker_id,now+seconds,account,stream,folder,now),
-        ).rowcount
+        updated=DB_ACCESS.acquire_inbound_lease(conn,account=account,stream=stream,
+            folder=folder,token=token,worker=worker_id,now=now,expires=now+seconds)
         conn.commit()
         return (token, None) if updated else (None, "already_running")
     except Exception:
