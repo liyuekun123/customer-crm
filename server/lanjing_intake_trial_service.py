@@ -104,19 +104,15 @@ IMPORT_DNC_REPAIR_REASON="Correct audited exhibition import technical hold; veri
 SOURCE_CLEAR_ACTOR="human_requested_20261118"
 SOURCE_CLEAR_REASON="澜晶禁联清理：仅保留已证实收件人不存在永久退信；洛可历史限制、待核验、无MX、临时/策略性退信不作为澜晶禁联"
 
-def _intake_card_leads(conn,cid):
+def _intake_card_leads(conn,cid,*,repository=None):
     """Only explicit named+email card rows in the original saved intake.
 
     This is a card CLAIM, not verified employment or present buyer intent.
     Never synthesize an address or harvest an unlabeled free-mail candidate.
     """
     out=[]
-    rows=conn.execute(
-        """SELECT id,notes FROM crm_customer_intake
-           WHERE customer_id=? AND status='created_hold'
-             AND source IN ('external_agent','manual_quick','manual',
-                            'business_card','crm_api','card_import')
-           ORDER BY created_at,id LIMIT 8""",(cid,))
+    from approval_evidence_repository import EvidenceRepository
+    rows=(repository or EvidenceRepository(conn)).card_rows(cid)
     for row in rows:
         memo=str(row["notes"] or "")[:24000]
         if not re.search(r"名片|business\s*card",memo,re.I):
@@ -168,6 +164,27 @@ def _intake_original_leads(conn,cid):
             out.append({"intake_id":row["id"],"name":n,"email":e,"role":role.group(1).strip() if role else "","phone":"","source":ORIGINAL_MATERIAL_PREFIX+row["id"]})
     return out
 
+def _ledger_card_claim(store,cid,contact):
+    source=str(contact.get("source") or "")
+    addr=str(contact.get("email") or "").strip().lower()
+    name=str(contact.get("name") or "").strip().casefold()
+    if not source.startswith(LEDGER_CARD_PREFIX):return None
+    if not store.available("crm_customer_intake"):return None
+    # Only the audited local ledger receipt can establish this provenance.
+    # Source strings or mutable notes alone never establish a source claim.
+    row=store.card_receipt(contact.get("id"),LEDGER_CARD_ACTOR,LEDGER_CARD_REASON,source)
+    if not row:return None
+    try:proof=json.loads(row["evidence_json"] or "{}")
+    except (ValueError,TypeError):return None
+    if not isinstance(proof,dict) or not isinstance(proof.get("name",""),str):return None
+    if (proof.get("customer_id")!=cid or proof.get("contact_id")!=contact.get("id")
+            or proof.get("email")!=addr or proof.get("name","").casefold()!=name
+            or proof.get("source_key")!=source[len(LEDGER_CARD_PREFIX):]
+            or not proof.get("identity_resolved")):return None
+    return {"intake_id":None,"name":str(contact.get("name") or ""),"email":addr,
+        "role":str(contact.get("role") or ""),"phone":"","source":source}
+
+
 def _original_claim(conn,cid,contact):
     if not contact:return None
     source=str(contact.get('source') or '')
@@ -176,20 +193,8 @@ def _original_claim(conn,cid,contact):
     addr=str(contact.get('email') or '').strip().lower()
     name=str(contact.get('name') or '').strip().casefold()
     if source.startswith(LEDGER_CARD_PREFIX):
-        # Only the audited local ledger receipt can establish this provenance.
-        # Source strings or mutable notes alone never establish a source claim.
-        row=conn.execute("""SELECT evidence_json FROM change_log WHERE entity='contacts'
-            AND entity_id=? AND field='source' AND actor=? AND reason=? AND new_value=?
-            ORDER BY id DESC LIMIT 1""",(contact.get("id"),LEDGER_CARD_ACTOR,LEDGER_CARD_REASON,source)).fetchone()
-        if not row:return None
-        try:proof=json.loads(row["evidence_json"] or "{}")
-        except (ValueError,TypeError):return None
-        if (proof.get("customer_id")!=cid or proof.get("contact_id")!=contact.get("id")
-                or proof.get("email")!=addr or proof.get("name","").casefold()!=name
-                or proof.get("source_key")!=source[len(LEDGER_CARD_PREFIX):]
-                or not proof.get("identity_resolved")):return None
-        return {"intake_id":None,"name":str(contact.get("name") or ""),"email":addr,
-            "role":str(contact.get("role") or ""),"phone":"","source":source}
+        from approval_evidence_repository import EvidenceRepository
+        return _ledger_card_claim(EvidenceRepository(conn),cid,contact)
     if name:
         return next((x for x in _intake_original_leads(conn,cid)
             if x['name'].casefold()==name and x['email']==addr
@@ -338,7 +343,7 @@ def normalize_original_contacts(conn,cid,*,normalized_ids=None):
     return n
 
 
-def _card_contact(conn,customer,contact):
+def _card_contact(conn,customer,contact,*,repository=None):
     """Exact match to a saved source row; no website or mail-owner assumption."""
     if not customer or not contact or not contact.get("name"):
         return False
@@ -346,13 +351,15 @@ def _card_contact(conn,customer,contact):
     if not (source.startswith(CARD_SOURCE_PREFIX)
             or source.startswith("External Agent API:")):
         return False
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     if source.startswith(LEDGER_CARD_PREFIX):
-        return bool(_original_claim(conn,customer["id"],contact))
+        return bool(_ledger_card_claim(store,customer["id"],contact))
     return any(
         x["name"].casefold()==str(contact["name"]).strip().casefold()
         and x["email"]==str(contact.get("email") or "").strip().lower()
         and (source==x["source"] or source.startswith("External Agent API:"))
-        for x in _intake_card_leads(conn,customer["id"]))
+        for x in _intake_card_leads(conn,customer["id"],repository=store))
 
 
 def _contact_has_operator_restriction(conn,contact,*,card_claim=False):

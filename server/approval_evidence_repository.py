@@ -3,7 +3,7 @@ from database_access import Statement
 
 TABLES=frozenset(("crm_qev_verifications","crm_qev_api_audit","email_outbox",
     "email_inbound","email_bounces","email_temporary_delivery_failures","contacts",
-    "crm_intake_trial_jobs","lanjing_generic_draft_reviews","customers","tasks","events","change_log","channel_accounts"))
+    "crm_intake_trial_jobs","lanjing_generic_draft_reviews","customers","tasks","events","change_log","channel_accounts","crm_customer_intake"))
 
 class EvidenceRepository:
     def __init__(self,conn,*,dialect="sqlite"):
@@ -57,10 +57,12 @@ class EvidenceRepository:
         return self.execute(CONTACTS[(bool(cid),bool(contact))],**dict(addr=addr,**({"cid":cid} if cid else {}),**({"contact":contact} if contact else {}))).fetchall()
     def contact_reply(self,cid,addr):return self.execute(CONTACT_REPLY,cid=cid,addr=addr).fetchone()
     def original_card(self,cid,contact):
-        if self.dialect=="sqlite":
-            import lanjing_contact_priority as P
-            return P.original_card_route(self.conn,cid,contact)
-        return False
+        import lanjing_contact_priority as P
+        return P.original_card_route(self.conn,cid,contact,repository=self)
+    def card_rows(self,cid):
+        return self.execute(CARD_ROWS,cid=cid).fetchall()
+    def card_receipt(self,cid,actor,reason,source):
+        return self.execute(CARD_RECEIPT,cid=cid,actor=actor,reason=reason,source=source).fetchone()
     def parent_rows(self,mid,cid):return self.execute(PARENTS,mid=mid,cid=cid).fetchall()
     def inbound_parent(self,eid):return self.execute(INBOUND,eid=eid).fetchone()
     def alex_account(self,account):return self.execute(ALEX,account=account).fetchone()
@@ -142,3 +144,19 @@ CUSTOMER_STATUS=Statement("SELECT excluded,merged_into FROM customers WHERE id=:
  "SELECT excluded,merged_into FROM customers WHERE id=%(cid)s",("cid",))
 CLASSIFIED_CONTACT=Statement("SELECT * FROM contacts WHERE customer_id=:cid AND lower(trim(email))=:addr ORDER BY id LIMIT 1",
  'SELECT * FROM contacts WHERE customer_id=%(cid)s AND lower(trim(email))=%(addr)s ORDER BY id COLLATE "C" LIMIT 1',("cid","addr"))
+
+# Preserve the original bounded intake order and exact ledger receipt match.
+CARD_ROWS=Statement("""SELECT id,notes FROM crm_customer_intake
+ WHERE customer_id=:cid AND status='created_hold'
+ AND source IN ('external_agent','manual_quick','manual','business_card','crm_api','card_import')
+ ORDER BY created_at,id LIMIT 8""",
+ """SELECT id,notes FROM crm_customer_intake
+ WHERE customer_id=%(cid)s AND status='created_hold'
+ AND source IN ('external_agent','manual_quick','manual','business_card','crm_api','card_import')
+ ORDER BY created_at COLLATE "C" NULLS FIRST,id COLLATE "C" LIMIT 8""",("cid",))
+CARD_RECEIPT=Statement("""SELECT evidence_json FROM change_log WHERE entity='contacts'
+ AND entity_id=:cid AND field='source' AND actor=:actor AND reason=:reason AND new_value=:source
+ ORDER BY id DESC LIMIT 1""",
+ """SELECT evidence_json FROM change_log WHERE entity='contacts'
+ AND entity_id=%(cid)s AND field='source' AND actor=%(actor)s AND reason=%(reason)s AND new_value=%(source)s
+ ORDER BY id DESC LIMIT 1""",("cid","actor","reason","source"))

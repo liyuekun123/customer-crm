@@ -114,13 +114,13 @@ def is_shared_mailbox(email) -> bool:
                 or SALES_MAILBOX_ALIAS.fullmatch(local) or BUYER_ALIAS.fullmatch(local)
                 or TECH_ALIAS.fullmatch(local))
 
-def original_card_route(conn, customer_id, contact):
+def original_card_route(conn, customer_id, contact,*,repository=None):
     """Exact source-row match, not merely the text 'card' in a note."""
     source=str(contact.get("source") or "")
     if not (source.startswith("Customer Intake business card:") or source.startswith("External Agent API:")):
         return False
     from lanjing_intake_trial_service import _card_contact
-    return _card_contact(conn,{"id":customer_id},contact)
+    return _card_contact(conn,{"id":customer_id},contact,repository=repository)
 
 
 def original_material_route(conn, customer_id, contact):

@@ -21,6 +21,7 @@ import lanjing_web_form_reply_evidence as WEB
 import lanjing_held_review_policy as HELD
 import lanjing_generic_recipient_review as GENERIC
 import customer_intake as INTAKE
+import lanjing_intake_trial_service as TRIAL
 
 ROLE="p3_evidence_reader"
 SCHEMA="p3_evidence"
@@ -65,6 +66,36 @@ def fixtures(c,pg):
         add(c,"contacts",row,pg)
     for name,verdict,safe,accept,disposable in (("good","valid",1,0,0),("bad","invalid",0,0,0),("uncertain","unknown",0,0,0),("risk","valid",0,1,0),("unproven","valid",0,1,0),("card","valid",0,1,0),("cool","valid",1,0,0),("oldcool","valid",1,0,0)):
         add(c,"crm_qev_verifications",dict(email=name+"@example.invalid",status="passed" if verdict=="valid" else "blocked",verdict=verdict,safe_to_send=safe,accept_all=accept,role_email=0,disposable=disposable,checked_at=AT,updated_at=AT),pg)
+    # Synthetic card provenance, including a stale/forged ledger receipt.
+    add(c,"crm_customer_intake",dict(id="card-source",owner_user_id="usr_fixture_a",
+        source="business_card",request_key="fixture-card-source",customer_id="ca",
+        status="created_hold",notes="历史展会名片\n候选联系人：姓名：Fixture Card；邮箱：namedcard@example.invalid；岗位：Buyer",
+        created_at=AT,updated_at=AT),pg)
+    for label,kind,valid in (
+        ("namedcard","intake",True),("cardwrongname","intake",False),
+        ("ledgergood","ledger",True),("ledgerwrongowner","ledger",False),
+        ("ledgerwrongemail","ledger",False),("ledgerwrongkey","ledger",False),
+        ("ledgerunresolved","ledger",False),("ledgerbadjson","ledger",False),
+        ("ledgermissing","ledger",False),("ledgerblocked","ledger",False),
+        ("ledgerinvalid","ledger",False)):
+        addr=label+"@example.invalid"
+        name="Fixture Card" if label=="namedcard" else "Fixture "+label
+        source=(TRIAL.CARD_SOURCE_PREFIX+"card-source" if kind=="intake"
+                else TRIAL.LEDGER_CARD_PREFIX+"fixture-"+label)
+        contact=dict(id="con-"+label,customer_id="ca",name=name,email=addr,
+            verify_result="通过",email_mx=1,verified_at=AT,is_do_not_send=int(label=="ledgerblocked"),source=source)
+        add(c,"contacts",contact,pg)
+        verdict="invalid" if label=="ledgerinvalid" else "valid"
+        add(c,"crm_qev_verifications",dict(email=addr,status="passed" if verdict=="valid" else "blocked",
+            verdict=verdict,safe_to_send=0,accept_all=1,role_email=0,disposable=0,checked_at=AT,updated_at=AT),pg)
+        if kind=="ledger" and label!="ledgermissing":
+            proof=dict(customer_id="cb" if label=="ledgerwrongowner" else "ca",
+                contact_id=contact["id"],email="wrong@example.invalid" if label=="ledgerwrongemail" else addr,
+                name=name,source_key="wrong" if label=="ledgerwrongkey" else "fixture-"+label,
+                identity_resolved=label!="ledgerunresolved")
+            add(c,"change_log",dict(entity="contacts",entity_id=contact["id"],field="source",
+                actor=TRIAL.LEDGER_CARD_ACTOR,reason=TRIAL.LEDGER_CARD_REASON,new_value=source,
+                changed_at=AT,evidence_json="[]" if label=="ledgerbadjson" else json.dumps(proof)),pg)
     add(c,"crm_qev_api_audit",dict(email="good@example.invalid",requested_at=AT,result="passed"),pg)
     add(c,"email_outbox",PARENT,pg)
     add(c,"email_outbox",{**PARENT,"id":"sent-legacy","email_mcp_msgid":"job-legacy-fixture","sent_at":"2026-11-26 09:00:00","smtp_message_id":LEGACY_MID,"mailbox_account_id":None,"sales_owner_user_id":"usr_alex"},pg)
@@ -96,9 +127,9 @@ def fixtures(c,pg):
     add(c,"change_log",dict(entity="email_outbox",entity_id="form-draft",field="created",actor="web",new_value="awaiting_approval",changed_at=STAMP),pg)
 
 
-def setup(admin):
+def setup(admin,source_path=None):
     from psycopg import sql
-    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True)
+    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source_path)
     pw=secrets.token_urlsafe(32)
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_evidence,pg_catalog")
@@ -115,7 +146,8 @@ def setup(admin):
         admin.execute("GRANT SELECT(id,country,tz,excluded,merged_into) ON customers TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,customer_id,task_type,trigger_type,source_event_id) ON tasks TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,customer_id,contact_id,direction,channel,source,message_id) ON events TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,entity,entity_id,field,actor,reason,old_value,new_value,changed_at) ON change_log TO p3_evidence_reader")
+        admin.execute("GRANT SELECT(id,entity,entity_id,field,actor,reason,old_value,new_value,changed_at,evidence_json) ON change_log TO p3_evidence_reader")
+        admin.execute("GRANT SELECT(id,customer_id,source,status,created_at,notes) ON crm_customer_intake TO p3_evidence_reader")
         admin.execute("GRANT SELECT(outbox_id,stage) ON crm_intake_trial_jobs TO p3_evidence_reader")
         admin.execute("GRANT SELECT(email_id,state,reason) ON lanjing_generic_draft_reviews TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,address_normalized,company_id,channel,verification_status,enabled) ON channel_accounts TO p3_evidence_reader")
@@ -133,7 +165,7 @@ def inbound(**kw):
         body_html=R.build_reply_html("Fixture reply",INBOUND),**kw)
 
 def run(s,pool,admin):
-    counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,negative=0)
+    counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,negative=0)
     with pool.transaction(read_only=True) as p:
         store=EvidenceRepository(p,dialect="postgresql")
         for name,allowed in (("good",True),("bad",False),("uncertain",False),("risk",True),
@@ -145,6 +177,16 @@ def run(s,pool,admin):
             assert sq==pg,(name,sq,pg)
             assert (not pg)==allowed,(name,pg)
             counts["qev"]+=1
+        for name,allowed in (("namedcard",True),("cardwrongname",False),("ledgergood",True),
+            ("ledgerwrongowner",False),("ledgerwrongemail",False),("ledgerwrongkey",False),
+            ("ledgerunresolved",False),("ledgerbadjson",False),("ledgermissing",False),
+            ("ledgerblocked",False),("ledgerinvalid",False)):
+            row=dict(customer_id="ca",contact_id="con-"+name,to_addr=name+"@example.invalid")
+            sq=D.errors(s,row,require_missing=True)
+            pg=D.errors(p,row,require_missing=True,repository=store)
+            assert sq==pg,(name,sq,pg)
+            assert (not pg)==allowed,(name,pg)
+            counts["card"]+=1
         for cc in ("good@example.invalid","bad@example.invalid","missing@example.invalid"):
             row=dict(customer_id="ca",to_addr="good@example.invalid",cc=cc)
             assert D.errors(s,row,require_missing=True)==D.errors(p,row,repository=store)
@@ -240,10 +282,10 @@ def run(s,pool,admin):
     print(json.dumps(counts),flush=True)
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
-        report,pw=setup(admin);authenticate(root,a.bin)
+        report,pw=setup(admin,a.schema_source);authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);Q.ensure_schema(s);INTAKE.ensure_schema(s);GENERIC.ensure_schema(s)

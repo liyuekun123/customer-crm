@@ -16,8 +16,8 @@ ROOT=Path(__file__).resolve().parents[1]
 TYPES={"TEXT":"text","INTEGER":"bigint","REAL":"double precision"}
 
 
-def source_catalog():
-    p=ROOT/"server/data/lanjing_crm.db"
+def source_catalog(*,source_path=None):
+    p=Path(source_path) if source_path is not None else ROOT/"server/data/lanjing_crm.db"
     def quote(s):return '"'+s.replace('"','""')+'"'
     with closing(sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as c:
         c.execute("PRAGMA query_only=ON");c.execute("BEGIN")
@@ -59,9 +59,9 @@ def source_catalog():
         return data,dict(stats),details
 
 
-def verify_shape(conn,*,extended=False,schema="catalog_shape_only",keep=False):
+def verify_shape(conn,*,extended=False,schema="catalog_shape_only",keep=False,source_path=None):
     from psycopg import sql
-    data,stats,details=source_catalog()
+    data,stats,details=source_catalog(source_path=source_path)
     with conn.transaction():
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         for table,cols in data.items():

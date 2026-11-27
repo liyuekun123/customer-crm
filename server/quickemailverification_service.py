@@ -307,8 +307,6 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None,*,repository=N
             return c,"original_card"
     except (sqlite3.Error,ValueError,KeyError,TypeError):pass
     source=str(c.get("source") or "")
-    if store.dialect=="postgresql" and source.startswith(("Customer Intake business card:","External Agent API:")):
-        return c,"card_evidence_not_ported"
     notes=str(c.get("notes") or "")
     verify=str(c.get("verify_note") or "")
     if source.startswith(("Agent官网研究:","Prospect Discovery / company_")):

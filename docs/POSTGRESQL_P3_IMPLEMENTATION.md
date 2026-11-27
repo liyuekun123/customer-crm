@@ -115,3 +115,14 @@ now running the existing SQLite production path; PostgreSQL remains
 isolated only. Further P3 development must occur in an isolated Git
 worktree; pause P3 implementation until account fault-isolation design and
 release safety gates are addressed. See docs/MAIL_HEALTH_ISOLATION_20261128.md.
+
+### P3-3B-2b-2 名片原始来源凭证（2026-11-28）
+- [x] 独立 worktree/branch p3-approval-gates（基线01265ea）继续开发，生产main不直接编辑。07:05:38 CRM及4193真实业务HTTP 200、四条签名收件/退信流均健康，ORC-011506自然完整12/12，P0已验收；账号故障隔离仍须按独立P1方案验收，未放宽全局门禁。
+- [x] 名片原始入库记录及精确 ledger receipt 通过显式双库只读查询进入已有匹配函数，保留原来源、客户、联系人、姓名、邮箱、source_key、identity_resolved 条件以及原有限定行数、稳定排序、QEV技术核验和禁联规则。异常JSON类型拒绝成为证据。不是名片标签即放行，不增加采购意向或在职结论。PG读取依然要求受信任隔离角色及只读RR快照，未授予写权限。
+- [x] PG17.12真实154表演练：原81项+11名片正负例=92/92；0生产数据行迁入，0批准写入，临时实例停止清理。SQLite QEV/历史可达性/入库专项85/85 (14.560s)。生产只读新旧名片来源相关793联系人，原始匹配均102，含QEV证据分类的结果指纹完全一致 daa54c02d7c831dc552c2ab48896a082e13adb975eb955f3ad428bdb22b208cf；两次独立短只读快照而非单一共享快照。07:07:54 CRM及4193仍HTTP200、原PID未变、4193策略当前且自动调度启用。无生产部署、数据改写、schema迁移或服务重启。
+- [ ] B-2b继续：完整INITIAL客户/国家/联系人/MX门禁、EOS主张用途落款、澄清/商业覆盖、附件安全及冻结凭证/追踪、个人release/admin alias、正式批准/恢复受控事务及投影和端到端验证。不能因原始来源凭证适配而开放PG审批写入。
+
+复现（独立 worktree，`--schema-source`仅以SQLite mode=ro/query_only读取明确指定的正式表结构目录，不读取业务记录；禁止链接或复制生产DB/runtime/配置至开发树）：
+```bash
+PYTHONPATH="$(pwd):$(pwd)/server:/path/to/crm/.venv/lib/python3.13/site-packages" /path/to/isolated/driver_env/bin/python scripts/postgres_p3_approval_evidence_rehearsal.py --bin /path/to/private/install/bin --schema-source /path/to/crm/server/data/lanjing_crm.db
+```
