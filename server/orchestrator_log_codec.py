@@ -3,10 +3,59 @@
 Step rows remain authoritative; old inline JSON is supported. Never replace
 a result unless the persisted step has precisely the same JSON value.
 """
+import base64
+import binascii
 import hashlib
+import zlib
 import json
 
 FORMAT = "orchestrator_step_refs_v1"
+STEP_FORMAT = "orchestrator_snapshot_zlib_v1"
+COMPRESSIBLE_STEPS = frozenset(("notification_cleanup", "recalculate_today"))
+MAX_STEP_BYTES = 32 * 1024 * 1024
+
+
+def encode_step(name, raw):
+    if name not in COMPRESSIBLE_STEPS:
+        return raw
+    body = raw.encode("utf-8")
+    if not 4096 <= len(body) <= MAX_STEP_BYTES:
+        return raw
+    try:
+        original = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(original, dict) or original.get("_step_storage_format") == STEP_FORMAT:
+        return raw
+    packed = _json({"_step_storage_format": STEP_FORMAT,
+                    "raw_bytes": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                    "data": base64.b64encode(zlib.compress(body, 3)).decode("ascii")})
+    return packed if len(packed.encode("utf-8")) < len(body) else raw
+
+
+def decode_step(name, raw):
+    if name not in COMPRESSIBLE_STEPS or not raw:
+        return raw
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("_step_storage_format") != STEP_FORMAT:
+        return raw
+    try:
+        size = data["raw_bytes"]
+        if not isinstance(size, int) or not 0 <= size <= MAX_STEP_BYTES:
+            raise ValueError("Invalid step size")
+        packed = base64.b64decode(data["data"], validate=True)
+        decoder = zlib.decompressobj()
+        body = decoder.decompress(packed, size + 1)
+        if (len(body) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+                or hashlib.sha256(body).hexdigest() != data["sha256"]):
+            raise ValueError("Step content checksum or length mismatch")
+        raw = body.decode("utf-8")
+        if not isinstance(json.loads(raw), dict):
+            raise ValueError("Invalid step payload")
+        return raw
+    except (KeyError, TypeError, ValueError, UnicodeError, zlib.error, binascii.Error) as exc:
+        raise ValueError("Invalid compressed orchestrator step") from exc
 
 
 def _json(value):
@@ -30,7 +79,7 @@ def encode(conn, run_id, payload):
         row = rows.get(step.get("index"))
         if row and row[0] == step.get("name") and "result" in step:
             try:
-                value = json.loads(row[1])
+                value = json.loads(decode_step(row[0], row[1]))
             except (ValueError, TypeError):
                 value = None
             if _json(value) == _json(step["result"]):
@@ -66,7 +115,7 @@ def decode(conn, run_id, raw):
         row = rows.get(idx)
         if not row or step.get("index") != idx or step.get("name") != row[0]:
             raise ValueError("Missing or mismatched orchestrator step reference")
-        value = json.loads(row[1])
+        value = json.loads(decode_step(row[0], row[1]))
         if _digest(value) != digest:
             raise ValueError("Orchestrator step reference checksum mismatch")
         step["result"] = value

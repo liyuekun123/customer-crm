@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 import orchestrator_log_history as history
+import orchestrator_log_codec as codec
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION = ROOT / "server/data/lanjing_crm.db"
@@ -79,16 +80,93 @@ def execute(conn, archive, cutoff, *, after_id="", batches=10, seconds=80):
     return result
 
 
+def compact_snapshot_batch(conn, archive, cutoff, *, after_id="", limit=100):
+    if conn.in_transaction:
+        raise RuntimeError("Unexpected transaction")
+    names = tuple(sorted(codec.COMPRESSIBLE_STEPS))
+    rows = conn.execute(
+        """SELECT s.id,s.step_name,s.result_json FROM worker_orchestrator_steps s
+           JOIN worker_orchestrator_runs r ON r.id=s.run_id
+           WHERE s.id>? AND s.run_id<=? AND s.step_name IN (?,?)
+             AND s.status IN ('completed','failed','skipped')
+             AND r.status IN ('completed','failed') AND r.finished_at IS NOT NULL
+           ORDER BY s.id LIMIT ?""",
+        (after_id,cutoff,*names,min(100,max(1,limit)))).fetchall()
+    report = {"scanned":len(rows),"updated":0,"before_bytes":0,"after_bytes":0,
+              "next_after_id":rows[-1][0] if rows else after_id,"done":not rows}
+    changes = []
+    for sid,name,raw in rows:
+        decoded = codec.decode_step(name,raw)
+        if decoded != raw:
+            continue
+        packed = codec.encode_step(name,raw)
+        if packed == raw:
+            continue
+        if codec.decode_step(name,packed) != raw:
+            raise ValueError("Snapshot roundtrip mismatch")
+        changes.append((sid,raw,packed))
+    if not changes:
+        return report
+    path = history._archive(archive,changes)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for sid,raw,packed in changes:
+            cursor=conn.execute(
+                """UPDATE worker_orchestrator_steps SET result_json=?
+                   WHERE id=? AND result_json=? AND run_id<=?
+                     AND step_name IN (?,?) AND status IN ('completed','failed','skipped')
+                     AND EXISTS (SELECT 1 FROM worker_orchestrator_runs r
+                                 WHERE r.id=worker_orchestrator_steps.run_id
+                                 AND r.status IN ('completed','failed') AND r.finished_at IS NOT NULL)""",
+                (packed,sid,raw,cutoff,*names))
+            if cursor.rowcount != 1:
+                raise RuntimeError("Snapshot changed since archive")
+            report["before_bytes"]+=len(raw.encode())
+            report["after_bytes"]+=len(packed.encode())
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    report["updated"]=len(changes)
+    report["archive"]=str(path)
+    return report
+
+
+def execute_snapshots(conn, archive, cutoff, *, after_id="", batches=200, seconds=80):
+    total={"scanned":0,"updated":0,"before_bytes":0,"after_bytes":0,
+           "next_after_id":after_id,"done":False}
+    deadline=time.monotonic()+seconds
+    for _ in range(min(200,max(1,batches))):
+        for attempt in range(4):
+            try:
+                report=compact_snapshot_batch(conn,archive,cutoff,after_id=total["next_after_id"])
+                break
+            except sqlite3.OperationalError as exc:
+                if ((getattr(exc,"sqlite_errorcode",0)&0xff) not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
+                        or conn.in_transaction or attempt==3):
+                    raise
+                time.sleep(min(2**attempt,4))
+        for k in ("scanned","updated","before_bytes","after_bytes"):
+            total[k]+=report[k]
+        total["next_after_id"]=report["next_after_id"]
+        total["done"]=report["done"]
+        print(json.dumps({"snapshot_batch":report}),flush=True)
+        if total["done"] or time.monotonic()>=deadline:
+            break
+    return total
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--backup", required=True)
     p.add_argument("--after-id", default="")
+    p.add_argument("--kind", choices=("runs","snapshots"), default="runs")
     p.add_argument("--batches", type=int, default=10)
     p.add_argument("--apply", action="store_true", required=True)
     args = p.parse_args()
     os.umask(0o077)
     directory, cutoff = verify_backup(args.backup)
-    archive = directory / "run_preimages"
+    archive = directory / ("run_preimages" if args.kind == "runs" else "step_preimages")
     with (directory / "compaction.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with sqlite3.connect(PRODUCTION.as_uri() + "?mode=rw", uri=True, timeout=3) as conn:
@@ -96,7 +174,8 @@ def main():
             conn.execute("PRAGMA busy_timeout=3000")
             if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                 raise RuntimeError("Expected WAL")
-            result = execute(conn, archive, cutoff, after_id=args.after_id,
+            handler = execute if args.kind == "runs" else execute_snapshots
+            result = handler(conn, archive, cutoff, after_id=args.after_id,
                              batches=args.batches)
         print(json.dumps({"total": result, "backup_cutoff": cutoff}), flush=True)
 

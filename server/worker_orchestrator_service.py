@@ -2182,6 +2182,10 @@ def _step_finish(
     result: dict | None = None,
     error: str | None = None,
 ) -> None:
+    step = conn.execute("SELECT step_name FROM worker_orchestrator_steps WHERE id=?", (sid,)).fetchone()
+    raw_result = _json(result or {})
+    if step:
+        raw_result = LOG_CODEC.encode_step(step[0], raw_result)
     conn.execute(
         """UPDATE worker_orchestrator_steps
            SET status=?,finished_at=?,duration_ms=?,result_json=?,error=?,updated_at=?
@@ -2190,7 +2194,7 @@ def _step_finish(
             status_value,
             now_str(),
             int(duration_ms),
-            _json(result or {}),
+            raw_result,
             error,
             now_str(),
             sid,
@@ -2548,6 +2552,8 @@ def recent_runs(*, limit: int = 20, include_details: bool = True) -> dict[str, A
                     (row["id"],),
                 )
             ]
+            for step in row["steps"]:
+                step["result_json"] = LOG_CODEC.decode_step(step["step_name"], step["result_json"])
         return {"ok": True, "items": rows, "count": len(rows)}
     finally:
         conn.close()

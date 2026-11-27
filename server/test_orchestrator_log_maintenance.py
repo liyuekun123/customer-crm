@@ -51,3 +51,27 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual(fn.call_count,1)
         finally:
             c.close()
+
+    def test_snapshot_history_keeps_query_critical_and_active_steps(self):
+        c=sqlite3.connect(":memory:")
+        try:
+            c.executescript("""
+            CREATE TABLE worker_orchestrator_runs(id TEXT PRIMARY KEY,status TEXT,finished_at TEXT);
+            CREATE TABLE worker_orchestrator_steps(id TEXT PRIMARY KEY,run_id TEXT,step_name TEXT,status TEXT,result_json TEXT);
+            INSERT INTO worker_orchestrator_runs VALUES('ORC-1','completed','x'),('ORC-2','running',NULL),('ORC-3','completed','x');
+            """)
+            raw=json.dumps({"today":"synthetic"*5000})
+            for sid,rid,name in (("1","ORC-1","recalculate_today"),("2","ORC-1","daily_acquisition"),
+                                  ("3","ORC-2","notification_cleanup"),("4","ORC-3","notification_cleanup")):
+                c.execute("INSERT INTO worker_orchestrator_steps VALUES(?,?,?,?,?)",(sid,rid,name,"completed",raw))
+            c.commit()
+            with tempfile.TemporaryDirectory() as d:
+                result=m.execute_snapshots(c,Path(d)/"archive","ORC-2",batches=2)
+                self.assertEqual(result["updated"],1)
+                actual=dict(c.execute("SELECT id,result_json FROM worker_orchestrator_steps"))
+                self.assertLess(len(actual["1"]),len(raw))
+                self.assertEqual(m.codec.decode_step("recalculate_today",actual["1"]),raw)
+                self.assertTrue(all(actual[k]==raw for k in ("2","3","4")))
+                self.assertEqual(m.execute_snapshots(c,Path(d)/"archive","ORC-2",batches=2)["updated"],0)
+        finally:
+            c.close()

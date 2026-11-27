@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import json
+import orchestrator_log_codec as LOG_CODEC
 import re
 
 SOURCES = {"all", "orchestrator", "discovery", "research", "change",
@@ -425,7 +426,7 @@ def entry_detail(conn, uid, source, entry_id):
                      FROM worker_orchestrator_steps WHERE run_id=?
                      ORDER BY step_index,id""", (entry_id,)):
             item = dict(step)
-            data = _parse(item.pop("result_json"))
+            data = _parse(LOG_CODEC.decode_step(item["step_name"], item.pop("result_json")))
             item["label"] = STEP_LABELS.get(item["step_name"], item["step_name"])
             item["summary"] = _summary(item["step_name"], data, item["status"], item.get("error"))
             item["details"] = _safe(data)

@@ -37,6 +37,24 @@ class WorkerOrchestratorTests(unittest.TestCase):
         if os.path.exists(self.path):
             os.unlink(self.path)
 
+    def test_large_snapshot_persisted_and_detail_api_lossless(self):
+        rid,_=O._create_run(self.conn,limit=1,requested_by="test")
+        name="recalculate_today"
+        sid=O._step_start(self.conn,rid,1,name)
+        result={"ok":True,"today":{"rows":["synthetic"*1000]*20}}
+        O._step_finish(self.conn,sid,status_value="completed",duration_ms=1,result=result)
+        raw=self.conn.execute("SELECT result_json FROM worker_orchestrator_steps WHERE id=?",(sid,)).fetchone()[0]
+        self.assertEqual(json.loads(raw)["_step_storage_format"],O.LOG_CODEC.STEP_FORMAT)
+        payload={"ok":True,"steps":[{"index":1,"name":name,"result":result}]}
+        compact=O.LOG_CODEC.encode(self.conn,rid,payload)
+        self.conn.execute("UPDATE worker_orchestrator_runs SET status='completed',result_json=? WHERE id=?",(compact,rid))
+        self.conn.commit()
+        row=O.recent_runs(limit=1)["items"][0]
+        self.assertEqual(json.loads(row["result_json"]),payload)
+        self.assertEqual(json.loads(row["steps"][0]["result_json"]),result)
+        summary=O.recent_runs(limit=1,include_details=False)["items"][0]
+        self.assertNotIn("result_json",summary)
+
     def test_preview_is_read_only_and_background_remains_disabled(self):
         before_runs = self.conn.execute(
             "SELECT COUNT(*) FROM worker_orchestrator_runs"

@@ -136,6 +136,16 @@ class AgentExecutionAuditTest(unittest.TestCase):
         self.assertIn("CUS-001", raw)
         self.assertEqual(len(detail["changes"]), 2)
 
+    def test_compressed_snapshot_has_same_audit_detail_and_redaction(self):
+        from orchestrator_log_codec import encode_step
+        raw=json.dumps({"ok":True,"checked":3,"resolved_count":1,"items":[{"customer_id":"CUS-SYN","email":"synthetic@example.com","body_text":"test"*2000}]})
+        self.db.execute("UPDATE worker_orchestrator_steps SET step_name='notification_cleanup',result_json=? WHERE id='ORS-1'",(raw,))
+        before=A.entry_detail(self.db,"usr_alex","orchestrator","ORC-0001")
+        packed=encode_step("notification_cleanup",raw)
+        self.assertNotEqual(packed,raw)
+        self.db.execute("UPDATE worker_orchestrator_steps SET result_json=? WHERE id='ORS-1'",(packed,))
+        self.assertEqual(A.entry_detail(self.db,"usr_alex","orchestrator","ORC-0001"),before)
+
     def test_owner_only_and_no_mutations(self):
         before = self.db.total_changes
         with self.assertRaises(PermissionError):

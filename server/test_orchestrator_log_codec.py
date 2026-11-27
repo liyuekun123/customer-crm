@@ -43,3 +43,27 @@ class CodecTests(unittest.TestCase):
         self.payload["outcome"] = "partial_failure"
         self.payload["steps"][0]["partial_failures"] = [{"path": "synthetic", "error": "mock"}]
         self.assertEqual(codec.decode(self.conn, "ORC-SYN", codec.encode(self.conn, "ORC-SYN", self.payload)), self.payload)
+
+    def test_snapshot_compression_is_lossless_and_query_critical_steps_unchanged(self):
+        raw = json.dumps({"today":{"rows":["合成测试"*100]*100}}, ensure_ascii=False)
+        for name in ("notification_cleanup","recalculate_today"):
+            packed = codec.encode_step(name,raw)
+            self.assertLess(len(packed.encode()),len(raw.encode())/5)
+            self.assertEqual(codec.decode_step(name,packed),raw)
+            self.assertEqual(codec.encode_step(name,packed),packed)
+            broken=json.loads(packed)
+            broken["sha256"]="0"*64
+            with self.assertRaises(ValueError):
+                codec.decode_step(name,json.dumps(broken))
+        for name in ("daily_acquisition","general_task_worker"):
+            self.assertEqual(codec.encode_step(name,raw),raw)
+
+    def test_run_reference_survives_step_snapshot_compression(self):
+        name="recalculate_today"
+        raw=json.dumps(self.result,ensure_ascii=False)
+        self.conn.execute("UPDATE worker_orchestrator_steps SET step_name=?,result_json=?",(name,raw))
+        self.payload["steps"][0]["name"]=name
+        ref=codec.encode(self.conn,"ORC-SYN",self.payload)
+        self.conn.execute("UPDATE worker_orchestrator_steps SET result_json=?",(codec.encode_step(name,raw),))
+        self.assertEqual(codec.decode(self.conn,"ORC-SYN",ref),self.payload)
+        self.assertEqual(codec.decode(self.conn,"ORC-SYN",codec.encode(self.conn,"ORC-SYN",self.payload)),self.payload)
