@@ -222,8 +222,6 @@ def _login_html(next_path: str, *, error: Optional[str] = None, default_user: st
             'autocomplete="username" spellcheck="false" autocapitalize="none" required>'
             '<span id="mail-suffix" class="mail-suffix" aria-hidden="true">'
             '@lanjingchemical.com</span></div>'
-            '<div class="username-note">员工填写邮箱前缀；管理员填写 alexli。'
-            '也可粘贴完整邮箱地址。</div>'
         )
         suffix_script="""<script>
 (() => {
