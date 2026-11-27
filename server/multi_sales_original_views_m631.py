@@ -535,7 +535,7 @@ def mark_notifications(db_path,uid,notice_id:str|None=None):
 
 def prospect_summaries(conn,uid,*,limit:int=200,ids:str="",q:str="",
     status:str="",country:str="",buyer_fit:str="",min_priority:int=0,
-    reviewable_only:bool=False,discovery_run_id:str=""):
+    reviewable_only:bool=False,discovery_run_id:str="",offset:int=0):
     _verified(conn,uid)
     if len(q)>120 or len(ids)>10000:raise ValueError("Query too long")
     filters=["1=1"];args=[]
@@ -558,26 +558,38 @@ def prospect_summaries(conn,uid,*,limit:int=200,ids:str="",q:str="",
         args.extend(("%"+q.strip()+"%",)*2)
     source=" FROM prospect_candidates p WHERE "+" AND ".join(filters)
     total=conn.execute("SELECT count(*)"+source,args).fetchone()[0]
-    data=[dict(row) for row in conn.execute("SELECT p.*"+source+
-        " ORDER BY p.review_priority DESC,p.total_score DESC,p.updated_at DESC,p.id DESC LIMIT ?",
-        (*args,max(1,min(int(limit),300))))]
+    data=[dict(row) for row in conn.execute(
+        "SELECT p.id,p.company_name,p.discovery_status,p.buyer_fit,p.country,"
+        "p.country_validation_status,p.review_priority,p.country_validation_reason,"
+        "p.next_contact_review_at,p.contact_research_status,p.crm_customer_id,p.hold_reason"+
+        source+" ORDER BY p.review_priority DESC,p.total_score DESC,p.updated_at DESC,p.id DESC LIMIT ? OFFSET ?",
+        (*args,max(1,min(int(limit),300)),min(total,max(0,int(offset)))))]
+    selected=[row["id"] for row in data]
+    contacts,matches,scores={},{},{}
+    if selected:
+        slots=",".join("?" for _ in selected)
+        contacts={row[0]:tuple(row)[1:] for row in conn.execute(
+            """SELECT candidate_id,COUNT(*) total,
+             SUM(CASE WHEN verification_status='accepted' THEN 1 ELSE 0 END) accepted,
+             SUM(CASE WHEN is_gateway=1 THEN 1 ELSE 0 END) gateway,
+             SUM(CASE WHEN is_gateway=1 AND verification_status='accepted' THEN 1 ELSE 0 END) accepted_gateway,
+             SUM(CASE WHEN role_type IN ('procurement','supply_chain','rd','technical','product','management')
+                 AND verification_status='accepted' THEN 1 ELSE 0 END) accepted_relevant
+             FROM prospect_contacts WHERE candidate_id IN ("""+slots+") GROUP BY candidate_id",selected)}
+        matches=dict(conn.execute("SELECT candidate_id,COUNT(*) FROM prospect_product_matches "
+                     "WHERE candidate_id IN ("+slots+") GROUP BY candidate_id",selected))
+        # Only persisted numeric scores are displayed. No JSON evidence
+        # decoding, recalculation or score inference on the summary route.
+        scores={row["candidate_id"]:{k:row[k] for k in
+            ("total_score","product_score","industry_score")} for row in conn.execute(
+            "SELECT candidate_id,total_score,product_score,industry_score FROM prospect_scores "
+            "WHERE candidate_id IN ("+slots+")",selected)}
     items=[]
     for row in data:
         candidate=row["id"]
-        stats=conn.execute("""SELECT COUNT(*) total,
-         SUM(CASE WHEN verification_status='accepted' THEN 1 ELSE 0 END) accepted,
-         SUM(CASE WHEN is_gateway=1 THEN 1 ELSE 0 END) gateway,
-         SUM(CASE WHEN is_gateway=1 AND verification_status='accepted' THEN 1 ELSE 0 END) accepted_gateway,
-         SUM(CASE WHEN role_type IN ('procurement','supply_chain','rd','technical','product','management')
-             AND verification_status='accepted' THEN 1 ELSE 0 END) accepted_relevant
-         FROM prospect_contacts WHERE candidate_id=?""",(candidate,)).fetchone()
-        match=conn.execute("SELECT COUNT(*) FROM prospect_product_matches WHERE candidate_id=?",
-                           (candidate,)).fetchone()[0]
-        # Reuse the EXACT original persisted scoring model. No write-oriented
-        # recalculate fallback and never manufacture industry/product ratings.
-        score=PSS.get_score(conn,candidate,recalculate_if_missing=False)
-        display_score=({k:score.get(k) for k in
-            ("total_score","product_score","industry_score")} if score else {})
+        stats=contacts.get(candidate,(0,0,0,0,0))
+        match=matches.get(candidate,0)
+        display_score=scores.get(candidate,{})
         items.append({"id":candidate,"company_name":row["company_name"],
           "discovery_status":row["discovery_status"],"buyer_fit":row["buyer_fit"],
           "country":row["country"],"country_validation_status":row["country_validation_status"],

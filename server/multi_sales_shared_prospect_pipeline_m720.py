@@ -119,6 +119,21 @@ def prospects(conn,actor_user_id:str,*,compact:int=0,summary_only:int=1,
     """
     data=VIEWS.prospect_summaries(conn,actor_user_id,**query)
     result=[]
+    # A summary page already has every field it needs. Batch only ownership
+    # proof; don't load the candidate's full text/evidence for a list.
+    if summary_only and not query.get("ids"):
+        linked=list(dict.fromkeys(r["crm_customer_id"] for r in data["items"] if r["crm_customer_id"]))
+        owners={}
+        if linked:
+            slots=",".join("?" for _ in linked)
+            owners=dict(conn.execute("SELECT id,owner_user_id FROM customers WHERE id IN ("+slots+")",linked))
+        for entry in data["items"]:
+            cid=entry["crm_customer_id"]
+            if cid and owners.get(cid)!=actor_user_id:
+                entry["crm_customer_id"]=None
+                entry["promoted_customer_owned_by_other"]=True
+        return {**data,"scope":"company_shared_prospect_facts",
+                "customer_links":"current_employee_only","no_research_triggered":True}
     for entry in data["items"]:
         row=conn.execute(
             "SELECT * FROM prospect_candidates WHERE id=?",(entry["id"],)
@@ -135,9 +150,6 @@ def prospects(conn,actor_user_id:str,*,compact:int=0,summary_only:int=1,
                 candidate["crm_customer_id"]=None
                 entry["crm_customer_id"]=None
                 entry["promoted_customer_owned_by_other"]=True
-        if summary_only and not query.get("ids"):
-            result.append(entry)
-            continue
         item={**candidate,**entry}
         item["matches"]=[dict(r) for r in conn.execute(
             """SELECT product_code,match_type,match_score,reason,evidence_count

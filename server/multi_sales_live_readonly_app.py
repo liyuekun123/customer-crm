@@ -952,11 +952,11 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
     @app.get("/api/customers")
     def original_api_customers(request:Request,q:str="",priority:str="",
             stage:str="",excluded:str="all",order:str="priority",limit:int=500,
-            compact:int=0):
+            compact:int=0,offset:int=0):
         uid=current(request)["id"]
         with closing(open_business()) as conn:
             try:return ORIGINAL_API.customers(conn,uid,q=q,priority=priority,
-                stage=stage,excluded=excluded,order=order,limit=limit)
+                stage=stage,excluded=excluded,order=order,limit=limit,offset=offset)
             except ValueError as exc:raise HTTPException(422,str(exc)) from exc
 
     @app.get("/api/customers/{cid}/timeline")
@@ -1228,14 +1228,14 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
     def original_shared_prospects(request:Request,limit:int=200,compact:int=0,
             summary_only:int=1,ids:str="",q:str="",status:str="",country:str="",
             buyer_fit:str="",min_priority:int=0,reviewable_only:bool=False,
-            discovery_run_id:str=""):
+            discovery_run_id:str="",offset:int=0):
         uid=current(request)["id"]
         with closing(open_business()) as conn:
             try:return SHARED_PIPELINE.prospects(conn,uid,compact=compact,
                 summary_only=summary_only,limit=limit,
                 ids=ids,q=q,status=status,country=country,buyer_fit=buyer_fit,
                 min_priority=min_priority,reviewable_only=reviewable_only,
-                discovery_run_id=discovery_run_id)
+                discovery_run_id=discovery_run_id,offset=offset)
             except ValueError as exc:raise HTTPException(422,str(exc)) from exc
 
     @app.get("/api/daily-acquisition/workbench")

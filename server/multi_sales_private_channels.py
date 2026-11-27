@@ -47,7 +47,7 @@ def email_row(conn,uid,alias:str,table:str):
     return _match(conn,uid,alias+".mailbox_account_id")
 
 
-def event_row(conn,uid,alias="e"):
+def event_row(conn,uid,alias="e",*,set_membership=False):
     """No direct unproven email-event fallback. Match inbound/outbox provenance."""
     inbound,ia=email_row(conn,uid,"i","email_inbound")
     outbound,oa=email_row(conn,uid,"o","email_outbox")
@@ -57,20 +57,29 @@ def event_row(conn,uid,alias="e"):
     manual_private=(f"({alias}.source IS NULL OR "
         f"{alias}.source NOT LIKE 'signed_manual_private:%' OR "
         f"{alias}.source LIKE ?)")
+    # A large list needs the same positive provenance test without
+    # rescanning the mail tables once per event. NULL cannot grant access:
+    # both EXISTS and positive IN in this WHERE expression reject it.
+    inbound_match=(f"{alias}.id IN (SELECT i.event_id FROM email_inbound i WHERE {inbound})"
+        if set_membership else
+        f"EXISTS (SELECT 1 FROM email_inbound i WHERE i.event_id={alias}.id AND {inbound})")
+    outbound_match=(f"{alias}.id IN (SELECT o.crm_event_id FROM email_outbox o WHERE {outbound})"
+        if set_membership else
+        f"EXISTS (SELECT 1 FROM email_outbox o WHERE o.crm_event_id={alias}.id AND {outbound})")
     return (f"(({alias}.channel NOT IN ('email','whatsapp','wa') AND "
             +manual_private+") OR "
-            f"({alias}.channel='email' AND ("
-            f"EXISTS (SELECT 1 FROM email_inbound i WHERE i.event_id={alias}.id AND {inbound})"
-            f" OR EXISTS (SELECT 1 FROM email_outbox o WHERE o.crm_event_id={alias}.id AND {outbound})"
+            f"({alias}.channel='email' AND ("+inbound_match+" OR "+outbound_match+
             ")))",["signed_manual_private:"+uid+":%",*ia,*oa])
 
 
-def reply_event(conn,uid,alias="e"):
+def reply_event(conn,uid,alias="e",*,set_membership=False):
     # Reply events require a corresponding inbound ID and receiving mailbox.
     # Sent-event provenance cannot authorize an incoming email transcript.
     pred,args=email_row(conn,uid,"i","email_inbound")
-    return (f"({alias}.direction='in' AND {alias}.channel='email' AND "
-            f"EXISTS (SELECT 1 FROM email_inbound i WHERE i.event_id={alias}.id AND {pred}))",args)
+    match=(f"{alias}.id IN (SELECT i.event_id FROM email_inbound i WHERE {pred})"
+           if set_membership else
+           f"EXISTS (SELECT 1 FROM email_inbound i WHERE i.event_id={alias}.id AND {pred})")
+    return (f"({alias}.direction='in' AND {alias}.channel='email' AND "+match+")",args)
 
 
 def analyzed_reply(conn,uid,alias="x"):

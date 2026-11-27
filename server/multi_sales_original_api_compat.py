@@ -132,15 +132,15 @@ def stats(conn:sqlite3.Connection,uid:str):
 
 
 def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
-              stage:str="",excluded:str="all",order:str="priority",limit:int=500):
+              stage:str="",excluded:str="all",order:str="priority",limit:int=500,offset:int=0):
     COMPANY.verified_user(conn,uid)
     if excluded not in ("all","0","1") or order not in (
           "priority","recent","name","country"):
         raise ValueError("Invalid original CRM filter")
     if len(q)>130 or len(stage)>40 or len(priority)>20:
         raise ValueError("Filter too long")
-    pred,args=PRIVATE.event_row(conn,uid,"e")
-    reply,rargs=PRIVATE.reply_event(conn,uid,"e")
+    pred,args=PRIVATE.event_row(conn,uid,"e",set_membership=True)
+    reply,rargs=PRIVATE.reply_event(conn,uid,"e",set_membership=True)
     # Original CRM displays contact/timeline counts. Personal mail counts are
     # aggregated only from the current employee's verified mailbox provenance.
     source=""" FROM customers c LEFT JOIN crm_users u ON u.id=c.owner_user_id
@@ -161,7 +161,7 @@ def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
     rows=conn.execute("""SELECT c.id,c.name,c.country,c.region,c.domain,c.priority,
         c.status,c.excluded,c.exclude_reason,c.source_primary,c.owner_user_id,
         c.merged_into,c.updated_at,c.created_at,u.display_name AS owner_name """+source+
-        " ORDER BY "+orders[order]+",c.id LIMIT ?",(*bind,safe_limit)).fetchall()
+        " ORDER BY "+orders[order]+",c.id LIMIT ? OFFSET ?",(*bind,safe_limit,min(total,max(0,int(offset))))).fetchall()
     # Show real due work for one's OWN active customers. Company-wide browsing
     # must not expose another employee's assigned-task schedule or action.
     own_ids=[r["id"] for r in rows if r["owner_user_id"]==uid
@@ -192,16 +192,24 @@ def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
                 due_by_customer[cid]=due
     today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     items=[]
-    # Bounded by 500; no private data from another employee can enter counts.
+    # Evaluate the exact mailbox-provenance predicates once per event in
+    # the selected page, not two statements per customer. Missing groups
+    # are zero; all existing authorization predicates remain unchanged.
+    ids=[r["id"] for r in rows]
+    def counts(predicate,params):
+        if not ids:return {}
+        slots=",".join("?" for _ in ids)
+        return dict(conn.execute(
+            "SELECT e.customer_id,count(*) FROM events e "
+            "WHERE e.customer_id IN ("+slots+") AND "+predicate+
+            " GROUP BY e.customer_id",(*ids,*params)))
+    reply_counts=counts(reply,rargs)
+    event_counts=counts(pred,args)
     for row in rows:
         item=dict(row)
         cid=item["id"]
-        item["n_inbound_real"]=conn.execute(
-            "SELECT count(*) FROM events e WHERE e.customer_id=? AND "+reply,
-            (cid,*rargs)).fetchone()[0]
-        item["n_events"]=conn.execute(
-            "SELECT count(*) FROM events e WHERE e.customer_id=? AND "+pred,
-            (cid,*args)).fetchone()[0]
+        item["n_inbound_real"]=reply_counts.get(cid,0)
+        item["n_events"]=event_counts.get(cid,0)
         due=due_by_customer.get(cid)
         item.update(owner=item.get("owner_name"),days_since_last=None,
                     need_followup=bool(due and due[:10]<=today),
