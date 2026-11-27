@@ -77,3 +77,4 @@ CRM_TEST_MODE=1 PYTHONPATH="$(pwd):$(pwd)/server" .venv/bin/python -m unittest t
 PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_approval_rehearsal.py --bin /path/to/private/install/bin
 ```
 - [x] 最终扩大回归377/377通过（66.311s，包含真实SQLite审批/草稿/跟进/回复/任务/WhatsApp/员工原生API；初轮376项与复测重叠不累加）。仅普通代码发布，无生产Schema变更。实际生产上线及自然终态另记录。
+- 发布记录：7d647ac已推送。06:21左右合并A+B-1自然空闲45秒超时，明确返回No idle window; services were not held；未强制结束Worker、未重启CRM。后续先验证HEAD与服务状态，再择安全窗口发布，继续B-2，不跳过剩余审批安全链。
