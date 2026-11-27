@@ -135,7 +135,8 @@ def get_workbench(
     conn = get_conn()
     try:
         out = Q.workbench(conn, today=date,
-                          wa_in_hours=bool(wa_in_hours), wa_window=bool(wa_window))
+                          wa_in_hours=bool(wa_in_hours), wa_window=bool(wa_window),
+                          compact=bool(compact or summary))
         if summary:
             return {"date": out["date"], "counts": out["counts"]}
         if compact:

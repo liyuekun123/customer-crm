@@ -468,7 +468,7 @@ def retained_research_backlog(conn, *,as_of=None):
 
 # ---------------------------------------------------------------- 工作台 (UP-03)
 def workbench(conn, today: Optional[str] = None,
-              wa_in_hours: bool = True, wa_window: bool = True) -> dict:
+              wa_in_hours: bool = True, wa_window: bool = True, *, compact: bool = False) -> dict:
     today = today or datetime.date.today().isoformat()
     base = f"""
       SELECT t.id, t.customer_id, t.opportunity_id, t.action, t.due_date, t.kind, t.priority, t.note,
@@ -745,9 +745,12 @@ def workbench(conn, today: Optional[str] = None,
     waiting = bucket("AND t.kind='waiting' ORDER BY CASE WHEN IFNULL(t.due_date,'')='' THEN 1 ELSE 0 END, t.due_date, t.id LIMIT 300")
 
     # 该跟进：在等回复且已到节奏节点；已有审批/排程或明确未来任务时不重复生成自动待办
+    # The compact API strips derived customer counters anyway. Avoid the
+    # expensive per-customer correlated ownership/count subqueries entirely.
+    customer_projection = "c.*" if compact else f"c.*, {_alex_count_sql(conn)}"
     follow = []
     for r in conn.execute(
-        f"SELECT c.*, {_alex_count_sql(conn)} FROM customers c "
+        f"SELECT {customer_projection} FROM customers c "
         "WHERE c.excluded=0 AND IFNULL(c.merged_into,'')='' "
         f"AND {_alex_customer_scope(conn)} "
         "AND c.status IN ('已发邮件','已发WhatsApp','已双渠道发送') "
@@ -765,7 +768,7 @@ def workbench(conn, today: Optional[str] = None,
     stale = [e for e in follow if (e["days_since_last"] or 0) >= 30]
 
     # 现在可发 WhatsApp（到点 × 当地工作时间 × 已过 WA 时刻 × 当地今天未触达）
-    wa = wa_due(conn, in_hours=wa_in_hours, wa_window=wa_window)
+    wa = wa_due(conn, in_hours=wa_in_hours, wa_window=wa_window, compact=compact)
     worker_research = retained_research_backlog(conn)
     # Re-project the day on every read without creating/restarting real
     # business tasks. Do not equate actionable queue entries with a promise
@@ -1271,7 +1274,7 @@ def _touched_today_local(times: List[str], tz: str, local_date: str) -> bool:
 
 
 def wa_due(conn, in_hours: bool = True, wa_window: bool = True,
-           ref: Optional[datetime.datetime] = None) -> dict:
+           ref: Optional[datetime.datetime] = None, *, compact: bool = False) -> dict:
     """「现在就能发 WhatsApp」清单。
 
     口径四层：① 到点该跟进（cadence.due）② 有时区可算当地时间
@@ -1284,9 +1287,10 @@ def wa_due(conn, in_hours: bool = True, wa_window: bool = True,
     返回 items（现在可发）/ no_tz（缺时区无法判定）/ touched_today（今天已触达）/
     closed（当地不在窗口内）/ window / now_bj / counts。
     """
+    customer_projection = "c.*" if compact else f"c.*, {_alex_count_sql(conn)}"
     cands = []
     for r in conn.execute(
-        f"SELECT c.*, {_alex_count_sql(conn)} FROM customers c "
+        f"SELECT {customer_projection} FROM customers c "
         "WHERE c.excluded=0 AND IFNULL(c.merged_into,'')='' "
         f"AND {_alex_customer_scope(conn)} "
         "AND c.status IN ('已发邮件','已发WhatsApp','已双渠道发送')"

@@ -1131,6 +1131,14 @@ function setView(v, opts = {}) {
 }
 
 // ============================================================ 顶部统计
+// Reuse today's freshly loaded owner-scoped counts on the Today view,
+// instead of launching an identical expensive workbench summary request.
+let todayHeaderSnapshot=null;
+function applyTodayHeaderCounts(counts) {
+  if (!counts) return;
+  const a=$("#actionableCount");
+  if (a) a.textContent=counts.actionable_customers ?? "—";
+}
 async function loadStats() {
   try {
     const s = await api("/api/stats");
@@ -1150,16 +1158,24 @@ async function loadStats() {
       nd.title = nn ? `${nn} 条未读系统消息` : "没有未读系统消息";
     }
   } catch (e) { $("#stats").textContent = ""; }
-  try {
-    const [w, clarification] = await Promise.all([
-      api("/api/workbench?compact=1&summary=1"),
-      api("/api/ai-reply/clarifications").catch(() => null),
-    ]);
-    const n = Number(w.counts.reply_pending || 0) + Number(w.counts.overdue || 0) + Number(w.counts.due_today || 0);
-    const a = $("#actionableCount");
-    if (a) a.textContent = w.counts.actionable_customers || 0;
-    updateAiAnswerIndicator(clarification?.counts?.pending ?? clarification?.items?.length ?? 0, n);
-  } catch (e) {}
+  if (currentView==="today") {
+    if (currentSignedActorId && todayHeaderSnapshot?.actor===currentSignedActorId
+        && Date.now()-todayHeaderSnapshot.at<60000) {
+      applyTodayHeaderCounts(todayHeaderSnapshot.counts);
+    }
+    // renderTodayContent updates this count as soon as its real read returns.
+    // The lightweight UI pulse below supplies the AI reply indicator.
+  } else {
+    try {
+      const [w, clarification] = await Promise.all([
+        api("/api/workbench?compact=1&summary=1"),
+        api("/api/ai-reply/clarifications").catch(() => null),
+      ]);
+      const n = Number(w.counts.reply_pending || 0) + Number(w.counts.overdue || 0) + Number(w.counts.due_today || 0);
+      applyTodayHeaderCounts(w.counts);
+      if (clarification) updateAiAnswerIndicator(clarification?.counts?.pending ?? clarification?.items?.length ?? 0, n);
+    } catch (e) {}
+  }
   try {
     const pulse = await api("/api/ui-pulse");
     applyUiPulseIndicators(pulse);
@@ -9187,7 +9203,7 @@ function aiHumanClarificationHtml(items) {
 
 // Today-only GET recovery. A browser deadline bounds each read (including
 // any retry), and aborts its fetch rather than allowing an endless spinner.
-async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),timeoutMs=8000) {
+async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),timeoutMs=url.startsWith("/api/workbench?")?20000:8000) {
   const controller=new AbortController();
   const timeoutError=Object.assign(new Error("读取超时"),{status:408});
   let timer;
@@ -9324,7 +9340,12 @@ async function renderToday() {
     });
     if (!stillCurrent()) return;
     if (!primary[0]?.value?.counts) {
-      body.innerHTML=todayPartialHtml(core,Array.from(primary));
+      if (hadContent && currentSignedActorId && todayHeaderSnapshot?.actor===currentSignedActorId) {
+        body.querySelector("[data-today-stale-notice]")?.remove();
+        body.insertAdjacentHTML("afterbegin",`<div class="alert warn" data-today-stale-notice>今日总览刷新失败，以下为上一次已加载的数据，请重新加载确认最新状态。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
+      } else {
+        body.innerHTML=todayPartialHtml(core,Array.from(primary));
+      }
       bindTodayLoadControls(body);
       return;
     }
@@ -9356,6 +9377,8 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
   const knownFocus=agentKnown&&taskKnown&&!!aiQuestions;
   const modulePlaceholder=(title,result)=>`<section class="card"><h3>${esc(title)}</h3><div class="faint">${result?.error?"暂未取得数据":"正在读取此模块…"} · 不影响今日业务操作</div></section>`;
   const c = w.counts;
+  applyTodayHeaderCounts(c);
+  if (currentSignedActorId) todayHeaderSnapshot={actor:currentSignedActorId,at:Date.now(),counts:c};
   const aiKnown=aiQuestions!=null;
   const aiPending=Array.isArray(aiQuestions?.items) ? aiQuestions.items : [];
   if (aiKnown) updateAiAnswerIndicator(aiQuestions?.counts?.pending ?? aiPending.length,
