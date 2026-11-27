@@ -1,0 +1,111 @@
+"""P3-2 PostgreSQL runtime contract, private rehearsal only.
+
+Each pool is bound to one authenticated login and schema. No production DSN,
+SQLite fallback, SQL rewriting, transaction replay, or external actions.
+"""
+from contextlib import contextmanager
+from pathlib import Path
+import os
+import stat
+
+from postgres_rehearsal_adapter import PORT, DATABASE, row_factory
+
+ROLES={
+    "p3_alice":"p3_security","p3_iris":"p3_security",
+    "p3_config":"p3_security","p3_queue_a":"p3_qa","p3_queue_b":"p3_qb",
+}
+
+
+class OutcomeUnknown(RuntimeError):
+    """Commit transport failed: reconcile durable evidence; never replay."""
+
+
+def error_kind(exc):
+    from psycopg import OperationalError
+    from psycopg_pool import PoolTimeout, TooManyRequests
+    if isinstance(exc,OutcomeUnknown):return "commit_unknown"
+    if isinstance(exc,(PoolTimeout,TooManyRequests)):return "pool_capacity"
+    code=getattr(exc,"sqlstate",None) or ""
+    if code in {"40001","40P01"}:return "transaction_conflict"
+    if code=="55P03":return "lock_timeout"
+    if code=="57014":return "statement_cancelled"
+    if code=="25006":return "read_only_violation"
+    if code=="40003":return "statement_outcome_unknown"
+    if code=="42501":return "permission_denied"
+    if code.startswith("23"):return "constraint"
+    if code.startswith("08") or code in {"57P01","57P02","57P03"} or isinstance(exc,OperationalError):
+        return "connection_lost"
+    return "other"
+
+
+def endpoint(root,role,password):
+    if role not in ROLES or not password:raise ValueError("Explicit rehearsal role/password required")
+    path=Path(root).resolve()
+    if any(os.getenv(k) for k in ("PGHOSTADDR","PGSERVICE","PGSERVICEFILE")):
+        raise RuntimeError("Ambient libpq endpoint overrides refused")
+    if (os.environ.get("CRM_TEST_MODE")!="1" or path.parent!=Path("/tmp").resolve()
+        or not path.name.startswith("crm-pg-rehearsal-")
+        or path.stat().st_uid!=os.getuid() or stat.S_IMODE(path.stat().st_mode)&0o077
+        or not (path/"REHEARSAL_ONLY").is_file()
+        or any((path/n).is_symlink() for n in ("REHEARSAL_ONLY","socket","data"))):
+        raise RuntimeError("Private rehearsal endpoint required")
+    return path,dict(host=str(path/"socket"),port=PORT,dbname=DATABASE,user=role,password=password,
+                     connect_timeout=3,autocommit=True,row_factory=row_factory,prepare_threshold=None,
+                     options="-c statement_timeout=20000 -c lock_timeout=20000")
+
+
+class RuntimePool:
+    def __init__(self,root,role,password,*,min_size=1,max_size=4,timeout=2,max_waiting=8):
+        from psycopg_pool import ConnectionPool
+        from psycopg import sql
+        if not 0<=min_size<=max_size<=12 or max_size<1 or not 0<timeout<=10 or not 1<=max_waiting<=100:
+            raise ValueError("Invalid pool bounds")
+        self.root,kwargs=endpoint(root,role,password)
+        self.role=role
+        self.schema=ROLES[role]
+        def configure(conn):
+            row=conn.execute("SELECT current_database(),session_user,current_user,inet_server_addr()").fetchone()
+            if tuple(row)!=(DATABASE,role,role,None):raise RuntimeError("Unexpected session identity")
+            # Non-superuser cannot read data_directory on all versions.
+            # Trusted socket directory is checked before connect.
+            conn.execute(sql.SQL("SET search_path TO pg_catalog, {}, pg_temp").format(sql.Identifier(self.schema)))
+            conn.execute("SET TIME ZONE 'UTC'")
+            conn.execute("SET statement_timeout='20s'")
+            conn.execute("SET lock_timeout='20s'")
+            conn.execute("SET idle_in_transaction_session_timeout='20s'")
+        def reset(conn):
+            # DISCARD ALL releases session advisory locks, temp state,
+            # session settings, LISTENs, etc. Disable client prepare cache.
+            conn.execute("DISCARD ALL")
+            configure(conn)
+        self._pool=ConnectionPool(kwargs=kwargs,min_size=min_size,max_size=max_size,timeout=timeout,
+            max_waiting=max_waiting,max_lifetime=900,max_idle=60,reconnect_timeout=5,
+            num_workers=1,open=False,configure=configure,reset=reset,
+            check=ConnectionPool.check_connection,name=role)
+    def __enter__(self):
+        try:self._pool.open(wait=True,timeout=5)
+        except BaseException:
+            self._pool.close()
+            raise
+        return self
+    def __exit__(self,*exc):self._pool.close()
+    def stats(self):return self._pool.get_stats()
+    @contextmanager
+    def transaction(self,*,read_only=False):
+        # Raw cursor use only within a repository-owned transaction; callers
+        # must not issue COMMIT/ROLLBACK or transaction control themselves.
+        conn=self._pool.getconn()
+        body_finished=False
+        try:
+            with conn.transaction():
+                if read_only:
+                    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                else:
+                    conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
+                yield conn
+                body_finished=True
+        except BaseException as exc:
+            if body_finished and (conn.broken or error_kind(exc) in {"connection_lost","statement_outcome_unknown"}):
+                raise OutcomeUnknown("Commit outcome unknown; reconcile, do not retry") from exc
+            raise
+        finally:self._pool.putconn(conn)

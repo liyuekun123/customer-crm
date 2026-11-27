@@ -3,7 +3,7 @@
 
 ## 阶段清单（每项保留独立验收证据）
 - [x] P3-1 首批剩余Schema候选映射、实际PG安全触发器回归、生产只读值域/序列预检。尚需完整语义与角色审计，不标记可切换。
-- [ ] P3-2 驱动/连接池/事务/读快照/错误契约、应用最小权限角色和队列隔离、配置存储锁域。明确不支持的操作，不静默回退；真实PG角色拒绝篡改互斥账本/关闭保护或TRUNCATE/DISABLE TRIGGER。连接断开与未知提交不重放外部动作。逐模块迁移入口而非正则全局替换。生产环境不引入PG默认连接。
+- [x] P3-2 核心隔离契约：驱动/连接池/事务/读快照/错误分类、实际最小权限登录角色和队列隔离、配置存储锁域。完整业务授权/生产驱动接入仍由P3-3/5验收。明确不支持的操作，不静默回退；真实PG角色拒绝篡改互斥账本/关闭保护或TRUNCATE/DISABLE TRIGGER。连接断开与未知提交不重放外部动作。逐模块迁移入口而非正则全局替换。生产环境不引入PG默认连接。
 - [ ] P3-3 全业务适配：客户/联系人、审批/额度、任务及状态机、潜客/研究、AI provider账本、报价、通知、邮件接收/发送/4193私有队列及WhatsApp；逐模块同fixture读写/错误/权限/并发对账，保留签名及发送确认，模拟外部网络。编号原子生成与迁移序列初始化、rowid历史顺序；所有懒DDL/启动回填纳入版本控制。决定主库与私有队列的最终架构。
 - [ ] P3-4 语义兼容：NOCASE ASCII及NULL排序、时间/北京时间业务日、JSON/无效文本、中文/英文型号分词、FTS高亮/排名/权限、BINARY与真实collation、约束边界、旧数据UTF-8及精度。禁止把ctid当历史顺序，禁止将OR REPLACE一律改为UPSERT。
 - [ ] P3-5 独立真实PG全业务回归、并发及耐久、完整HTTP和Worker链路、容量、池回收、死锁/断线/重启恢复；从全schema合成源迁移并逐表对账，不复制生产业务数据；版本化schema与迁移工具自校验。
@@ -23,3 +23,20 @@ runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_schema_rehearsal.
 CRM_TEST_MODE=1 PYTHONPATH="$(pwd):$(pwd)/server" .venv/bin/python -m unittest test_postgres_value_preflight test_database_access test_schema_version_manager
 ```
 工具链与驱动按POSTGRESQL_REHEARSAL_RUNBOOK.md建立；运行目录隔离。若预检超时或新结构不受支持，保留未完成标记而不是忽略；生产迁移独立审批。下一阶段P3-2。
+
+
+## P3-2 真实登录、连接池与事务契约（2026-11-27）
+- 新增 server/postgres_runtime_pool.py：私有PG endpoint校验，固定角色/Schema，一角色一池，psycopg_pool 3.2.8仅安装在既有独立driver_env，生产.venv不变。候选默认min1/max4、等待2s/队列8、会话20s statement/lock/idle-in-tx timeout、900s寿命、60s idle；测试专用每销售池max2/等待名额12。事务使用READ COMMITTED写及REPEATABLE READ READ ONLY读，回滚和归还由池封装；DISCARD ALL+重新配置、禁用自动prepare，释放advisory lock、清理会话状态，坏连接丢弃。池连接重建不等于业务事务重试。仅可信repository代码在事务中使用原始连接，禁止传入用户SQL/自行COMMIT等；尚非可执行任意生产SQL的完整驱动。
+- scripts/postgres_p3_permissions.py：五个实际独立SCRAM登录（两个销售、配置服务、两个邮箱worker）；三个NOLOGIN非超级definer，禁止BYPASSRLS、CREATEROLE、CREATEDB、公共schema CREATE/TEMP；固定安全search_path，撤销PUBLIC执行。私有socket初始化后拒绝新bootstrap登录，保留已建立的实验管理员连接用于fixture及故障注入，测试密码仅内存。不是生产凭据或网络TLS方案。
+- 共享客户注册表只读可见、销售仅更新自己客户的允许字段；事件、归属和outbox读由真实session_user RLS限制；插入事件不能伪造actor/customer owner。普通销售无互斥账本、人工审批表、归属、额度配置或直接outbox写权限。安全触发器SECURITY DEFINER以非表owner NOLOGIN角色执行，只授必要访问；受控admit/hold_draft/set_caps操作以共同配置行FOR UPDATE序列化。个人模式24尝试=8允许16拒绝，公司模式24尝试=4允许20拒绝；配置改为0额度提交后并发申请读取新配置拒绝。跨渠道两个实际角色竞争同task仅1胜。邮箱角色真实独立登录，仅访问本邮箱schema及受控claim/finish_unknown，4次一次性领取，不可改回scheduled或跨邮箱读/执行。此为缩小fixture，非完整业务权限矩阵、真实员工认证接入、审批消费或签名发送链。
+- 实测36项权限/业务安全负例（含RLS off、跨员工写、直接伪造审批、修改互斥表、关闭trigger/TRUNCATE、切换role、schema/temp对象创建、跨邮箱、直接配置及outbox写、过期/已消费人工审批），全部拒绝；独立管理员提供有效批准后普通角色允许操作。密码错误和新bootstrap登录另拒绝；真实READ ONLY禁止写。
+- 实际SQLSTATE 55P03锁超时、57014取消、40P01死锁、40001序列化冲突，各验证正确分类，0自动业务事务重放。单连接池饱和0.3s返回容量错误、归还后同PID清除会话设置/advisory lock、rollback后无残留行、跨连接提交后读快照不变。终止backend于提交前，保守分类commit_unknown，丢弃坏连接并用新连接显式对账，fixture未提交行不存在。不是成功COMMIT后响应丢失的完整测试，真实外部发送不重放/全链路恢复留P3-5。
+- 首轮容量测试因超时等待项异步清理立即借用触发TooManyRequests；专门等待实际pool_available复验通过，不重试业务。20并发客户端首轮每角色8等待名额触发TooManyRequests，证明限流；仅压测夹具设12等待名额、物理上限仍2/角色，最终600次（400只读+200写准入尝试）0错误，0.328s，P95 14.327ms/P99 16.402ms、合计峰值4销售连接、最终20待审且新增严格对账。短时合成核心路径非生产HTTP SLA。
+- P3-1真实PG schema/20轮跨渠道竞争/序列回归及24/24单元回归通过。所有独立PG cluster停机清理，未修改生产库、未重启生产、未创建备份。
+- 剩余：P3-3将访问契约逐模块接入真实业务，动态身份及mailbox绑定、真实审批授权/消费及撤销、生产连接安全/凭据轮换、完整最小权限/RLS、事务所有权/业务锁次序和真实配置数据、编号及队列发送与签名安全；P3-5更完整断线/提交ACK丢失/池饱和/重启恢复及长期压测。当前不得开启生产PG。
+
+复现：
+```bash
+runtime/pg_rehearsal/driver_env/bin/python -m pip install --only-binary=:all: -r scripts/requirements-postgres-rehearsal.txt
+runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_runtime_rehearsal.py --bin /path/to/private/install/bin
+```

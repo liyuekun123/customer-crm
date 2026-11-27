@@ -1,2 +1,3 @@
 # Optional isolated rehearsal only; not installed in the CRM service venv.
 psycopg[binary]==3.2.12
+psycopg-pool==3.2.8

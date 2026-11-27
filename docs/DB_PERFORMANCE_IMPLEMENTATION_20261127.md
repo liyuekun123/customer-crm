@@ -197,3 +197,9 @@
 - [x] 建立P3-1至P3-7实施路线 docs/POSTGRESQL_P3_IMPLEMENTATION.md，P3-1首批实际PG验证：154表/1901列/182PK，226非PK索引、218外键、342默认值、11identity、67CHECK，9源触发器契约映射6目标触发器及任务互斥账本。只读源触发器digest守卫；禁止任意源DDL透传。20轮真实双事务跨渠道竞争各仅1胜，终态/删除释放、跳过插入无孤儿、回滚及人工保护、事件快照通过。序列seed保留删除后的高水位，PG回滚空号差异明确。
 - [x] 生产只读聚合扫描154/154表、最终319048行，类型/必填及PK NULL/NUL/REAL范围精度异常0；11有效序列，另一次FK检查0。无实际生产数据复制。24单元测试及真实PG隔离专项通过，PG cluster停止清理。
 - [ ] 仍需完整语义、最小权限角色/互斥账本保护、已有数据占用种子、全量SQL/业务链路、全文检索与实际UTF8/日期/JSON、长时耐久、全量迁移和回切验证；P3-2下一阶段。本阶段生产SQLite不变，无生产Schema变更、无额外备份、无服务重启。
+
+## P3-2 真实PG运行时与权限核心验收（2026-11-27）
+- [x] 独立driver_env增加psycopg-pool3.2.8；server/postgres_runtime_pool.py固定角色/Schema、有限池/等待队列、READ COMMITTED写、REPEATABLE READ READ ONLY读、DISCARD ALL归还、断线丢弃及错误分类。生产venv/连接配置不变；无自动事务重放。
+- [x] 实际5 SCRAM登录、3 NOLOGIN definer及RLS，36项拒绝、个人8/公司4配额准入、配置锁域一致、跨渠道1胜、两邮箱4唯一领取。禁止篡改内部账本/配置/直接outbox、关闭trigger/RLS/TRUNCATE/跨账户。缩小fixture非完整生产权限。
+- [x] 实际55P03/57014/40P01/40001，池饱和、会话清理、快照、回滚、提交前backend断开保守commit_unknown，独立对账不重放。初轮队列上限8拒绝，复测仅测试等待12，20并发/600操作/0.328s/4连接/P95 14.327ms/P99 16.402ms/0错误、20最终待审。真实PG P3-1专项+24单元回归通过，临时cluster清理。
+- [ ] P3-2核心隔离验收完成；P3-3真实CRM业务全路径接入及身份/签名/权限矩阵、真实ACK丢失与长期负载留P3-5。详见docs/POSTGRESQL_P3_IMPLEMENTATION.md。未触碰生产Schema或数据、未重启、未新增备份、不得切换PG。
