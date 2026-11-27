@@ -78,3 +78,18 @@ PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runt
 ```
 - [x] 最终扩大回归377/377通过（66.311s，包含真实SQLite审批/草稿/跟进/回复/任务/WhatsApp/员工原生API；初轮376项与复测重叠不累加）。仅普通代码发布，无生产Schema变更。实际生产上线及自然终态另记录。
 - 发布记录：7d647ac已推送。06:21左右合并A+B-1自然空闲45秒超时，明确返回No idle window; services were not held；未强制结束Worker、未重启CRM。后续先验证HEAD与服务状态，再择安全窗口发布，继续B-2，不跳过剩余审批安全链。
+
+### P3-3B-2a 手动草稿、独立邮箱冻结、撤销批准（2026-11-28）
+- [x] mailbox_identity_repository 显式双库读取绑定、员工、签名、客户owner、账户列表；复用multi_sales_mailbox原身份与hash逻辑，SQLite管理员Alex别名4193检查保持原行为；PG隔离仅已匹配登录邮箱的sales角色，admin别名/唯一owner registry验证未移植时拒绝。未接入实际SMTP或生产身份认证。
+- [x] manual_draft_repository及M688 create_in_tx 共享实际手动草稿逻辑（客户归属、唯一邮箱、邮箱核验、签名、收件人、任务、查重、正文/HTML/hash及审计），原SQLite HTTP事务入口及附件/owner-test政策不变；PG未移植的附件和owner-test拒绝。PG候选单一事务锁域覆盖员工/客户/联系/绑定/签名/任务/outbox/交接意图变化；编号实验高水位10、无每次MAX+1。独立SCRAM角色和RLS保护本人邮箱及签名、其他员工旧草稿仅由最小布尔查询检查存在性，不暴露内容。当前隔离授权仍允许部分直接pending INSERT/审计字段及编号分配调用，不能视为最终生产最小权限；需整合B-1和A的共同锁域及封装所有直接写、真实编号seed、动态授权、签名和审计防篡改。
+- [x] 原版撤销审批抽取revoke_in_tx；SQLite保留原_mine、handoff检查及更新审计；PG受控NOLOGIN definer独立复查session_user/sales/owner/邮箱绑定，定时/即时交接任一存在均拒绝，禁止员工直接更新approval列；撤销与字段审计同事务，原正文hash保留，重复撤销无变化。隔离测试使用已有批准的合成行（非PG批准成功），PG测试临时安装原M700即时意图DDL、SQLite夹具安装原M645/M700 DDL；生产目录缺即时表需在P3-3E/版本化迁移处理，不做生产懒DDL。PG撤销审计以本人和实际前后值写入，人工fixture等价；通用审计上下文及防伪仍待完整方案。
+- [x] 实际PG17.12映射154表+两独立登录合成fixture：M688手工草稿全部23写入字段、返回、内容hash及审计相同，签名冻结/失效、5组业务拒绝、跨员工读/冒名拒绝、附件fail-closed、跨原owner活跃草稿查重、两事务同联系人仅一胜；3直接权限拒绝（批准、计数器、凭据）。撤销实际返回/字段/审计相等；定时和即时交接双层拒绝、他人撤销拒绝、回滚后保持已批准及审计计数、幂等复验。PG批准最后CAS提取为固定双库模板，仅现有SQLite正式writer调用（全部前置检查及附件冻结保持原样）；真实PG普通角色执行批准SQL拒绝，未开放PG批准。P3-3B-1 PG专项152完整对账及并发回归再次通过；临时PG全部清理、0生产行/发送/网络。
+- [x] 生产mode=ro/query_only两活跃员工邮箱ID、实际员工身份(含Alex别名)、签名及最近50待审/批准outbox身份校验，共56项新旧结果完全相同。初批59项回归通过。扩大247项先出现6个M656 fixture错误（测试引用已不再存在的mail_iris_m655；M655 fixture实际使用seed.mail），修正后2处诊断代码断言过时（未修改的M656 policy区分approval_version_invalid和approval_not_released）；仅测试引用/断言更新，原生产审批门禁未放宽。M656专项11项通过。
+- [ ] B-2剩余：正式批准前置业务检查完整PG化（QEV、收件人证据、国家/本地时区、真实线程父邮件、附件receipt及tracking、产品主张、业务用途/客户澄清等），管理员4193别名registry、手动恢复安全策略、审核列表与私有投影/签名来源、审批版本/撤销/交接锁及审计统一受控角色，不能只以CAS成功替代完整批准。B-2仍未全部完成。
+- 发布保护：A、B-1及B-2a尚未部署。ORC-011496 06:23:15自然完成，ORC-011497 06:26:18及011498 06:29:21均在inbound_sync失败，现有服务PID未变化；约06:31只读签名审计Alex replies/bounces age1508/1503s不健康，Iris69/67s健康。CRM/4193 HTTP健康、hold/draining false。未判明原因，不归因于尚未上线的修改；先恢复并验收真实收件/自然Worker周期再择安全发布窗口。无生产schema、备份、数据修改或重启。
+
+复现：
+```bash
+PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_manual_draft_rehearsal.py --bin /path/to/private/install/bin
+```
+- [x] 最终扩大414/414回归通过（71.713s；包含M651实际SQLite批准writer、M656诊断及所有本批相关业务链；初轮回归不累加）。B-2a核心验收通过，B-2总项仍未完成。

@@ -86,14 +86,8 @@ def approve(database,uid,email_id,payload:DRAFT.ApprovalIn):
         # An attachment-free draft must not require the optional receipt schema.
         # Attached drafts still fail closed when the manifest cannot be frozen.
         stamp=now_str()
-        changed=conn.execute("""UPDATE email_outbox SET status='approved',
-            approval_status='approved',approved_at=?,approved_by_user_id=?,
-            approved_by=?,approved_content_hash=?,updated_at=?
-          WHERE id=? AND sales_owner_user_id=? AND mailbox_account_id=?
-            AND status IN ('draft','awaiting_approval') AND approved_at IS NULL
-            AND approved_content_hash IS NULL AND content_hash=?
-            AND review_held_at IS NULL""",
-          (stamp,uid,uid,digest,stamp,email_id,uid,row["mailbox_account_id"],digest)).rowcount
+        from approval_draft_persistence import APPROVE
+        changed=APPROVE.execute(conn,stamp=stamp,uid=uid,digest=digest,eid=email_id,account=row["mailbox_account_id"]).rowcount
         if changed!=1:raise HTTPException(409,"邮件审批状态已被并发修改")
         current=dict(conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone())
         # Editing an approved but never queued draft revokes its approval,

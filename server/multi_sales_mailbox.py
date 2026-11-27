@@ -11,6 +11,7 @@ import httpx
 import json
 import os
 import sqlite3
+from mailbox_identity_repository import IdentityRepository
 from urllib.parse import urlparse
 
 
@@ -18,19 +19,8 @@ class MailboxIdentityError(RuntimeError):
     pass
 
 
-def _account_row(conn: sqlite3.Connection, owner_user_id: str, account_id: str | None, *, allow_inactive: bool = False):
-    row = conn.execute(
-        """SELECT c.*, b.permission, b.active binding_active, u.status user_status,
-                  p.transport_key endpoint, p.status transport_status
-           FROM channel_accounts c
-           JOIN user_channel_bindings b ON b.account_id=c.id AND b.user_id=?
-           JOIN crm_users u ON u.id=b.user_id
-           LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=c.id
-           WHERE c.id=COALESCE(?,(SELECT default_email_account_id
-                                  FROM crm_user_preferences WHERE user_id=?))
-             AND c.company_id='LANJING' AND c.channel='email'""",
-        (owner_user_id, account_id, owner_user_id),
-    ).fetchone()
+def _account_row(conn: sqlite3.Connection, owner_user_id: str, account_id: str | None, *, allow_inactive: bool = False,repository=None):
+    row=(repository or IdentityRepository(conn)).account(owner_user_id,account_id)
     if not row:
         raise MailboxIdentityError("Sales user has no binding to this email account")
     data = dict(row)
@@ -41,8 +31,8 @@ def _account_row(conn: sqlite3.Connection, owner_user_id: str, account_id: str |
 
 def bound_mailbox(conn: sqlite3.Connection, owner_user_id: str,
                   account_id: str | None = None, *, for_send: bool = False,
-                  for_reconcile: bool = False):
-    data = _account_row(conn, owner_user_id, account_id, allow_inactive=for_reconcile)
+                  for_reconcile: bool = False,repository=None):
+    data = _account_row(conn, owner_user_id, account_id, allow_inactive=for_reconcile,repository=repository)
     if for_send:
         if not data["enabled"] or data["verification_status"] != "verified":
             raise MailboxIdentityError("Email account identity not verified for outbound")
@@ -52,17 +42,16 @@ def bound_mailbox(conn: sqlite3.Connection, owner_user_id: str,
 
 
 def bound_employee_identity_mailbox(conn: sqlite3.Connection, owner_user_id: str,
-                                    account_id: str) -> dict:
+                                    account_id: str,*,repository=None) -> dict:
     """Resolve the authenticated sales employee's own corporate mailbox.
 
     A mailbox owner binding is necessary but not sufficient: the immutable
     sender identity must match this user's company login, not a colleague's
     account or a legacy/global transport. Read-only lookup, never enables send.
     """
-    mailbox=bound_mailbox(conn,owner_user_id,account_id,for_send=False)
-    user=conn.execute(
-        "SELECT username,role,status FROM crm_users WHERE id=?",
-        (owner_user_id,)).fetchone()
+    store=repository or IdentityRepository(conn)
+    mailbox=bound_mailbox(conn,owner_user_id,account_id,for_send=False,repository=store)
+    user=store.user(owner_user_id)
     if (not user or user[2]!="active" or mailbox["permission"]!="owner"
             or not mailbox["binding_active"]):
         raise MailboxIdentityError("Mailbox does not match employee's own corporate identity")
@@ -71,7 +60,8 @@ def bound_employee_identity_mailbox(conn: sqlite3.Connection, owner_user_id: str
         return mailbox
     # Admin Alex logs in with the alexli alias. Only the unified 4193
     # transport may use his independently proven, unique mailbox owner.
-    if user[1]=="admin" and mailbox.get("endpoint")=="http://127.0.0.1:4193":
+    if (store.dialect=="sqlite" and user[1]=="admin"
+            and mailbox.get("endpoint")=="http://127.0.0.1:4193"):
         try:
             import multi_sales_mail_hub_m658 as HUB
             owned=HUB._mailbox(conn,owner_user_id,account_id)
@@ -83,10 +73,8 @@ def bound_employee_identity_mailbox(conn: sqlite3.Connection, owner_user_id: str
     raise MailboxIdentityError("Mailbox does not match employee's own corporate identity")
 
 
-def signature_snapshot(conn: sqlite3.Connection, account_id: str) -> dict:
-    row = conn.execute(
-        "SELECT * FROM email_account_signatures WHERE account_id=?", (account_id,),
-    ).fetchone()
+def signature_snapshot(conn: sqlite3.Connection, account_id: str,*,repository=None) -> dict:
+    row=(repository or IdentityRepository(conn)).signature(account_id)
     if not row:
         raise MailboxIdentityError("This mailbox has no individual email signature")
     data = dict(row)
@@ -105,10 +93,10 @@ def sender_snapshot_hash(mailbox: dict) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
-def validate_outbox_account(conn: sqlite3.Connection, row: dict) -> dict:
+def validate_outbox_account(conn: sqlite3.Connection, row: dict,*,repository=None) -> dict:
     """Owner -> frozen mailbox -> signature gate. Never switch sender at dispatch."""
-    cust = conn.execute("SELECT owner_user_id FROM customers WHERE id=?",
-                        (row.get("customer_id"),)).fetchone()
+    store=repository or IdentityRepository(conn)
+    cust=store.owner(row.get("customer_id"))
     if not cust or not cust[0]:
         raise MailboxIdentityError("Customer has no verified owner")
     owner = cust[0]
@@ -117,8 +105,8 @@ def validate_outbox_account(conn: sqlite3.Connection, row: dict) -> dict:
     account_id = str(row.get("mailbox_account_id") or "")
     if not account_id:
         raise MailboxIdentityError("Outbox missing immutable sender account")
-    mailbox = bound_mailbox(conn, owner, account_id, for_send=True)
-    signature = signature_snapshot(conn, account_id)
+    mailbox = bound_mailbox(conn, owner, account_id, for_send=True,repository=store)
+    signature = signature_snapshot(conn, account_id,repository=store)
     if row.get("signature_snapshot_hash") != signature["snapshot_hash"]:
         raise MailboxIdentityError("Email signature changed; new human approval required")
     if row.get("sender_identity_hash") != sender_snapshot_hash(mailbox):

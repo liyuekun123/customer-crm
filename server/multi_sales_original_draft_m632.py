@@ -757,24 +757,24 @@ def refresh_local_time(database,uid,email_id,expected_content_hash:str):
     return BUSINESS._tx(database,work)
 
 
+def revoke_in_tx(store,uid,email_id,payload:RevokeIn):
+    before,_=store.mine(uid,email_id)
+    if store.has_handoff(email_id):
+        raise HTTPException(409,"交接后须确认远端状态，不可直接撤销")
+    if before["status"] not in ("draft","awaiting_approval","approved"):
+        raise HTTPException(409,"不可撤销已安排或已发送的邮件")
+    if before.get("approved_content_hash") is None and before.get("approval_status")!="approved":
+        return {"ok":True,"changed":0,"email_sent":False}
+    updates=dict(status="awaiting_approval",approval_status="awaiting_approval",
+        approved_content_hash=None,approved_at=None,approved_by=None,
+        approved_by_user_id=None,updated_at=now_str())
+    store.revoke(uid,email_id,before,updates,payload.reason or "当前员工撤销本人邮件版本批准")
+    return {"ok":True,"changed":1,"email_sent":False}
+
+
 def revoke(database,uid,email_id,payload:RevokeIn):
-    def work(conn):
-        before,_=_mine(conn,uid,email_id)
-        if _has_personal_handoff(conn,email_id):
-            raise HTTPException(409,"交接后须确认远端状态，不可直接撤销")
-        if before["status"] not in ("draft","awaiting_approval","approved"):
-            raise HTTPException(409,"不可撤销已安排或已发送的邮件")
-        if before.get("approved_content_hash") is None and before.get("approval_status")!="approved":
-            return {"ok":True,"changed":0,"email_sent":False}
-        updates=dict(status="awaiting_approval",approval_status="awaiting_approval",
-            approved_content_hash=None,approved_at=None,approved_by=None,
-            approved_by_user_id=None,updated_at=now_str())
-        conn.execute("UPDATE email_outbox SET "+",".join(k+"=?" for k in updates)+
-                     " WHERE id=?",[*updates.values(),email_id])
-        AUDIT.log_changes(conn,"email_outbox",email_id,before,updates,
-                          reason=payload.reason or "当前员工撤销本人邮件版本批准",actor=uid)
-        return {"ok":True,"changed":1,"email_sent":False}
-    return BUSINESS._tx(database,work)
+    from manual_draft_repository import ManualDraftRepository
+    return BUSINESS._tx(database,lambda conn:revoke_in_tx(ManualDraftRepository(conn),uid,email_id,payload))
 
 
 def approve(database,uid,email_id,payload:ApprovalIn):

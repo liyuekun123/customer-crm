@@ -22,11 +22,11 @@ class TrialApprovalSignedTests(unittest.TestCase):
             id,customer_id,sales_owner_user_id,mailbox_account_id,
             to_addr,subject,body_text,body_html,status,approval_status,
             send_at_beijing,attachments_json)
-            VALUES(?, 'CUS-IRIS-M640','usr_fake_iris','mail_iris_m655',
+            VALUES(?, 'CUS-IRIS-M640','usr_fake_iris',?,
               'buyer@example.test','Fictional AO-1010','Hello, fictional buyer',
               '<div>Hello, fictional buyer</div>',
               'awaiting_approval','pending','2035-11-15 09:00:00','[]')""",
-              (self.email_id,))
+              (self.email_id,seed.mail))
         row=dict(self.db.execute("SELECT * FROM email_outbox WHERE id=?",
                                  (self.email_id,)).fetchone())
         self.digest=EOS.compute_content_hash(row)
@@ -53,7 +53,7 @@ class TrialApprovalSignedTests(unittest.TestCase):
         self.assertTrue(item["read_only"])
         self.assertFalse(item["smtp_called"])
         self.assertEqual(item["crm_write_count"],0)
-        self.assertIn("release_not_commissioned",
+        self.assertIn("approval_not_released",
                       {r["code"] for r in item["blockers"]})
         self.assertEqual(before,self.db.total_changes)
         self.assertIsNone(self.db.execute("SELECT approved_at FROM email_outbox WHERE id=?",
@@ -73,7 +73,7 @@ class TrialApprovalSignedTests(unittest.TestCase):
                         (self.email_id,))
         self.db.commit()
         response=self.check()
-        self.assertIn("already_approved_or_dispatched",
+        self.assertIn("approval_version_invalid",
                       {x["code"] for x in response.json()["blockers"]})
         self.assertFalse(response.json()["can_approve"])
 

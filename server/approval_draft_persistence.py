@@ -45,3 +45,19 @@ def insert_sqlite(conn,statement,values):
 
 def review_hold_cas(conn,*,email_id,uid,held,stamp):
     return HOLD.execute(conn,new=stamp if held else None,stamp=stamp,id=email_id,uid=uid,held=int(held)).rowcount
+
+# Final CAS after ALL existing human approval gates. No PG caller is
+# granted approval mutation authority until the remaining gates are ported.
+APPROVE=DB.Statement("""UPDATE email_outbox SET status='approved',
+ approval_status='approved',approved_at=:stamp,approved_by_user_id=:uid,
+ approved_by=:uid,approved_content_hash=:digest,updated_at=:stamp
+ WHERE id=:eid AND sales_owner_user_id=:uid AND mailbox_account_id=:account
+ AND status IN ('draft','awaiting_approval') AND approved_at IS NULL
+ AND approved_content_hash IS NULL AND content_hash=:digest AND review_held_at IS NULL""",
+ """UPDATE email_outbox SET status='approved',
+ approval_status='approved',approved_at=%(stamp)s,approved_by_user_id=%(uid)s,
+ approved_by=%(uid)s,approved_content_hash=%(digest)s,updated_at=%(stamp)s
+ WHERE id=%(eid)s AND sales_owner_user_id=%(uid)s AND mailbox_account_id=%(account)s
+ AND status IN ('draft','awaiting_approval') AND approved_at IS NULL
+ AND approved_content_hash IS NULL AND content_hash=%(digest)s AND review_held_at IS NULL""",
+ ("stamp","uid","digest","eid","account"))

@@ -15,15 +15,8 @@ PRIVATE_CHANNELS=("email","whatsapp","wa")
 
 
 def account_ids(conn:sqlite3.Connection, uid:str,channel:str="email") -> tuple[str,...]:
-    if not uid:return ()
-    rows=conn.execute("""SELECT a.id FROM channel_accounts a
-       JOIN user_channel_bindings b ON b.account_id=a.id
-       JOIN crm_users u ON u.id=b.user_id
-       WHERE b.user_id=? AND u.status='active' AND b.active=1
-         AND a.company_id='LANJING' AND a.channel=?
-         AND b.permission IN ('owner','delegate')
-       ORDER BY a.id""",(uid,channel)).fetchall()
-    return tuple(r[0] for r in rows)
+    from mailbox_identity_repository import IdentityRepository
+    return IdentityRepository(conn).account_ids(uid,channel)
 
 
 def _match(conn:sqlite3.Connection,uid:str,column:str,channel:str="email") -> tuple[str,list]:
