@@ -1,0 +1,31 @@
+{
+  "format_version": 1,
+  "production_baseline_review": {
+    "observed_at_cst": "2026-11-27 20:43",
+    "schema_sha256": "2b16fbfd24ed6e91db16770c7d6840912bf21a2d990f76c03c4fda353eab070c",
+    "objects": {
+      "table": 160,
+      "index": 186,
+      "trigger": 9,
+      "view": 0
+    },
+    "sqlite_user_version": 0,
+    "ledger_installed": false,
+    "meaning": "Observed catalog only; not approval or historical execution proof"
+  },
+  "legacy_replay_files": [
+    {
+      "version": 1,
+      "name": "engagement_v1_replay",
+      "file": "20261117_email_engagement_v1.sql",
+      "sha256": "8a6e92b6f05d1d48b5746a5fc5160bdfe0e35d5662588da563bf869f0ef4351c"
+    },
+    {
+      "version": 2,
+      "name": "engagement_switches_v1_replay",
+      "file": "20261117_email_engagement_switches_v1.sql",
+      "sha256": "99e78a4cf559c8be64b055cdfecd8c41361cd8ba891381ec40b2ca3afe73a96e"
+    }
+  ],
+  "production_migrations": []
+}

@@ -165,3 +165,11 @@
 - [x] P1-4脚本及数据验收提交0216655，远程SHA一致。合并P1-2/3生产发布成功：ORC-011414 20:36:25自然完成（general_task_worker耗时242.57秒，原因未证实）；双服务20:36:25–20:36:39受控重启，CRM 7228→22090、Hub 2017→22069，健康检查通过、无维护锁、自动化开启、四条签名扫描流保有成功记录，主库WAL、约1.1GiB。存在约15秒维护窗口及短暂访问中断，不宣称零停机。
 - [x] P1-3生产双采样首窗真实落盘：Hub PID22069 20:37:25，CRM PID22090 20:37:30，各约60秒；CRM观察107219次execute/fetch等操作（含启动期，不是HTTP次数）、execute P95桶上界0.5ms、BUSY/LOCKED合计1、未close即GC 0、打开连接2；Hub主库404次、两个私有队列334次、锁错误0、打开连接0。主库1186525184 bytes、WAL510912 bytes；两私有队列2977792 bytes、WAL0。首窗即发现crm:lock_error，说明监控生效但不能据此定位根因或证明全天稳定。日志保存在0700目录，不提交Git。管理员告警实际送达及长期基线仍待验收。
 - [ ] P1-2合并版本已上线、此前只读账本对账/隔离回归通过；发布后完整自然运行与真实通知终态仍待观察。P1-4合成核心验收完成；完整HTTP、长期耐久与基于生产基线的优化保留后续。下一阶段P2-1版本化迁移机制仅在合成库开发测试，生产迁移须独立备份决定。
+
+## P2-1 Schema 版本管理（2026-11-27）
+- [x] 生产只读审计：160表（含FTS影子表）、186显式索引、9触发器、0视图，user_version=0，无统一ledger；传统WANTED/EXPECTED_TABLES缺项均0（不等价于全量schema完整）。生产结构SHA-256 2b16fbfd24ed6e91db16770c7d6840912bf21a2d990f76c03c4fda353eab070c。历史邮件追踪两份SQL的11对象catalog定义逐一精确匹配生产；仅结构证据，不冒称历史执行已受版本管理。全新init_db合成库98表/169显式索引/5触发器，重放后106表/172索引，与生产结构有差异，P2-2需核对runtime/历史表、FTS及回填。
+- [x] server/schema_version_manager.py：version 0观测基线与后续实际迁移记录分开；固定注册表JSON、版本连续/唯一、文件字节SHA-256和版本/名称绑定校验、schema前后hash链、计划hash；BEGIN IMMEDIATE后二次核验，整批DDL及ledger原子提交，quick_check及FK校验，不自动重试。支持CREATE TABLE/INDEX和简单ADD COLUMN，拒绝任意业务DML、破坏性DDL、CTAS、ATTACH、PRAGMA、事务控制、未跟踪的已有对象；注册表和ledger防误变更，不声称抵御有权限管理员篡改。当前执行器仅私有全新临时fixture、CRM_TEST_MODE=1，拒绝生产/非私有/符号链接/共享inode；无生产apply入口。
+- [x] server/migrations/versioned_registry.json：真实只读基线审计与历史重放文件校验和；production_migrations为空，不将两份历史脚本列为生产pending。scripts/schema_migration_audit.py audit/rehearse：前者mode=ro/query_only/一致性读，不创建库；后者全新隔离库回滚预演、应用、重复幂等、合成业务行不变。旧migrate.py --check真实只读，缺失路径不创建，旧广谱CLI生产写入明确拒绝，开发库保留原行为。
+- [x] 两份实际历史文件隔离重放版本1/2，预演与提交同结构hash 6398bdc2e11840596f6f276e35da3e7b850e7b4d3e02ac0ebfefdb8d8fe29fce，重复应用0版本；生产11/11结构对应。初轮12专项、88合并通过；新增真实子进程强制退出后原子恢复及生产CLI拒绝测试，首轮90项因测试夹具未传timeout失败，修正后最终90/90通过(14.647s)，含15新增版本管理测试、旧schema/迁移/连接回归。双进程竞争同一计划仅一成功，脚本篡改/漂移/旧计划/已有对象拒绝，批次失败保留原schema/ledger，WAL进程退出无半迁移；全为合成库。
+- [x] docs/SCHEMA_MIGRATION_RUNBOOK.md 记录命令、版本契约、失败回滚及生产启用门禁；不新建生产表、不新增备份、不触发真实业务。生产启动legacy init_db/ensure_schema及回填仍保留，未自动切换verify-only。工具不属于服务运行路径，无需重启；当前CRM22090/Hub22069健康。下一阶段P2-2完整方言/访问层审计；P2-3隔离PG对比。
+- [ ] 生产版本账本安装、完整旧启动/懒迁移接管、复杂回填/FTS/DDL支持、已提交生产迁移的恢复演练：独立审计并向owner说明具体风险及备份决定后实施；不能跳过legacy init_db导致缺失初始化，不得把隔离回归等同生产迁移完成。核心版本管理及回滚机制已交付。

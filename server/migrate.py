@@ -1,7 +1,7 @@
 """幂等数据库迁移（UP-01..UP-20 新增字段与索引）。
 
 用法：
-    ./.venv/bin/python server/migrate.py            # 补列 + 建索引 + 建新表
+    ./.venv/bin/python server/migrate.py            # 仅开发库补列 + 建索引 + 建新表
     ./.venv/bin/python server/migrate.py --check     # 只报告差异，不改动
 
 已存在的库不会因为 schema.sql 的 CREATE TABLE IF NOT EXISTS 而获得新列，
@@ -284,6 +284,26 @@ def missing_expected_tables(conn) -> list[str]:
 
 def main():
     check_only = "--check" in sys.argv
+    if check_only:
+        # The historical --check path used get_conn(), which opens a writable
+        # database and may create an empty file. Audit never needs that.
+        from contextlib import closing
+        import sqlite_connection_policy as SQLITE
+        with closing(SQLITE.read_only(DB_PATH,rows=True)) as conn:
+            with SQLITE.read_snapshot(conn):
+                added=ensure_wanted_columns(conn,check_only=True)
+                missing=missing_expected_tables(conn)
+        print(f"数据库：{os.path.basename(DB_PATH)}")
+        print(f"新增列 {len(added)} 个（--check 模式，未落库）")
+        print(f"缺少新表 {len(missing)} 个（--check 模式，未落库）")
+        for table in missing:print("  + table",table)
+        for col in added:print("  +",col)
+        if not added and not missing:print("  无差异，已是最新")
+        return
+    from db import LANJING_PRODUCTION_DB_PATH, PRODUCTION_DB_PATH
+    if os.path.realpath(DB_PATH) in {LANJING_PRODUCTION_DB_PATH,PRODUCTION_DB_PATH}:
+        raise SystemExit("Production legacy migrate refused: use read-only --check; "
+                         "schema writes require separately approved migration and backup decision")
     conn = get_conn()
 
     # 顺序很重要：必须先补列，再跑 schema.sql。
