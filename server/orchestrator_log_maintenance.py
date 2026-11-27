@@ -54,8 +54,19 @@ def execute(conn, archive, cutoff, *, after_id="", batches=10, seconds=80):
         if not ids:
             result["done"] = True
             break
-        report = history._compact_batch(conn, archive, limit=len(ids),
-                                        after_id=result["next_after_id"], through_id=cutoff)
+        for attempt in range(4):
+            try:
+                report = history._compact_batch(conn, archive, limit=len(ids),
+                                                after_id=result["next_after_id"], through_id=cutoff)
+                break
+            except sqlite3.OperationalError as exc:
+                # Only retry a verified lock conflict after rollback. Never
+                # retry integrity, disk, archive or unknown commit failures.
+                if ((getattr(exc, "sqlite_errorcode", 0) & 0xff)
+                        not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                        or conn.in_transaction or attempt == 3):
+                    raise
+                time.sleep(min(2 ** attempt, 4))
         for k in ("scanned", "eligible", "updated", "invalid", "before_bytes",
                   "after_bytes", "already_compact"):
             result[k] += report[k]
