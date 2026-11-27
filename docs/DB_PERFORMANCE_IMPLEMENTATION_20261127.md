@@ -98,3 +98,5 @@
 - [x] 最终204项隔离相关回归全部通过（63.602秒，CRM_TEST_MODE=1，项目和server PYTHONPATH；测试路径为合成数据/邮件）。包括锁冲突、运行锁释放、队列单次投递及不明结果不重放、员工权限隔离、Sent MIME签名、Hub切换及生命周期。web-push测试进程访问生产路径被原安全门拦截，未连接生产库。
 - [ ] 仍需逐项分类剩余入口，覆盖真实登录/员工管理/其他业务写入及跨进程事务持锁测量；历史脚本/只读/模拟不盲目迁移；统一错误分类及有限幂等重试仅针对有明确事务边界的数据库操作。P0-4不标记全路径完成。
 - [ ] 发布本批代码及上一阶段0bb6364巡检修复；确认无其他未提交改动，CRM及4193按已有控制器自然空闲排空，实际健康及自然巡检验收后追加记录。
+- [x] 本批代码 commit d968f8b 及合成Sent隔离修复 4ac326a 已推送、远程SHA已核验；随后并行写信策略任务新增 9cb839f，包含本批祖先提交。自然空闲发布守卫检测HEAD变化后安全中止，未设置hold、未重启；CRM PID90139 / Hub PID26284 健康。不得将Git推送误记为生产发布。合并版本必须重新验收后才允许发布（含0bb6364巡检修复）。
+- [x] 发布前只读诊断：主库约1.1GiB；19:22:19瞬时CRM fd37/SQLite相关18、Hub fd19/SQLite相关0；仅基线不代表泄漏已完全解决。最终AST 713文件、原生connect 186处/104文件（含统一策略自身）、direct-with 77处/44文件；剩余在线高频入口优先 sales_auth_context、router_self_mailbox_m678、router_staff_admin_m679、router_admin_mail_gate、router_admin_mailbox_m677、multi_sales_formal_channels；保留明确所有权与发送状态。
