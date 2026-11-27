@@ -146,3 +146,117 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(C.ReleaseError,"changed during release"):self.ctl.restart("crm",10)
         self.assertEqual(self.stops,["crm"])
         self.assertTrue(D.holding("crm",self.root))
+
+
+class StatusTests(unittest.TestCase):
+    def test_live_process_with_stale_policy_is_not_business_healthy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r=C.service_status("hub",root=Path(tmp),pid=lambda s:200,
+                probe=lambda s:{"ok":True,"pid":200,"draining":False},
+                business=lambda s:{"healthy":False,"http_status":503,
+                    "runtime_policy_current":False,"scheduler_paused_for_policy_reload":True})
+            self.assertTrue(r["process_alive"])
+            self.assertTrue(r["drain_capability_ok"])
+            self.assertEqual(r["business_health"]["http_status"],503)
+            self.assertFalse(r["ok"])
+
+    def test_ready_held_and_pid_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            kwargs=dict(root=root,pid=lambda s:200,
+                probe=lambda s:{"pid":200,"draining":False},
+                business=lambda s:{"healthy":True,"http_status":200})
+            self.assertTrue(C.service_status("hub",**kwargs)["ok"])
+            D.paths("hub",root)[0].write_text("hold")
+            self.assertFalse(C.service_status("hub",**kwargs)["ok"])
+            D.paths("hub",root)[0].unlink()
+            kwargs["pid"]=lambda s:201
+            self.assertFalse(C.service_status("hub",**kwargs)["ok"])
+
+    def test_business_probe_failure_is_not_green(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r=C.service_status("hub",root=Path(tmp),pid=lambda s:200,
+                probe=lambda s:{"pid":200,"draining":False},
+                business=Mock(side_effect=TimeoutError("synthetic")))
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["business_health"]["error_kind"],"TimeoutError")
+
+    def test_real_http_503_body_and_identity(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+        body={"ok":False,"service":"lanjing-unified-email-hub","account_isolated":True,
+              "runtime_policy_current":False,"scheduler_paused_for_policy_reload":True,
+              "smtp_automatically_enabled":False,"private":"never emit"}
+        error=urllib.error.HTTPError("http://localhost/health",503,"unavailable",{},io.BytesIO(json.dumps(body).encode()))
+        opener=Mock()
+        opener.open.side_effect=error
+        with patch.object(C.urllib.request,"build_opener",return_value=opener):
+            r=C.business_status("hub")
+        self.assertEqual(r["http_status"],503)
+        self.assertFalse(r["healthy"])
+        self.assertTrue(r["scheduler_paused_for_policy_reload"])
+        self.assertNotIn("private",r)
+
+
+class SourcePromotionTests(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project=Path(self.tmp.name)/"repo"
+        self.project.mkdir()
+        self.git=lambda *a:subprocess.check_output(["git","-C",str(self.project),*a],text=True,stderr=subprocess.PIPE).strip()
+        self.git("init","-b","main")
+        self.git("config","user.email","fixture@example.invalid")
+        self.git("config","user.name","Synthetic")
+        self.file=self.project/"synthetic.py"
+        self.file.write_text("VERSION=1\n")
+        self.git("add","synthetic.py")
+        self.git("commit","-m","base")
+        self.base=self.git("rev-parse","HEAD")
+        self.git("switch","-c","development")
+        self.file.write_text("VERSION=2\n")
+        self.git("commit","-am","next")
+        self.target=self.git("rev-parse","HEAD")
+        self.git("switch","main")
+        self.source=C.SourcePromotion(self.project,self.base,self.target)
+
+    def test_promotion_after_both_holds_before_any_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);pids={"crm":10,"hub":20};stops=[]
+            def stop(s):
+                self.assertTrue(all(D.holding(x,root) for x in D.SERVICES))
+                self.assertEqual(self.git("rev-parse","HEAD"),self.target)
+                self.assertEqual(self.file.read_text(),"VERSION=2\n")
+                stops.append(s);pids[s]+=1
+            ctl=C.Controller(root,probe=lambda s:{"pid":pids[s],"draining":D.holding(s,root)},
+                health=lambda s:True,pid=lambda s:pids[s],stop=stop)
+            self.assertEqual(ctl.restart("crm",10,source=self.source)["phase"],"completed")
+            self.assertEqual(stops,["hub","crm"])
+            self.assertFalse(any(D.holding(x,root) for x in D.SERVICES))
+
+    def test_dirty_source_and_wrong_base_are_refused(self):
+        self.file.write_text("DIRTY\n")
+        with self.assertRaisesRegex(C.ReleaseError,"not clean"):
+            self.source.preflight()
+        self.git("restore","synthetic.py")
+        with self.assertRaisesRegex(C.ReleaseError,"SHA mismatch"):
+            C.SourcePromotion(self.project,self.target,self.base).preflight()
+        self.assertEqual(self.git("rev-parse","HEAD"),self.base)
+
+    def test_source_failure_after_mutation_keeps_both_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);pids={"crm":10,"hub":20};stops=[]
+            real=self.source.apply
+            def broken():
+                real()
+                raise RuntimeError("synthetic failure")
+            self.source.apply=broken
+            ctl=C.Controller(root,probe=lambda s:{"pid":pids[s],"draining":D.holding(s,root)},
+                health=lambda s:True,pid=lambda s:pids[s],stop=stops.append)
+            with self.assertRaisesRegex(RuntimeError,"synthetic"):
+                ctl.restart("both",10,source=self.source)
+            self.assertEqual(stops,[])
+            self.assertTrue(all(D.holding(x,root) for x in D.SERVICES))
+            self.assertEqual(ctl.state["phase"],"failed_held")

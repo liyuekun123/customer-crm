@@ -11,6 +11,7 @@ import datetime
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +60,57 @@ def hub_policy_health():
         raise ReleaseError("hub identity could not be verified")
     return data
 
+def business_status(service):
+    """Real local business health, including a structured HTTP 503."""
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url="http://127.0.0.1:"+str(PORTS[service])+HEALTH[service]
+    try:
+        response=opener.open(url,timeout=5)
+    except urllib.error.HTTPError as exc:
+        response=exc
+    with response as r:
+        status=r.code
+        data=json.loads(r.read(200000))
+    if not isinstance(data,dict):
+        raise ReleaseError(service+": invalid business health body")
+    flags=("runtime_policy_current","scheduler_paused_for_policy_reload",
+           "smtp_automatically_enabled","unified_scheduler_running",
+           "signed_control_ready")
+    identified=(service!="hub" or (data.get("service")=="lanjing-unified-email-hub"
+                and data.get("account_isolated") is True))
+    ready=bool(status==200 and data.get("ok") is True and identified
+               and (service!="hub" or data.get("runtime_policy_current") is True))
+    return {"http_status":status,"healthy":ready,
+            **{k:data[k] for k in flags if isinstance(data.get(k),bool)}}
+
+def service_status(service,*,root=DRAIN.ROOT,probe=None,business=None,pid=None):
+    """Never use drain acknowledgement as a substitute for business readiness."""
+    probe=probe or capability
+    business=business or business_status
+    pid=pid or launch_pid
+    out={"ok":False,"capable":False,"drain_capability_ok":False,
+         "process_alive":False,"hold":DRAIN.holding(service,root),
+         "business_health":{"healthy":False,"http_status":None}}
+    try:
+        current=pid(service)
+        out.update(process_alive=bool(current),launchd_pid=current)
+    except Exception as exc:
+        out["process_check_error"]=type(exc).__name__
+    try:
+        live=probe(service)
+        out.update({k:live[k] for k in ("pid","version","service","draining") if k in live})
+        matched=bool(out.get("launchd_pid") and live.get("pid")==out["launchd_pid"])
+        out.update(capable=True,drain_capability_ok=matched)
+    except Exception as exc:
+        out["capability_error"]=type(exc).__name__
+    try:
+        out["business_health"]=business(service)
+    except Exception as exc:
+        out["business_health"]["error_kind"]=type(exc).__name__
+    out["ok"]=bool(out["drain_capability_ok"] and out["business_health"].get("healthy") is True
+                   and not out["hold"] and not out.get("draining"))
+    return out
+
 def launch_pid(service):
     out=subprocess.run(["launchctl","list"],capture_output=True,text=True,check=True,timeout=10).stdout
     for line in out.splitlines():
@@ -72,6 +124,48 @@ def terminate(service):
     # service after uvicorn's normal lifespan teardown and child cleanup.
     subprocess.run(["launchctl","kill","SIGTERM",f"gui/{os.getuid()}/{LABELS[service]}"],
                    check=True,timeout=10)
+
+class SourcePromotion:
+    """Install an already tested code-only revision ONLY inside dual holds.
+
+    Operator must separately review migration/startup effects and tests.
+    No fetch, force checkout, reset, rollback, or unreviewed merge.
+    """
+    def __init__(self, project, base, target):
+        if not all(re.fullmatch(r"[0-9a-f]{40}",x or "") for x in (base,target)):
+            raise ReleaseError("full exact commit SHAs required")
+        self.project=Path(project).resolve()
+        self.base=base
+        self.target=target
+
+    def git(self,*args):
+        return subprocess.check_output(["git","-C",str(self.project),*args],
+                text=True,stderr=subprocess.PIPE,timeout=60).strip()
+
+    def check_tree(self, expected):
+        if self.git("symbolic-ref","--short","HEAD")!="main":
+            raise ReleaseError("production checkout must be on main")
+        if self.git("rev-parse","HEAD")!=expected:
+            raise ReleaseError("production source SHA mismatch")
+        if self.git("status","--porcelain","--untracked-files=normal"):
+            raise ReleaseError("production worktree not clean")
+
+    def preflight(self):
+        self.check_tree(self.base)
+        if self.git("rev-parse",self.target+"^{commit}")!=self.target:
+            raise ReleaseError("target not an exact local commit")
+        if self.base==self.target:
+            raise ReleaseError("source promotion requires a new revision")
+        self.git("merge-base","--is-ancestor",self.base,self.target)
+
+    def apply(self):
+        self.preflight()
+        self.git("-c","core.hooksPath=/dev/null","merge","--ff-only","--no-edit",self.target)
+        self.verify()
+
+    def verify(self):
+        self.check_tree(self.target)
+
 
 class Controller:
     def __init__(self,root=DRAIN.ROOT,*,probe=capability,health=healthy,pid=launch_pid,
@@ -131,13 +225,19 @@ class Controller:
             marker.unlink()
         self.owned.clear()
 
-    def restart(self,target,timeout=900):
+    def restart(self,target,timeout=900,source=None):
         # Hub-only also drains CRM callers first; CRM-only keeps 4193 running.
         with self.serialized():
             self.state={"request_id":uuid.uuid4().hex,"target":target,"requested_target":target,"old_pids":{},"new_pids":{}}
             try:
                 if any(DRAIN.holding(s,self.root) for s in DRAIN.SERVICES):
                     raise ReleaseError("existing maintenance hold; inspect/recover first")
+                if source is not None:
+                    source.preflight()
+                    target="both"
+                    self.state.update(target=target,source_base=source.base,
+                                      source_target=source.target,
+                                      dependency_reload_reason="reviewed_source_promotion")
                 if self.hub_policy and target!="both":
                     policy=self.hub_policy()
                     if (policy.get("runtime_policy_current") is False
@@ -156,7 +256,16 @@ class Controller:
                 self.record("preflight_passed")
                 deadline=self.clock()+timeout
                 for service in drain_order:self.hold(service,deadline)
+                if source is not None:
+                    # Both old processes are drained and fenced. The first
+                    # source mutation is a point of no automatic resume.
+                    source.preflight()
+                    self.changed=True
+                    self.record("applying_source")
+                    source.apply()
+                    self.record("source_applied")
                 for service in restart_order:
+                    if source is not None:source.verify()
                     self.record("restarting",service=service)
                     self.changed=True
                     self.stop(service)
@@ -186,6 +295,7 @@ class Controller:
                     policy=self.hub_policy()
                     if policy.get("ok") is not True or policy.get("runtime_policy_current") is not True:
                         raise ReleaseError("hub policy/health changed during release; hold retained")
+                if source is not None:source.verify()
                 self.release_holds()
                 self.record("completed",service=None)
                 return self.state
@@ -223,22 +333,30 @@ class Controller:
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("action",choices=["status","restart","recover"])
+    p.add_argument("action",choices=["status","restart","recover","deploy"])
     p.add_argument("--target",choices=["crm","hub","both"],default="both")
     p.add_argument("--timeout",type=int,default=900)
+    p.add_argument("--expected-base")
+    p.add_argument("--commit")
+    p.add_argument("--reviewed-code-only",action="store_true",
+                   help="confirm tested revision and reviewed no production migration")
     a=p.parse_args()
     if not 1<=a.timeout<=7200:p.error("timeout must be 1..7200 seconds")
+    if a.action=="deploy" and not (a.expected_base and a.commit and a.reviewed_code_only):
+        p.error("deploy requires --expected-base, --commit, --reviewed-code-only")
+    if a.action!="deploy" and (a.expected_base or a.commit or a.reviewed_code_only):
+        p.error("source arguments are deploy-only")
     c=Controller(hub_policy=hub_policy_health)
     if a.action=="status":
         out={}
         for s in DRAIN.SERVICES:
-            try:out[s]=capability(s)
-            except Exception as e:out[s]={"capable":False,"error":str(e)[:160]}
-            out[s]["hold"]=DRAIN.holding(s)
+            out[s]=service_status(s,root=c.root)
         if (c.root/"state.json").exists():out["last_release"]=json.loads((c.root/"state.json").read_text())
         print(json.dumps(out,ensure_ascii=False,indent=2));return
     try:
         if a.action=="recover":c.recover()
+        elif a.action=="deploy":
+            c.restart("both",a.timeout,source=SourcePromotion(PROJECT,a.expected_base,a.commit))
         else:c.restart(a.target,a.timeout)
     except Exception as e:
         print("RELEASE REFUSED/FAILED:",e,file=sys.stderr)

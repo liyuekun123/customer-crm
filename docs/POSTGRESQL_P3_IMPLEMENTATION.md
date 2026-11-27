@@ -106,3 +106,12 @@ PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runt
 ```bash
 PYTHONPATH="$(pwd):$(pwd)/server:$(pwd)/.venv/lib/python3.13/site-packages" runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_approval_evidence_rehearsal.py --bin /path/to/private/install/bin
 ```
+
+### 2026-11-28 operational gate
+Production incident: editing the live source tree invalidated 4193 safety
+policy version. Recovery completed 06:49:20, four signed streams healthy
+and ORC-011506 completed 12/12 by 06:59:09. P3-3A/B through 3f07b7d
+now running the existing SQLite production path; PostgreSQL remains
+isolated only. Further P3 development must occur in an isolated Git
+worktree; pause P3 implementation until account fault-isolation design and
+release safety gates are addressed. See docs/MAIL_HEALTH_ISOLATION_20261128.md.
