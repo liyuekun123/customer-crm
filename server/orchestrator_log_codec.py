@@ -1,0 +1,75 @@
+"""Lossless step references for new orchestrator run payloads.
+
+Step rows remain authoritative; old inline JSON is supported. Never replace
+a result unless the persisted step has precisely the same JSON value.
+"""
+import hashlib
+import json
+
+FORMAT = "orchestrator_step_refs_v1"
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
+
+
+def _digest(value):
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def encode(conn, run_id, payload):
+    steps = payload.get("steps")
+    if not isinstance(steps, list):
+        return _json(payload)
+    refs = {}
+    compact = []
+    rows = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT step_index,step_name,result_json FROM worker_orchestrator_steps WHERE run_id=?",
+        (run_id,))}
+    for pos, step in enumerate(steps):
+        row = rows.get(step.get("index"))
+        if row and row[0] == step.get("name") and "result" in step:
+            try:
+                value = json.loads(row[1])
+            except (ValueError, TypeError):
+                value = None
+            if _json(value) == _json(step["result"]):
+                refs[str(pos)] = [step["index"], _digest(value)]
+                compact.append({k: v for k, v in step.items() if k != "result"})
+                continue
+        compact.append(step)
+    if not refs:
+        return _json(payload)
+    original = _json(payload)
+    encoded = _json({**payload, "steps": compact,
+                     "_storage_format": FORMAT, "_step_refs": refs})
+    return encoded if len(encoded.encode("utf-8")) < len(original.encode("utf-8")) else original
+
+
+def decode(conn, run_id, raw):
+    payload = json.loads(raw or "{}")
+    if payload.get("_storage_format") != FORMAT:
+        return payload
+    rows = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT step_index,step_name,result_json FROM worker_orchestrator_steps WHERE run_id=?",
+        (run_id,))}
+    try:
+        steps = payload["steps"]
+        references = [(int(pos), idx, digest)
+                      for pos, (idx, digest) in payload["_step_refs"].items()]
+        if any(pos < 0 or pos >= len(steps) for pos, _, _ in references):
+            raise ValueError("Invalid step position")
+    except (TypeError, KeyError, AttributeError, IndexError, ValueError) as exc:
+        raise ValueError("Malformed orchestrator reference payload") from exc
+    for pos, idx, digest in references:
+        step = steps[pos]
+        row = rows.get(idx)
+        if not row or step.get("index") != idx or step.get("name") != row[0]:
+            raise ValueError("Missing or mismatched orchestrator step reference")
+        value = json.loads(row[1])
+        if _digest(value) != digest:
+            raise ValueError("Orchestrator step reference checksum mismatch")
+        step["result"] = value
+    del payload["_storage_format"]
+    del payload["_step_refs"]
+    return payload

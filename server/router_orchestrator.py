@@ -47,9 +47,9 @@ def orchestrator_operational_health(hours: int = 24):
 
 
 @router.get("/runs")
-def orchestrator_runs(limit: int = 20):
+def orchestrator_runs(limit: int = 20, include_details: bool = True):
     try:
-        return ORC.recent_runs(limit=limit)
+        return ORC.recent_runs(limit=limit, include_details=include_details)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

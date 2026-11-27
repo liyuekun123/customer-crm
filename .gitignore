@@ -88,3 +88,8 @@
 /server/test_multi_sales_real_workspace.py
 /server/test_multi_sales_service_auth.py
 /server/test_step6_admin_personal_routing.py
+
+# Owner-approved technical implementation plan only (other historical docs remain excluded).
+!/docs/
+/docs/*
+!/docs/DB_PERFORMANCE_IMPLEMENTATION_20261127.md

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from db import IdGen, get_conn, now_str
+import orchestrator_log_codec as LOG_CODEC
 import approval_budget_service as ABS
 import approved_unscheduled_watchdog as APPROVED_UNSCHEDULED
 import scheduled_overdue_watchdog as SCHEDULED_OVERDUE
@@ -396,9 +397,11 @@ def _last_run(conn) -> dict | None:
         return None
     out = dict(row)
     try:
-        out["result"] = json.loads(out.get("result_json") or "{}")
-    except Exception:
+        out["result"] = LOG_CODEC.decode(conn, out["id"], out.get("result_json"))
+        out["result_json"] = _json(out["result"])
+    except (ValueError, TypeError, KeyError, IndexError):
         out["result"] = {}
+        out["result_integrity_error"] = True
     out["display_status"]=out["result"].get("outcome") or out["status"]
     return out
 
@@ -2341,7 +2344,7 @@ def run_once(
                     ("failed" if partial else "completed",now_str(),completed,
                      "partial_failure:"+",".join(x["step"]+"/"+x["path"] for x in partial)[:400] if partial else None,
                      STEP_ORDER[index-2] if index>1 else None,
-                     _json(payload),now_str(),run_id))
+                     LOG_CODEC.encode(conn, run_id, payload),now_str(),run_id))
                 conn.commit()
                 return payload
             sid = _step_start(conn, run_id, index, name)
@@ -2470,7 +2473,7 @@ def run_once(
                         now_str(),
                         name,
                         str(exc),
-                        _json(payload),
+                        LOG_CODEC.encode(conn, run_id, payload),
                         now_str(),
                         run_id,
                     ),
@@ -2502,7 +2505,7 @@ def run_once(
                 now_str(),
                 payload["completed_steps"],
                 "partial_failure:"+",".join(x["step"]+"/"+x["path"] for x in partial)[:400] if partial else None,
-                _json(payload),
+                LOG_CODEC.encode(conn, run_id, payload),
                 now_str(),
                 run_id,
             ),
@@ -2514,19 +2517,30 @@ def run_once(
         _RUN_LOCK.release()
 
 
-def recent_runs(*, limit: int = 20) -> dict[str, Any]:
+def recent_runs(*, limit: int = 20, include_details: bool = True) -> dict[str, Any]:
     conn = get_conn()
     try:
+        cap = max(1, min(int(limit or 20), 100))
+        if not include_details:
+            rows = [dict(r) for r in conn.execute(
+                """SELECT id,mode,status,requested_limit,requested_by,started_at,
+                          finished_at,completed_steps,stopped_after,error,created_at,updated_at
+                   FROM worker_orchestrator_runs
+                   ORDER BY started_at DESC,id DESC LIMIT ?""", (cap,))]
+            return {"ok": True, "items": rows, "count": len(rows), "details": False}
         rows = [
             dict(r) for r in conn.execute(
                 """SELECT * FROM worker_orchestrator_runs
-                   ORDER BY started_at DESC,id DESC LIMIT ?""",
-                (max(1, min(int(limit or 20), 100)),),
-            )
+                   ORDER BY started_at DESC,id DESC LIMIT ?""", (cap,))
         ]
         for row in rows:
-            try:row["display_status"]=json.loads(row.get("result_json") or "{}").get("outcome") or row["status"]
-            except (ValueError,TypeError):row["display_status"]=row["status"]
+            try:
+                payload = LOG_CODEC.decode(conn, row["id"], row.get("result_json"))
+                row["display_status"] = payload.get("outcome") or row["status"]
+                row["result_json"] = _json(payload)
+            except (ValueError, TypeError):
+                row["display_status"] = row["status"]
+                row["result_integrity_error"] = True
             row["steps"] = [
                 dict(x) for x in conn.execute(
                     """SELECT * FROM worker_orchestrator_steps

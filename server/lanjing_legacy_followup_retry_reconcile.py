@@ -7,7 +7,7 @@ Task is eligible only for the ordinary approval-gated Draft worker; no sending.
 from __future__ import annotations
 
 import datetime as dt
-import json
+import orchestrator_log_codec as LOG_CODEC
 
 RESET_MARKER="【4192线程误报重试归零】"
 FALSE_RETRY_REASON="personal_draft_foreign_thread_requires_handoff"
@@ -40,7 +40,7 @@ def reconcile(conn, *, now=None, limit=12, dry_run=False):
     ).fetchall()
     for run in runs:
         try:
-            result=json.loads(run["result_json"] or "{}")
+            result=LOG_CODEC.decode(conn,run["id"],run["result_json"])
         except (ValueError,TypeError):
             continue
         for step in result.get("steps") or []:
