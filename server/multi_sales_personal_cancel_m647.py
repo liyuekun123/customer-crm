@@ -13,6 +13,8 @@ import hmac
 import json
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import subprocess
 import time
 from pathlib import Path
@@ -127,8 +129,7 @@ def authorized_intent(db:Path,actor:str,data:dict)->str|bool:
     Absence or any DB error => fail closed; no schema mutation side effects.
     """
     try:
-        with sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True,
-                             timeout=5) as conn:
+        with closing(SQLITE.read_only(Path(db).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             row=conn.execute("""SELECT e.send_at_beijing

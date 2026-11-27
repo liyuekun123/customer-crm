@@ -14,6 +14,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,8 +58,7 @@ def _contract(db:Path,runtime_root:Path,actor:str,account_id:str,
         port,legacy_queue=endpoint
         # For owner authorization and transport endpoint, read exact formal
         # profile. Do not trust the future hub shadow status as a send grant.
-        with sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as conn:
+        with closing(SQLITE.read_only(Path(db).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             formal=HUB._mailbox(conn,actor,account_id)

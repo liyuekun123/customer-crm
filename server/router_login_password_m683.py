@@ -5,6 +5,7 @@ session version increments and a redacted audit. No SMTP or customer writes.
 """
 from __future__ import annotations
 import hmac,json,os,pty,re,sqlite3,subprocess,sys,termios
+import sqlite_connection_policy as SQLITE
 from pathlib import Path
 from urllib.parse import urlsplit
 from fastapi import APIRouter,HTTPException,Request
@@ -116,10 +117,10 @@ def _write(person,value,*,rotate):
 
 def _apply(subject,actor,new,prior,event):
     # Keychain change and audit must be reconciled. Never log credentials.
-    db=sqlite3.connect(_db(),timeout=20)
+    db=SQLITE.open_connection(_db(),mode="rw",timeout=20,foreign_keys=True)
     db.execute("PRAGMA foreign_keys=ON")
     try:
-        db.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(db)
         row=db.execute("SELECT session_version,status,username,role FROM crm_users WHERE id=?",
                        (subject["id"],)).fetchone()
         if row!=(subject["session_version"],"active",subject["username"],subject["role"]):
@@ -195,12 +196,12 @@ async def admin_create_employee(req:Request):
             email.count("@")!=1):
         raise HTTPException(422,"员工登录账号必须是澜晶企业邮箱")
     _valid_new(data["new_password"],email)
-    db=sqlite3.connect(_db(),timeout=25)
+    db=SQLITE.open_connection(_db(),mode="rw",timeout=25,foreign_keys=True)
     db.execute("PRAGMA foreign_keys=ON")
     subject=None
     keychain_created=False
     try:
-        db.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(db)
         # Distinct active identity + suspended mailbox are created in the same
         # transaction; no partially staged staff survives a Keychain failure.
         staged=ONBOARD.stage(db,actor_user_id=actor["id"],username=email,
@@ -263,11 +264,11 @@ async def admin_initialize(req:Request):
     _service(subject)
     _valid_new(data["new_password"],subject["username"])
     import multi_sales_onboarding as ONBOARD
-    conn=sqlite3.connect(_db(),timeout=20)
+    conn=SQLITE.open_connection(_db(),mode="rw",timeout=20,foreign_keys=True)
     conn.execute("PRAGMA foreign_keys=ON")
     should_cleanup=False
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         user=conn.execute("SELECT username,status,role,session_version FROM crm_users WHERE id=?",
                           (subject["id"],)).fetchone()
         if user!=(subject["username"],"suspended","sales",subject["session_version"]):

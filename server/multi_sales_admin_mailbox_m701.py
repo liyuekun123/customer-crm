@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from pathlib import Path
 
 import multi_sales_mail_hub_m658 as HUB
@@ -28,7 +30,7 @@ def staged_spec(database:Path,root:Path,account_id:str,
     source=Path(database)
     if not source.is_file() or source.is_symlink():
         raise AdminMailboxError("Formal CRM database unavailable")
-    with sqlite3.connect(source.resolve().as_uri()+"?mode=ro",uri=True,timeout=7) as db:
+    with closing(SQLITE.read_only(source.resolve(),timeout=7)) as db:
         db.execute("PRAGMA query_only=ON")
         rows=db.execute("""SELECT u.id,u.username,u.role,u.status,
              c.address_normalized,c.enabled,c.verification_status,
@@ -81,8 +83,7 @@ def staged_spec(database:Path,root:Path,account_id:str,
 
 
 def list_staged(database:Path,root:Path)->list[dict]:
-    with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",
-                         uri=True,timeout=6) as db:
+    with closing(SQLITE.read_only(Path(database).resolve(),timeout=6)) as db:
         db.execute("PRAGMA query_only=ON")
         rows=db.execute("""SELECT c.id,u.username,u.display_name FROM crm_users u
             JOIN user_channel_bindings b ON b.user_id=u.id

@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import uuid
 from pathlib import Path
 
@@ -40,9 +42,9 @@ def _audit(db,actor,subject,account,event,details):
 
 
 def _set_binding(db,account,owner,*,admin_actor,active):
-    with sqlite3.connect(db,timeout=20) as conn:
+    with closing(SQLITE.open_connection(db,mode="rw",timeout=20,foreign_keys=True)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         row=conn.execute("""SELECT u.status,c.enabled,c.verification_status,
             b.active,p.status,p.transport_key FROM crm_users u
             JOIN user_channel_bindings b ON b.user_id=u.id
@@ -106,9 +108,9 @@ def connect_readonly(crm_db:Path,runtime_root:Path,agents_dir:Path,
             or launched.get("port")!=planned["port"]):
             raise WorkerSetupError("Read-only worker launch not verified")
         endpoint=f"http://127.0.0.1:{planned['port']}"
-        with sqlite3.connect(crm_db,timeout=20) as conn:
+        with closing(SQLITE.open_connection(crm_db,mode="rw",timeout=20,foreign_keys=True)) as conn, conn:
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("BEGIN IMMEDIATE")
+            SQLITE.begin_write(conn)
             row=conn.execute("""SELECT u.status,c.enabled,c.verification_status,
                 b.active,p.status,p.transport_key FROM crm_users u
                 JOIN user_channel_bindings b ON b.user_id=u.id

@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
 
@@ -523,9 +525,9 @@ def _mark_notifications(conn,uid,notice_id:str|None):
 
 def mark_notifications(db_path,uid,notice_id:str|None=None):
     # Transaction validates the exact current scope and mutates only receipts.
-    with sqlite3.connect(db_path,timeout=10) as conn:
+    with closing(SQLITE.open_connection(db_path,mode="rw",timeout=10)) as conn, conn:
         conn.row_factory=sqlite3.Row
-        conn.execute("BEGIN IMMEDIATE")
+        SQLITE.begin_write(conn)
         outcome=_mark_notifications(conn,uid,notice_id)
         conn.commit()
         return outcome

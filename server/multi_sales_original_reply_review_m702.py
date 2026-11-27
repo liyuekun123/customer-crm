@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from datetime import datetime
 from email.utils import getaddresses
 from typing import Literal
@@ -140,8 +142,7 @@ def analyze_pending_personal(db_path,uid,*,limit=5):
         if checked>=limit:break
         # Check actual reply-review task, exact To/CC, signature and
         # address provenance before spending the user's Provider budget.
-        with sqlite3.connect(Path(db_path).resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=8) as check:
+        with closing(SQLITE.read_only(Path(db_path).resolve(),timeout=8)) as check:
             check.row_factory=sqlite3.Row
             try:_ai_inbound(check,uid,inbound_id)
             except (HTTPException,sqlite3.Error,MAIL.MailboxIdentityError):

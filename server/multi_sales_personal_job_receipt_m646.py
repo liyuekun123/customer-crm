@@ -14,6 +14,8 @@ import hashlib
 import hmac
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import subprocess
 import time
 from pathlib import Path
@@ -93,8 +95,7 @@ def approved_owner(db:Path,actor:str,email_id:str):
     disabled, or employee is suspended. This grants NO outbound capability.
     """
     try:
-        with sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True,
-                             timeout=5) as conn:
+        with closing(SQLITE.read_only(Path(db).resolve(),timeout=5)) as conn:
             conn.execute("PRAGMA query_only=ON")
             row=conn.execute("""SELECT e.id FROM email_outbox e
                  JOIN crm_users u ON u.id=e.sales_owner_user_id

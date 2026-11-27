@@ -11,6 +11,8 @@ import hmac
 import json
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from email.utils import getaddresses
 from pathlib import Path
 
@@ -193,8 +195,7 @@ def reconcile_receipt(conn:sqlite3.Connection,spec:RUNTIME.RuntimeSpec,
 def verify_readonly(database:Path,spec:RUNTIME.RuntimeSpec,email_id:str,
                     content_hash:str,scheduled_time:str,*,dispatch_ref=None)->dict:
     try:
-        with sqlite3.connect(Path(database).resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as conn:
+        with closing(SQLITE.read_only(Path(database).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             return verify_handoff(conn,spec,email_id,content_hash,

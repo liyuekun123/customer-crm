@@ -12,6 +12,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from pathlib import Path
 
 from starlette.responses import JSONResponse
@@ -74,8 +76,7 @@ def _admin_personal_route(identity_db:str,person:dict,scope:dict)->str:
     if not match and not account_match and path!="/api/email-accounts/mine" and not personal_upload:
         return "legacy"
     try:
-        with sqlite3.connect(Path(identity_db).resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as conn:
+        with closing(SQLITE.read_only(Path(identity_db).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             if path=="/api/email-accounts/mine":

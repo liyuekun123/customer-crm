@@ -11,6 +11,8 @@ import hmac
 import json
 import re
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 import time
 from pathlib import Path
 
@@ -116,8 +118,7 @@ def verify(method,path,headers,body:bytes,*,now=None,key=None):
 def authorized_intent(db:Path,actor:str,data:dict)->bool:
     """A real, CURRENT owner+approval+in_flight intent, read-only."""
     try:
-        with sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",
-                             uri=True,timeout=5) as conn:
+        with closing(SQLITE.read_only(Path(db).resolve(),timeout=5)) as conn:
             conn.execute("PRAGMA query_only=ON")
             row=conn.execute("""SELECT e.id FROM email_outbox e
                  JOIN personal_email_handoff_intents h ON h.email_id=e.id

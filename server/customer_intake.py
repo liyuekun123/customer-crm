@@ -8,6 +8,8 @@ import json
 import re
 import secrets
 import sqlite3
+import sqlite_connection_policy as SQLITE
+from contextlib import closing
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
@@ -601,7 +603,7 @@ def verify_token(db_path,authorization):
         return None
     digest=hashlib.sha256(token.encode()).hexdigest()
     try:
-        with sqlite3.connect("file:"+db_path+"?mode=ro",uri=True) as conn:
+        with closing(SQLITE.read_only(db_path,timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             row=conn.execute("""SELECT t.id,t.owner_user_id,t.permission FROM crm_integration_tokens t
               JOIN crm_users u ON u.id=t.owner_user_id
