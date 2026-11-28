@@ -12,6 +12,9 @@ from postgres_catalog_shape import verify_shape
 from postgres_runtime_pool import RuntimePool
 from task_claim_repository import PrivateTaskClaims,TaskClaimConflict
 import postgres_p3_task_lifecycle as LIFECYCLE
+import postgres_p3_internal_review as REVIEW_SCHEMA
+from postgres_internal_review_worker import PrivateInternalReviewWorker
+from postgres_task_context import PrivateTaskContext,CONTEXT_TABLES
 
 ROLE="p3_task_claim"
 STAMP="2020-01-01 00:00:00"
@@ -21,6 +24,7 @@ def run(admin,root,source):
     from psycopg import sql,errors
     report=verify_shape(admin,extended=True,schema=ROLE,keep=True,source_path=source)
     password=secrets.token_urlsafe(32)
+    reader_password=secrets.token_urlsafe(32)
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_task_claim,pg_catalog")
         admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
@@ -197,6 +201,60 @@ def run(admin,root,source):
         assert results.count("done")==1 and results.count(None)==1;checks+=1
         assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE entity_id='terminal_race'").fetchone()[0]==1;checks+=1
         conflict(lambda:repo.renew(racing,worker="w",run="r",request_id="late-renewal"))
+        # Independent synthetic business cases exercise the actual local review
+        # handler through classification, claim, locked evidence and audit.
+        import datetime
+        from zoneinfo import ZoneInfo
+        from unittest.mock import patch
+        import task_work_service as TWS
+        due=(datetime.datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)-datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        with admin.transaction():
+            REVIEW_SCHEMA.install(admin)
+            admin.execute(sql.SQL("CREATE ROLE p3_task_context_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(reader_password)))
+            admin.execute("GRANT USAGE ON SCHEMA p3_task_claim TO p3_task_context_reader")
+            admin.execute(sql.SQL("GRANT SELECT ON {} TO p3_task_context_reader").format(sql.SQL(",").join(map(sql.Identifier,CONTEXT_TABLES))))
+            admin.execute("GRANT SELECT(task_id,status) ON task_gates TO p3_task_context_reader")
+            for name,action,approval in (
+                ("review_ok","内部复核是否出现新项目",False),
+                ("review_mail","内部复核历史邮件",False),
+                ("review_contact","内部复核联系人",False),
+                ("review_approval","内部复核是否出现新项目",True),
+                ("review_changed","内部复核是否出现新项目",False),
+                ("review_lock","内部复核是否出现新项目",False),
+                ("review_linked","内部复核是否出现新项目",False),
+            ):
+                admin.execute("INSERT INTO customers(id,name,status) VALUES(%s,%s,'active')",(name,name))
+                admin.execute("""INSERT INTO tasks(id,customer_id,kind,is_send,action,status,processing_state,worker_state,
+                  task_type,rule_version,policy_json,requires_approval,due_date,created_at,updated_at)
+                  VALUES(%s,%s,'action',0,%s,'open','idle','auto_ready','internal_review','task-rule-v1',%s,%s,%s,%s,%s)""",
+                  (name,name,action,json.dumps({"requires_approval":approval}),int(approval),due,due,due))
+            admin.execute("INSERT INTO email_outbox(id,customer_id,task_id,status) VALUES('fixture-review-linked','review_linked','review_linked','cancelled')")
+        with RuntimePool(root,"p3_task_context_reader",reader_password,max_size=2,timeout=5) as reader_pool:
+            executor=PrivateInternalReviewWorker(repo,PrivateTaskContext(reader_pool))
+            with patch.object(TWS,"get_conn",side_effect=AssertionError("Implicit SQLite connection")):
+                for name in ("review_mail","review_contact","review_approval","review_linked"):
+                    assert not executor.run_one([(name,due)],worker="local",run="review-run",request_id=name)["executed"];checks+=1
+                    assert admin.execute("SELECT processing_state FROM p3_task_claim.tasks WHERE id=%s",(name,)).fetchone()[0]=="idle";checks+=1
+                result=executor.run_one([("review_mail",due),("review_ok",due)],worker="local",run="review-run",request_id="review-ok")
+                assert result["executed"] and result["action"]=="completed_internal_review";checks+=1
+                assert not executor.run_one([("review_ok",due)],worker="local",run="review-run",request_id="review-ok")["executed"];checks+=1
+                assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='review_ok'").fetchone())==("done","done");checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE entity_id='review_ok' AND worker_run_id='review-run'").fetchone()[0]==1;checks+=1
+                claim=repo.claim([("review_changed",due)],worker="local",run="review-run",request_id="review-changed")
+                assert claim["state"]=="claimed"
+                with admin.transaction():
+                    admin.execute("""INSERT INTO p3_task_claim.change_log(entity,entity_id,field,actor,new_value,changed_at)
+                       VALUES('customers','review_changed','notes','web','synthetic user change','2099-01-01 00:00:00')""")
+                assert not executor.finish_claim("review_changed",claim["token"],worker="local",run="review-run",request_id="review-changed")["executed"];checks+=1
+                assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='review_changed'").fetchone())==("open","claimed");checks+=1
+                claim=repo.claim([("review_lock",due)],worker="local",run="review-run",request_id="review-lock")
+                with admin.transaction():
+                    admin.execute("LOCK TABLE p3_task_claim.contacts IN ROW EXCLUSIVE MODE")
+                    try:executor.finish_claim("review_lock",claim["token"],worker="local",run="review-run",request_id="review-lock")
+                    except errors.LockNotAvailable:checks+=1
+                    else:raise AssertionError("Concurrent evidence write fence not enforced")
+                assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='review_lock'").fetchone())==("open","claimed");checks+=1
+                assert executor.finish_claim("review_lock",claim["token"],worker="local",run="review-run",request_id="review-lock")["executed"];checks+=1
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

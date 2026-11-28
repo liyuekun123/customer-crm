@@ -4575,10 +4575,8 @@ def _internal_review_email_note(evidence: dict) -> str:
     )
 
 
-def _safe_internal_review(
-    conn, *, context: dict, worker_id: str, run_id: str,
-) -> dict:
-    task = context["task"]
+def internal_review_requirements(task):
+    """Preserve the existing internal review handler's dependency decisions."""
     text = _task_text(task)
     wants_email_history = bool(re.search(
         r"邮件|邮箱|email|mail|收发证据|收发记录|邮件年份|往来记录|历史邮件",
@@ -4590,6 +4588,14 @@ def _safe_internal_review(
         text,
         re.I,
     ))
+    return wants_email_history,wants_contact_research
+
+
+def _safe_internal_review(
+    conn, *, context: dict, worker_id: str, run_id: str,
+) -> dict:
+    task = context["task"]
+    wants_email_history,wants_contact_research=internal_review_requirements(task)
 
     evidence = None
     current_task = task
