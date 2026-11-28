@@ -28,7 +28,7 @@ QUERIES={
     "category_pages":("SELECT id,source_url,raw_text,created_at,provenance FROM prospect_evidence WHERE candidate_id=? AND evidence_type='website_page' ORDER BY created_at DESC,id DESC",
         'SELECT id,source_url,raw_text,created_at,provenance FROM prospect_evidence WHERE candidate_id=%s AND evidence_type=\'website_page\' ORDER BY created_at DESC NULLS LAST,id COLLATE "C" DESC'),
     "shadow_table":("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_category_fit_shadow'",
-        "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='prospect_category_fit_shadow' AND table_type='BASE TABLE'"),
+        "SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass('prospect_category_fit_shadow') AND relkind='r'"),
     "shadow":("SELECT * FROM prospect_category_fit_shadow WHERE candidate_id=?","SELECT * FROM prospect_category_fit_shadow WHERE candidate_id=%s"),
     "accepted":("SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted'",
         "SELECT * FROM prospect_contacts WHERE candidate_id=%s AND verification_status='accepted'"),
@@ -78,6 +78,33 @@ QUERIES.update({
     'promotion_research_task':("UPDATE tasks SET task_type='prospect_business_research_v2',\n               processing_state='research_due',is_send=0,requires_approval=0\n               WHERE id=?", "UPDATE tasks SET task_type='prospect_business_research_v2',\n               processing_state='research_due',is_send=0,requires_approval=0\n               WHERE id=%s"),
     'promotion_candidate_update':("UPDATE prospect_candidates\n               SET discovery_status='promoted_to_crm',crm_customer_id=?,updated_at=?\n               WHERE id=?", "UPDATE prospect_candidates\n               SET discovery_status='promoted_to_crm',crm_customer_id=%s,updated_at=%s\n               WHERE id=%s"),
     'promotion_task_row':('SELECT * FROM tasks WHERE id=?', 'SELECT * FROM tasks WHERE id=%s'),
+})
+
+
+QUERIES.update({
+    'post_link_table':("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", "SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass(%s) AND relkind='r'"),
+    'post_link':("SELECT p.id,p.company_name,p.domain,p.website,p.country\n      FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id\n      WHERE c.id=? AND c.source_primary='Prospect Discovery'\n      AND c.source_ref=p.id AND p.discovery_status='promoted_to_crm'", "SELECT p.id,p.company_name,p.domain,p.website,p.country\n      FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id\n      WHERE c.id=%s AND c.source_primary='Prospect Discovery'\n      AND c.source_ref=p.id AND p.discovery_status='promoted_to_crm'"),
+    'procurement_customer_source':('SELECT source_primary FROM customers WHERE id=?', 'SELECT source_primary FROM customers WHERE id=%s'),
+    'procurement_row':('SELECT * FROM crm_procurement_research WHERE customer_id=?', 'SELECT * FROM crm_procurement_research WHERE customer_id=%s'),
+    'procurement_contacts':('SELECT * FROM contacts WHERE customer_id=?', 'SELECT * FROM contacts WHERE customer_id=%s'),
+    'procurement_held_tasks':("SELECT note FROM tasks WHERE customer_id=? AND status='open' AND task_type='first_touch' AND is_send=0", "SELECT note FROM tasks WHERE customer_id=%s AND status='open' AND task_type='first_touch' AND is_send=0"),
+    'procurement_qev':('SELECT * FROM crm_qev_verifications WHERE email=?', 'SELECT * FROM crm_qev_verifications WHERE email=%s'),
+    'procurement_post':("SELECT processing_state,next_worker_at,note FROM tasks WHERE task_type=? AND customer_id=? AND status='open' ORDER BY created_at LIMIT 1", "SELECT processing_state,next_worker_at,note FROM tasks WHERE task_type=%s AND customer_id=%s AND status='open' ORDER BY created_at NULLS FIRST LIMIT 1"),
+    'post_inbound':("SELECT 1 FROM email_inbound WHERE customer_id=?\n        AND kind='reply' AND match_status IN ('matched','applied') LIMIT 1", "SELECT 1 FROM email_inbound WHERE customer_id=%s\n        AND kind='reply' AND match_status IN ('matched','applied') LIMIT 1"),
+    'post_inbound_events':("SELECT 1 FROM events WHERE customer_id=? AND direction IN ('in','inbound')\n        AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply') LIMIT 1", "SELECT 1 FROM events WHERE customer_id=%s AND direction IN ('in','inbound')\n        AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply') LIMIT 1"),
+    'post_communication':("SELECT 1 FROM events WHERE customer_id=?\n        AND direction IN ('out','outbound','in','inbound') AND channel IN ('email','whatsapp','linkedin','phone')\n        AND COALESCE(event_type,'')<>'准备' LIMIT 1", "SELECT 1 FROM events WHERE customer_id=%s\n        AND direction IN ('out','outbound','in','inbound') AND channel IN ('email','whatsapp','linkedin','phone')\n        AND COALESCE(event_type,'')<>'准备' LIMIT 1"),
+    'post_existing_tasks':("SELECT * FROM tasks WHERE customer_id=?\n        AND (COALESCE(task_type,inferred_task_type)='first_touch'\n          OR note LIKE 'agent_source=prospect:%:initial' || char(10) || '%')\n        ORDER BY id", 'SELECT * FROM tasks WHERE customer_id=%s\n        AND (COALESCE(task_type,inferred_task_type)=\'first_touch\'\n          OR note LIKE \'agent_source=prospect:%%:initial\' || chr(10) || \'%%\')\n        ORDER BY id COLLATE "C"'),
+    'post_routes':("SELECT * FROM contacts WHERE customer_id=?\n        AND COALESCE(TRIM(email),'')<>''", "SELECT * FROM contacts WHERE customer_id=%s\n        AND COALESCE(TRIM(email),'')<>''"),
+    'shared_source_table':("SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_source_registry'", "SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass('discovery_source_registry') AND relkind='r'"),
+    'shared_source_rows':('SELECT id,source_type,source_name,entry_url,country,provider_type\n        FROM discovery_source_registry WHERE is_enabled=1 AND is_public=1 AND source_only=1\n        ORDER BY priority,id', 'SELECT id,source_type,source_name,entry_url,country,provider_type\n        FROM discovery_source_registry WHERE is_enabled=1 AND is_public=1 AND source_only=1\n        ORDER BY priority NULLS FIRST,id COLLATE "C"'),
+    'shared_stored':("SELECT evidence_json FROM change_log WHERE entity='customers' AND entity_id=? AND actor=? AND field=?\n        ORDER BY id DESC LIMIT 1", "SELECT evidence_json FROM change_log WHERE entity='customers' AND entity_id=%s AND actor=%s AND field=%s\n        ORDER BY id DESC LIMIT 1"),
+    'post_candidate':('SELECT * FROM prospect_candidates WHERE id=?', 'SELECT * FROM prospect_candidates WHERE id=%s'),
+    'post_customer':('SELECT * FROM customers WHERE id=?', 'SELECT * FROM customers WHERE id=%s'),
+    'post_close':("UPDATE tasks SET status='closed',processing_state='done',is_send=0,\n          next_worker_at=NULL,done_at=?,updated_at=?,note=COALESCE(note,'')||char(10)||?\n          WHERE id=? AND status='open'", "UPDATE tasks SET status='closed',processing_state='done',is_send=0,\n          next_worker_at=NULL,done_at=%s,updated_at=%s,note=COALESCE(note,'')||chr(10)||%s\n          WHERE id=%s AND status='open'"),
+    'post_transition':("UPDATE tasks SET task_type=?,processing_state=?,is_send=0,requires_approval=0,\n          next_worker_at=?,updated_at=?,action=?,note=COALESCE(note,'')||char(10)||?\n          WHERE id=? AND status='open'", "UPDATE tasks SET task_type=%s,processing_state=%s,is_send=0,requires_approval=0,\n          next_worker_at=%s,updated_at=%s,action=%s,note=COALESCE(note,'')||chr(10)||%s\n          WHERE id=%s AND status='open'"),
+    'inventory_rows':('SELECT pc.*,dr.created_by AS origin\n      FROM prospect_candidates pc LEFT JOIN discovery_runs dr ON dr.id=pc.discovery_run_id ORDER BY pc.id', 'SELECT pc.*,dr.created_by AS origin\n      FROM prospect_candidates pc LEFT JOIN discovery_runs dr ON dr.id=pc.discovery_run_id ORDER BY pc.id COLLATE "C"'),
+    'post_email_outbox':('SELECT * FROM email_outbox WHERE customer_id=? ORDER BY id', 'SELECT * FROM email_outbox WHERE customer_id=%s ORDER BY id COLLATE "C"'),
+    'post_whatsapp_outbox':('SELECT * FROM whatsapp_outbox WHERE customer_id=? ORDER BY id', 'SELECT * FROM whatsapp_outbox WHERE customer_id=%s ORDER BY id COLLATE "C"'),
 })
 
 

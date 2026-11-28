@@ -15,8 +15,10 @@ RELATED={"named_technical","named_management","technical_department"}
 def enabled():
     return os.environ.get(FLAG)=="1"
 
-def table(conn,name):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone())
+def table(conn,name,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return bool(repo._lookup("post_link_table",*(name,)).fetchone())
 
 def arr(raw):
     try:
@@ -35,12 +37,11 @@ def same_domain(url,domain):
 def norm(s):
     return " ".join(str(s or "").casefold().split())
 
-def linked(conn,cid):
-    if not table(conn,"prospect_candidates"):return None
-    row=conn.execute("""SELECT p.id,p.company_name,p.domain,p.website,p.country
-      FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id
-      WHERE c.id=? AND c.source_primary='Prospect Discovery'
-      AND c.source_ref=p.id AND p.discovery_status='promoted_to_crm'""",(cid,)).fetchone()
+def linked(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not table(conn,"prospect_candidates",repository=repo):return None
+    row=repo._lookup("post_link",*(cid,)).fetchone()
     return dict(row) if row else None
 
 def technical(contact):
@@ -110,37 +111,41 @@ def research_complete(row):
         for x in coverage if isinstance(x,dict))
     return bool(ai and sources)
 
-def assessment(conn,cid):
-    p=linked(conn,cid)
+def assessment(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    p=linked(conn,cid,repository=repo)
     if not p:
-        customer=conn.execute("SELECT source_primary FROM customers WHERE id=?",(cid,)).fetchone()
+        customer=repo._lookup("procurement_customer_source",*(cid,)).fetchone()
         if customer and customer["source_primary"]=="Prospect Discovery":
             return {"scoped":True,"ready":False,"state":"promotion_link_unverified","selected_contact_id":None}
         return {"scoped":False,"ready":True,"state":"not_prospect"}
-    row=conn.execute("SELECT * FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone() if table(conn,"crm_procurement_research") else None
+    row=repo._lookup("procurement_row",*(cid,)).fetchone() if table(conn,"crm_procurement_research",repository=repo) else None
     research=dict(row) if row else None
-    contacts=[dict(x) for x in conn.execute("SELECT * FROM contacts WHERE customer_id=?",(cid,))]
+    contacts=[dict(x) for x in repo._lookup("procurement_contacts",*(cid,))]
     import quickemailverification_service as QEV
     verified=[x for x in contacts if technical(x)]
+    if repo.index and verified:
+        raise NotImplementedError("PostgreSQL procurement verified-contact evidence repository not yet integrated")
     usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"])]
     # A terminal address review is NOT a DNC or a role downgrade. Exclude
     # that exact address from automatic route selection only while the
     # original task owns its unresolved, already-attempted dependency.
     import prospect_first_touch_qev as QDEP
     held=set()
-    for t in conn.execute("SELECT note FROM tasks WHERE customer_id=? AND status='open' AND task_type='first_touch' AND is_send=0",(cid,)):
+    for t in repo._lookup("procurement_held_tasks",*(cid,)):
         d=QDEP.active(t)
         if d and d.get("state")=="review" and d.get("reason")=="qev_paid_or_terminal_evidence_review":
             ct=next((x for x in usable if x["id"]==d.get("contact_id") and QEV.normalize(x["email"])==d.get("email")),None)
-            if ct and table(conn,"crm_qev_verifications"):
-                q=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(d["email"],)).fetchone()
+            if ct and table(conn,"crm_qev_verifications",repository=repo):
+                q=repo._lookup("procurement_qev",*(d["email"],)).fetchone()
                 if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"])["allowed"]:held.add(ct["id"])
     usable=[x for x in usable if x["id"] not in held]
     proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x)]
     qev_ready=[]
-    if table(conn,"crm_qev_verifications"):
+    if table(conn,"crm_qev_verifications",repository=repo):
         for x in usable:
-            verdict=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(norm(x["email"]),)).fetchone()
+            verdict=repo._lookup("procurement_qev",*(norm(x["email"]),)).fetchone()
             if verdict and QEV.assess_cached(conn,verdict,x["email"],customer_id=cid,contact_id=x["id"])["allowed"]:
                 qev_ready.append(x)
     buyers=sorted([x for x in proved if P.classification(x) in BUYER],key=P.priority)
@@ -161,7 +166,7 @@ def assessment(conn,cid):
     elif research:
         state={"done":"buyer_evidence_review","done_no_buyer":"coverage_or_contact_review","deferred":"research_deferred","retry":"research_retry","identity_hold":"identity_hold","running":"researching","superseded":"identity_hold"}.get(research["status"],"research_due")
     import prospect_post_promotion_v3 as POST
-    post=conn.execute("SELECT processing_state,next_worker_at,note FROM tasks WHERE task_type=? AND customer_id=? AND status='open' ORDER BY created_at LIMIT 1",(POST.TYPE,cid)).fetchone() if POST.enabled() else None
+    post=repo._lookup("procurement_post",*(POST.TYPE,cid)).fetchone() if POST.enabled() else None
     if post and post["processing_state"] in (POST.DUE,POST.RUNNING,POST.REVIEW):
         state=post["processing_state"];ready=[]
     return {"scoped":True,"candidate_id":p["id"],"ready":bool(ready),"state":state,

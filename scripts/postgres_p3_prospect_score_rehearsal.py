@@ -452,6 +452,47 @@ def run(admin,root,source):
                 assert not admin.execute("SELECT 1 FROM prospect_scores WHERE candidate_id='rollback-promotion'").fetchone();writes+=1
                 assert admin.execute("SELECT n FROM business_id_counters WHERE entity='customers'").fetchone()[0]==1;writes+=1
         print(json.dumps({"prospect_promotion_write_checks":writes}),flush=True)
+        import prospect_post_promotion_v3 as POST
+        import prospect_research_v2_worker as V2
+        import prospect_inventory_v3 as INV
+        auto_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+            admin.execute("ALTER TABLE events DROP CONSTRAINT fixture_promotion_fail")
+            add_promotion(admin,"%s","automatic-promotion")
+            add_promotion(admin,"%s","post-manual-promotion")
+        for name in ("automatic-promotion","post-manual-promotion"):
+            add_promotion(local,"?",name)
+        local.commit()
+        with patch.dict(os.environ,{PROCUREMENT.FLAG:"1","CRM_PROSPECT_POST_PROMOTION_V3":"1",V2.COHORT_FLAG:"",V2.ROLLOUT_FLAG:"",V2.FLAG:"1"}),patch.object(db,"now_str",return_value=stamp),patch.object(PPS,"now_str",return_value=stamp),patch.object(TRANSFER,"now_str",return_value=stamp),patch.object(PROCUREMENT,"now_str",return_value=stamp),patch.object(POST,"now_str",return_value=stamp):
+            for name,actor in (("automatic-promotion","daily_acquisition"),("post-manual-promotion","test")):
+                expected=PPS.promote_candidate(local,name,actor=actor,actor_user_id=MS.ALEX_ID)
+                local.commit()
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                    repo=PromotionRepository(admin,dialect="postgresql",id_allocator=lambda t:admin.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0])
+                    actual=PPS.promote_candidate(admin,name,actor=actor,actor_user_id=MS.ALEX_ID,repository=repo)
+                    for k in ("customer_id","contact_ids","event_id","task_id","next_action","research_only_admission"):
+                        assert actual[k]==expected[k],(k,actual,expected)
+                    auto_checks+=1
+                    assert actual["next_action"]=="research";auto_checks+=1
+                    cid=actual["customer_id"];tid=actual["task_id"]
+                    fields="task_type,processing_state,is_send,requires_approval,action,note"
+                    pg=tuple(admin.execute("SELECT "+fields+" FROM tasks WHERE id=%s",(tid,)).fetchone())
+                    sq=tuple(local.execute("SELECT "+fields+" FROM tasks WHERE id=?",(tid,)).fetchone())
+                    assert pg==sq and pg[:4]==(POST.TYPE,POST.WAIT,0,0),(pg,sq);auto_checks+=1
+                    assert POST.evidence(admin,cid,repository=repo)==POST.evidence(local,cid);auto_checks+=1
+                    assert PROCUREMENT.assessment(admin,cid,repository=repo)==PROCUREMENT.assessment(local,cid);auto_checks+=1
+                    assert admin.execute("SELECT count(*) FROM tasks WHERE customer_id=%s",(cid,)).fetchone()[0]==1;auto_checks+=1
+                    assert admin.execute("SELECT count(*) FROM change_log WHERE entity='tasks' AND entity_id=%s AND field='post_promotion_v3'",(tid,)).fetchone()[0]==1;auto_checks+=1
+                    assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;auto_checks+=1
+                    assert admin.execute("SELECT count(*) FROM whatsapp_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;auto_checks+=1
+                    # RuntimePool places pg_catalog first on its search path.
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    assert PROCUREMENT.linked(admin,cid,repository=repo)==PROCUREMENT.linked(local,cid);auto_checks+=1
+                    assert PROCUREMENT.assessment(admin,cid,repository=repo)==PROCUREMENT.assessment(local,cid);auto_checks+=1
+                    assert repo.row("shadow_table") is not None;auto_checks+=1
+        print(json.dumps({"prospect_post_promotion_checks":auto_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

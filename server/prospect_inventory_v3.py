@@ -30,9 +30,10 @@ def _obj(raw):
 def _hash(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
 
-def _rows(conn):
-    return [dict(r) for r in conn.execute("""SELECT pc.*,dr.created_by AS origin
-      FROM prospect_candidates pc LEFT JOIN discovery_runs dr ON dr.id=pc.discovery_run_id ORDER BY pc.id""")]
+def _rows(conn,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return [dict(r) for r in repo._lookup("inventory_rows",*())]
 
 def _domain_key(p):
     domain=host(p.get("domain") or p.get("website"))

@@ -319,11 +319,6 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
     if repo.index:
         from postgres_rehearsal_adapter import require_transaction
         require_transaction(conn)
-        # Unsupported dependencies must not silently change the original
-        # business result or permit partial admission on PostgreSQL.
-        import prospect_post_promotion_v3 as POST
-        if actor in {"agent","daily_acquisition","worker"} or POST.enabled():
-            raise NotImplementedError("PostgreSQL automatic/post-promotion dependencies not yet adapted")
         conn.execute("SELECT pg_advisory_xact_lock(76431004)")
     conn.execute("SAVEPOINT prospect_promotion")
     try:
@@ -339,7 +334,7 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
         guard = promotion_guard(conn, candidate_id, persist_v2_score=True,repository=repo)
         if actor in {"agent","daily_acquisition","worker"}:
             import prospect_inventory_v3 as INV
-            _,duplicates=INV.canonical(conn)
+            _,duplicates=INV.canonical(conn,rows=INV._rows(conn,repository=repo))
             if candidate_id in duplicates:raise PromotionError("候选与既有潜客重复，自动晋级已停止")
             origin=repo._lookup("promotion_origin",*(candidate.get("discovery_run_id"),)).fetchone()
             if origin and origin[0] in {"ds04_pilot","lookalike_pilot"}:raise PromotionError("独立来源试点候选未获自动晋级授权")
@@ -575,12 +570,12 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
         import prospect_procurement_first_v3 as PROCUREMENT_STAGE
         PROCUREMENT_STAGE.seed(conn,customer_id,repository=repo)
         next_action=FIRST_V3.promote_next_action(conn,customer_id,candidate_id,task_id,
-            actor=actor,category_mode=category_mode,research_only=guard.get("category_research_eligible"))
+            actor=actor,category_mode=category_mode,research_only=guard.get("category_research_eligible"),repository=repo)
         if next_action=="research":
             import prospect_post_promotion_v3 as POST
             if POST.enabled():
                 row=dict(repo._lookup("promotion_task_row",*(task_id,)).fetchone())
-                POST.migrate_one(conn,row)
+                POST.migrate_one(conn,row,repository=repo)
         conn.execute("RELEASE SAVEPOINT prospect_promotion")
         return {
             "next_action":next_action,

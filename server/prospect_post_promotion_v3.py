@@ -25,26 +25,28 @@ MAX_ATTEMPTS=2
 def enabled():
     return STAGE.enabled() and os.environ.get("CRM_PROSPECT_POST_PROMOTION_V3")=="1"
 
-def evidence(conn,cid):
-    link=STAGE.linked(conn,cid)
+def evidence(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    link=STAGE.linked(conn,cid,repository=repo)
     if not link:return {"ready":False,"reason":"promotion_link_unverified","refs":[]}
-    p=dict(conn.execute("SELECT * FROM prospect_candidates WHERE id=?",(link["id"],)).fetchone())
-    c=dict(conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
+    p=dict(repo._lookup("post_candidate",*(link["id"],)).fetchone())
+    c=dict(repo._lookup("post_customer",*(cid,)).fetchone())
     domain=PRODUCT.host(p.get("domain") or p.get("website"))
     if not domain or PRODUCT.host(c.get("domain"))!=domain:return {"ready":False,"reason":"identity_domain_mismatch","refs":[]}
     quality=DISCOVERY.company_identity_quality(p.get("company_name"),domain)
     if quality.get("suspicious") or p.get("country_validation_status")!="confirmed" or p.get("buyer_fit") not in {"target_buyer","distributor_buyer"}:
         return {"ready":False,"reason":"identity_or_buyer_fit_unconfirmed","refs":[]}
-    pages=PRODUCT.original_pages(conn,p)
-    semantic=PRODUCT.semantic_verdict(conn,p,pages)
+    pages=PRODUCT.original_pages(conn,p,repository=repo)
+    semantic=PRODUCT.semantic_verdict(conn,p,pages,repository=repo)
     if semantic and semantic["decision"]=="nonbuyer":
         return {"ready":False,"reason":"source_bound_nonbuyer_conflict","refs":[]}
-    grade=PRODUCT.grade_profile(conn,p,pages=pages)
-    category,_=CATEGORY._evidence(conn,p["id"],domain,include_downstream=True)
+    grade=PRODUCT.grade_profile(conn,p,pages=pages,repository=repo)
+    category,_=CATEGORY._evidence(conn,p["id"],domain,include_downstream=True,repository=repo)
     refs=grade["official_grade_evidence"] or category or (semantic["refs"] if semantic and semantic["decision"]=="relevant_buyer" else [])
     if not refs:
         import shared_business_evidence as SHARED
-        independent=SHARED.stored(conn,c)
+        independent=SHARED.stored(conn,c,repository=repo)
         if independent["ready"]:
             return {"ready":True,"reason":"independent_business_category_corroborated",
                 "refs":[{"source_url":x["source_url"],"category":", ".join(independent["categories"]),"source_type":x["source_type"]} for x in independent["sources"]]}
@@ -57,13 +59,13 @@ def actors(conn,cid):
     return {x[0] for x in conn.execute("""SELECT actor FROM change_log WHERE entity='prospect_candidates'
         AND entity_id=? AND field='discovery_status' AND new_value='promoted_to_crm'""",(link["id"],))}
 
-def plan(conn,t):
+def plan(conn,t,*,repository=None):
     cid=t["customer_id"]
     if V2.cohort_allows(cid):return {"action":"preserve_v2_canary"}
-    if not STAGE.linked(conn,cid):return {"action":"hold_unlinked"}
-    if FT.communication(conn,cid) or FT.outboxes(conn,cid) or FT.tasks(conn,cid):
+    if not STAGE.linked(conn,cid,repository=repository):return {"action":"hold_unlinked"}
+    if FT.communication(conn,cid,repository=repository) or FT.outboxes(conn,cid,repository=repository) or FT.tasks(conn,cid,repository=repository):
         return {"action":"retire_redundant","reason":"existing_communication_outbox_or_initial_task"}
-    e=evidence(conn,cid)
+    e=evidence(conn,cid,repository=repository)
     return {"action":"procurement" if e["ready"] else "business_research",**e}
 
 def candidates(conn):
@@ -78,34 +80,31 @@ def candidates(conn):
 def preview(conn):
     return [{"task_id":t["id"],"customer_id":t["customer_id"],**plan(conn,t)} for t in candidates(conn)]
 
-def transition(conn,t,state,reason,*,close=False,refs=None):
+def transition(conn,t,state,reason,*,close=False,refs=None,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     stamp=now_str()
     old=t.get("processing_state")
     if close:
-        conn.execute("""UPDATE tasks SET status='closed',processing_state='done',is_send=0,
-          next_worker_at=NULL,done_at=?,updated_at=?,note=COALESCE(note,'')||char(10)||?
-          WHERE id=? AND status='open'""",(stamp,stamp,"V3 post-promotion: "+reason,t["id"]))
+        repo._lookup("post_close",*(stamp,stamp,"V3 post-promotion: "+reason,t["id"]))
     else:
-        conn.execute("""UPDATE tasks SET task_type=?,processing_state=?,is_send=0,requires_approval=0,
-          next_worker_at=?,updated_at=?,action=?,note=COALESCE(note,'')||char(10)||?
-          WHERE id=? AND status='open'""",
-          (TYPE,state,stamp if state==DUE else None,stamp,
+        repo._lookup("post_transition",*(TYPE,state,stamp if state==DUE else None,stamp,
            "V3 晋升后：企业证据补充" if state in {DUE,RUNNING,REVIEW} else "V3 晋升后：采购联系人研究及核验",
            "V3 post-promotion: "+reason,t["id"]))
     SV.log_change(conn,"tasks",t["id"],"post_promotion_v3",old,"closed" if close else state,
-                  reason=reason,actor="prospect_post_promotion_v3",evidence={"refs":refs or []})
+                  reason=reason,actor="prospect_post_promotion_v3",evidence={"refs":refs or []},write_row=repo.audit_row)
 
-def migrate_one(conn,t):
-    p=plan(conn,t);a=p["action"]
+def migrate_one(conn,t,*,repository=None):
+    p=plan(conn,t,repository=repository);a=p["action"]
     if a=="preserve_v2_canary":return p
-    if a=="retire_redundant":transition(conn,t,"done",p["reason"],close=True)
+    if a=="retire_redundant":transition(conn,t,"done",p["reason"],close=True,repository=repository)
     elif a=="procurement":
-        STAGE.seed(conn,t["customer_id"])
-        transition(conn,t,WAIT,p["reason"],refs=p.get("refs"))
+        STAGE.seed(conn,t["customer_id"],repository=repository)
+        transition(conn,t,WAIT,p["reason"],refs=p.get("refs"),repository=repository)
     elif a=="business_research":
         state=REVIEW if p["reason"] in {"identity_domain_mismatch","identity_or_buyer_fit_unconfirmed","source_bound_nonbuyer_conflict"} else DUE
-        transition(conn,t,state,p["reason"],refs=p.get("refs"))
-    else:transition(conn,t,REVIEW,"promotion_link_unverified")
+        transition(conn,t,state,p["reason"],refs=p.get("refs"),repository=repository)
+    else:transition(conn,t,REVIEW,"promotion_link_unverified",repository=repository)
     return p
 
 def reconcile(conn,limit=50):

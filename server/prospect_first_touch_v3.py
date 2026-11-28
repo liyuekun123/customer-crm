@@ -16,31 +16,33 @@ VERSION="prospect-first-touch-v3"
 MARKER=re.compile(r"^agent_source=prospect:([^:\n]+):initial\s*$",re.M)
 AUTO_ACTORS={"agent","daily_acquisition","worker"}
 WAIT_STATES={"prospect_quota_wait","needs_human","loop_frozen","prospect_draft_running","awaiting_approval","awaiting_email_approval","awaiting_whatsapp_approval","provider_paused"}
-def inbound(conn,cid):
-    return bool(conn.execute("""SELECT 1 FROM email_inbound WHERE customer_id=?
-        AND kind='reply' AND match_status IN ('matched','applied') LIMIT 1""",(cid,)).fetchone()
-        or conn.execute("""SELECT 1 FROM events WHERE customer_id=? AND direction IN ('in','inbound')
-        AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply') LIMIT 1""",(cid,)).fetchone())
+def inbound(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return bool(repo._lookup("post_inbound",*(cid,)).fetchone()
+        or repo._lookup("post_inbound_events",*(cid,)).fetchone())
 
-def communication(conn,cid):
-    return inbound(conn,cid) or bool(conn.execute("""SELECT 1 FROM events WHERE customer_id=?
-        AND direction IN ('out','outbound','in','inbound') AND channel IN ('email','whatsapp','linkedin','phone')
-        AND COALESCE(event_type,'')<>'准备' LIMIT 1""",(cid,)).fetchone())
+def communication(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return inbound(conn,cid,repository=repo) or bool(repo._lookup("post_communication",*(cid,)).fetchone())
 
-def tasks(conn,cid):
-    return [dict(x) for x in conn.execute("""SELECT * FROM tasks WHERE customer_id=?
-        AND (COALESCE(task_type,inferred_task_type)='first_touch'
-          OR note LIKE 'agent_source=prospect:%:initial' || char(10) || '%')
-        ORDER BY id""",(cid,))]
+def tasks(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return [dict(x) for x in repo._lookup("post_existing_tasks",*(cid,))]
 
-def outboxes(conn,cid):
+def outboxes(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     return [(channel,dict(row)) for channel,table in (("email","email_outbox"),("whatsapp","whatsapp_outbox"))
-            for row in conn.execute(f"SELECT * FROM {table} WHERE customer_id=? ORDER BY id",(cid,))]
+            for row in repo._lookup("post_"+table,cid)]
 
-def routes(conn,cid):
+def routes(conn,cid,*,repository=None):
     """Actual CRM email recipients, not just old candidate scores or MX."""
-    return sorted([dict(x) for x in conn.execute("""SELECT * FROM contacts WHERE customer_id=?
-        AND COALESCE(TRIM(email),'')<>''""",(cid,)) if PURPOSE.cold_referral_eligible(dict(x))
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return sorted([dict(x) for x in repo._lookup("post_routes",*(cid,)) if PURPOSE.cold_referral_eligible(dict(x))
         and not x["is_do_not_send"] and x["email_mx"]!=0],key=PURPOSE.priority)
 
 def official_research_route(candidate,contact):
@@ -163,16 +165,18 @@ def finish(conn,tid,*,state,reason=None):
         WHERE id=? AND status='open' AND processing_state='prospect_draft_running'""",
         (state,now_str(),reason,reason,tid))
 
-def promote_next_action(conn,cid,candidate,task_id,*,actor,category_mode,research_only):
+def promote_next_action(conn,cid,candidate,task_id,*,actor,category_mode,research_only,repository=None):
     """Atomic conversion of the just-created research task, not a second task."""
     if actor not in AUTO_ACTORS or category_mode or research_only or v2_review_required(cid):return "research"
     import prospect_post_promotion_v3 as POST
-    if POST.enabled() and not POST.evidence(conn,cid)["ready"]:return "research"
+    if POST.enabled() and not POST.evidence(conn,cid,repository=repository)["ready"]:return "research"
     import prospect_procurement_first_v3 as PROCUREMENT_STAGE
     if PROCUREMENT_STAGE.enabled():
-        a=PROCUREMENT_STAGE.assessment(conn,cid)
+        a=PROCUREMENT_STAGE.assessment(conn,cid,repository=repository)
         if a["scoped"] and not a["ready"]:return "research"
-    if not routes(conn,cid):return "research"
+    if not routes(conn,cid,repository=repository):return "research"
+    if repository is not None and repository.index:
+        raise NotImplementedError("PostgreSQL first-touch preparation lifecycle not yet integrated")
     c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
     if not c or c["excluded"] or c["merged_into"] or communication(conn,cid) or outboxes(conn,cid) or tasks(conn,cid):return "research"
     if not CLS.automatic_outreach_guard(conn,cid)["allowed"]:return "research"

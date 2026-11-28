@@ -75,11 +75,11 @@ class Headings(HTMLParser):
         if tag==self.active:
             self.values.append(" ".join(" ".join(self.parts).split()));self.active=None
 
-def sources(conn,country):
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_source_registry'").fetchone():return []
-    return [dict(r) for r in conn.execute("""SELECT id,source_type,source_name,entry_url,country,provider_type
-        FROM discovery_source_registry WHERE is_enabled=1 AND is_public=1 AND source_only=1
-        ORDER BY priority,id""") if r["source_type"] in SOURCE_TYPES and country_key(r["country"])==country_key(country)]
+def sources(conn,country,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo._lookup("shared_source_table",*()).fetchone():return []
+    return [dict(r) for r in repo._lookup("shared_source_rows",*()) if r["source_type"] in SOURCE_TYPES and country_key(r["country"])==country_key(country)]
 
 def profile_source(url,allowed,domain,country=None):
     try:p=T.validated_url(url)
@@ -137,10 +137,10 @@ def inspect_profile(customer,url,html,source):
             "operations":matches,"observed_at":now_str(),"verification":"fetched_original_scoped_profile",
             "purchase_proven":False,"contact_proven":False}
 
-def assess(conn,customer,rows):
+def assess(conn,customer,rows,*,repository=None):
     """Revalidate stored evidence on read, including active trust registry and
     exact current identity. Conflicting category/identity never auto-promotes."""
-    allowed=sources(conn,customer.get("country"))
+    allowed=sources(conn,customer.get("country"),repository=repository)
     accepted=[];cats={}
     for x in rows:
         if not isinstance(x,dict) or x.get("verification")!="fetched_original_scoped_profile":continue
@@ -175,13 +175,14 @@ def assess(conn,customer,rows):
             "reason":"independent_business_category_corroborated" if corroborated and target else "independent_domain_candidate" if candidate_domain else "independent_evidence_incomplete",
             "purchase_proven":False,"contact_proven":False}
 
-def stored(conn,customer):
+def stored(conn,customer,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     if not enabled() or not customer.get("country"):
         return {"ready":False,"sources":[],"categories":[],"reason":"independent_evidence_not_available"}
-    row=conn.execute("""SELECT evidence_json FROM change_log WHERE entity='customers' AND entity_id=? AND actor=? AND field=?
-        ORDER BY id DESC LIMIT 1""",(customer["id"],ACTOR,FIELD)).fetchone()
+    row=repo._lookup("shared_stored",*(customer["id"],ACTOR,FIELD)).fetchone()
     if not row:return {"ready":False,"sources":[],"categories":[],"reason":"independent_evidence_not_available"}
-    return assess(conn,customer,obj(row[0]).get("sources") or [])
+    return assess(conn,customer,obj(row[0]).get("sources") or [],repository=repo)
 
 def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
     """Bounded public source discovery. Existing registered trust is required;
