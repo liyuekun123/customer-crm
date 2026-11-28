@@ -1809,8 +1809,10 @@ def _step_prospect_worker(limit: int) -> dict:
     this cycle so step 7 can service the existing customer first.
     """
     import outreach_conversion_recovery as CONV
+    import prospect_discovery_run_service as DISCOVERY
     conn = get_conn()
     try:
+        DISCOVERY.repair_cached_navigation_names(conn,limit=10)
         recovered=CONV.restore_paused_initial(conn)
         conn.commit()
         approval_budget = ABS.snapshot(conn)

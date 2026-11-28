@@ -569,6 +569,13 @@ def _explicit_company_name_from_text(text: str) -> str | None:
         if m:
             candidate = PDS.strip_company_navigation_prefix(
                 " ".join(m.group(1).split()).strip(" ,;:-"))
+            # A flattened menu can precede the actual self-identification,
+            # e.g. "Materials Reprocessed Materials Contact Us BLAPLAS Pty Ltd is a ...".
+            # Keep only the explicit name after the last strong menu boundary.
+            boundaries = list(PDS._NAV_BOUNDARY.finditer(candidate))
+            if boundaries:
+                candidate = PDS.strip_company_navigation_prefix(
+                    candidate[boundaries[-1].end():].strip(" ,;:|-"))
             parts = candidate.split()
             while parts and parts[0].lower().strip(".,") in leading_roles:
                 parts.pop(0)
@@ -1369,6 +1376,85 @@ def _cached_existing_prospect_text(conn, candidate: dict) -> str:
         if description:
             parts.append(description)
     return " ".join(" ".join(part.split()) for part in parts if part).strip()[:40000]
+
+
+def cached_navigation_name_repair(conn, candidate):
+    """Return a correction only when retained homepage and snippet agree.
+    Never invent an identity from a domain or edit a linked CRM customer.
+    """
+    old = str(candidate.get("company_name") or "")
+    domain = str(candidate.get("domain") or "")
+    if (not domain or not PDS._NAV_BOUNDARY.search(old)
+            or candidate.get("crm_customer_id")
+            or candidate.get("discovery_status") not in ("discovered", "qualified", "on_hold")):
+        return None
+    rows = conn.execute(
+        """SELECT id,evidence_type,source_url,source_title,raw_text
+           FROM prospect_evidence WHERE candidate_id=?
+             AND evidence_type IN ('website_page','web_search_result')
+           ORDER BY id""", (candidate["id"],)).fetchall()
+    home, snippets = [], []
+    for r in rows:
+        if PDS.extract_domain(r["source_url"]) != domain:
+            continue
+        if r["evidence_type"]=="website_page" and r["source_title"]=="homepage":
+            name=_explicit_company_name_from_text(r["raw_text"])
+            if name: home.append((name,r["id"]))
+        elif r["evidence_type"]=="web_search_result":
+            try: payload=json.loads(r["raw_text"] or "{}")
+            except (ValueError,TypeError): continue
+            if not isinstance(payload,dict): continue
+            name=_explicit_company_name_from_search_description(payload.get("description") or "",domain)
+            if name: snippets.append((name,r["id"]))
+    for name,eid in home:
+        if (IDENTITY_RISK.needs_repair(name,domain)
+                or not old.casefold().endswith(name.casefold())
+                or not PDS.company_identity_quality(name,domain).get("domain_signal")):
+            continue
+        normalized=PDS.normalize_candidate_identity(name,None)["normalized_name"]
+        # Require independent retained search-description self-identification,
+        # not the title copied from the previously polluted candidate.
+        corroboration=next((sid for other,sid in snippets
+            if other.casefold()==name.casefold()),None)
+        if not corroboration: continue
+        if conn.execute("""SELECT 1 FROM prospect_candidates WHERE id<>?
+            AND (domain=? OR normalized_name=?) LIMIT 1""",
+            (candidate["id"],domain,normalized)).fetchone(): continue
+        if conn.execute("""SELECT 1 FROM customers WHERE domain=? OR
+            lower(trim(name))=lower(?) LIMIT 1""",(domain,name)).fetchone(): continue
+        return {"company_name":name,"normalized_name":normalized,
+                "homepage_evidence_id":eid,"snippet_evidence_id":corroboration}
+    return None
+
+
+def repair_cached_navigation_names(conn, *, limit=10):
+    """Bounded autonomous maintenance; audit corrections, preserve all other facts."""
+    from services import log_change
+    rows=conn.execute("""SELECT * FROM prospect_candidates
+        WHERE COALESCE(crm_customer_id,'')=''
+          AND discovery_status IN ('discovered','qualified','on_hold')
+        ORDER BY id""").fetchall()
+    repaired=[]
+    for row in rows:
+        if len(repaired)>=max(0,int(limit)): break
+        candidate=dict(row)
+        fix=cached_navigation_name_repair(conn,candidate)
+        if not fix: continue
+        evidence={k:fix[k] for k in ("homepage_evidence_id","snippet_evidence_id")}
+        evidence["domain"]=candidate["domain"]
+        result=conn.execute("""UPDATE prospect_candidates
+            SET company_name=?,normalized_name=?,updated_at=?
+            WHERE id=? AND company_name=? AND COALESCE(crm_customer_id,'')=''
+              AND discovery_status=?""",
+            (fix["company_name"],fix["normalized_name"],now_str(),candidate["id"],
+             candidate["company_name"],candidate["discovery_status"]))
+        if result.rowcount!=1: continue
+        for field in ("company_name","normalized_name"):
+            log_change(conn,"prospect_candidate",candidate["id"],field,
+                candidate.get(field),fix[field],reason="cached official identity navigation repair",
+                actor="system",evidence=evidence)
+        repaired.append(candidate["id"])
+    return {"repaired":repaired,"count":len(repaired)}
 
 
 def _reject_existing_prospect(conn, candidate_id: str, reason: str) -> None:
