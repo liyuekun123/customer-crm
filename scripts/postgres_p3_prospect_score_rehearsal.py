@@ -1525,6 +1525,21 @@ def run(admin,root,source):
                 a=REC._existing_outbox_protection(admin,{"customer_id":cid},repository=repo)
                 assert a==REC._existing_outbox_protection(local,{"customer_id":cid})==expected;protection_checks+=1
                 assert [dict(r) for r in repo.query("recovery_recent_mails",cid)]==[dict(r) for r in sqrepo.query("recovery_recent_mails",cid)];protection_checks+=1
+            # Original inbound-table branch, independent from events.
+            for label,kind,match,expected in (
+                ("APPLIED","reply","applied","existing_customer_reply_requires_thread_review"),
+                ("AUTO","auto_reply","applied",None),
+                ("UNMATCHED","reply","unmatched",None),
+                ("AMBIGUOUS","reply","ambiguous",None),
+            ):
+                cid="QMAIL-IN-"+label
+                eid="EML-"+cid
+                both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",(cid,cid,MS.ALEX_ID))
+                both("INSERT INTO email_outbox(id,customer_id,to_addr,status,created_at) VALUES(?,?,?,?,?)",(eid,cid,"fixture@example.invalid","sent",stamp))
+                both("""INSERT INTO email_inbound(id,imap_folder,imap_uid,kind,match_status,customer_id,outbox_id,received_at_bj)
+                      VALUES(?,?,?,?,?,?,?,?)""",("IN-"+cid,"fixture",label,kind,match,cid,eid,stamp))
+                assert REC._existing_outbox_protection(admin,{"customer_id":cid},repository=repo)==REC._existing_outbox_protection(local,{"customer_id":cid})==expected;protection_checks+=1
+                assert [dict(r) for r in repo.query("recovery_recent_mails",cid)]==[dict(r) for r in sqrepo.query("recovery_recent_mails",cid)];protection_checks+=1
             for r in (repo,sqrepo):
                 job=r.recovery_due(stamp,1,["QCHAIN-NEW"])[0]
                 assert r.query("recovery_current",job["id"]).fetchone()["customer_id"]=="QCHAIN-NEW";protection_checks+=1
