@@ -228,6 +228,7 @@ def setup(admin,source_path=None):
     pw=secrets.token_urlsafe(32)
     writer_pw=secrets.token_urlsafe(32)
     authorizer_pw=secrets.token_urlsafe(32)
+    identity_pw=secrets.token_urlsafe(32)
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_evidence,pg_catalog")
         admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
@@ -236,6 +237,11 @@ def setup(admin,source_path=None):
         admin.execute(sql.SQL("CREATE ROLE p3_evidence_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(pw)))
         admin.execute(sql.SQL("CREATE ROLE p3_approval_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(writer_pw)))
         admin.execute(sql.SQL("CREATE ROLE p3_approval_authorizer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(authorizer_pw)))
+        admin.execute(sql.SQL("CREATE ROLE p3_identity_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(identity_pw)))
+        admin.execute("GRANT USAGE ON SCHEMA p3_evidence TO p3_identity_reader")
+        admin.execute("GRANT SELECT(id,username,display_name,role,status,session_version) ON crm_users TO p3_identity_reader")
+        admin.execute("GRANT SELECT(user_id,account_id,active,permission) ON user_channel_bindings TO p3_identity_reader")
+        admin.execute("GRANT SELECT(id,address_normalized,company_id,channel) ON channel_accounts TO p3_identity_reader")
         admin.execute("CREATE ROLE p3_approval_guard NOLOGIN NOSUPERUSER NOBYPASSRLS")
         fixtures(admin,True)
         assert APPROVAL_SCHEMA.install(admin)
@@ -277,7 +283,7 @@ def setup(admin,source_path=None):
         admin.execute("GRANT INSERT(account_id,signature_text,signature_html,show_logo,version,updated_by_user_id,updated_at) ON email_account_signatures TO p3_approval_writer")
         admin.execute("GRANT UPDATE(rendered_hash) ON email_engagement_manifests TO p3_approval_writer")
         assert not APPROVAL_SCHEMA.install(admin)
-    return report,pw,writer_pw,authorizer_pw
+    return report,pw,writer_pw,authorizer_pw,identity_pw
 
 def schema_checks(admin):
     from psycopg import sql
@@ -602,7 +608,7 @@ def run(s,pool,admin,archive):
     admin.execute("ALTER TABLE p3_evidence.missing_temp_fixture RENAME TO email_temporary_delivery_failures")
     print(json.dumps(counts),flush=True)
 
-def run_writer(admin,pool,authorizer,archive,tmp):
+def run_writer(admin,pool,authorizer,archive,tmp,identity):
     from contextlib import ExitStack
     from unittest.mock import Mock
     uid="usr_fixture_a"
@@ -776,7 +782,7 @@ def run_writer(admin,pool,authorizer,archive,tmp):
         counts["signed_request_replay"]=4
         counts["signed_nonce"]=6
         # Real gateway login/session/forwarding code, no network and no live
-        # identities. The SQLite identity fixture is not a production fallback.
+        # identities. Authentication and approval use the same private PG.
         import auth_gateway as GATE
         import httpx
         forwarded=[]
@@ -787,16 +793,46 @@ def run_writer(admin,pool,authorizer,archive,tmp):
                 return await super().handle_async_request(request)
         gateway_args=dict(username="alexli",password="fixture-password",
             session_secret=fixture_secret,multi_user=True,
-            users_db_path=str(tmp/"db.sqlite"),user_password_resolver=lambda _: "fixture-password",
+            pg_identity=identity,user_password_resolver=lambda _: "fixture-password",
             upstream_base_url="http://isolated.invalid",isolated_pg_approval=True)
         gw=GATE.create_app(**gateway_args,upstream_transport=CaptureTransport(app=app))
+        from postgres_gateway_identity import IdentityRepository,IdentityUnavailable
+        import psycopg
+        identity_checks=0
+        assert identity.lookup(user_id=uid)["username"]=="a@lanjingchemical.com"
+        assert identity.lookup(username="a@lanjingchemical.com")["id"]==uid
+        assert identity.lookup(username="absent@example.invalid") is None
+        assert identity.alex_alias("ALEX@LANJINGCHEMICAL.COM")["id"]=="usr_alex"
+        assert identity.alex_alias("other") is None
+        identity_checks+=5
+        for invalid_pool in (pool,authorizer):
+            try:IdentityRepository(invalid_pool)
+            except ValueError:identity_checks+=1
+            else:raise AssertionError("Identity repository accepted business role")
+        for statement in (
+            "SELECT * FROM email_outbox",
+            "SELECT * FROM approval_request_authorizations",
+            "UPDATE crm_users SET session_version=session_version+1",
+            "SELECT issue_human_approval('usr_fixture_a','fixture','"+"0"*64+"')",
+        ):
+            try:
+                with identity.pool.transaction() as conn:conn.execute(statement)
+            except psycopg.errors.InsufficientPrivilege:identity_checks+=1
+            else:raise AssertionError("Identity role exceeded scope")
         gate_row=draft("tx-gateway-auth")
         gate_path="/api/email-outbox/"+gate_row["id"]+"/approve"
         gate_body=json.dumps({"expected_content_hash":gate_row["content_hash"]}).encode()
-        with TestClient(gw,base_url="https://fixture.invalid",follow_redirects=False) as client:
+        with TestClient(gw,base_url="https://fixture.invalid",follow_redirects=False) as client, \
+                patch.object(AUTH,"lookup_user",side_effect=AssertionError("SQLite lookup forbidden")), \
+                patch.object(AUTH,"lookup_alex_login_alias",side_effect=AssertionError("SQLite alias forbidden")):
             assert client.post(gate_path,content=gate_body).status_code==401
             assert not forwarded
-            assert client.post("/_auth/login",data={"username":"a@example.invalid","password":"fixture-password"}).status_code==303
+            assert client.post("/_auth/login",data={"username":"alex","password":"wrong"}).status_code==401
+            assert client.post("/_auth/login",data={"username":"alex","password":"fixture-password"}).status_code==303
+            assert GATE._read_multi_session(client.cookies[GATE.DEFAULT_SESSION_COOKIE],secret=fixture_secret)[0]=="usr_alex"
+            assert client.post("/_auth/login",data={"username":"a","password":"fixture-password"}).status_code==303
+            identity_checks+=3
+            assert client.post("/_auth/login",data={"username":"a@lanjingchemical.com","password":"fixture-password"}).status_code==303
             assert client.post(gate_path,content=gate_body,headers={"origin":"https://hostile.invalid"}).status_code==403
             assert client.post(gate_path,content=gate_body,headers={"authorization":"Bearer fake"}).status_code==403
             assert client.post(gate_path+"-and-schedule",content=gate_body).status_code==404
@@ -816,20 +852,32 @@ def run_writer(admin,pool,authorizer,archive,tmp):
             # Authenticated other employee still cannot approve this owner's draft.
             foreign_row=draft("tx-gateway-cross")
             foreign_path="/api/email-outbox/"+foreign_row["id"]+"/approve"
-            assert client.post("/_auth/login",data={"username":"b@example.invalid","password":"fixture-password"}).status_code==303
+            assert client.post("/_auth/login",data={"username":"b@lanjingchemical.com","password":"fixture-password"}).status_code==303
             assert client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]}).status_code==404
             assert persisted(foreign_row["id"])["status"]=="awaiting_approval"
-            assert client.post("/_auth/login",data={"username":"a@example.invalid","password":"fixture-password"}).status_code==303
+            assert client.post("/_auth/login",data={"username":"a@lanjingchemical.com","password":"fixture-password"}).status_code==303
             before=len(forwarded)
             with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=OutcomeUnknown("fixture")) as call:
                 result=client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]})
                 assert result.status_code==409 and result.json()["retry_automatically"] is False
                 call.assert_called_once()
             assert len(forwarded)==before+1
+            with patch.object(identity,"lookup",side_effect=IdentityUnavailable("synthetic unavailable")):
+                assert client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]}).status_code==503
+                assert client.post("/_auth/login",data={"username":"a","password":"fixture-password"}).status_code==503
+            assert len(forwarded)==before+1
+            identity_checks+=2
+            with admin.transaction():
+                admin.execute("UPDATE crm_users SET status='suspended' WHERE id=%s",(uid,))
+            assert client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]}).status_code==401
+            assert client.post("/_auth/login",data={"username":"a","password":"fixture-password"}).status_code==401
+            assert len(forwarded)==before+1
+            with admin.transaction():
+                admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
+            identity_checks+=2
             # A revoked browser session cannot mint another signed request.
-            with closing(sqlite3.connect(tmp/"db.sqlite")) as identity_fixture:
-                identity_fixture.execute("UPDATE crm_users SET session_version=session_version+1 WHERE id=?",(uid,))
-                identity_fixture.commit()
+            with admin.transaction():
+                admin.execute("UPDATE crm_users SET session_version=session_version+1 WHERE id=%s",(uid,))
             before=len(forwarded)
             assert client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]}).status_code==401
             assert len(forwarded)==before
@@ -845,6 +893,7 @@ def run_writer(admin,pool,authorizer,archive,tmp):
         except RuntimeError:pass
         else:raise AssertionError("Identity fixture boundary accepted invalid path")
         counts["gateway_pg_contract"]=12
+        counts["native_pg_identity"]=identity_checks
         # Competing requests use separate database connections, not a
         # process-local cache. Only one can mint a ticket for this assertion.
         import hashlib,time,psycopg
@@ -1335,7 +1384,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
-        report,pw,writer_pw,authorizer_pw=setup(admin,a.schema_source);schema_checks(admin)
+        report,pw,writer_pw,authorizer_pw,identity_pw=setup(admin,a.schema_source);schema_checks(admin)
         with admin.transaction():
             assert AUTH_SCHEMA.install(admin)
             assert not AUTH_SCHEMA.install(admin)
@@ -1350,7 +1399,9 @@ def main():
                     archive=make_archive(Path(tmp)/"knowledge.sqlite")
                     run(s,pool,admin,archive)
                     with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer, RuntimePool(root,"p3_approval_authorizer",authorizer_pw,max_size=3,timeout=5) as authorizer:
-                        run_writer(admin,writer,authorizer,archive,Path(tmp))
-                        lifecycle_checks(admin,writer,authorizer,pool)
+                        from postgres_gateway_identity import IdentityRepository
+                        with RuntimePool(root,"p3_identity_reader",identity_pw,max_size=2,timeout=5) as identity_pool:
+                            run_writer(admin,writer,authorizer,archive,Path(tmp),IdentityRepository(identity_pool))
+                            lifecycle_checks(admin,writer,authorizer,pool)
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],production_rows=0,production_approval_writes=0)),flush=True)
 if __name__=="__main__":main()

@@ -35,6 +35,7 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
         raise ValueError("Explicit isolated gateway and business dependencies required")
 
     app=FastAPI(openapi_url=None,docs_url=None,redoc_url=None)
+    app.state.private_pg_root=writer.root
 
     @app.middleware("http")
     async def response_policy(request,call_next):

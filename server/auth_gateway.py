@@ -376,6 +376,7 @@ def create_app(
     email_login: bool = False,
     legacy_alex_session_migrate: bool = False,
     isolated_pg_approval: bool = False,
+    pg_identity=None,
 ) -> FastAPI:
     """Create the gateway app."""
     # Explicit in-process rehearsal only. Never mount a PG write route beside
@@ -383,21 +384,17 @@ def create_app(
     if isolated_pg_approval and (
         os.environ.get("CRM_TEST_MODE") != "1" or multi_user is not True
         or not isinstance(upstream_transport, httpx.ASGITransport)
-        or not session_secret or not users_db_path or not user_password_resolver
+        or not session_secret or not password or not user_password_resolver
         or legacy_alex_session_migrate
     ):
         raise RuntimeError("Isolated PG approval gateway requires synthetic dependencies")
     if isolated_pg_approval:
-        from pathlib import Path
-        fixture = Path(users_db_path).resolve()
-        root = fixture.parent.parent
-        if (root.parent != Path("/tmp").resolve()
-                or not root.name.startswith("crm-pg-rehearsal-")
-                or not (root/"REHEARSAL_ONLY").is_file()
-                or root.stat().st_uid != os.getuid()
-                or root.stat().st_mode & 0o077
-                or fixture.name != "db.sqlite"):
-            raise RuntimeError("Isolated PG approval gateway requires private identity fixture")
+        from postgres_gateway_identity import IdentityRepository,IdentityUnavailable
+        if (not isinstance(pg_identity,IdentityRepository) or users_db_path is not None
+                or getattr(upstream_transport.app.state,"private_pg_root",None)!=pg_identity.pool.root):
+            raise RuntimeError("Isolated PG approval gateway requires matching native identity repository")
+    elif pg_identity is not None:
+        raise RuntimeError("PG identity is rehearsal-only")
     username = (username or os.environ.get("CRM_GATEWAY_USERNAME") or DEFAULT_USERNAME).strip()
     if not username or ":" in username:
         raise RuntimeError("CRM gateway username must be non-empty and cannot contain ':'")
@@ -412,7 +409,7 @@ def create_app(
     if not password:
         raise RuntimeError("CRM gateway password cannot be empty")
     multi_user = SALES_AUTH.enabled() if multi_user is None else bool(multi_user)
-    if multi_user:
+    if multi_user and not isolated_pg_approval:
         users_db_path = users_db_path or os.environ.get("CRM_DB")
         if not users_db_path:
             raise RuntimeError("Multi-user gateway requires explicit CRM_DB")
@@ -422,6 +419,16 @@ def create_app(
     password_resolver = user_password_resolver or (
         lambda selected_username: _keychain_password(selected_username, service, allow_explicit=False)
     )
+
+    def lookup_identity(**kwargs):
+        if isolated_pg_approval:
+            return pg_identity.lookup(**kwargs)
+        return SALES_AUTH.lookup_user(users_db_path,**kwargs)
+
+    def lookup_alias(login):
+        if isolated_pg_approval:
+            return pg_identity.alex_alias(login)
+        return SALES_AUTH.lookup_alex_login_alias(users_db_path,login)
 
     def _session_person(token: Optional[str], *, now: int | None = None):
         if not multi_user:
@@ -446,7 +453,7 @@ def create_app(
             # without requiring the Alex operator to login again.
             return admin,int(time.time())+60
         uid, version, expiry = parsed
-        person = SALES_AUTH.lookup_user(users_db_path, user_id=uid)
+        person = lookup_identity(user_id=uid)
         if not person or person["status"] != "active" or person["session_version"] != version:
             return None
         return person, expiry
@@ -531,6 +538,12 @@ def create_app(
         lifespan=_lifespan,
     )
 
+    if isolated_pg_approval:
+        @app.exception_handler(IdentityUnavailable)
+        async def identity_unavailable(request,exc):
+            return Response("CRM identity temporarily unavailable",status_code=503,
+                            headers={"Cache-Control":"no-store"})
+
     @app.get("/_auth/login")
     async def login_page(request: Request):
         next_path = _safe_next(request.query_params.get("next"))
@@ -561,11 +574,11 @@ def create_app(
             # Preserve existing full-email and Alex usernames. A short employee
             # prefix is resolved only to the matching *registered* company user.
             lookup_name = supplied_user.lower() if "@" in supplied_user else supplied_user
-            person = SALES_AUTH.lookup_user(users_db_path, username=lookup_name)
+            person = lookup_identity(username=lookup_name)
             if not person:
-                person = SALES_AUTH.lookup_alex_login_alias(users_db_path, supplied_user)
+                person = lookup_alias(supplied_user)
             if (not person and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", supplied_user)):
-                candidate = SALES_AUTH.lookup_user(users_db_path,
+                candidate = lookup_identity(
                     username=supplied_user.lower()+"@lanjingchemical.com")
                 if candidate and candidate["role"] == "sales":
                     person = candidate
