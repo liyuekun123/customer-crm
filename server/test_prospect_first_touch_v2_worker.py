@@ -234,6 +234,66 @@ class FirstTouchHandoffTests(unittest.TestCase):
             "SELECT status FROM email_outbox WHERE id='EML-SYN-V2'"
         ).fetchone()[0],'awaiting_approval')
 
+    def test_scoped_draft_rechecks_and_rolls_back_on_revocation_or_wrong_mailbox(self):
+        from mailbox_health_scope import ScopeRevoked
+        from contextlib import ExitStack
+        self.c.execute("UPDATE tasks SET status='done' WHERE id=?",(self.review,))
+        self.c.commit()
+        self.c.execute("INSERT INTO channel_accounts(id,company_id,channel,address_normalized,verification_status,enabled) VALUES('mail-fixture','LANJING','email','draft@example.invalid','verified',1)")
+        self.c.execute("INSERT INTO channel_accounts(id,company_id,channel,address_normalized,verification_status,enabled) VALUES('wrong-mailbox','LANJING','email','other@example.invalid','verified',1)")
+        self.c.commit()
+        sender={"user_id":"usr_alex","mailbox_account_id":"mail-fixture","signature_hash":"fixture"}
+        scope=mock.Mock(owner="usr_alex",account="mail-fixture")
+        scope.require.return_value=sender
+        def copy_fn(*a,**kw):
+            kw["rejection_info"]["sender_binding"]=sender
+            return "Fixture subject","Fixture body","ai_provider"
+        destination=["wrong-mailbox"]
+        def fake_constructor(conn,customer,contact,task_id,candidate_id,state,draft,**kwargs):
+            conn.execute("""INSERT INTO email_outbox(id,customer_id,contact_id,task_id,status,approval_status,
+                    sales_owner_user_id,mailbox_account_id,to_addr,subject,body_text,content_hash)
+                VALUES('EML-SCOPED',?,?,?,'awaiting_approval','awaiting_approval',
+                    'usr_alex',?,?,?,?,'synthetic-hash')""",
+                (customer['id'],contact['id'],task_id,destination[0],contact['email'],draft['subject'],draft['body']))
+            return {"created":True,"outbox_id":"EML-SCOPED"}
+        with ExitStack() as stack:
+            for obj,key,val in ((DRAFT.SCOPE,"active_company","LANJING"),
+                    (DRAFT.FIRST,"_scope",None),(DRAFT.FIRST,"_facts",({"id":"CUS-SYN-PROSPECT"},{})),
+                    (DRAFT.FIRST,"_restriction_errors",[]),(DRAFT.FIRST,"copy_errors",[]),
+                    (DRAFT.FIRST,"approval_errors",[]),(DRAFT.LEGACY,"_source_valid",True),
+                    (DRAFT.LEDGER,"read_verified",[{"dimension":d} for d in ("identity","business","category")]),
+                    (DRAFT.AIP,"provider_status",{"mode":"http","effective_model":"fixture"}),
+                    (DRAFT.EOS,"outbound_closing_errors",[]),(DRAFT.EOS,"compute_content_hash","synthetic-hash")):
+                stack.enter_context(mock.patch.object(obj,key,return_value=val))
+            stack.enter_context(mock.patch.object(DRAFT,"get_conn",side_effect=lambda:db.get_conn(self.path)))
+            constructor=stack.enter_context(mock.patch.object(DRAFT.AWS,"_create_email_draft",side_effect=fake_constructor))
+            scope.require.side_effect=ScopeRevoked("before claim")
+            copied=mock.Mock(side_effect=copy_fn)
+            blocked=DRAFT.run_batch(owner_user_id="usr_alex",copy_fn=copied,mailbox_scope=scope)
+            self.assertEqual(blocked["items"][0]["blocked"],"mailbox_scope_revoked_before_claim")
+            copied.assert_not_called()
+            self.assertEqual(self.c.execute("SELECT count(*) FROM tasks WHERE task_type='first_touch'").fetchone()[0],0)
+            scope.require.side_effect=[sender,sender,ScopeRevoked("after provider")]
+            blocked=DRAFT.run_batch(owner_user_id="usr_alex",copy_fn=copied,mailbox_scope=scope)
+            self.assertEqual(blocked["items"][0]["blocked"],"mailbox_scope_revoked")
+            copied.assert_called_once();constructor.assert_not_called()
+            self.assertEqual(self.c.execute("SELECT count(*) FROM email_outbox").fetchone()[0],0)
+            # Reset synthetic test fixture only, then prove wrong account output
+            # rolls back the actual INSERT made by the mocked constructor.
+            self.c.execute("DELETE FROM tasks WHERE task_type='first_touch'");self.c.commit()
+            scope.require.side_effect=None;scope.require.return_value=sender
+            blocked=DRAFT.run_batch(owner_user_id="usr_alex",copy_fn=copied,mailbox_scope=scope)
+            self.assertEqual(blocked["items"][0]["blocked"],"mailbox_scope_revoked")
+            self.assertEqual(self.c.execute("SELECT count(*) FROM email_outbox").fetchone()[0],0)
+            self.assertEqual(self.c.execute("SELECT processing_state FROM tasks WHERE task_type='first_touch'").fetchone()[0],"needs_human")
+            self.c.execute("DELETE FROM tasks WHERE task_type='first_touch'");self.c.commit()
+            destination[0]="mail-fixture"
+            success=DRAFT.run_batch(owner_user_id="usr_alex",copy_fn=copied,mailbox_scope=scope)
+            self.assertEqual(success["items"][0]["outbox_id"],"EML-SCOPED")
+            self.assertEqual(tuple(self.c.execute("SELECT sales_owner_user_id,mailbox_account_id,status FROM email_outbox").fetchone()),
+                             ("usr_alex","mail-fixture","awaiting_approval"))
+            self.assertFalse(success["approved"]);self.assertFalse(success["sent"])
+
 
 if __name__=='__main__':
     unittest.main()

@@ -83,17 +83,11 @@ def summarize(conn,rows,gates,*,limit=7):
     candidate_ids=[p["id"] for p in rows]
     if not candidate_ids:
         return {"priorities":[],"counts":{},"qualified_for_category_promotion":0}
-    page_by_candidate={}
     score_by_candidate={}
     shadow_by_candidate={}
     for p in rows:
+        if p.get("discovery_status") in ("rejected","promoted_to_crm"):continue
         cid=p["id"]
-        page_by_candidate[cid]=[dict(x) for x in conn.execute(
-            """SELECT source_url,raw_text FROM prospect_evidence
-               WHERE candidate_id=? AND evidence_type IN
-               ('website_page','website_product_match','official_product')
-               ORDER BY created_at DESC,id DESC LIMIT 22""",(cid,),
-        )]
         grade=conn.execute(
             "SELECT grade FROM prospect_quality_scores WHERE candidate_id=?",(cid,),
         ).fetchone()

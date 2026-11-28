@@ -804,11 +804,7 @@ def create_app(
             # The Worker ingestion channel authenticates with its own HMAC in
             # router_email_engagement. It has no CRM user session and must not
             # be signed as one (person is deliberately None for this route).
-            if (multi_user or is_external_intake) and not is_external_engagement:
-                headers.update(SALES_AUTH.make_headers(
-                    request.method, target, payload, person["id"], session_secret,
-                    timestamp=now_epoch,
-                ))
+            signed_forward=(multi_user or is_external_intake) and not is_external_engagement
             if account_api_token:
                 CRM_API_TOKENS.record_use(users_db_path,account_api_token["id"])
             # Reads may be retried once. A write is NEVER replayed on a
@@ -819,6 +815,11 @@ def create_app(
             attempts = 2 if retry_reads or request.method == "POST" else 1
             for attempt in range(attempts):
                 try:
+                    # Session validation time is not the transport signing time.
+                    # Sign immediately before EVERY attempt, including a safe retry.
+                    if signed_forward:
+                        headers.update(SALES_AUTH.make_headers(
+                            request.method,target,payload,person["id"],session_secret))
                     upstream_response = await client.request(
                         request.method,
                         target,
@@ -826,6 +827,16 @@ def create_app(
                         content=payload,
                         timeout=request_timeout,
                     )
+                    if (signed_forward and retry_reads and attempt+1<attempts
+                            and upstream_response.status_code==401):
+                        try:
+                            internal_reject=upstream_response.json().get("detail")=="Invalid employee signature"
+                        except (ValueError,AttributeError):
+                            internal_reject=False
+                        if internal_reject:
+                            _LOG.warning("Retrying read after internal employee assertion rejection")
+                            await asyncio.sleep(0.25)
+                            continue
                     break
                 except httpx.HTTPError as exc:
                     # Never fall out of this loop with undefined

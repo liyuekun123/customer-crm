@@ -224,3 +224,37 @@
 - [x] QEV缓存/历史/临时退信、原线程（含旧Alex）、官网询盘及当地工作时间、恢复待审资格显式双库仓储/真实原规则复用。PG仅隔离受信任只读RR服务，必需表缺失拒绝，名片风险证据及owner-test未迁场景fail closed。
 - [x] 真实154表PG合成81/81（76业务对账+5权限/缺表），生产SQLite只读245/245一致，最终507/507回归通过(82.441s)，无生产写/真实发送/新增备份，临时PG清理。详见P3实施文档。
 - [ ] B-2b尚需完整批准其余规则、附件/追踪/名片证据、实际批准与恢复写入及统一锁/授权、审核投影。Alex签名收件仍异常，生产发布暂缓，未更改生产服务。
+# Today prospect result-only read model (2026-11-28)
+
+- Today calls GET /api/daily-acquisition/today-results only for its prospect card.
+- The new endpoint reads stored candidate states and persisted mail outcomes. It makes six SQL statements on the measured production snapshot, without evidence evaluation, AI, QEV, promotion preflight, history audit, external lookups, or mutations.
+- Candidate counts are company-shared. Personal promoted customer counts require current ownership; mail counts additionally require recorded sales ownership and mailbox provenance. Active approval counts exclude held drafts. The three mail stages count distinct customers and can overlap. Sent means attempted, not delivered.
+- Today shows current stored status rather than claiming a fresh qualification assessment. The 14-day period is the current Beijing calendar day and preceding 13 days.
+- Detailed engine diagnostics and human commercial-review controls moved from Today to Prospect Workbench and load only when explicitly requested. The existing full/compact workbench endpoints and qualification/promotion safeguards remain unchanged.
+- Read-only production measurements: Alex 9.98/2.73/2.64 ms; Iris 2.25/2.13/2.12 ms; response about 0.43 KB. Prior compact report took approximately 5 seconds in the preceding benchmark; the two measurements are separate snapshots, not an HTTP latency guarantee.
+- Regression: 22 backend tests, 5 frontend tests passed. Synthetic Chrome mobile DOM test verified one prospect request on Today, 17 diagnostics requests only upon deliberate action in Prospect Workbench.
+- No production business data changed. Actual signed mobile network latency and intermittent internal-signature 401 remain separate acceptance items.
+
+## Background acquisition report snapshots (2026-11-28)
+
+- [x] Today still reads only persisted prospect results; daily autonomous controller outcomes are now read from a saved background snapshot, never recalculated in the request.
+- [x] Independent report scheduler, 30-second polling, one report per admission, cross-process flock, atomic private local JSON writes, no database schema migration. Missing reports bootstrap automatically; worker-completion and research-input changes trigger refresh; conversion 30 minutes, quality/efficiency 60 minutes, mature D7/D30/D60 cohorts once per Beijing calendar day. These intervals are due times, not guaranteed completion deadlines.
+- [x] Statistics connection context is read-only, including nested existing queue/report connections. Missing stored V2 score is not recalculated during read-only report assembly. Actual development/approval paths retain the original authority and live checks. No Provider/QEV or outbound action.
+- [x] Report API validates employee identity, exposes only shared candidate qualification/commercial review and aggregate outcomes to sales employees; other diagnostics remain admin-only. Runtime snapshots remain in ignored local data directory. No raw personal customer list in conversion-summary. Stale/error metadata preserves last success and page never computes fallback.
+- [x] UI uses cached qualification and diagnostics endpoints; individual promotion/human review remains live and revalidated. No live complex report request from Today or prospect diagnostic buttons.
+- [x] Final regression: 72 backend + 7 frontend tests passed, including actual read-only builders on synthetic DB, connection context, persistence, non-overlap, scope, cadence, stale/missing data, and frontend API contracts. Production read-only sample: Today candidate result 2.86–37.15 ms; research signal scan 1298.54 ms, background only. No live customer actions, schema change, backup or network AI tests.
+- [ ] Production release and naturally scheduled snapshot generation acceptance; signed iPhone/network response and unrelated intermittent internal signature 401 remain distinct checks.
+
+## Today owner workload and candidate review restoration (2026-11-28)
+
+- [x] Restore Today candidate category-review entry by reading saved qualification IDs and stored candidate identity. Filter current rejected/promoted/linked rows; preserve real preflight and manual approval, no live scoring or promotion from Today.
+- [x] Consolidate Today task and Agent workload reads into a verified owner-scoped endpoint, using existing owner-filtered task and intake projections. Company operational health is admin-only and generated in background every 5 minutes; absence/age displayed in its own technical section. Full legacy reports retained for dedicated pages.
+- [x] Single genuine module failure notice rather than separate duplicate banners; no false zero or concealed failed business reads. Native signed assertion rejection logs distinguish known verification causes without logging identity, secrets, URL or body; underlying intermittent 401 cause not yet established.
+- [x] 33 backend and 8 frontend regression tests passed; synthetic mobile Chrome rendering and exact candidate-button dispatch passed. Read-only production check: 25 existing snapshot candidates still in active/held unlinked state; owner bundle plus review approximately 994 ms Alex and 58 ms Iris. No actual promotion, external sending, database mutation or new schema.
+
+## Remaining Today issues: scoped clarifications, signature freshness and WA scan (2026-11-28)
+- [x] Native signed AI clarification list and human answer routes for both employee accounts; current customer ownership AND inbound mailbox provenance, legacy Alex unbound history remains owner-scoped; other employees' questions cannot be read or answered. No Provider or send call.
+- [x] Gateway creates assertion immediately before each actual upstream attempt; bounded GET/HEAD retry for exact internal-signature rejection only. No replay on ambiguous write, unchanged 45-second signature verification and session checks. Previous intermittent production 401 cause not reproduced; this corrects a concrete stale-signature risk, not proof of original root cause.
+- [x] WA local-day touch query limits historical event scan to conservative Beijing-date envelope; all original owner/transport predicates retained. Production read-only fixed-snapshot comparison across three reference dates matched every WA group and count. Workbench 0.251–0.325 s before, 0.123–0.134 s after in direct DB benchmark.
+- [x] 76 backend tests and 8 frontend tests passed. Historical native test with hardcoded past date corrected locally; that historical file is ignored/untracked and not part of Git change. New synthetic tests include foreign-mailbox/foreign-customer/unbound rejection and no write replay. No live AI, approval, send, or production-data changes.
+- [x] At 09:03 all 23 production report snapshot files contained success data, zero errors; repeated half-hour/worker updates observed, first D7/D30/D60 cohort generated. Daily rollover and second hourly cycle require actual scheduled boundary to pass; not claimed as verified.

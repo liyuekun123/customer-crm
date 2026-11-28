@@ -121,7 +121,7 @@ def _repeat_work(conn,cutoff):
     }
 
 
-def report(conn,*,now=None,readiness=None):
+def report(conn,*,now=None,readiness=None,include_mature_cohort=True):
     now=now or dt.datetime.now()
     since_24=(now-dt.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
     since_7=(now-dt.timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
@@ -225,7 +225,7 @@ def report(conn,*,now=None,readiness=None):
         },
         "crm_sourced_24h":twenty_four,
         "crm_sourced_7d":seven_days,
-        "mature_cohort_v3":COHORT.report(conn,start=now-dt.timedelta(days=90),end=now,as_of=now),
+        **({"mature_cohort_v3":COHORT.report(conn,start=now-dt.timedelta(days=90),end=now,as_of=now)} if include_mature_cohort else {}),
         "research_efficiency":repeat,
         "provider":{
             "total_audited_calls_24h":provider_calls,

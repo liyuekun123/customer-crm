@@ -43,8 +43,10 @@ def _admin_personal_route(identity_db:str,person:dict,scope:dict)->str:
     # personal mailbox cutover. Route it to the explicit owner-only handler;
     # the legacy API has no cross-employee audit authorization.
     if scope.get("method","").upper()=="GET" and (
-            path=="/api/agent-execution-log"
+            path in ("/api/agent-execution-log","/api/daily-acquisition/report-snapshots","/api/daily-acquisition/today-results","/api/today/owner-work","/api/ai-reply/clarifications")
             or re.fullmatch(r"/api/agent-execution-log/[^/]+/[^/]+",path)):
+        return "scoped"
+    if scope.get("method","").upper()=="POST" and re.fullmatch(r"/api/ai-reply/clarifications/[^/]+/answer",path):
         return "scoped"
     cutover_ready=(os.environ.get("LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED")=="1"
         and os.environ.get("LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED")=="1")
@@ -192,7 +194,14 @@ class NativeEmployeeGate:
         try:
             person=AUTH.get_verified_user(scope["method"],_target(scope),content,
                 headers,self.identity_db,secret=self.signing_secret)
-        except (AUTH.IdentityAssertionError,ValueError,OSError):
+        except (AUTH.IdentityAssertionError,ValueError,OSError) as exc:
+            # Diagnostic classification only: never log signature, user, URL or body.
+            import logging
+            reason=str(exc) if isinstance(exc,AUTH.IdentityAssertionError) else type(exc).__name__
+            known={"Missing or malformed identity assertion","Invalid identity timestamp",
+                   "Stale identity assertion","Identity assertion does not match request"}
+            logging.getLogger(__name__).warning("employee assertion rejected: %s",
+                reason if reason in known else type(exc).__name__)
             return await _reject(scope,receive,send,401,"Invalid employee signature")
         # Share ONLY the private website inquiry attachment endpoint with
         # both verified employees; never route Iris to other legacy APIs.

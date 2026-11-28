@@ -511,10 +511,11 @@ async function initWebPush() {
 async function api(path, opts) {
   const r = await fetch(path, opts);
   if (!r.ok) {
-    let m = r.status;
-    try { const j = await r.json(); m = j.detail || JSON.stringify(j).slice(0, 200); } catch (e) {}
+    let m = r.status, code = null;
+    try { const j = await r.json(); m = j.detail || JSON.stringify(j).slice(0, 200); code = j.status; } catch (e) {}
     const error = new Error(m);
     error.status = r.status;
+    error.releaseDraining = r.status===503 && code==="release_draining";
     throw error;
   }
   return r.status === 204 ? {} : r.json();
@@ -1031,6 +1032,8 @@ async function pollUiPulse({ initial = false } = {}) {
     const transportChanged = !!(transport && oldTransport
       && transport.version !== oldTransport.version);
     uiPulseSnapshot = pulse;
+    // Recover failed Today reads only after a successful authenticated heartbeat.
+    recoverTodayOnPulse();
     // New drafts, approval decisions and SMTP results can all change the
     // visible queue. Refresh it when idle, not only on SMTP transport changes.
     const refreshed = await refreshVisibleApprovalsIfIdle({
@@ -1131,6 +1134,14 @@ function setView(v, opts = {}) {
 }
 
 // ============================================================ 顶部统计
+// Reuse today's freshly loaded owner-scoped counts on the Today view,
+// instead of launching an identical expensive workbench summary request.
+let todayHeaderSnapshot=null;
+function applyTodayHeaderCounts(counts) {
+  if (!counts) return;
+  const a=$("#actionableCount");
+  if (a) a.textContent=counts.actionable_customers ?? "—";
+}
 async function loadStats() {
   try {
     const s = await api("/api/stats");
@@ -1150,16 +1161,24 @@ async function loadStats() {
       nd.title = nn ? `${nn} 条未读系统消息` : "没有未读系统消息";
     }
   } catch (e) { $("#stats").textContent = ""; }
-  try {
-    const [w, clarification] = await Promise.all([
-      api("/api/workbench?compact=1&summary=1"),
-      api("/api/ai-reply/clarifications").catch(() => null),
-    ]);
-    const n = Number(w.counts.reply_pending || 0) + Number(w.counts.overdue || 0) + Number(w.counts.due_today || 0);
-    const a = $("#actionableCount");
-    if (a) a.textContent = w.counts.actionable_customers || 0;
-    updateAiAnswerIndicator(clarification?.counts?.pending ?? clarification?.items?.length ?? 0, n);
-  } catch (e) {}
+  if (currentView==="today") {
+    if (currentSignedActorId && todayHeaderSnapshot?.actor===currentSignedActorId
+        && Date.now()-todayHeaderSnapshot.at<60000) {
+      applyTodayHeaderCounts(todayHeaderSnapshot.counts);
+    }
+    // renderTodayContent updates this count as soon as its real read returns.
+    // The lightweight UI pulse below supplies the AI reply indicator.
+  } else {
+    try {
+      const [w, clarification] = await Promise.all([
+        api("/api/workbench?compact=1&summary=1"),
+        api("/api/ai-reply/clarifications").catch(() => null),
+      ]);
+      const n = Number(w.counts.reply_pending || 0) + Number(w.counts.overdue || 0) + Number(w.counts.due_today || 0);
+      applyTodayHeaderCounts(w.counts);
+      if (clarification) updateAiAnswerIndicator(clarification?.counts?.pending ?? clarification?.items?.length ?? 0, n);
+    } catch (e) {}
+  }
   try {
     const pulse = await api("/api/ui-pulse");
     applyUiPulseIndicators(pulse);
@@ -8552,6 +8571,7 @@ function dailyAcquisitionCardHtml(da) {
   </section>`;
 }
 let todayRenderBusy = false;
+let todayRenderPending = false;
 let agentAuditDate = beijingNowParts().date;
 let agentAuditSource = "all";
 let agentAuditRows = [];
@@ -8849,7 +8869,6 @@ async function openAgentAuditDetail(button) {
 
 // Expensive engineering diagnostics are loaded only when explicitly opened.
 // The sales funnel itself is always available and has its own read-only API.
-let todayEngineExpanded = false;
 
 async function renderWebsiteInquiryMonitor() {
   const target = $("#websiteInquiryStatus");
@@ -9184,52 +9203,208 @@ function aiHumanClarificationHtml(items) {
     cards+'</section>';
 }
 
-async function renderToday() {
-  if (todayRenderBusy) return;
-  todayRenderBusy = true;
-  const body = $("#todayBody");
-  const hadContent = !!body?.querySelector(".today-focus-card, .today-supply-card, .today-acquisition-card, .today-kpi, .wt-grid");
-  const savedScrollY = window.scrollY;
-  if (!hadContent) body.innerHTML = `<div class="empty">加载中…</div>`;
-  let w, aw, tw, oh, ad, da, supplySlo, poolResearch, sourceAudit, qualityConversion, commercialPriority, readiness, qg04Quality, qg05Feedback, qg06Novelty, qg07Review, qg08Routing, qg09Evidence, qg10Checks, qg11Supply, qg12Conversion, qg13Held, businessPipeline, aiQuestions;
-  const qs = `?wa_in_hours=${waFilter.inHours ? 1 : 0}&wa_window=${waFilter.waWindow ? 1 : 0}`;
-  const readEngine = (url) => todayEngineExpanded ? api(url).catch(() => null) : Promise.resolve(null);
+// Today-only GET recovery. A browser deadline bounds each read (including
+// any retry), and aborts its fetch rather than allowing an endless spinner.
+async function readTodayModule(url, read=api, pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),timeoutMs=(url.startsWith("/api/workbench?")||url.startsWith("/api/daily-acquisition/workbench"))?20000:8000) {
+  const controller=new AbortController();
+  const timeoutError=Object.assign(new Error("读取超时"),{status:408});
+  let timer;
+  const attempt=async()=>{
+    try { return {value:await read(url,{signal:controller.signal}),error:null}; }
+    catch (error) {
+      const retryable=(error?.status===401 && error.message==="Invalid employee signature")
+        || [502,503,504].includes(error?.status);
+      if (!retryable || controller.signal.aborted) return {value:null,error};
+      await pause(450);
+      if (controller.signal.aborted) return {value:null,error:timeoutError};
+      try { return {value:await read(url,{signal:controller.signal}),error:null}; }
+      catch (last) { return {value:null,error:last}; }
+    }
+  };
   try {
-    [w, aw, tw, oh, ad, da, supplySlo, poolResearch, sourceAudit, qualityConversion, commercialPriority, readiness, qg04Quality, qg05Feedback, qg06Novelty, qg07Review, qg08Routing, qg09Evidence, qg10Checks, qg11Supply, qg12Conversion, qg13Held, businessPipeline, aiQuestions] = await Promise.all([
-      api("/api/workbench" + qs + "&compact=1"),
-      api("/api/agent-work/queue?limit=12&compact=1"),
-      api("/api/task-work/overview?limit=8"),
-      api("/api/orchestrator/operational-health?hours=24").catch(() => null),
-      api("/api/agent-daily-activity?limit=30").catch(() => null),
-      readEngine("/api/daily-acquisition/status"),
-      readEngine("/api/acquisition/supply-slo"),
-      readEngine("/api/lanjing/pool-research/status"),
-      readEngine("/api/daily-acquisition/source-effectiveness"),
-      readEngine("/api/daily-acquisition/quality-conversion"),
-      readEngine("/api/daily-acquisition/commercial-priority"),
-      readEngine("/api/daily-acquisition/development-readiness"),
-      readEngine("/api/daily-acquisition/source-quality"),
-      readEngine("/api/daily-acquisition/strategy-feedback"),
-      readEngine("/api/daily-acquisition/search-novelty"),
-      readEngine("/api/daily-acquisition/commercial-review"),
-      readEngine("/api/daily-acquisition/ai-action-routing"),
-      readEngine("/api/daily-acquisition/independent-evidence"),
-      readEngine("/api/daily-acquisition/source-verification"),
-      readEngine("/api/daily-acquisition/buyer-supply"),
-      readEngine("/api/daily-acquisition/candidate-conversion"),
-      readEngine("/api/daily-acquisition/held-independent-watch"),
-      api("/api/daily-acquisition/workbench").catch(() => null),
-      api("/api/ai-reply/clarifications").catch(() => ({items:[]})),
-    ]);
-  } catch (e) {
-    if (!hadContent) body.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
-    else toast("今日数据刷新失败：" + e.message, "bad");
-    todayRenderBusy = false;
+    return await Promise.race([attempt(),new Promise(resolve=>{
+      timer=setTimeout(()=>{controller.abort();resolve({value:null,error:timeoutError});},timeoutMs);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+// Bound requests to two at once and report each result independently.
+async function readTodayModules(entries, read=readTodayModule, onSettled=()=>{}) {
+  const results=new Array(entries.length);
+  let next=0;
+  async function lane() {
+    while (next<entries.length) {
+      const i=next++;
+      const entry=entries[i];
+      if (!entry.url) { results[i]={value:null,error:null}; continue; }
+      try {
+        results[i]=await read(entry.url);
+        if (!results[i]?.error && results[i]?.value==null) results[i]={value:null,error:new Error("Empty module response")};
+      } catch (error) { results[i]={value:null,error}; }
+      onSettled(i,results[i]);
+    }
+  }
+  await Promise.all([lane(),lane()]);
+  return results;
+}
+
+// Recovery is actor-scoped, not a second poll loop. A successful authenticated
+// heartbeat (or return to the foreground) wakes one failed read batch. Never
+// retry writes or permanent authorization errors, never clear a real warning
+// until the corresponding read has succeeded.
+let todayRecovery=null;
+function todayTransientError(error) {
+  return !!error && ([408,502,503,504].includes(error.status)
+    || (error.status===401 && error.message==="Invalid employee signature")
+    || error.name==="TypeError");
+}
+function rememberTodayRecovery(actor,results,now=Date.now()) {
+  if (!actor) return;
+  if (!results.some(x=>todayTransientError(x?.error))) {
+    if(todayRecovery?.actor===actor) todayRecovery=null;
     return;
   }
+  todayRecovery={actor,after:now+10000};
+}
+function recoverTodayOnPulse(now=Date.now()) {
+  if (!todayRecovery) return false;
+  if (todayRecovery.actor!==currentSignedActorId) {
+    todayRecovery=null;
+    return false;
+  }
+  if (currentView!=="today" || document.hidden || todayRenderBusy || now<todayRecovery.after) return false;
+  todayRecovery=null;
+  void renderToday();
+  return true;
+}
+function todayRecoveryMessage(results) {
+  const errors=results.map(x=>x?.error).filter(Boolean);
+  if(errors.some(e=>e.releaseDraining)) return "服务正在发布，恢复后将自动重新读取。";
+  if(errors.some(todayTransientError)) return "连接暂时异常，恢复后将自动重新读取。";
+  return "";
+}
+
+function todayLoadNotice(entries,results) {
+  const failed=entries.filter((_,i)=>results[i]?.error).map(x=>x.label);
+  if (!failed.length) return "";
+  return `<div class="alert warn" role="status">部分数据暂未加载：${esc(failed.join("、"))}。未加载的数据不计为零。${esc(todayRecoveryMessage(results))} <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`;
+}
+
+function todayPartialHtml(core,results,loading=false) {
+  const [w,tw,aw,ai]=results.map(x=>x?.value);
+  const metrics=(counts,fields)=>fields.map(([key,label])=>
+    `<div class="today-focus-item"><b>${counts?.[key]==null?"—":esc(counts[key])}</b><span>${esc(label)}</span></div>`).join("");
+  const section=(label,data,fields)=>`<section class="today-focus-card"><h3>${esc(label)}</h3>
+    ${data?.counts?`<div class="today-focus-grid">${metrics(data.counts,fields)}</div>`:'<div class="faint">暂未取得数据</div>'}</section>`;
+  const rows=(title,list)=>!Array.isArray(list)?"":`<section class="card"><h3>${esc(title)}</h3>
+    ${list.slice(0,30).map(x=>`<div class="taskline"><span>${esc(x.customer_name||x.company_name||x.customer_id||"")}</span><span class="act">${esc(x.action||x.next_action||x.subject||"")}</span>${x.customer_id?`<button class="mini ghost" type="button" data-today-partial-customer="${esc(x.customer_id)}">打开客户</button>`:""}</div>`).join("")||'<div class="faint">暂无记录</div>'}</section>`;
+  return `<div class="today-partial"><div class="alert warn" role="status">${loading?"正在加载其余今日模块…":"今日页面部分模块暂不可用，以下仅显示本次已成功读取的数据。"} ${loading?"":'<button class="mini ghost" type="button" data-today-retry>重新加载</button>'}</div>
+    ${todayLoadNotice(core,results)}
+    <div class="row-flex"><button class="ghost" type="button" data-today-partial-view="approvals">待审批</button><button class="ghost" type="button" data-today-partial-view="customers">客户</button><button class="ghost" type="button" data-today-partial-view="prospects">潜客候选</button></div>
+    ${section("今日工作总览",w,[["reply_pending","客户新回复"],["overdue","逾期待办"],["due_today","今日到期"],["ready","可以继续开展"],["wa_now","现在可发WA"]])}
+    ${rows("客户新回复",w?.reply_pending)}
+    ${rows("逾期待办",w?.overdue)}
+    ${rows("今日到期",w?.due_today)}
+    ${section("人工任务总览",tw,[["human","人工工作"],["approval","待审批"]])}
+    ${rows("人工任务",tw?.human)}
+    ${section("Agent 工作队列",aw,[["human","人工工作"],["approval","待审批"]])}
+    ${rows("Agent 人工工作",aw?.human)}
+    ${section("AI 待答问题",ai,[["pending","待答问题"]])}
+    </div>`;
+}
+
+function bindTodayLoadControls(body) {
+  $$("[data-today-retry]",body).forEach(b=>{b.onclick=()=>renderToday();});
+  $$("[data-today-partial-view]",body).forEach(b=>b.addEventListener("click",()=>setView(b.dataset.todayPartialView)));
+  $$("[data-today-partial-customer]",body).forEach(b=>b.addEventListener("click",()=>openCustomerFromAnywhere(b.dataset.todayPartialCustomer)));
+}
+
+async function renderToday() {
+  if (todayRenderBusy) { todayRenderPending=true; return; }
+  todayRenderBusy=true;
+  const body=$("#todayBody");
+  if (!body) { todayRenderBusy=false; return; }
+  const hadContent=!!body.querySelector(".today-kpi");
+  if (!hadContent) body.innerHTML='<div class="empty">加载今日业务数据…</div>';
+  const actor=currentSignedActorId;
+  const stillCurrent=()=>currentView==="today" && (!actor || currentSignedActorId===actor);
+  const qs=`?wa_in_hours=${waFilter.inHours?1:0}&wa_window=${waFilter.waWindow?1:0}`;
+  const core=[
+    {url:"/api/workbench"+qs+"&compact=1",label:"今日工作总览"},
+    {url:"/api/today/owner-work",label:"本人任务及 Agent 工作"},
+    {url:"/api/ai-reply/clarifications",label:"AI 待答问题"},
+  ];
+  const optional=[
+    {url:"/api/agent-daily-activity?limit=30",label:"Agent 今日活动"},
+    {url:"/api/daily-acquisition/today-results",label:"潜客开发结果"},
+  ];
+  const primary=new Array(core.length);
+  const secondary=new Array(optional.length);
+  let rendered=false;
+  function paint() {
+    if (!stillCurrent()) return;
+    if (!primary[0]?.value?.counts) return;
+    const savedScrollY=window.scrollY;
+    const owner=primary[1];
+    const task={value:owner?.value?.task_work,error:owner?.error};
+    const agent={value:owner?.value?.agent_work,error:owner?.error};
+    const health=owner?.value?.health;
+    const healthResult={value:health?.data,meta:health};
+    const partialNotice=todayLoadNotice([...core,...optional],[...primary,...secondary]);
+    renderTodayContent(body,rendered||hadContent,savedScrollY,[primary[0],task,agent,primary[2]],[healthResult,...secondary],partialNotice);
+    rendered=true;
+  }
+  try {
+    await readTodayModules(core.slice(0,2),readTodayModule,(i,result)=>{
+      primary[i]=result;
+      // The normal layout appears as soon as the workbench itself returns.
+      paint();
+    });
+    if (!stillCurrent()) return;
+    if (!primary[0]?.value?.counts) {
+      if (hadContent && currentSignedActorId && todayHeaderSnapshot?.actor===currentSignedActorId) {
+        body.querySelector("[data-today-stale-notice]")?.remove();
+        body.insertAdjacentHTML("afterbegin",`<div class="alert warn" data-today-stale-notice>今日总览刷新失败，以下为上一次已加载的数据。${esc(todayRecoveryMessage(primary)||"请重新加载确认最新状态。")} <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
+      } else {
+        body.innerHTML=todayPartialHtml([{label:"今日工作总览"},{label:"人工任务总览"},{label:"Agent 工作队列"},{label:"AI 待答问题"}],[primary[0],{value:primary[1]?.value?.task_work,error:primary[1]?.error},{value:primary[1]?.value?.agent_work,error:primary[1]?.error},primary[2]]);
+      }
+      bindTodayLoadControls(body);
+      return;
+    }
+    await readTodayModules(core.slice(2),readTodayModule,(i,result)=>{
+      primary[i+2]=result; paint();
+    });
+    if (!stillCurrent()) return;
+    // Slow diagnostics never replace or block the already usable workbench.
+    await readTodayModules(optional,readTodayModule,(i,result)=>{
+      secondary[i]=result; paint();
+    });
+  } catch (error) {
+    if (stillCurrent()) {
+      if (!rendered) body.innerHTML=todayPartialHtml([{label:"今日工作总览"},{label:"人工任务总览"},{label:"Agent 工作队列"},{label:"AI 待答问题"}],[primary[0],{value:primary[1]?.value?.task_work,error:primary[1]?.error},{value:primary[1]?.value?.agent_work,error:primary[1]?.error},primary[2]]);
+      body.insertAdjacentHTML("afterbegin",`<div class="alert warn">今日部分数据读取失败：${esc(error.message||error)}。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
+      bindTodayLoadControls(body);
+    }
+  } finally {
+    if (stillCurrent()) rememberTodayRecovery(actor,[...primary,...secondary]);
+    todayRenderBusy=false;
+    if (todayRenderPending) { todayRenderPending=false; if (stillCurrent()) void renderToday(); }
+  }
+}
+
+function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,partialNotice) {
+  const [w,taskData,agentData,aiQuestions]=Array.from(primary,x=>x?.value);
+  const [oh,ad,businessPipeline]=Array.from(secondary,x=>x?.value);
+  const aw=agentData||{},tw=taskData||{};
+  const agentKnown=!!agentData,taskKnown=!!taskData;
+  const knownFocus=agentKnown&&taskKnown&&!!aiQuestions;
+  const modulePlaceholder=(title,result)=>`<section class="card"><h3>${esc(title)}</h3><div class="faint">${result?.error?"暂未取得数据":"正在读取此模块…"} · 不影响今日业务操作</div></section>`;
   const c = w.counts;
+  applyTodayHeaderCounts(c);
+  if (currentSignedActorId) todayHeaderSnapshot={actor:currentSignedActorId,at:Date.now(),counts:c};
+  const aiKnown=aiQuestions!=null;
   const aiPending=Array.isArray(aiQuestions?.items) ? aiQuestions.items : [];
-  updateAiAnswerIndicator(aiQuestions?.counts?.pending ?? aiPending.length,
+  if (aiKnown) updateAiAnswerIndicator(aiQuestions?.counts?.pending ?? aiPending.length,
     Number(c.reply_pending || 0) + Number(c.overdue || 0) + Number(c.due_today || 0));
   const wa = w.wa || { items: [], counts: {}, window: {}, now_bj: "" };
   const ac = aw.counts || {};
@@ -9309,7 +9484,9 @@ async function renderToday() {
     dispatch_stuck: "存在发送中状态卡住",
   };
   const opsBlockers = (opsAcceptance.blockers || []).map(x => opsBlockerLabels[x] || x);
+  const automationOpen=!!body.querySelector("#todayAutomationDetails")?.open;
   body.innerHTML = `
+    ${partialNotice}
     <div class="kpi today-kpi">
       <div class="k hot" role="button" tabindex="0" data-today-target="todayReplyCard"><div class="v">${c.reply_pending || 0}</div><div class="l">客户新回复</div></div>
       <div class="k hot" role="button" tabindex="0" data-today-target="todayOverdueCard"><div class="v">${c.overdue}</div><div class="l">逾期待办</div></div>
@@ -9335,15 +9512,15 @@ async function renderToday() {
           <h2>先处理需要你决定的事情</h2>
           <div class="faint">客户回复、逾期、今日到期和人工门禁优先；自动化后台默认收起，不抢占工作区。</div>
         </div>
-        <div class="today-focus-total"><b>${todayFocusTotal}</b><span>需要关注</span></div>
+        <div class="today-focus-total"><b>${knownFocus?todayFocusTotal:"—"}</b><span>${knownFocus?"需要关注":"部分统计未齐"}</span></div>
       </div>
       <div class="today-focus-grid">
         <button class="today-focus-item ${Number(c.reply_pending || 0) ? "hot" : ""}" data-today-target="todayReplyCard"><b>${c.reply_pending || 0}</b><span>客户新回复</span></button>
         <button class="today-focus-item ${Number(c.overdue || 0) ? "hot" : ""}" data-today-target="todayOverdueCard"><b>${c.overdue || 0}</b><span>逾期待办</span></button>
         <button class="today-focus-item ${Number(c.due_today || 0) ? "warm" : ""}" data-today-target="todayDueCard"><b>${c.due_today || 0}</b><span>今日到期</span></button>
-        <button class="today-focus-item ${humanGateTotal ? "warm" : ""}" data-today-target="todayHumanGateList"><b>${humanGateTotal}</b><span>人工工作</span></button>
-        <button class="today-focus-item" data-today-view="approvals"><b>${approvalFocusTotal}</b><span>待审批</span></button>
-        <button class="today-focus-item ${aiPending.length ? "hot" : ""}" data-today-target="todayAiClarifications"><b>${aiPending.length}</b><span>AI 待答问题</span></button>
+        <button class="today-focus-item ${humanGateTotal ? "warm" : ""}" data-today-target="todayHumanGateList"><b>${agentKnown&&taskKnown?humanGateTotal:"—"}</b><span>人工工作</span></button>
+        <button class="today-focus-item" data-today-view="approvals"><b>${agentKnown&&taskKnown?approvalFocusTotal:"—"}</b><span>待审批</span></button>
+        <button class="today-focus-item ${aiPending.length ? "hot" : ""}" data-today-target="todayAiClarifications"><b>${aiKnown?aiPending.length:"—"}</b><span>AI 待答问题</span></button>
       </div>
       ${(twHuman.length || humanItems.length) ? `<div class="today-human-gates" id="todayHumanGateList">
         <div class="today-human-title"><b>你的人工工作清单</b><span class="faint">只显示需要你亲自做的动作；内部 Worker 术语收进“技术详情”。</span></div>
@@ -9352,575 +9529,57 @@ async function renderToday() {
           ${humanItems.slice(0,5).map(x => humanWorkCardHtml(x, "agent")).join("")}
         </div>
         ${(twHuman.length + humanItems.length) > 15 ? `<div class="faint human-work-more">还有 ${twHuman.length + humanItems.length - 15} 项，请在自动化后台查看完整人工队列。</div>` : ""}
-      </div>` : `<div class="today-focus-clear">当前没有需要你亲自处理的人工工作，优先处理客户回复和到期待办。</div>`}
+      </div>` : `<div class="today-focus-clear">${agentKnown&&taskKnown?"当前没有需要你亲自处理的人工工作，优先处理客户回复和到期待办。":"人工工作统计尚未齐全，客户待办仍可正常处理。"}</div>`}
     </section>
 
-    ${aiHumanClarificationHtml(aiPending)}
-    <section class="today-pool-card" id="todayBusinessPipeline" aria-label="潜客开发业务流水线">
+    ${aiKnown?aiHumanClarificationHtml(aiPending):""}
+    <section class="today-pool-card" id="todayBusinessPipeline" aria-label="潜客开发结果">
       <div class="today-pool-title">
-        <div><h3>潜客开发流水线</h3><p>看企业能否开发、证据缺口与真实触达，不再按研发版本罗列调查结果。</p></div>
+        <div><h3>潜客开发结果</h3><p>仅展示已记录的潜客状态与开发结果，不在今日页面重新计算资格或历史审计。</p></div>
         <button class="mini primary" data-business-all-prospects>打开潜客工作台</button>
       </div>
-      ${businessPipeline ? `
-        <div class="faint">公司潜客池与研究进度向员工共享；晋升后的客户详情、邮件审批和发信主体仍按各自归属管理。</div>
+      ${businessPipeline?.headline ? `
+        <div class="faint">公司共享潜客池 · 截至 ${esc(businessPipeline.as_of||"")}</div>
         <div class="today-pool-metrics">
           ${[
-            ["近14天新发现",businessPipeline.headline?.new_14d],
-            ["目前研究中",businessPipeline.headline?.active_research],
-            ["类别开发人工审核候选",businessPipeline.conversion_priorities?.human_category_review_preflight_count],
-            ["满足自动准入预检",businessPipeline.headline?.ready_to_check],
-            ["已晋升正式 CRM",businessPipeline.headline?.promoted_to_crm],
-            ["证据暂停中",businessPipeline.headline?.held_for_evidence],
-          ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
+            ["今日新发现",businessPipeline.headline.new_today],
+            ["近14天新发现",businessPipeline.headline.new_14d],
+            ["研究及待推进",businessPipeline.headline.active_research],
+            ["已晋升 CRM",businessPipeline.headline.promoted_to_crm],
+            ["证据暂停",businessPipeline.headline.held_for_evidence],
+            ["已排除",businessPipeline.headline.rejected],
+          ].map(([label,v])=>`<div><b>${v==null?"—":esc(v)}</b><span>${esc(label)}</span></div>`).join("")}
         </div>
-        <div class="faint"><b>CRM 自主获客质量 · 最近 24 小时</b>：
-          后台执行 ${Number(businessPipeline.autonomous_acquisition_audit?.orchestration?.background_cycles||0)} 轮；
-          自动发现 ${Number(businessPipeline.autonomous_acquisition_audit?.discovery?.controller_runs_completed||0)} 轮，
-          新增候选 ${Number(businessPipeline.autonomous_acquisition_audit?.crm_sourced_24h?.crm_controller_discovered_candidates||0)} 家；
-          主体／国家／买家类型均通过 ${Number(businessPipeline.autonomous_acquisition_audit?.crm_sourced_24h?.identity_buyer_country_verified||0)} 家，
-          已核验官网联系渠道 ${Number(businessPipeline.autonomous_acquisition_audit?.crm_sourced_24h?.official_domain_verified_contact||0)} 家。
-          这些数字只统计 CRM 自己的发现记录，不包含人工提交的潜客。</div>
-        <div class="faint">效率：重复进入研究队列的候选 ${Number(businessPipeline.autonomous_acquisition_audit?.research_efficiency?.candidates_touched_at_least_twice||0)} 家；
-          Provider 总调用 ${Number(businessPipeline.autonomous_acquisition_audit?.provider?.total_audited_calls_24h||0)} 次
-          （其中获客相关 ${Number(businessPipeline.autonomous_acquisition_audit?.provider?.acquisition_named_calls_24h||0)} 次；调用记录不包含真实 Token 费用）。
-          ${Number(businessPipeline.autonomous_acquisition_audit?.discovery?.manual_api_runs||0)>0
-            ?`另有人工触发发现 ${Number(businessPipeline.autonomous_acquisition_audit.discovery.manual_api_runs)} 轮，不计入自主发现。`:""}
+        <div class="today-human-title"><b>可进入人工类别审核</b><span class="faint">后台资格结果 · 仍须实时预检及人工确认</span></div>
+        ${businessPipeline.review_candidates?.status==="missing"||!businessPipeline.review_candidates?
+          '<div class="faint">后台资格结果尚未生成。</div>':`
+          <div class="faint">可查看 ${esc(businessPipeline.review_candidates.count)} 家 · 更新 ${esc(businessPipeline.review_candidates.updated_at||"")}${businessPipeline.review_candidates.status==="stale"?" · 上次结果，须重新核验":""}</div>
+          ${(businessPipeline.review_candidates.items||[]).map(x=>`<div class="taskline">
+            <span class="act"><b>${esc(x.company_name)}</b> · ${esc(x.country||"")}</span>
+            <button class="mini primary" data-today-category-review="${esc(x.id)}">查看人工审核</button></div>`).join("")||'<div class="faint">当前已保存结果中无待审核候选。</div>'}
+        `}
+        <div class="today-human-title"><b>今日自主获客成果</b><span class="faint">公司级 Controller 成果 · Worker 更新</span></div>
+        ${businessPipeline.worker_outcomes?.data&&businessPipeline.worker_outcomes.data.business_date===businessPipeline.as_of?.slice(0,10)?`
+          <div class="faint">更新 ${esc(businessPipeline.worker_outcomes.updated_at||"")}${businessPipeline.worker_outcomes.status==="stale"?" · 旧结果":""}</div>
+          <div class="today-pool-metrics">${[["发现","discovered"],["研究","researched"],["合格","qualified"],["晋升","promoted"],["首触达草稿","first_touch_drafts"]].map(([label,key])=>`<div><b>${esc(businessPipeline.worker_outcomes.data.metrics?.[key]??"—")}</b><span>${label}</span></div>`).join("")}</div>
+        `:'<div class="faint">今日后台成果尚未更新，不计为零。</div>'}
+        <div class="today-human-title"><b>本人已晋升潜客的邮件进度</b><span class="faint">按客户去重，各阶段可能重叠</span></div>
+        <div class="today-pool-metrics">
+          ${[
+            ["本人已晋升",businessPipeline.own_promoted?.customers],
+            ["待审批",businessPipeline.own_promoted?.waiting_approval],
+            ["已定时",businessPipeline.own_promoted?.scheduled],
+            ["已发出（未确认送达）",businessPipeline.own_promoted?.sent],
+          ].map(([label,v])=>`<div><b>${v==null?"—":esc(v)}</b><span>${esc(label)}</span></div>`).join("")}
         </div>
-        ${(businessPipeline.autonomous_acquisition_audit?.warnings||[]).length?
-          `<div class="faint"><b>获客效率异常：</b>${businessPipeline.autonomous_acquisition_audit.warnings.slice(0,2).map(x=>esc(x.message)).join("；")}</div>`:""}
-        <div class="faint">${esc(businessPipeline.pipeline_alert||"继续按证据门槛推进潜客开发")}</div>
         <div class="row-flex">
-          <button class="mini ghost" data-business-all-prospects>查看全部候选（${Number(businessPipeline.headline?.discoveries_total||0)}）</button>
-          <button class="mini ghost" data-business-review-open>查看 AI 判断与人工补充意见</button>
-          <button class="mini ghost" data-today-view="approvals">处理待审批邮件（${Number(businessPipeline.mail_crm?.awaiting_approval||0)}）</button>
+          <button class="mini ghost" data-business-all-prospects>查看全部候选（${esc(businessPipeline.headline.discoveries_total)}）</button>
+          <button class="mini ghost" data-today-view="approvals">处理待审批邮件</button>
         </div>
-        <div class="today-human-title"><b>优先处理的业务阻碍</b><span class="faint">暂停候选不是立即可开发对象</span></div>
-        <div class="faint">${(businessPipeline.bottlenecks||[]).map(x=>`${esc(x.label)} ${Number(x.count||0)} 家`).join(" · ")||"当前没有明显的业务资格缺口"}</div>
-        <div class="faint">自动补齐官网产品证据：已有 ${Number(businessPipeline.official_category_supply?.eligible_for_targeted_enrichment||0)} 家接近类别准入，今日专项检索 ${Number(businessPipeline.official_category_supply?.today_attempts||0)} / ${Number(businessPipeline.official_category_supply?.daily_cap||0)} 家，取得新的可核验官网产品页 ${Number(businessPipeline.official_category_supply?.verified_new_official_pages||0)} 条。只有真正通过所有准入门槛的企业才进入人工审核。</div>
-        ${(businessPipeline.conversion_priorities?.human_category_review_preflight||[]).length ? `
-          <div class="today-human-title"><b>可进入人工类别审核</b><span class="faint">仅人工审核，自动晋升与发信均未授权</span></div>
-          ${businessPipeline.conversion_priorities.human_category_review_preflight.slice(0,10).map(x=>`
-            <div class="taskline">
-              <span class="act"><b>${esc(x.name)}</b> · ${esc(x.country||"")}
-                · 官网证据类别 ${esc((x.categories||[]).join(" / "))}
-                · ${x.hold_review?"旧产品证据门槛导致的暂停，可人工复核":"正常活跃候选"}
-              </span>
-              <button class="mini primary" data-qg07-open="${esc(x.id)}">查看人工审核</button>
-            </div>`).join("")}
-        ` : ""}
-        <div class="faint">暂停积压明细：已有官网转介但缺晋升证据 ${Number(businessPipeline.held_backlog?.verified_gateway_but_grade_blocked||0)} 家；
-          缺可靠联系人 ${Number(businessPipeline.held_backlog?.needs_verified_contact||0)} 家；
-          Provider/WA 暂停 ${Number((businessPipeline.held_backlog?.provider_retry_hold||0)+(businessPipeline.held_backlog?.wa_lookup_hold||0))} 家。
-          原复核时间已到 ${Number(businessPipeline.held_backlog?.due_for_evidence_review||0)} 家，不代表自动允许重查。
-        </div>
-        <div class="today-human-title"><b>已晋升潜客的真实开发进度</b><span class="faint">只计算由潜客发现晋升的客户</span></div>
-        <div class="row-flex">
-          <span>已晋升 <b>${Number(businessPipeline.discovery_outreach?.promoted_customers||0)}</b> 家</span>
-          <span>待审批 <b>${Number(businessPipeline.discovery_outreach?.promoted_customer_waiting_approval||0)}</b> 家</span>
-          <span>邮件已发出（未确认送达） <b>${Number(businessPipeline.discovery_outreach?.promoted_customer_sent||0)}</b> 家</span>
-          <span>有真实回复 <b>${Number(businessPipeline.discovery_outreach?.promoted_customer_with_real_reply||0)}</b> 家</span>
-          <span>退信待核查 <b>${Number(businessPipeline.discovery_outreach?.promoted_customer_bounce_pending||0)}</b> 家</span>
-        </div>
-        <div class="faint">其中业务类回复 ${Number(businessPipeline.discovery_outreach?.promoted_customer_with_business_reply||0)} 家 · 累计发生退信 ${Number(businessPipeline.discovery_outreach?.promoted_customer_bounced||0)} 家。邮件已发出只代表外发尝试，不代表实际送达；退信仅提示核查联系人，不会自动重发或判定整家公司无效。</div>
-        <div class="faint">人工类别晋升邮件：待审批 ${Number(businessPipeline.discovery_outreach?.human_category_draft_waiting||0)} 家 · 已发送 ${Number(businessPipeline.discovery_outreach?.human_category_draft_sent||0)} 家。人工批准入库后只准备待审核草稿。</div>
-        ${(businessPipeline.discovery_outreach?.customers||[]).slice(0,4).map(x=>`
-          <div class="taskline">
-            <span class="act"><b>${esc(x.name)}</b> · ${esc(x.outreach_status)}</span>
-            <button class="mini ghost" data-business-customer-open="${esc(x.customer_id)}">打开客户</button>
-          </div>`).join("")}
-        <div class="today-human-title"><b>下一步潜客开发机会</b><span class="faint">以官网原文和实际缺口排序，不按搜索次数排序</span></div>
-        ${(businessPipeline.conversion_priorities?.priorities||[]).slice(0,6).map(x=>`
-          <div class="taskline">
-            <span class="act"><b>${esc(x.name)}</b> · ${esc(x.country||"未核实国家")}
-            · ${esc(x.next_action||"继续研究")}
-            ${x.state==="on_hold"?` · 暂停中，复核 ${esc((x.next_review||"").slice(0,10)||"待定")}`:""}
-            ${x.first_party_category_evidence?.length?`
-              <div class="faint">官网类别线索：${x.first_party_category_evidence.slice(0,2).map(e=>`
-                <a href="${esc(e.source_url)}" target="_blank" rel="noopener">${esc(e.category)}</a>`).join("、")}
-                （不能证明实际采购）</div>`:""}
-            </span>
-            <button class="mini ghost" data-qg07-open="${esc(x.id)}">核实企业</button>
-          </div>`).join("")||'<div class="faint">暂无可操作的潜客，后台仍按既有策略寻找买家。</div>'}
-        <div class="faint">类别审核已面向符合来源和安全条件的企业。正式入库需要人工确认；类别适配不是采购证明，也不自动发送邮件。</div>
-        <div class="faint">${businessPipeline.mail_crm_scope === "own_mailbox_only" ? "本人客户与邮箱" : "现有 CRM 全部客户邮件"}：待审批 ${Number(businessPipeline.mail_crm?.awaiting_approval||0)} · 已排程 ${Number(businessPipeline.mail_crm?.scheduled||0)} · 已发送 ${Number(businessPipeline.mail_crm?.sent||0)} · 状态为已回复的客户 ${Number(businessPipeline.mail_crm?.customers_with_reply_status||0)}。这组数字包含原有客户，不能算作上方新潜客的转化。</div>
-      ` : '<div class="alert warn">潜客转化统计暂不可用，可打开潜客工作台继续业务操作。</div>'}
+      ` : modulePlaceholder("潜客开发结果",secondary[2])}
     </section>
 
-    <details class="today-automation" id="todayAcquisitionEngineDiagnostics" ${todayEngineExpanded?"open":""}>
-      <summary><span><b>获客引擎诊断与商业资格复核</b></span><span class="faint">搜索策略、证据来源、Provider 用量与历史研究 · 仅需要时展开</span></summary>
-      <div class="today-automation-body">
-    ${poolResearch ? `<section class="today-pool-card" aria-label="澜晶客户池AI自动研究">
-      <div class="today-pool-title"><div><b>客户池 AI 自动研究</b> <span class="pill ok">独立后台队列</span>
-        <p>按历史采购证据优先研究官网及联系人；不占人工待办，不自动发信。</p></div>
-        <span class="faint">每天最多 ${Number(poolResearch.daily_limit || 0)} 家 · 每轮 ${Number(poolResearch.batch_limit || 0)} 家</span></div>
-      <div class="today-pool-metrics">
-        <div><b>${Number(poolResearch.researched_today || 0)}</b><span>今日完成研究</span></div>
-        <div><b>${Number(poolResearch.researched_total || 0)}</b><span>累计完成</span></div>
-        <div><b>${Number(poolResearch.planned_open || 0)}</b><span>AI 待研究队列</span></div>
-        <div><b>${Number(poolResearch.research_due_now || 0)}</b><span>当前可执行</span></div>
-      </div><div class="faint">研究不等于客户合格。新公司联系权、邮箱验证和发送审批仍需独立通过。</div>
-    </section>` : ""}
-
-    ${supplySloCardHtml(supplySlo)}
-
-    ${dailyAcquisitionCardHtml(da)}
-    ${qg13Held ? `<details class="today-pool-card">
-      <summary><b>QG-13 暂停潜客独立补证</b> ·
-        搜寻 ${Number(qg13Held.total_runs||0)} 轮 ·
-        新待核实来源 ${Number(qg13Held.new_unverified_leads||0)} 条
-      </summary>
-      <div class="faint">针对已暂停但行业关联明确的潜客，按证据缺口自动检索企业登记、行业协会、展会和公开贸易线索。搜索结果仍为“待核实”，不能证明采购或解除暂停。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["今日检索企业",qg13Held.today_searches],
-          ["每日额度",qg13Held.daily_limit],
-          ["新增未核实线索",qg13Held.new_unverified_leads],
-          ["核实的独立企业登记",qg13Held.independent_registrations_verified],
-          ["核实的具体交易记录",qg13Held.new_confirmed_trade_records],
-          ["自动解除暂停",qg13Held.automatic_hold_releases],
-        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg13Held.targets||[]).map(x=>`
-        <div class="faint"><b>${esc(x.name)}</b> · ${esc(x.status)}
-          · 官网研究 ${Number(x.research_attempts||0)}/2
-          · ${esc(({
-            legal_identity_country:"需要独立确认企业主体及所在国家",
-            official_contact_source:"需要独立核实联系渠道",
-            buyer_application_or_trade:"需要独立采购或应用证据"
-          })[x.independent_gap]||"进一步补证")}
-          <div>累计新线索 ${Number(x.new_unverified_hints||0)} 条 · 复核日期 ${esc(x.next_review||"未指定")}
-          · ${esc(x.recovery?.state||"保持原有安全门槛")}</div>
-        </div>`).join("")}
-      ${(qg13Held.recent_runs||[]).slice(0,5).map(x=>`
-        <div class="faint">${esc(x.name)} · ${esc(x.status)}
-           · 本轮搜索 ${Number(x.query_count||0)} 条
-           · 新待核实线索 ${Number(x.new_unverified_hints||0)} 条</div>`).join("")}
-      ${(qg13Held.recent_unverified_sources||[]).slice(0,8).map(x=>`
-        <div class="faint"><b>${esc(x.company_name)}</b> ·
-          <a href="${esc(x.source_url)}" target="_blank" rel="noopener">
-            ${esc(x.source_title||x.source_url)}</a>
-          <div>${esc(x.raw_text||"")}</div>
-          <span>${x.source_class==="company_self_published_officiality_unproven"?
-            "第三方托管的自发布资料，独立性未证实":"搜索摘要，来源内容未核实"}</span>
-        </div>`).join("")}
-      <div class="faint">每轮最多2家、每日最多2家、每家14天冷却；不新增AI调用、不消耗官网研究次数、不自动晋升或发送邮件。</div>
-    </details>` : ""}
-    ${qg12Conversion ? `<details class="today-pool-card">
-      <summary><b>QG-12 新潜客自动补证与资格转化</b> ·
-        ${Number(qg12Conversion.cohort_count||0)} 家近期候选 ·
-        ${Number(qg12Conversion.accepted_official_channels||0)} 家具备已核验官网渠道
-      </summary>
-      <div class="faint">基于官网已保存的原始页面，自动核对已有邮箱是否真实出现在企业官网。公司同域且明确属于业务/采购部门的公共别名，可标为已核验官方转介渠道；并不证明邮箱可送达、采购了某个型号或允许自动发送。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["近期新增候选",qg12Conversion.cohort_count],
-          ["正常活跃候选",qg12Conversion.cohort_active],
-          ["暂停研究候选",qg12Conversion.cohort_held],
-          ["已核验官方渠道",qg12Conversion.accepted_official_channels],
-          ["自动核实业务转介",qg12Conversion.auto_accepted_gateways],
-          ["免费邮箱需人工确认",qg12Conversion.external_mailbox_manual_review],
-          ["类别复核条件满足",qg12Conversion.candidate_category_review_ready],
-          ["具体牌号官网证明",qg12Conversion.actual_sku_verified],
-        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg12Conversion.items||[]).slice(0,10).map(x=>`
-        <div class="faint"><b>${esc(x.company_name)}</b>
-          · ${esc(x.country_state||"国家未核验")}
-          · 官网研究 ${Number(x.research_attempts||0)}/2
-          · ${x.has_accepted_official_contact?"已核验官网渠道":"未取得足够安全联系渠道"}
-          <div>${esc(x.next_action||"等待独立证据")}</div>
-        </div>`).join("")}
-      <div class="faint">本模块不重复抓取官网、无需新增 Provider 调用，也不解除现有暂停；对外联系和正式客户晋升继续遵守原审批门槛。</div>
-    </details>` : ""}
-    ${qg11Supply ? `<details class="today-pool-card">
-      <summary><b>QG-11 新买家稳定供给</b> ·
-        近12轮新增 ${Number(qg11Supply.last_12_new_candidates||0)} 家 ·
-        连续零产出 ${Number(qg11Supply.consecutive_zero_yield_runs||0)} 轮
-      </summary>
-      <div class="faint">从真实获客转化率而不是搜索次数判断质量。连续多轮零新增时，保持国家、产品和查询上限不变，自动改用当地语言查询母粒厂、配混企业与塑料助剂分销商；后续仍须验证官网、买家资格和联系渠道。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["近12轮结果",qg11Supply.last_12_results],
-          ["近12轮新企业",qg11Supply.last_12_new_candidates],
-          ["QG-11 实际试验",qg11Supply.qg11_probes_executed],
-          ["试验整轮新增",qg11Supply.qg11_trial_whole_run_new],
-          ["已匹配老潜客事件",qg11Supply.existing_prospect_match_events],
-          ["重复域名事件",qg11Supply.duplicate_domain_events],
-          ["第三方网页可核对",qg11Supply.independent_source_verification?.company_profile_matched],
-          ["已验证采购记录",qg11Supply.independent_source_verification?.confirmed_purchase],
-        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      <div class="faint">当前搜索策略：
-        ${qg11Supply.retrieval_stagnant?"低新增触发本地化下游买家探索":"正常观察现有搜索质量"} ·
-        最多替换 1 条搜索词，不额外增加 Provider 调用或重复抓取。
-      </div>
-      ${(qg11Supply.recent_qg11_trials||[]).slice(0,4).map(x=>`
-        <div class="faint">${esc(x.id)} · ${x.probe_executed?"已执行":"未执行"}
-          · 整轮搜索结果 ${Number(x.whole_run_results||0)} 条
-          · 整轮新企业 ${Number(x.whole_run_new_candidates||0)} 家
-          <div>查询：${esc(x.query||"无")}</div>
-        </div>`).join("")}
-      <div class="faint">试验轮次的新客户数包含该轮其他查询结果，不能直接归功于本地化查询。</div>
-      <div class="faint">第三方网页入口的可访问性已纳入反馈，但贸易平台公司页不等于实际采购事实。现有 QG-04～QG-10 限流、证据等级、客户晋升和发信审批全部保留。</div>
-    </details>` : ""}
-    ${qg10Checks ? `<details class="today-pool-card">
-      <summary><b>QG-10 第三方来源自动核验</b> ·
-        已检查 ${Number(qg10Checks.total_checked||0)} 条 ·
-        网页主体符合 ${Number(qg10Checks.company_pages_matched||0)} 条
-      </summary>
-      <div class="faint">QG-09 提供搜索摘要，QG-10 限量检查第三方原始网页。只有网页上确实出现对应企业名称才记为网页主体符合；贸易平台公司介绍不能证明存在具体采购或海关报关单。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["今日网页核验",qg10Checks.today_checks],
-          ["原始网页主体符合",qg10Checks.company_pages_matched],
-          ["贸易门户企业页面",qg10Checks.trade_portal_pages_matched],
-          ["证实具体采购记录",qg10Checks.confirmed_customs_shipments],
-          ["打不开或不匹配",qg10Checks.unverified_or_inaccessible],
-          ["待核验",qg10Checks.eligible_now],
-        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg10Checks.recent||[]).slice(0,6).map(x=>`
-        <div class="faint">
-          <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.source_title||x.url)}</a>
-          · ${esc(({
-            company_page_matched:"网页主体已核对，但未证实采购",
-            blocked_url:"来源不在安全白名单",
-            fetch_failed:"页面获取失败",
-            company_mismatch:"网页企业主体未核实",
-            unavailable_page:"源网页打不开/需要登录",
-            insufficient_page_text:"网页原文不足",
-            access_challenge:"源站反爬或要求真人验证"
-          })[x.status]||x.status)}
-          ${x.excerpt?`<div>原文：${esc(x.excerpt)}</div>`:""}
-        </div>`).join("")}
-      <div class="faint">每日最多 ${Number(qg10Checks.daily_cap||6)} 次原始网页访问，独立于 AI Provider，不增加 AI Token 调用；不自动新增联系人、客户或发送邮件。</div>
-    </details>` : ""}
-    ${qg09Evidence ? `<details class="today-pool-card">
-      <summary><b>QG-09 动态搜索预算与 Provider 使用监控</b> ·
-        ${Number(qg09Evidence.metrics?.new_unverified_hints||0)} 条新线索 ·
-        今日搜索 ${Number(qg09Evidence.metrics?.today_attempts||0)} /
-        ${Number(qg09Evidence.daily_cap||0)} 家</summary>
-      <div class="faint">北京时间计日：工作日基线 8 家、周末 12 家，每轮最多 2 家、每家最多 3 次搜索，7 天内不重复。低效来源或连续失败自动限流；这些是配额上限，不代表会虚构候选凑满额度。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["今天额度剩余",qg09Evidence.budget?.daily_remaining],
-          ["累计搜索企业",qg09Evidence.metrics?.total_attempts],
-          ["新增第三方线索",qg09Evidence.metrics?.new_unverified_hints],
-          ["符合条件待搜索",qg09Evidence.eligible_now],
-          ["来源不可用",qg09Evidence.metrics?.source_unavailable],
-          ["今日预留搜索查询",qg09Evidence.budget?.query_slots_reserved_today],
-        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      <div class="faint">当前搜索策略：${esc(({
-        initial_controlled_expansion:"正常受控加量",
-        repeated_zero_new_hints:"持续零新增：自动降为每日最多4家",
-        third_party_source_error_circuit:"来源连续失败：暂时熔断",
-        source_error_recovery_probe:"熔断冷却结束：只执行1家恢复探测"
-      })[qg09Evidence.budget?.circuit_reason]||"额度保护")}</div>
-      <div class="faint"><b>AI Provider 独立预算：</b>
-        今日已审计 ${Number(qg09Evidence.provider_usage?.today_calls||0)} 次，
-        成功 ${Number(qg09Evidence.provider_usage?.today_completed||0)} 次，
-        失败 ${Number(qg09Evidence.provider_usage?.today_failed||0)} 次 ·
-        最近7天 ${Number(qg09Evidence.provider_usage?.last_7d_calls||0)} 次 ·
-        模型 ${esc(qg09Evidence.provider_usage?.latest_model||"暂无记录")} ·
-        平均响应 ${qg09Evidence.provider_usage?.avg_duration_seconds==null?"未知":Number(qg09Evidence.provider_usage.avg_duration_seconds)+" 秒"}
-      </div>
-      <div class="faint">可选后台 AI 商业分类：
-        ${qg09Evidence.provider_usage?.background_classification_allowed?
-           "可运行":"因 Provider 审计/额度或失败率，已暂缓"} ·
-        ${esc(({
-            within_background_budget:"审计正常",
-            audit_unavailable:"调用审计不可用",
-            background_global_soft_limit:"CRM 今日调用已达后台分类软阈值",
-            recent_provider_failures:"Provider 近期失败较多"
-          })[qg09Evidence.provider_usage?.background_gate_reason]||"等待监控")}
-        （不停止真实客户回复、报价审批等其他 Provider 业务）
-      </div>
-      <div class="faint">Provider 审计只覆盖 CRM 已记录的调用，<b>当前不包含真实 token 和计费金额</b>。无法据此计算准确费用；不能以“0元”冒充未知成本。</div>
-      ${(qg09Evidence.new_leads||[]).slice(0,8).map(x=>`
-        <div class="faint"><b>${esc(x.company_name)}</b> ·
-          <a href="${esc(x.source_url)}" target="_blank" rel="noopener">
-            ${esc(x.source_title||x.source_url)}
-          </a>
-          <div>${esc(x.raw_text||"")}</div>
-          <span>第三方搜索摘要 · 未验证</span>
-        </div>`).join("")}
-      <div class="faint">线索仍标记为未核实；每企业至少间隔 ${Number(qg09Evidence.candidate_recheck_days||7)} 天，30 天最多 2 次。不自动创建联系人、改变客户资格或发信。</div>
-    </details>` : ""}
-    ${qg08Routing ? `<details class="today-pool-card">
-      <summary><b>QG-08 AI 判断后的自动研究</b> ·
-        ${Number(qg08Routing.real_research_assigned||0)} 家已进入真实 Agent 研究队列 ·
-        ${Number(qg08Routing.grounded_actions||0)} 条有效 AI 建议</summary>
-      <div class="faint">高置信度建议直接用于安排额外官网证据/联系渠道研究；只有通过原有研究次数及冷却限制的任务才进入 Agent。低置信度保留人工例外处理。AI 判断不能授权晋升正式客户或发信。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["已分配真实研究任务",qg08Routing.real_research_assigned],
-          ["实际已执行研究",qg08Routing.research_executions],
-          ["AI 有效建议",qg08Routing.grounded_actions],
-          ["需人工核对",qg08Routing.human_required],
-          ["临时降频",qg08Routing.cooldown],
-        ].map(([label,val])=>`<div><b>${Number(val||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg08Routing.real_agent_research_queue||[]).slice(0,7).map(x=>`
-        <div class="faint"><b>${esc(x.company_name)}</b> · 已分配到 ${esc(x.state)} ·
-        ${esc(x.next_action||"由原有 Agent 执行官网补证")}</div>`).join("")}
-      ${(qg08Routing.research_events||[]).slice(0,5).map(x=>`
-        <div class="faint"><b>${esc(x.company_name||x.candidate_id)}</b> ·
-          ${esc(x.status)} · 研究日志 ${esc(x.agent_run_id)}
-          ${esc(x.finished_at||"")} · 未自动发信</div>`).join("")}
-      ${(qg08Routing.items||[]).filter(x=>!x.research_ready).slice(0,6).map(x=>`
-        <div class="faint">${esc(x.name)} · ${esc(x.recommended_action||"保留现有资格门槛")}</div>`).join("")}
-      <div class="faint">2 次官网研究上限、暂停保护、证据核验、AQ-02C 晋升规则与邮件审批全部保持不变。</div>
-    </details>` : ""}
-    ${qg07Review ? `<details class="today-pool-card" id="qg07ReviewBoard">
-      <summary><b>QG-07 AI 自动商业资格评估</b> ·
-        ${Number(qg07Review.candidate_count||0)} 家待分类 ·
-        ${Number(qg07Review.ai_summary?.classified||0)} 家已自动判断 ·
-        ${Number(qg07Review.ai_summary?.needs_human||0)} 家需人工处理</summary>
-      <div class="faint">AI Provider + 已接入的 JEV 技能路由依据官网原文自动判断；每日最多 ${Number(qg07Review.ai_summary?.daily_provider_cap||5)} 次 Provider 调用，每轮最多 1 家。你只需要处理证据不足、矛盾或重大商业授权。AI 判断不代表客户已采购特定产品，也不会自行入库和发信。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["已自动判断",qg07Review.ai_summary?.classified],
-          ["证据不足待复核",qg07Review.ai_summary?.needs_human],
-          ["当日调用 / 配额",`${Number(qg07Review.ai_summary?.today_provider_attempts||0)} / ${Number(qg07Review.ai_summary?.daily_provider_cap||5)}`],
-          ["错误冷却",qg07Review.ai_summary?.errors],
-        ].map(([label,n])=>`<div><b>${esc(String(n??0))}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg07Review.candidates||[]).slice(0,8).map(x=>`
-        <div class="card" data-qg07-card="${esc(x.candidate_id)}" data-qg07-hash="${esc(x.review_hash)}" style="margin:8px 0">
-          <div><b>${esc(x.company_name)}</b> · ${esc(x.country||"国家待核实")}
-            <span class="pill ${x.category_review_ready?'ok':'warn'}">
-              ${x.category_review_ready?'可以人工评价':'待补关键资料'}
-            </span>
-          </div>
-          <div class="faint">已核验的官方邮箱：${x.accepted_official_emails.length?
-            x.accepted_official_emails.map(esc).join("、"):"无"} ·
-            官网页面 ${Number(x.official_page_count||0)} 条 ·
-            类别线索 ${Number(x.application_clues_count||0)} 条 ·
-            研究 ${Number(x.research_attempts||0)} / 2 次</div>
-          ${x.blockers.length?`<div class="faint">当前缺口：${x.blockers.map(esc).join("；")}</div>`:""}
-          <div class="faint">官方证据：
-             ${(x.official_page_urls||[]).slice(0,2).map(u=>`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("；") || "尚未找到"}
-          </div>
-          ${x.ai_review ? `<div class="faint"><b>AI 结论：</b>
-            ${esc(({
-              category_worth_researching:"值得继续开展类别业务研究",
-              needs_official_contact:"需继续寻找/核对官方联系人",
-              needs_application_proof:"应用证据不足，待复核",
-              not_priority_now:"建议暂缓投入"
-            })[x.ai_review.decision]||x.ai_review.status)}
-            · ${x.ai_review.confidence!=null?"置信度 "+Math.round(Number(x.ai_review.confidence)*100)+"% · ":""}
-            ${esc(x.ai_review.reason||x.ai_review.provider_error||"正在执行官网证据复核")}
-            ${(x.ai_review.evidence_refs||[]).slice(0,3).map(ref=>`
-              <div>依据：<a href="${esc(ref.source_url)}" target="_blank" rel="noopener">${esc(ref.excerpt)}</a></div>`).join("")}
-          </div>`:`<div class="faint">AI 自动分析待执行；不需要人工启动。</div>`}
-          ${x.latest_review_current?`<div class="faint">当前人工记录：
-            ${esc(({category_worth_researching:"值得继续商业研究",needs_official_contact:"补官方联系人",needs_application_proof:"补下游应用证据",not_priority_now:"暂不优先开发"})[x.latest_review.decision]||"已记录")}
-            · ${esc(x.latest_review.created_at)}</div>`:""}
-          <div class="row-flex">
-            <button class="mini ghost" data-qg07-open="${esc(x.candidate_id)}">查看完整潜客</button>
-          </div>
-          <details><summary class="faint">人工纠正 AI 结论或补充证据（可选）</summary>
-          <div class="row-flex">
-            <select data-qg07-decision>
-              ${(x.allowed_decisions||[]).map(v=>`<option value="${esc(v)}">${esc(({
-                category_worth_researching:"值得继续研究类别业务（不入库）",
-                needs_official_contact:"补官方联系人/核验域名",
-                needs_application_proof:"补真实下游应用证据",
-                not_priority_now:"暂不作为优先开发目标"
-              })[v]||v)}</option>`).join("")}
-            </select>
-          </div>
-          <textarea rows="2" data-qg07-note placeholder="填写人工判断依据、仍需确认的问题及下一步（12–800字）"></textarea>
-          <div class="row-flex"><button class="mini ghost" data-qg07-save="${esc(x.candidate_id)}">记录人工商业判断</button>
-          <span class="faint">仅记录，不更改候选状态、不入库、不创建邮件。</span></div>
-          </details>
-        </div>`).join("")||'<div class="faint">目前没有活跃候选等待商业复核。</div>'}
-      <div class="faint">暂停或研究次数耗尽的候选继续遵守原有保护；复核记录会绑定当前证据版本，资料发生变化后需要重新判断。</div>
-    </details>` : ""}
-    ${qg06Novelty ? `<details class="today-pool-card">
-      <summary><b>QG-06 重复搜索与客户转化</b> ·
-        近 ${Number(qg06Novelty.window_hours||48)} 小时重复域名事件
-        ${Number(qg06Novelty.duplicate_domain_events||0)} 次 ·
-        待继续研究 ${Number(qg06Novelty.candidate_states?.possible_further_research||0)} 家</summary>
-      <div class="faint">只统计真正执行过的搜索词。同国家、同产品优先选择近48小时未执行关键词；已经搜索完的关键词会限流。这里的重复计数是事件数，并非重复企业的唯一数量。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["已完成获客轮次",qg06Novelty.completed_runs],
-          ["近期搜索结果",qg06Novelty.found_results],
-          ["重复域名事件占比 %",qg06Novelty.duplicate_events_per_100_results],
-          ["新入库潜客",qg06Novelty.new_candidates],
-          ["可继续调查",qg06Novelty.candidate_states?.possible_further_research],
-          ["暂停且研究次数耗尽",qg06Novelty.candidate_states?.held_exhausted],
-        ].map(([label,val])=>`<div><b>${Number(val||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg06Novelty.top_research||[]).slice(0,5).map(x=>`
-        <div class="faint">${esc(x.company_name)} · ${esc(x.country||"国家未核实")} ·
-          已研究 ${Number(x.attempts||0)} / 2 次 ·
-          建议优先核对官方应用与采购/技术联系人（需通过原有研究条件）</div>`).join("")}
-      <div class="faint">历史暂停客户不自动恢复，已耗尽次数不重置；本模块不会晋升客户、批准邮件或发送邮件。</div>
-    </details>` : ""}
-    ${qg05Feedback ? `<details class="today-pool-card">
-      <summary><b>QG-05 搜索策略效果闭环</b> ·
-        新版 ${Number(qg05Feedback.qg04?.runs||0)} 轮 ·
-        可比市场/产品样本 ${Number(qg05Feedback.matched_scopes||0)} 组</summary>
-      <div class="faint">只对同一国家、同一产品组合做前后对照。不同国家与产品的汇总仅作背景，不是策略提升的因果证明。官网联系人反映查询时的最新状态。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["旧策略轮数",qg05Feedback.baseline?.runs],
-          ["新策略轮数",qg05Feedback.qg04?.runs],
-          ["旧策略新增",qg05Feedback.baseline?.new_candidates],
-          ["新策略新增",qg05Feedback.qg04?.new_candidates],
-          ["新版后续有效联系人",qg05Feedback.qg04?.current_verified_contacts],
-          ["满足对照样本的组合",qg05Feedback.matched_scopes],
-        ].map(([label,value])=>`<div><b>${Number(value||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${qg05Feedback.matched_scopes===0 ?
-        '<div class="faint">暂无满足前后各至少 4 轮的同国家同产品样本。继续小预算验证，不提前宣称提升。</div>' : ''}
-      ${(qg05Feedback.comparisons||[]).filter(x=>x.qg04?.runs).slice(0,8).map(x=>`
-        <div class="faint">${esc(x.scope_key)} · 旧版 ${Number(x.baseline?.runs||0)} 轮 /
-          ${Number(x.baseline?.new_candidates||0)} 家，新版 ${Number(x.qg04?.runs||0)} 轮 /
-          ${Number(x.qg04?.new_candidates||0)} 家 ·
-          ${x.matched_descriptive?'达到描述性样本门槛':'样本不足'} ·
-          ${x.decision?.zero_value_streak?'零成果降预算':
-            x.decision?.mode==='collect_matched_samples'?'交替积累样本':'受控继续探索'}
-        </div>`).join("")}
-      <div class="faint">同市场连续零成果触发限额；即使某方式暂时领先，仍保留探索，不改变资格、研究次数、审批和发送规则。</div>
-    </details>` : ""}
-    ${qg04Quality ? `<details class="today-pool-card">
-      <summary><b>QG-04 来源质量与自动补量</b> ·
-        ${Number(qg04Quality.sources?.length || 0)} 个国家/来源组合 ·
-        ${Number((qg04Quality.sources||[]).filter(x=>x.cooldown_advisory).length)} 个限流建议</summary>
-      <div class="faint">根据实际抓取、首次来源证据、官网联系人和真实客户转化评估。行业来源未获取企业时，不会把后续网页搜索成果算作行业来源的贡献。样本少于5家候选时标注为不足。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["已完成获客轮次",qg04Quality.run_sample],
-          ["来源归因新潜客",(qg04Quality.sources||[]).reduce((sum,x)=>sum+Number(x.new_candidates||0),0)],
-          ["官网有效联系人",(qg04Quality.sources||[]).reduce((sum,x)=>sum+Number(x.verified_official_contacts||0),0)],
-          ["正式客户转化",(qg04Quality.sources||[]).reduce((sum,x)=>sum+Number(x.human_promoted||0),0)],
-        ].map(([label,value])=>`<div><b>${Number(value||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      ${(qg04Quality.sources||[]).filter(x=>x.attempts).sort((a,b)=>
-        Number(b.verified_official_contacts||0)-Number(a.verified_official_contacts||0))
-        .slice(0,12).map(x=>`<div class="faint">
-          ${esc(x.country||"未知")} · ${esc(x.source_id==='web_search'?'网页搜索':x.source_id)} ·
-          执行 ${Number(x.attempts)} 次，归因新增 ${Number(x.new_candidates)} 家，
-          有效联系人 ${Number(x.verified_official_contacts)} 家，
-          已转客户 ${Number(x.human_promoted)} 家
-          ${x.source_id!=='web_search' && x.source_id!=='unattributed' ? ' · 近'+Number(x.recent_window_runs||0)+'轮扫描 '+Number(x.recent_window_fetched||0)+' 条，新增 '+Number(x.recent_window_new_candidates||0)+' 家' : ''}
-          ${x.cooldown_advisory?' · <b>建议限流</b>':''}
-          ${x.fetch_not_ready?' · 来源未就绪 '+Number(x.fetch_not_ready)+' 次':''}
-        </div>`).join("")}
-      <div class="faint">来源仅临时降频并切换有界搜索，不永久删除。国家、产品、质量和邮件审批规则不改变。</div>
-    </details>` : ""}
-    ${readiness ? `<details class="today-pool-card">
-      <summary><b>QG-03 潜客开发准备度</b> · 活跃 ${Number(readiness.active_count||0)} 家
-        · 需人工类别核查 ${Number((readiness.stage_counts||{}).human_category_review_needed||0)} 家</summary>
-      <div class="faint">企业真实应用 ≠ 已采购具体型号。只认可独立官网及已验收的同域采购/技术联系人或转介邮箱；历史暂停客户不会重新消耗已用完的研究次数。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["可以继续深挖",readiness.stage_counts?.research_eligible],
-          ["官方有效联系人",readiness.stage_counts?.has_verified_official_contact],
-          ["官网明确牌号",readiness.stage_counts?.explicit_grade],
-          ["人工类别审核",readiness.stage_counts?.human_category_review_needed],
-          ["满足标准预检",readiness.stage_counts?.eligible_for_standard_guard_check],
-          ["已研究仍暂停且次数耗尽",readiness.research_effectiveness?.held_exhausted],
-        ].map(([label,n])=>`<div><b>${Number(n||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      <div class="faint">研究结果基线：已研究 ${Number(readiness.research_effectiveness?.researched_candidates||0)} 家，
-        官方有效邮箱覆盖 ${Number(readiness.research_effectiveness?.official_contact_rate_among_researched_pct||0)}%，
-        具体牌号证据覆盖 ${Number(readiness.research_effectiveness?.specific_grade_rate_among_researched_pct||0)}%。
-        此为候选快照，不代表真实采购或搜索方式因果效果。</div>
-      ${(readiness.top_active||[]).slice(0,5).map(x=>`<div class="faint">
-        ${esc(x.name||"未命名企业")} · ${esc(x.country||"未知国家")} ·
-        ${x.official_contacts?"官网有效邮箱 "+Number(x.official_contacts):"缺官网有效邮箱"} ·
-        ${x.explicit_grade_codes.length
-          ? "明确牌号："+x.explicit_grade_codes.map(esc).join("、")
-          : "仅应用/品类证据"} ·
-        ${({
-          normal_promotion_guard_review:"待标准晋升预检",
-          confirm_category_development_human_only:"需要人工商业确认",
-          contact_research_exhausted:"官网研究已达上限",
-          find_official_contact:"继续研究联系人",
-          verify_company_identity:"待核实企业主体",
-          verify_buyer_role:"待核实买家属性",
-          verify_country:"待确认国家",
-        })[x.next_action]||esc(x.next_action)}
-      </div>`).join("")}
-      <div class="faint">只有标准晋升预检通过后才能走原有 CRM 流程；此处不批准发信或证明客户采购。</div>
-    </details>` : ""}
-    ${commercialPriority ? `<details class="today-pool-card">
-      <summary><b>QG-02 高价值潜客研究方向</b>
-        · ${commercialPriority.lanjing_focus_codes?.length || 0} 个澜晶报价产品
-        · ${Number(commercialPriority.research_eligible_count||0)} 家可继续调查</summary>
-      <div class="faint">真实澜晶询价优先，历史客户资料仅作参考。每 4 次 Discovery 至多 3 次聚焦报价产品、至少 1 次探索；自动搜索不是客户采购证明，不更改联系人核验和发送审批。</div>
-      <div class="today-pool-metrics">
-        ${(commercialPriority.signals || []).slice(0,6).map(x=>`
-          <div><b>${esc(x.product_code)}</b><span>${x.lanjing_quotes
-            ? "澜晶直接报价 " + Number(x.lanjing_quotes) + " 条"
-            : "历史客户报价 " + Number(x.legacy_quotes) + " 条（低权重）"}</span></div>`).join("")}
-      </div>
-      <div class="faint">部分可继续调查的企业（排序仅帮助研究，不等于合格客户）：</div>
-      ${(commercialPriority.top_candidates||[]).filter(x=>x.ready_for_auto_research).slice(0,5).map(x=>`
-        <div class="faint">${esc(x.company_name)} · ${esc(x.country||"国家未确认")}
-          · 研究参考分 ${Number(x.research_priority_score||0)}
-          · ${x.official_grade_codes.length
-              ? "官网明确牌号："+x.official_grade_codes.map(esc).join("、")
-              : "缺明确牌号证据"}
-          · ${x.eligible_official_contact ? "已核验官方联系人" : "待核验联系人"}</div>`).join("") ||
-          '<div class="faint">暂无满足安全研究条件的企业。</div>'}
-      <div class="faint">历史暂停客户仍需满足新证据和次数上限才能恢复，研究排序不构成开发或发信授权。</div>
-    </details>` : ""}
-    ${qualityConversion ? `<details class="today-pool-card">
-      <summary><b>新潜客转化质量 · 最近 ${Number(qualityConversion.lookback_days||14)} 天</b>
-        · ${Number(qualityConversion.candidate_count||0)} 家候选
-        · ${Number((qualityConversion.stages||{}).accepted_official_contact||0)} 家有合格官方联系人</summary>
-      <div class="faint">只统计自动获客入库的企业；不同证据项目独立计数，不等于已证实采购或已经可以联系。</div>
-      <div class="today-pool-metrics">
-        ${[
-          ["买家属性符合",qualityConversion.stages?.buyer_fit],
-          ["国家已核实或较可信",qualityConversion.stages?.country_likely_or_confirmed],
-          ["具体产品证据",qualityConversion.stages?.specific_product_match],
-          ["合格官方联系人",qualityConversion.stages?.accepted_official_contact],
-          ["可首次补证研究",qualityConversion.stages?.first_research_pass_available],
-          ["已进入 CRM",qualityConversion.stages?.promoted_to_crm],
-        ].map(([label,value])=>`<div><b>${Number(value||0)}</b><span>${esc(label)}</span></div>`).join("")}
-      </div>
-      <div class="faint">首要阻碍：
-        ${Object.entries(qualityConversion.primary_blockers||{}).sort((a,b)=>b[1]-a[1]).slice(0,6)
-          .map(([k,v])=>esc(({
-            specific_product_evidence_missing:"缺具体产品证据",
-            official_relevant_contact_missing:"缺已核验联系人",
-            country_not_verified:"国家未核实",
-            company_identity_unconfirmed:"公司身份不明确",
-            buyer_fit_unconfirmed:"买家属性未核实",
-            on_hold_requires_new_evidence:"暂停待新证据",
-            rejected:"已淘汰",already_promoted:"已转入CRM",
-            requires_guard_review:"待资格复核"
-          })[k]||k)+": "+v).join(" · ")}</div>
-    </details>` : ""}
-    ${sourceAudit && sourceAudit.sample_completed_runs ? `<details class="today-pool-card">
-      <summary><b>自动获客方式实效 · 最近 ${Number(sourceAudit.lookback_days || 14)} 天</b> ·
-        已验收 ${Number(sourceAudit.sample_completed_runs || 0)} 轮 ·
-        ${(sourceAudit.sources || []).filter(x=>x.needs_alternate_source).length} 个来源建议切换</summary>
-      <div class="faint">按真实搜索结果、入库潜客及已有企业匹配评估，不以查询次数计成绩；过滤计数有不同阶段重叠。</div>
-      ${sourceAudit.outcomes?.quality_gap ? `<div class="alert warn">当前来源已新增 ${Number(sourceAudit.outcomes.new_candidates||0)} 家潜客，但合格候选为 0。后续要重点核验真实应用证据和采购联系人，不能把“入库”当成“可开发”。</div>` : ""}
-      <div class="today-pool-metrics">
-        ${(sourceAudit.sources || []).slice(0,8).map(x=>`<div>
-          <b>${Number(x.new || 0)} / ${Number(x.found || 0)}</b>
-          <span>${esc(x.country)} · ${esc(x.source_id==='web_search'?'网页搜索':x.source_id)}
-          ${x.needs_alternate_source?' · 建议换源':''}</span>
-        </div>`).join("")}
-      </div>
-      <div class="faint">各查询方式每研究 100 家官网的新潜客产出：
-      ${(sourceAudit.query_intents || []).filter(x=>x.website_researched).slice(0,5).map(x=>
-        `${esc(x.type)} ${Number(x.candidates_per_100_website_research || 0)}`).join(" · ") || "样本不足"}</div>
-    </details>` : ""}
-
-      </div>
-    </details>
-
-    <section class="today-agent-done-card">
+    ${ad?`    <section class="today-agent-done-card">
       <div class="today-agent-done-head">
         <div>
           <div class="today-focus-eyebrow">AGENT SUMMARY</div>
@@ -9940,12 +9599,13 @@ async function renderToday() {
       <div class="faint today-agent-done-more">${agentDay.scope === "employee_changes_and_shared_company_orchestrator"
         ? "上方后台完成周期属于公司共享运行状态；本人的自动业务变更只统计自己有权访问的客户，不包含其他员工客户资料。完整公司日志仅管理员可查看。"
         : "以上为管理员汇总指标；逐项任务和原始证据请在独立 Agent 日志页面查看。"}</div>
-    </section>
+    </section>` : modulePlaceholder("今日自动化概览",secondary[1])}
 
-    <details class="today-automation">
-      <summary><span><b>自动化后台</b> · Orchestrator ${esc(orchestratorLabel)} · Task ${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)} · 潜客自动 ${ac.auto || 0}</span><span class="faint">${oh ? `稳定 ${opsStableHours.toFixed(1)}h/24h · ${esc(opsLabel)} · ` : ""}AI 相关待办 ${aiRelatedCount} · 点击展开技术状态</span></summary>
+    <details class="today-automation" id="todayAutomationDetails" ${automationOpen?"open":""}>
+      <summary><span><b>自动化后台</b> · Orchestrator ${esc(orchestratorLabel)} · Task ${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)} · 潜客自动 ${agentKnown?(ac.auto||0):"—"}</span><span class="faint">${oh ? `稳定 ${opsStableHours.toFixed(1)}h/24h · ${esc(opsLabel)} · ` : ""}AI 相关待办 ${taskKnown?aiRelatedCount:"—"} · 点击展开技术状态</span></summary>
       <div class="today-automation-body">
       ${opsQuota.paused || opsQuota.phase === "half_open" || opsQuota.recovery_ramp ? `<div class="alert warn"><b>AI 额度状态：</b>${esc(opsQuota.recovery_ramp ? "已恢复，分级限流中" : opsQuota.phase === "half_open" ? "等待单实例业务探测" : opsQuota.phase === "state_unreadable" ? "状态异常，安全暂停" : "额度耗尽，等待恢复")} ${opsQuota.probe_after ? " · 下次探测 " + esc(opsQuota.probe_after) : ""}。额度熔断不关闭收信、退信同步及人工审批。</div>` : ""}
+      ${currentSignedActorId==="usr_alex"?`<div class="faint">运行健康：${secondary[0]?.meta?.updated_at?esc(secondary[0].meta.updated_at)+(secondary[0].meta.status==="stale"?" · 上次结果":""):"后台统计尚未生成"}</div>`:""}
       ${oh ? `<div class="automation-health-strip ${esc(opsStatus)}">
         <div class="automation-health-main">
           ${opsPartialFailure ? '<div class="alert warn"><b>最近调度轮次：部分失败</b> · '+esc(opsLatestRun.error)+'</div>' : ''}
@@ -9965,7 +9625,7 @@ async function renderToday() {
           <span>审批占用 <b>${Number(opsBudgetCounts.total || 0)}${opsBudget.scope==="accounts_aggregate"&&opsBudgetCaps.total==null?"（公司总量不限额）":`/${opsBudgetCaps.total ?? "—"}`}</b></span>
         </div>
       </div>` : ""}
-    <div class="card task-worker-card today-system-card">
+    ${taskKnown?`    <div class="card task-worker-card today-system-card">
       <div class="agent-work-head">
         <div>
           <h3>General Task Worker <span class="pill ${taskWorkerManaged ? "ok" : "info"}">${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)}</span></h3>
@@ -10017,7 +9677,8 @@ async function renderToday() {
         </div>`).join("") : '<div class="empty compact">暂无正式自动维护记录；无业务变更的 Orchestrator 周期不会写业务日志。</div>'}
       </div>
     </div>
-    <div class="card agent-work-card today-agent-card">
+` : modulePlaceholder("General Task Worker",primary[1])}
+    ${agentKnown?`    <div class="card agent-work-card today-agent-card">
       <div class="agent-work-head">
         <div>
           <h3>Agent 工作队列 <span class="n">CRM 决定下一步，Agent 处理到人工门禁为止</span></h3>
@@ -10057,6 +9718,7 @@ async function renderToday() {
       </div>` : ""}
       ${lastSummary ? `<div class="agent-last-run faint">最近一轮：处理 ${lastSummary.selected || 0} · 成功推进 ${lastSummary.processed || 0} · 仅研究 ${lastSummary.researched || 0} · 转人工 ${lastSummary.needs_human || 0} · 新增待审批 ${lastSummary.approval_delta || 0} · 剩余自动队列 ${lastSummary.auto_after || 0}</div>` : ""}
     </div>
+` : modulePlaceholder("Agent 工作队列",primary[2])}
       </div>
     </details>
     <div class="wt-grid">
@@ -10217,6 +9879,7 @@ async function renderToday() {
         </details></div>
     </div>`;
 
+  bindTodayLoadControls(body);
   const leadBox=$("#linkedinProcurementLeads");
   leadBox?.closest("details")?.addEventListener("toggle",async()=>{
     if(!leadBox.closest("details").open||leadBox.dataset.loaded==="1")return;
@@ -10232,14 +9895,9 @@ async function renderToday() {
     }catch(err){leadBox.textContent="采购人物线索读取失败："+err.message;}
   });
   scheduleTodayAdvanceCountdowns();
-  $$("[data-qg07-open]",body).forEach(b=>b.addEventListener("click",async()=>{
-    const previousText=b.textContent;
-    b.disabled=true;
-    b.textContent="正在打开潜客…";
-    try {
-      await openProspectForCategoryReview(b.dataset.qg07Open);
-    } catch(e) {toast("打开潜客人工审核失败："+e.message,"bad");}
-    finally {b.disabled=false;b.textContent=previousText;}
+  $$("[data-today-category-review]",body).forEach(b=>b.addEventListener("click",async()=>{
+    try { await openProspectForCategoryReview(b.dataset.todayCategoryReview); }
+    catch(e){toast("打开潜客审核失败："+e.message,"bad");}
   }));
   $$("[data-business-all-prospects]",body).forEach(b=>b.addEventListener("click",()=>{
     const view=$("#prospectWorkView");
@@ -10251,52 +9909,6 @@ async function renderToday() {
     const search=$("#prospectQ");
     if(search)search.value="";
     setView("prospects");
-  }));
-  $$("[data-business-customer-open]",body).forEach(b=>b.addEventListener("click",async()=>{
-    await openCustomerFromAnywhere(b.dataset.businessCustomerOpen);
-  }));
-  const engineDetail=$("#todayAcquisitionEngineDiagnostics");
-  engineDetail?.addEventListener("toggle",()=>{
-    if(engineDetail.open && !todayEngineExpanded) {
-      todayEngineExpanded=true;
-      renderToday().catch(e=>toast("获客诊断读取失败："+e.message,"bad"));
-    } else if(!engineDetail.open) {
-      todayEngineExpanded=false;
-    }
-  });
-  $$("[data-business-review-open]",body).forEach(b=>b.addEventListener("click",async()=>{
-    if(!todayEngineExpanded){
-      todayEngineExpanded=true;
-      await renderToday();
-    }
-    const diag=$("#todayAcquisitionEngineDiagnostics");
-    const review=$("#qg07ReviewBoard");
-    if(diag)diag.open=true;
-    if(review)review.open=true;
-    (review||diag)?.scrollIntoView({behavior:"smooth",block:"start"});
-  }));
-  $$("[data-qg07-save]",body).forEach(b=>b.addEventListener("click",async()=>{
-    const section=b.closest("[data-qg07-card]");
-    const id=b.dataset.qg07Save;
-    const decision=section?.querySelector("[data-qg07-decision]")?.value;
-    const note=section?.querySelector("[data-qg07-note]")?.value.trim()||"";
-    if(note.length<12||note.length>800){
-      toast("请填写12–800字人工意见，说明依据与下一步","bad");return;
-    }
-    if(!confirm("只记录对这家企业的商业判断，不入库、不生成待审批邮件、不发送。确认？"))return;
-    b.disabled=true;
-    try{
-      const check=await api("/api/daily-acquisition/commercial-review/"+encodeURIComponent(id));
-      if(check.review_hash!==section.dataset.qg07Hash||!check.allowed_decisions.includes(decision)){
-        toast("官方证据已变化或当前条件不足，请刷新审核","bad");return;
-      }
-      const res=await post("/api/daily-acquisition/commercial-review/"+encodeURIComponent(id),{
-        decision,review_hash:check.review_hash,note
-      });
-      toast(res.created?"人工商业判断已记录（未入库或发信）":"同一证据版本的判断已存在（未重复写入）","ok");
-      await renderToday();
-    }catch(e){toast("人工判断未保存："+e.message,"bad");}
-    finally{b.disabled=false;}
   }));
   if (hadContent) requestAnimationFrame(() => window.scrollTo(0, savedScrollY));
 
@@ -10397,7 +10009,7 @@ async function renderToday() {
     $("#dcopy").addEventListener("click", () => copy($("#dtext").value));
     $("#dclose").addEventListener("click", closeModal);
   });
-  todayRenderBusy = false;
+
 }
 
 /* ============================================================
@@ -13899,10 +13511,11 @@ function invalidateCategoryReviewReadyCache(){
 async function loadCategoryReviewReadyIds(){
   if(Date.now()<categoryReviewReadyCache.expires)return categoryReviewReadyCache.ids;
   if(categoryReviewReadyCache.pending)return categoryReviewReadyCache.pending;
-  categoryReviewReadyCache.pending=api("/api/daily-acquisition/workbench")
+  categoryReviewReadyCache.pending=api("/api/daily-acquisition/report-snapshots?kind=qualification")
     .then(data=>{
-      const rows=data?.conversion_priorities?.human_category_review_preflight||[];
-      categoryReviewReadyCache.ids=new Set(rows.map(x=>String(x.id||"")).filter(Boolean));
+      const report=data?.reports?.qualification;
+      const ids=report?.status==="ready"?report.data?.ids||[]:[];
+      categoryReviewReadyCache.ids=new Set(ids.map(x=>String(x||"")).filter(Boolean));
       categoryReviewReadyCache.expires=Date.now()+30000;
       return categoryReviewReadyCache.ids;
     }).catch(()=>{
@@ -13915,6 +13528,559 @@ async function loadCategoryReviewReadyIds(){
 }
 
 let prospectRenderSerial=0;
+// Explicit, separate diagnostics action. Today never invokes these reports.
+let prospectDiagnosticsBusy=false;
+async function renderProspectAcquisitionDiagnostics() {
+  const body=$("#prospectDiagnosticsBody"),button=$("#btnProspectDiagnostics");
+  if(!body||!button||prospectDiagnosticsBusy||currentView!=="prospects")return;
+  prospectDiagnosticsBusy=true;
+  const actor=currentSignedActorId;
+  button.disabled=true;
+  body.textContent="正在读取获客诊断与商业资格复核…";
+  try {
+    const entries=[
+      ["status","获客状态"],["supply-slo","供应时效"],["pool-research","客户池研究"],
+      ["source-effectiveness","来源效果"],["quality-conversion","质量转化"],
+      ["commercial-priority","商业优先级"],["development-readiness","开发准备"],
+      ["source-quality","来源质量"],["strategy-feedback","策略反馈"],
+      ["search-novelty","搜索去重"],["commercial-review","商业复核"],
+      ["ai-action-routing","AI 路由"],["independent-evidence","独立证据"],
+      ["source-verification","来源核验"],["buyer-supply","买家供应"],
+      ["candidate-conversion","候选转化"],["held-independent-watch","暂停观察"],
+    ];
+    const snapshot=await api("/api/daily-acquisition/report-snapshots");
+    if(currentView!=="prospects"||currentSignedActorId!==actor)return;
+    const reports=snapshot.reports||{};
+    const [da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=entries.map(([key])=>reports[key]?.data);
+    const cohort=reports.cohort;
+    const metadata=[...entries,["cohort","D7 / D30 / D60 历史转化"],["qualification","产品及资格"],["outcomes","Worker 成果"],["conversion-summary","转化总览"],["autonomy-audit","自主获客质量审计"]].filter(([key])=>reports[key]);
+    body.innerHTML=`<div class="faint">后台自动计算 · 本按钮仅重新读取已保存的结果，不触发计算。<br>
+      ${metadata.map(([key,label])=>{const r=reports[key];return esc(label)+"："+esc(r.status==="missing"?"尚未计算":r.updated_at||"未知时间")+(r.status==="stale"?"（旧结果）":"")+(r.last_error?" · 上次计算失败":"");}).join("<br>")}
+    </div>`+`
+    <details class="today-automation" id="prospectAcquisitionEngineDiagnostics" open>
+      <summary><span><b>获客引擎诊断与商业资格复核</b></span><span class="faint">搜索策略、证据来源、Provider 用量与历史研究 · 仅需要时展开</span></summary>
+      <div class="today-automation-body">
+      ${reports["conversion-summary"]?.data?`<section class="today-pool-card"><h3>潜客转化总览</h3><div class="faint">公司级开发结果 · 更新 ${esc(reports["conversion-summary"].updated_at||"")}</div>
+      <div class="today-pool-metrics">${[["晋升","promoted_customers"],["待审批","promoted_customer_waiting_approval"],["已发出","promoted_customer_sent"],["真实回复","promoted_customer_with_real_reply"],["退信待核查","promoted_customer_bounce_pending"]].map(([label,k])=>`<div><b>${esc(reports["conversion-summary"].data.discovery_outreach?.[k]??"—")}</b><span>${label}</span></div>`).join("")}</div></section>`:""}
+      ${reports["autonomy-audit"]?.data?`<section class="today-pool-card"><h3>自主获客质量 · 24小时</h3><div class="faint">更新 ${esc(reports["autonomy-audit"].updated_at||"")}</div>
+      <div class="today-pool-metrics">${[["后台周期",reports["autonomy-audit"].data.orchestration?.background_cycles],["候选发现",reports["autonomy-audit"].data.crm_sourced_24h?.crm_controller_discovered_candidates],["身份／买家／国家通过",reports["autonomy-audit"].data.crm_sourced_24h?.identity_buyer_country_verified],["官网联系人核验",reports["autonomy-audit"].data.crm_sourced_24h?.official_domain_verified_contact],["Provider 调用",reports["autonomy-audit"].data.provider?.total_audited_calls_24h]].map(([label,v])=>`<div><b>${esc(v??"—")}</b><span>${label}</span></div>`).join("")}</div></section>`:""}
+      ${cohort?.data?`<section class="today-pool-card"><h3>D7 / D30 / D60 历史转化审计</h3>
+        <div class="faint">仅成熟样本 · 更新 ${esc(cohort.updated_at||"")} · 不包含人工发现</div>
+        <div class="today-pool-metrics">${Object.entries(cohort.data.windows||{}).map(([name,w])=>`<div><b>${esc(name)}</b><span>成熟样本 ${esc(w.mature_candidates)} · 晋升 ${esc(w.metrics?.promoted?.numerator??"—")} · 草稿 ${esc(w.metrics?.drafted?.numerator??"—")} · 发出 ${esc(w.metrics?.sent?.numerator??"—")} · 回复 ${esc(w.metrics?.replied?.numerator??"—")}</span></div>`).join("")}</div></section>`:""}
+
+    ${poolResearch ? `<section class="today-pool-card" aria-label="澜晶客户池AI自动研究">
+      <div class="today-pool-title"><div><b>客户池 AI 自动研究</b> <span class="pill ok">独立后台队列</span>
+        <p>按历史采购证据优先研究官网及联系人；不占人工待办，不自动发信。</p></div>
+        <span class="faint">每天最多 ${Number(poolResearch.daily_limit || 0)} 家 · 每轮 ${Number(poolResearch.batch_limit || 0)} 家</span></div>
+      <div class="today-pool-metrics">
+        <div><b>${Number(poolResearch.researched_today || 0)}</b><span>今日完成研究</span></div>
+        <div><b>${Number(poolResearch.researched_total || 0)}</b><span>累计完成</span></div>
+        <div><b>${Number(poolResearch.planned_open || 0)}</b><span>AI 待研究队列</span></div>
+        <div><b>${Number(poolResearch.research_due_now || 0)}</b><span>当前可执行</span></div>
+      </div><div class="faint">研究不等于客户合格。新公司联系权、邮箱验证和发送审批仍需独立通过。</div>
+    </section>` : ""}
+
+    ${reports["supply-slo"]?supplySloCardHtml(supplySlo):""}
+
+    ${reports.status?dailyAcquisitionCardHtml(da):""}
+    ${qg13Held ? `<details class="today-pool-card">
+      <summary><b>QG-13 暂停潜客独立补证</b> ·
+        搜寻 ${Number(qg13Held.total_runs||0)} 轮 ·
+        新待核实来源 ${Number(qg13Held.new_unverified_leads||0)} 条
+      </summary>
+      <div class="faint">针对已暂停但行业关联明确的潜客，按证据缺口自动检索企业登记、行业协会、展会和公开贸易线索。搜索结果仍为“待核实”，不能证明采购或解除暂停。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["今日检索企业",qg13Held.today_searches],
+          ["每日额度",qg13Held.daily_limit],
+          ["新增未核实线索",qg13Held.new_unverified_leads],
+          ["核实的独立企业登记",qg13Held.independent_registrations_verified],
+          ["核实的具体交易记录",qg13Held.new_confirmed_trade_records],
+          ["自动解除暂停",qg13Held.automatic_hold_releases],
+        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg13Held.targets||[]).map(x=>`
+        <div class="faint"><b>${esc(x.name)}</b> · ${esc(x.status)}
+          · 官网研究 ${Number(x.research_attempts||0)}/2
+          · ${esc(({
+            legal_identity_country:"需要独立确认企业主体及所在国家",
+            official_contact_source:"需要独立核实联系渠道",
+            buyer_application_or_trade:"需要独立采购或应用证据"
+          })[x.independent_gap]||"进一步补证")}
+          <div>累计新线索 ${Number(x.new_unverified_hints||0)} 条 · 复核日期 ${esc(x.next_review||"未指定")}
+          · ${esc(x.recovery?.state||"保持原有安全门槛")}</div>
+        </div>`).join("")}
+      ${(qg13Held.recent_runs||[]).slice(0,5).map(x=>`
+        <div class="faint">${esc(x.name)} · ${esc(x.status)}
+           · 本轮搜索 ${Number(x.query_count||0)} 条
+           · 新待核实线索 ${Number(x.new_unverified_hints||0)} 条</div>`).join("")}
+      ${(qg13Held.recent_unverified_sources||[]).slice(0,8).map(x=>`
+        <div class="faint"><b>${esc(x.company_name)}</b> ·
+          <a href="${esc(x.source_url)}" target="_blank" rel="noopener">
+            ${esc(x.source_title||x.source_url)}</a>
+          <div>${esc(x.raw_text||"")}</div>
+          <span>${x.source_class==="company_self_published_officiality_unproven"?
+            "第三方托管的自发布资料，独立性未证实":"搜索摘要，来源内容未核实"}</span>
+        </div>`).join("")}
+      <div class="faint">每轮最多2家、每日最多2家、每家14天冷却；不新增AI调用、不消耗官网研究次数、不自动晋升或发送邮件。</div>
+    </details>` : ""}
+    ${qg12Conversion ? `<details class="today-pool-card">
+      <summary><b>QG-12 新潜客自动补证与资格转化</b> ·
+        ${Number(qg12Conversion.cohort_count||0)} 家近期候选 ·
+        ${Number(qg12Conversion.accepted_official_channels||0)} 家具备已核验官网渠道
+      </summary>
+      <div class="faint">基于官网已保存的原始页面，自动核对已有邮箱是否真实出现在企业官网。公司同域且明确属于业务/采购部门的公共别名，可标为已核验官方转介渠道；并不证明邮箱可送达、采购了某个型号或允许自动发送。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["近期新增候选",qg12Conversion.cohort_count],
+          ["正常活跃候选",qg12Conversion.cohort_active],
+          ["暂停研究候选",qg12Conversion.cohort_held],
+          ["已核验官方渠道",qg12Conversion.accepted_official_channels],
+          ["自动核实业务转介",qg12Conversion.auto_accepted_gateways],
+          ["免费邮箱需人工确认",qg12Conversion.external_mailbox_manual_review],
+          ["类别复核条件满足",qg12Conversion.candidate_category_review_ready],
+          ["具体牌号官网证明",qg12Conversion.actual_sku_verified],
+        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg12Conversion.items||[]).slice(0,10).map(x=>`
+        <div class="faint"><b>${esc(x.company_name)}</b>
+          · ${esc(x.country_state||"国家未核验")}
+          · 官网研究 ${Number(x.research_attempts||0)}/2
+          · ${x.has_accepted_official_contact?"已核验官网渠道":"未取得足够安全联系渠道"}
+          <div>${esc(x.next_action||"等待独立证据")}</div>
+        </div>`).join("")}
+      <div class="faint">本模块不重复抓取官网、无需新增 Provider 调用，也不解除现有暂停；对外联系和正式客户晋升继续遵守原审批门槛。</div>
+    </details>` : ""}
+    ${qg11Supply ? `<details class="today-pool-card">
+      <summary><b>QG-11 新买家稳定供给</b> ·
+        近12轮新增 ${Number(qg11Supply.last_12_new_candidates||0)} 家 ·
+        连续零产出 ${Number(qg11Supply.consecutive_zero_yield_runs||0)} 轮
+      </summary>
+      <div class="faint">从真实获客转化率而不是搜索次数判断质量。连续多轮零新增时，保持国家、产品和查询上限不变，自动改用当地语言查询母粒厂、配混企业与塑料助剂分销商；后续仍须验证官网、买家资格和联系渠道。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["近12轮结果",qg11Supply.last_12_results],
+          ["近12轮新企业",qg11Supply.last_12_new_candidates],
+          ["QG-11 实际试验",qg11Supply.qg11_probes_executed],
+          ["试验整轮新增",qg11Supply.qg11_trial_whole_run_new],
+          ["已匹配老潜客事件",qg11Supply.existing_prospect_match_events],
+          ["重复域名事件",qg11Supply.duplicate_domain_events],
+          ["第三方网页可核对",qg11Supply.independent_source_verification?.company_profile_matched],
+          ["已验证采购记录",qg11Supply.independent_source_verification?.confirmed_purchase],
+        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      <div class="faint">当前搜索策略：
+        ${qg11Supply.retrieval_stagnant?"低新增触发本地化下游买家探索":"正常观察现有搜索质量"} ·
+        最多替换 1 条搜索词，不额外增加 Provider 调用或重复抓取。
+      </div>
+      ${(qg11Supply.recent_qg11_trials||[]).slice(0,4).map(x=>`
+        <div class="faint">${esc(x.id)} · ${x.probe_executed?"已执行":"未执行"}
+          · 整轮搜索结果 ${Number(x.whole_run_results||0)} 条
+          · 整轮新企业 ${Number(x.whole_run_new_candidates||0)} 家
+          <div>查询：${esc(x.query||"无")}</div>
+        </div>`).join("")}
+      <div class="faint">试验轮次的新客户数包含该轮其他查询结果，不能直接归功于本地化查询。</div>
+      <div class="faint">第三方网页入口的可访问性已纳入反馈，但贸易平台公司页不等于实际采购事实。现有 QG-04～QG-10 限流、证据等级、客户晋升和发信审批全部保留。</div>
+    </details>` : ""}
+    ${qg10Checks ? `<details class="today-pool-card">
+      <summary><b>QG-10 第三方来源自动核验</b> ·
+        已检查 ${Number(qg10Checks.total_checked||0)} 条 ·
+        网页主体符合 ${Number(qg10Checks.company_pages_matched||0)} 条
+      </summary>
+      <div class="faint">QG-09 提供搜索摘要，QG-10 限量检查第三方原始网页。只有网页上确实出现对应企业名称才记为网页主体符合；贸易平台公司介绍不能证明存在具体采购或海关报关单。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["今日网页核验",qg10Checks.today_checks],
+          ["原始网页主体符合",qg10Checks.company_pages_matched],
+          ["贸易门户企业页面",qg10Checks.trade_portal_pages_matched],
+          ["证实具体采购记录",qg10Checks.confirmed_customs_shipments],
+          ["打不开或不匹配",qg10Checks.unverified_or_inaccessible],
+          ["待核验",qg10Checks.eligible_now],
+        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg10Checks.recent||[]).slice(0,6).map(x=>`
+        <div class="faint">
+          <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.source_title||x.url)}</a>
+          · ${esc(({
+            company_page_matched:"网页主体已核对，但未证实采购",
+            blocked_url:"来源不在安全白名单",
+            fetch_failed:"页面获取失败",
+            company_mismatch:"网页企业主体未核实",
+            unavailable_page:"源网页打不开/需要登录",
+            insufficient_page_text:"网页原文不足",
+            access_challenge:"源站反爬或要求真人验证"
+          })[x.status]||x.status)}
+          ${x.excerpt?`<div>原文：${esc(x.excerpt)}</div>`:""}
+        </div>`).join("")}
+      <div class="faint">每日最多 ${Number(qg10Checks.daily_cap||6)} 次原始网页访问，独立于 AI Provider，不增加 AI Token 调用；不自动新增联系人、客户或发送邮件。</div>
+    </details>` : ""}
+    ${qg09Evidence ? `<details class="today-pool-card">
+      <summary><b>QG-09 动态搜索预算与 Provider 使用监控</b> ·
+        ${Number(qg09Evidence.metrics?.new_unverified_hints||0)} 条新线索 ·
+        今日搜索 ${Number(qg09Evidence.metrics?.today_attempts||0)} /
+        ${Number(qg09Evidence.daily_cap||0)} 家</summary>
+      <div class="faint">北京时间计日：工作日基线 8 家、周末 12 家，每轮最多 2 家、每家最多 3 次搜索，7 天内不重复。低效来源或连续失败自动限流；这些是配额上限，不代表会虚构候选凑满额度。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["今天额度剩余",qg09Evidence.budget?.daily_remaining],
+          ["累计搜索企业",qg09Evidence.metrics?.total_attempts],
+          ["新增第三方线索",qg09Evidence.metrics?.new_unverified_hints],
+          ["符合条件待搜索",qg09Evidence.eligible_now],
+          ["来源不可用",qg09Evidence.metrics?.source_unavailable],
+          ["今日预留搜索查询",qg09Evidence.budget?.query_slots_reserved_today],
+        ].map(([label,v])=>`<div><b>${Number(v||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      <div class="faint">当前搜索策略：${esc(({
+        initial_controlled_expansion:"正常受控加量",
+        repeated_zero_new_hints:"持续零新增：自动降为每日最多4家",
+        third_party_source_error_circuit:"来源连续失败：暂时熔断",
+        source_error_recovery_probe:"熔断冷却结束：只执行1家恢复探测"
+      })[qg09Evidence.budget?.circuit_reason]||"额度保护")}</div>
+      <div class="faint"><b>AI Provider 独立预算：</b>
+        今日已审计 ${Number(qg09Evidence.provider_usage?.today_calls||0)} 次，
+        成功 ${Number(qg09Evidence.provider_usage?.today_completed||0)} 次，
+        失败 ${Number(qg09Evidence.provider_usage?.today_failed||0)} 次 ·
+        最近7天 ${Number(qg09Evidence.provider_usage?.last_7d_calls||0)} 次 ·
+        模型 ${esc(qg09Evidence.provider_usage?.latest_model||"暂无记录")} ·
+        平均响应 ${qg09Evidence.provider_usage?.avg_duration_seconds==null?"未知":Number(qg09Evidence.provider_usage.avg_duration_seconds)+" 秒"}
+      </div>
+      <div class="faint">可选后台 AI 商业分类：
+        ${qg09Evidence.provider_usage?.background_classification_allowed?
+           "可运行":"因 Provider 审计/额度或失败率，已暂缓"} ·
+        ${esc(({
+            within_background_budget:"审计正常",
+            audit_unavailable:"调用审计不可用",
+            background_global_soft_limit:"CRM 今日调用已达后台分类软阈值",
+            recent_provider_failures:"Provider 近期失败较多"
+          })[qg09Evidence.provider_usage?.background_gate_reason]||"等待监控")}
+        （不停止真实客户回复、报价审批等其他 Provider 业务）
+      </div>
+      <div class="faint">Provider 审计只覆盖 CRM 已记录的调用，<b>当前不包含真实 token 和计费金额</b>。无法据此计算准确费用；不能以“0元”冒充未知成本。</div>
+      ${(qg09Evidence.new_leads||[]).slice(0,8).map(x=>`
+        <div class="faint"><b>${esc(x.company_name)}</b> ·
+          <a href="${esc(x.source_url)}" target="_blank" rel="noopener">
+            ${esc(x.source_title||x.source_url)}
+          </a>
+          <div>${esc(x.raw_text||"")}</div>
+          <span>第三方搜索摘要 · 未验证</span>
+        </div>`).join("")}
+      <div class="faint">线索仍标记为未核实；每企业至少间隔 ${Number(qg09Evidence.candidate_recheck_days||7)} 天，30 天最多 2 次。不自动创建联系人、改变客户资格或发信。</div>
+    </details>` : ""}
+    ${qg08Routing ? `<details class="today-pool-card">
+      <summary><b>QG-08 AI 判断后的自动研究</b> ·
+        ${qg08Routing.real_research_assigned==null?"真实队列数量未记录":Number(qg08Routing.real_research_assigned)+" 家已进入真实 Agent 研究队列"} ·
+        ${Number(qg08Routing.grounded_actions||0)} 条有效 AI 建议</summary>
+      <div class="faint">高置信度建议直接用于安排额外官网证据/联系渠道研究；只有通过原有研究次数及冷却限制的任务才进入 Agent。低置信度保留人工例外处理。AI 判断不能授权晋升正式客户或发信。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["已分配真实研究任务",qg08Routing.real_research_assigned],
+          ["实际已执行研究",qg08Routing.research_executions],
+          ["AI 有效建议",qg08Routing.grounded_actions],
+          ["需人工核对",qg08Routing.human_required],
+          ["临时降频",qg08Routing.cooldown],
+        ].map(([label,val])=>`<div><b>${val==null?"—":esc(val)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg08Routing.real_agent_research_queue||[]).slice(0,7).map(x=>`
+        <div class="faint"><b>${esc(x.company_name)}</b> · 已分配到 ${esc(x.state)} ·
+        ${esc(x.next_action||"由原有 Agent 执行官网补证")}</div>`).join("")}
+      ${(qg08Routing.research_events||[]).slice(0,5).map(x=>`
+        <div class="faint"><b>${esc(x.company_name||x.candidate_id)}</b> ·
+          ${esc(x.status)} · 研究日志 ${esc(x.agent_run_id)}
+          ${esc(x.finished_at||"")} · 未自动发信</div>`).join("")}
+      ${(qg08Routing.items||[]).filter(x=>!x.research_ready).slice(0,6).map(x=>`
+        <div class="faint">${esc(x.name)} · ${esc(x.recommended_action||"保留现有资格门槛")}</div>`).join("")}
+      <div class="faint">2 次官网研究上限、暂停保护、证据核验、AQ-02C 晋升规则与邮件审批全部保持不变。</div>
+    </details>` : ""}
+    ${qg07Review ? `<details class="today-pool-card" id="qg07ReviewBoard">
+      <summary><b>QG-07 AI 自动商业资格评估</b> ·
+        ${Number(qg07Review.candidate_count||0)} 家待分类 ·
+        ${Number(qg07Review.ai_summary?.classified||0)} 家已自动判断 ·
+        ${Number(qg07Review.ai_summary?.needs_human||0)} 家需人工处理</summary>
+      <div class="faint">AI Provider + 已接入的 JEV 技能路由依据官网原文自动判断；每日最多 ${Number(qg07Review.ai_summary?.daily_provider_cap||5)} 次 Provider 调用，每轮最多 1 家。你只需要处理证据不足、矛盾或重大商业授权。AI 判断不代表客户已采购特定产品，也不会自行入库和发信。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["已自动判断",qg07Review.ai_summary?.classified],
+          ["证据不足待复核",qg07Review.ai_summary?.needs_human],
+          ["当日调用 / 配额",`${Number(qg07Review.ai_summary?.today_provider_attempts||0)} / ${Number(qg07Review.ai_summary?.daily_provider_cap||5)}`],
+          ["错误冷却",qg07Review.ai_summary?.errors],
+        ].map(([label,n])=>`<div><b>${esc(String(n??0))}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg07Review.candidates||[]).slice(0,8).map(x=>`
+        <div class="card" data-qg07-card="${esc(x.candidate_id)}" data-qg07-hash="${esc(x.review_hash)}" style="margin:8px 0">
+          <div><b>${esc(x.company_name)}</b> · ${esc(x.country||"国家待核实")}
+            <span class="pill ${x.category_review_ready?'ok':'warn'}">
+              ${x.category_review_ready?'可以人工评价':'待补关键资料'}
+            </span>
+          </div>
+          <div class="faint">已核验的官方邮箱：${x.accepted_official_emails.length?
+            x.accepted_official_emails.map(esc).join("、"):"无"} ·
+            官网页面 ${Number(x.official_page_count||0)} 条 ·
+            类别线索 ${Number(x.application_clues_count||0)} 条 ·
+            研究 ${Number(x.research_attempts||0)} / 2 次</div>
+          ${x.blockers.length?`<div class="faint">当前缺口：${x.blockers.map(esc).join("；")}</div>`:""}
+          <div class="faint">官方证据：
+             ${(x.official_page_urls||[]).slice(0,2).map(u=>`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join("；") || "尚未找到"}
+          </div>
+          ${x.ai_review ? `<div class="faint"><b>AI 结论：</b>
+            ${esc(({
+              category_worth_researching:"值得继续开展类别业务研究",
+              needs_official_contact:"需继续寻找/核对官方联系人",
+              needs_application_proof:"应用证据不足，待复核",
+              not_priority_now:"建议暂缓投入"
+            })[x.ai_review.decision]||x.ai_review.status)}
+            · ${x.ai_review.confidence!=null?"置信度 "+Math.round(Number(x.ai_review.confidence)*100)+"% · ":""}
+            ${esc(x.ai_review.reason||x.ai_review.provider_error||"正在执行官网证据复核")}
+            ${(x.ai_review.evidence_refs||[]).slice(0,3).map(ref=>`
+              <div>依据：<a href="${esc(ref.source_url)}" target="_blank" rel="noopener">${esc(ref.excerpt)}</a></div>`).join("")}
+          </div>`:`<div class="faint">AI 自动分析待执行；不需要人工启动。</div>`}
+          ${x.latest_review_current?`<div class="faint">当前人工记录：
+            ${esc(({category_worth_researching:"值得继续商业研究",needs_official_contact:"补官方联系人",needs_application_proof:"补下游应用证据",not_priority_now:"暂不优先开发"})[x.latest_review.decision]||"已记录")}
+            · ${esc(x.latest_review.created_at)}</div>`:""}
+          <div class="row-flex">
+            <button class="mini ghost" data-qg07-open="${esc(x.candidate_id)}">查看完整潜客</button>
+          </div>
+          <details><summary class="faint">人工纠正 AI 结论或补充证据（可选）</summary>
+          <div class="row-flex">
+            <select data-qg07-decision>
+              ${(x.allowed_decisions||[]).map(v=>`<option value="${esc(v)}">${esc(({
+                category_worth_researching:"值得继续研究类别业务（不入库）",
+                needs_official_contact:"补官方联系人/核验域名",
+                needs_application_proof:"补真实下游应用证据",
+                not_priority_now:"暂不作为优先开发目标"
+              })[v]||v)}</option>`).join("")}
+            </select>
+          </div>
+          <textarea rows="2" data-qg07-note placeholder="填写人工判断依据、仍需确认的问题及下一步（12–800字）"></textarea>
+          <div class="row-flex"><button class="mini ghost" data-qg07-save="${esc(x.candidate_id)}">记录人工商业判断</button>
+          <span class="faint">仅记录，不更改候选状态、不入库、不创建邮件。</span></div>
+          </details>
+        </div>`).join("")||'<div class="faint">目前没有活跃候选等待商业复核。</div>'}
+      <div class="faint">暂停或研究次数耗尽的候选继续遵守原有保护；复核记录会绑定当前证据版本，资料发生变化后需要重新判断。</div>
+    </details>` : ""}
+    ${qg06Novelty ? `<details class="today-pool-card">
+      <summary><b>QG-06 重复搜索与客户转化</b> ·
+        近 ${Number(qg06Novelty.window_hours||48)} 小时重复域名事件
+        ${Number(qg06Novelty.duplicate_domain_events||0)} 次 ·
+        待继续研究 ${Number(qg06Novelty.candidate_states?.possible_further_research||0)} 家</summary>
+      <div class="faint">只统计真正执行过的搜索词。同国家、同产品优先选择近48小时未执行关键词；已经搜索完的关键词会限流。这里的重复计数是事件数，并非重复企业的唯一数量。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["已完成获客轮次",qg06Novelty.completed_runs],
+          ["近期搜索结果",qg06Novelty.found_results],
+          ["重复域名事件占比 %",qg06Novelty.duplicate_events_per_100_results],
+          ["新入库潜客",qg06Novelty.new_candidates],
+          ["可继续调查",qg06Novelty.candidate_states?.possible_further_research],
+          ["暂停且研究次数耗尽",qg06Novelty.candidate_states?.held_exhausted],
+        ].map(([label,val])=>`<div><b>${Number(val||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg06Novelty.top_research||[]).slice(0,5).map(x=>`
+        <div class="faint">${esc(x.company_name)} · ${esc(x.country||"国家未核实")} ·
+          已研究 ${Number(x.attempts||0)} / 2 次 ·
+          建议优先核对官方应用与采购/技术联系人（需通过原有研究条件）</div>`).join("")}
+      <div class="faint">历史暂停客户不自动恢复，已耗尽次数不重置；本模块不会晋升客户、批准邮件或发送邮件。</div>
+    </details>` : ""}
+    ${qg05Feedback ? `<details class="today-pool-card">
+      <summary><b>QG-05 搜索策略效果闭环</b> ·
+        新版 ${Number(qg05Feedback.qg04?.runs||0)} 轮 ·
+        可比市场/产品样本 ${Number(qg05Feedback.matched_scopes||0)} 组</summary>
+      <div class="faint">只对同一国家、同一产品组合做前后对照。不同国家与产品的汇总仅作背景，不是策略提升的因果证明。官网联系人反映查询时的最新状态。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["旧策略轮数",qg05Feedback.baseline?.runs],
+          ["新策略轮数",qg05Feedback.qg04?.runs],
+          ["旧策略新增",qg05Feedback.baseline?.new_candidates],
+          ["新策略新增",qg05Feedback.qg04?.new_candidates],
+          ["新版后续有效联系人",qg05Feedback.qg04?.current_verified_contacts],
+          ["满足对照样本的组合",qg05Feedback.matched_scopes],
+        ].map(([label,value])=>`<div><b>${Number(value||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${qg05Feedback.matched_scopes===0 ?
+        '<div class="faint">暂无满足前后各至少 4 轮的同国家同产品样本。继续小预算验证，不提前宣称提升。</div>' : ''}
+      ${(qg05Feedback.comparisons||[]).filter(x=>x.qg04?.runs).slice(0,8).map(x=>`
+        <div class="faint">${esc(x.scope_key)} · 旧版 ${Number(x.baseline?.runs||0)} 轮 /
+          ${Number(x.baseline?.new_candidates||0)} 家，新版 ${Number(x.qg04?.runs||0)} 轮 /
+          ${Number(x.qg04?.new_candidates||0)} 家 ·
+          ${x.matched_descriptive?'达到描述性样本门槛':'样本不足'} ·
+          ${x.decision?.zero_value_streak?'零成果降预算':
+            x.decision?.mode==='collect_matched_samples'?'交替积累样本':'受控继续探索'}
+        </div>`).join("")}
+      <div class="faint">同市场连续零成果触发限额；即使某方式暂时领先，仍保留探索，不改变资格、研究次数、审批和发送规则。</div>
+    </details>` : ""}
+    ${qg04Quality ? `<details class="today-pool-card">
+      <summary><b>QG-04 来源质量与自动补量</b> ·
+        ${Number(qg04Quality.sources?.length || 0)} 个国家/来源组合 ·
+        ${Number((qg04Quality.sources||[]).filter(x=>x.cooldown_advisory).length)} 个限流建议</summary>
+      <div class="faint">根据实际抓取、首次来源证据、官网联系人和真实客户转化评估。行业来源未获取企业时，不会把后续网页搜索成果算作行业来源的贡献。样本少于5家候选时标注为不足。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["已完成获客轮次",qg04Quality.run_sample],
+          ["来源归因新潜客",(qg04Quality.sources||[]).reduce((sum,x)=>sum+Number(x.new_candidates||0),0)],
+          ["官网有效联系人",(qg04Quality.sources||[]).reduce((sum,x)=>sum+Number(x.verified_official_contacts||0),0)],
+          ["正式客户转化",(qg04Quality.sources||[]).reduce((sum,x)=>sum+Number(x.human_promoted||0),0)],
+        ].map(([label,value])=>`<div><b>${Number(value||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      ${(qg04Quality.sources||[]).filter(x=>x.attempts).sort((a,b)=>
+        Number(b.verified_official_contacts||0)-Number(a.verified_official_contacts||0))
+        .slice(0,12).map(x=>`<div class="faint">
+          ${esc(x.country||"未知")} · ${esc(x.source_id==='web_search'?'网页搜索':x.source_id)} ·
+          执行 ${Number(x.attempts)} 次，归因新增 ${Number(x.new_candidates)} 家，
+          有效联系人 ${Number(x.verified_official_contacts)} 家，
+          已转客户 ${Number(x.human_promoted)} 家
+          ${x.source_id!=='web_search' && x.source_id!=='unattributed' ? ' · 近'+Number(x.recent_window_runs||0)+'轮扫描 '+Number(x.recent_window_fetched||0)+' 条，新增 '+Number(x.recent_window_new_candidates||0)+' 家' : ''}
+          ${x.cooldown_advisory?' · <b>建议限流</b>':''}
+          ${x.fetch_not_ready?' · 来源未就绪 '+Number(x.fetch_not_ready)+' 次':''}
+        </div>`).join("")}
+      <div class="faint">来源仅临时降频并切换有界搜索，不永久删除。国家、产品、质量和邮件审批规则不改变。</div>
+    </details>` : ""}
+    ${readiness ? `<details class="today-pool-card">
+      <summary><b>QG-03 潜客开发准备度</b> · 活跃 ${Number(readiness.active_count||0)} 家
+        · 需人工类别核查 ${Number((readiness.stage_counts||{}).human_category_review_needed||0)} 家</summary>
+      <div class="faint">企业真实应用 ≠ 已采购具体型号。只认可独立官网及已验收的同域采购/技术联系人或转介邮箱；历史暂停客户不会重新消耗已用完的研究次数。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["可以继续深挖",readiness.stage_counts?.research_eligible],
+          ["官方有效联系人",readiness.stage_counts?.has_verified_official_contact],
+          ["官网明确牌号",readiness.stage_counts?.explicit_grade],
+          ["人工类别审核",readiness.stage_counts?.human_category_review_needed],
+          ["满足标准预检",readiness.stage_counts?.eligible_for_standard_guard_check],
+          ["已研究仍暂停且次数耗尽",readiness.research_effectiveness?.held_exhausted],
+        ].map(([label,n])=>`<div><b>${Number(n||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      <div class="faint">研究结果基线：已研究 ${Number(readiness.research_effectiveness?.researched_candidates||0)} 家，
+        官方有效邮箱覆盖 ${Number(readiness.research_effectiveness?.official_contact_rate_among_researched_pct||0)}%，
+        具体牌号证据覆盖 ${Number(readiness.research_effectiveness?.specific_grade_rate_among_researched_pct||0)}%。
+        此为候选快照，不代表真实采购或搜索方式因果效果。</div>
+      ${(readiness.top_active||[]).slice(0,5).map(x=>`<div class="faint">
+        ${esc(x.name||"未命名企业")} · ${esc(x.country||"未知国家")} ·
+        ${x.official_contacts?"官网有效邮箱 "+Number(x.official_contacts):"缺官网有效邮箱"} ·
+        ${x.explicit_grade_codes.length
+          ? "明确牌号："+x.explicit_grade_codes.map(esc).join("、")
+          : "仅应用/品类证据"} ·
+        ${({
+          normal_promotion_guard_review:"待标准晋升预检",
+          confirm_category_development_human_only:"需要人工商业确认",
+          contact_research_exhausted:"官网研究已达上限",
+          find_official_contact:"继续研究联系人",
+          verify_company_identity:"待核实企业主体",
+          verify_buyer_role:"待核实买家属性",
+          verify_country:"待确认国家",
+        })[x.next_action]||esc(x.next_action)}
+      </div>`).join("")}
+      <div class="faint">只有标准晋升预检通过后才能走原有 CRM 流程；此处不批准发信或证明客户采购。</div>
+    </details>` : ""}
+    ${commercialPriority ? `<details class="today-pool-card">
+      <summary><b>QG-02 高价值潜客研究方向</b>
+        · ${commercialPriority.lanjing_focus_codes?.length || 0} 个澜晶报价产品
+        · ${Number(commercialPriority.research_eligible_count||0)} 家可继续调查</summary>
+      <div class="faint">真实澜晶询价优先，历史客户资料仅作参考。每 4 次 Discovery 至多 3 次聚焦报价产品、至少 1 次探索；自动搜索不是客户采购证明，不更改联系人核验和发送审批。</div>
+      <div class="today-pool-metrics">
+        ${(commercialPriority.signals || []).slice(0,6).map(x=>`
+          <div><b>${esc(x.product_code)}</b><span>${x.lanjing_quotes
+            ? "澜晶直接报价 " + Number(x.lanjing_quotes) + " 条"
+            : "历史客户报价 " + Number(x.legacy_quotes) + " 条（低权重）"}</span></div>`).join("")}
+      </div>
+      <div class="faint">部分可继续调查的企业（排序仅帮助研究，不等于合格客户）：</div>
+      ${(commercialPriority.top_candidates||[]).filter(x=>x.ready_for_auto_research).slice(0,5).map(x=>`
+        <div class="faint">${esc(x.company_name)} · ${esc(x.country||"国家未确认")}
+          · 研究参考分 ${Number(x.research_priority_score||0)}
+          · ${x.official_grade_codes.length
+              ? "官网明确牌号："+x.official_grade_codes.map(esc).join("、")
+              : "缺明确牌号证据"}
+          · ${x.eligible_official_contact ? "已核验官方联系人" : "待核验联系人"}</div>`).join("") ||
+          '<div class="faint">暂无满足安全研究条件的企业。</div>'}
+      <div class="faint">历史暂停客户仍需满足新证据和次数上限才能恢复，研究排序不构成开发或发信授权。</div>
+    </details>` : ""}
+    ${qualityConversion ? `<details class="today-pool-card">
+      <summary><b>新潜客转化质量 · 最近 ${Number(qualityConversion.lookback_days||14)} 天</b>
+        · ${Number(qualityConversion.candidate_count||0)} 家候选
+        · ${Number((qualityConversion.stages||{}).accepted_official_contact||0)} 家有合格官方联系人</summary>
+      <div class="faint">只统计自动获客入库的企业；不同证据项目独立计数，不等于已证实采购或已经可以联系。</div>
+      <div class="today-pool-metrics">
+        ${[
+          ["买家属性符合",qualityConversion.stages?.buyer_fit],
+          ["国家已核实或较可信",qualityConversion.stages?.country_likely_or_confirmed],
+          ["具体产品证据",qualityConversion.stages?.specific_product_match],
+          ["合格官方联系人",qualityConversion.stages?.accepted_official_contact],
+          ["可首次补证研究",qualityConversion.stages?.first_research_pass_available],
+          ["已进入 CRM",qualityConversion.stages?.promoted_to_crm],
+        ].map(([label,value])=>`<div><b>${Number(value||0)}</b><span>${esc(label)}</span></div>`).join("")}
+      </div>
+      <div class="faint">首要阻碍：
+        ${Object.entries(qualityConversion.primary_blockers||{}).sort((a,b)=>b[1]-a[1]).slice(0,6)
+          .map(([k,v])=>esc(({
+            specific_product_evidence_missing:"缺具体产品证据",
+            official_relevant_contact_missing:"缺已核验联系人",
+            country_not_verified:"国家未核实",
+            company_identity_unconfirmed:"公司身份不明确",
+            buyer_fit_unconfirmed:"买家属性未核实",
+            on_hold_requires_new_evidence:"暂停待新证据",
+            rejected:"已淘汰",already_promoted:"已转入CRM",
+            requires_guard_review:"待资格复核"
+          })[k]||k)+": "+v).join(" · ")}</div>
+    </details>` : ""}
+    ${sourceAudit && sourceAudit.sample_completed_runs ? `<details class="today-pool-card">
+      <summary><b>自动获客方式实效 · 最近 ${Number(sourceAudit.lookback_days || 14)} 天</b> ·
+        已验收 ${Number(sourceAudit.sample_completed_runs || 0)} 轮 ·
+        ${(sourceAudit.sources || []).filter(x=>x.needs_alternate_source).length} 个来源建议切换</summary>
+      <div class="faint">按真实搜索结果、入库潜客及已有企业匹配评估，不以查询次数计成绩；过滤计数有不同阶段重叠。</div>
+      ${sourceAudit.outcomes?.quality_gap ? `<div class="alert warn">当前来源已新增 ${Number(sourceAudit.outcomes.new_candidates||0)} 家潜客，但合格候选为 0。后续要重点核验真实应用证据和采购联系人，不能把“入库”当成“可开发”。</div>` : ""}
+      <div class="today-pool-metrics">
+        ${(sourceAudit.sources || []).slice(0,8).map(x=>`<div>
+          <b>${Number(x.new || 0)} / ${Number(x.found || 0)}</b>
+          <span>${esc(x.country)} · ${esc(x.source_id==='web_search'?'网页搜索':x.source_id)}
+          ${x.needs_alternate_source?' · 建议换源':''}</span>
+        </div>`).join("")}
+      </div>
+      <div class="faint">各查询方式每研究 100 家官网的新潜客产出：
+      ${(sourceAudit.query_intents || []).filter(x=>x.website_researched).slice(0,5).map(x=>
+        `${esc(x.type)} ${Number(x.candidates_per_100_website_research || 0)}`).join(" · ") || "样本不足"}</div>
+    </details>` : ""}
+
+      </div>
+    </details>
+
+`;
+  $$("[data-qg07-open]",body).forEach(b=>b.addEventListener("click",async()=>{
+    const previousText=b.textContent;
+    b.disabled=true;
+    b.textContent="正在打开潜客…";
+    try {
+      await openProspectForCategoryReview(b.dataset.qg07Open);
+    } catch(e) {toast("打开潜客人工审核失败："+e.message,"bad");}
+    finally {b.disabled=false;b.textContent=previousText;}
+  }));
+  $$("[data-qg07-save]",body).forEach(b=>b.addEventListener("click",async()=>{
+    const section=b.closest("[data-qg07-card]");
+    const id=b.dataset.qg07Save;
+    const decision=section?.querySelector("[data-qg07-decision]")?.value;
+    const note=section?.querySelector("[data-qg07-note]")?.value.trim()||"";
+    if(note.length<12||note.length>800){
+      toast("请填写12–800字人工意见，说明依据与下一步","bad");return;
+    }
+    if(!confirm("只记录对这家企业的商业判断，不入库、不生成待审批邮件、不发送。确认？"))return;
+    b.disabled=true;
+    try{
+      const check=await api("/api/daily-acquisition/commercial-review/"+encodeURIComponent(id));
+      if(check.review_hash!==section.dataset.qg07Hash||!check.allowed_decisions.includes(decision)){
+        toast("官方证据已变化或当前条件不足，请刷新审核","bad");return;
+      }
+      const res=await post("/api/daily-acquisition/commercial-review/"+encodeURIComponent(id),{
+        decision,review_hash:check.review_hash,note
+      });
+      toast(res.created?"人工商业判断已记录（未入库或发信）":"同一证据版本的判断已存在（未重复写入）","ok");
+      await renderProspectAcquisitionDiagnostics();
+    }catch(e){toast("人工判断未保存："+e.message,"bad");}
+    finally{b.disabled=false;}
+  }));
+
+  } catch(e) {
+    body.textContent="获客诊断读取失败："+(e.message||e);
+  } finally {
+    prospectDiagnosticsBusy=false;
+    button.disabled=false;
+  }
+}
+
 async function renderProspects({focusId=null}={}) {
   const serial=++prospectRenderSerial;
   const targetId=String(focusId||"").trim();
@@ -14707,6 +14873,7 @@ function bind() {
   let timer, prospectTimer;
   initTheme();
   initWebPush();
+  $("#btnProspectDiagnostics")?.addEventListener("click",renderProspectAcquisitionDiagnostics);
   $("#refreshApp")?.addEventListener("click", hardRefreshApp);
   $("#knowledgeSearchBtn")?.addEventListener("click", searchKnowledge);
   $("#knowledgeQ")?.addEventListener("input", () => {

@@ -61,8 +61,26 @@ class SignedCutoverStepTests(unittest.TestCase):
                 ORC._step_inbound_sync(3)
         self.old_reply.assert_not_called()
 
-    def test_new_4193_cutover_does_not_require_retired_m715_flag(self):
+    def test_4193_shared_outage_blocks_even_with_recent_signed_scans(self):
+        import mailbox_health_scope as MHS
         with patch.dict(os.environ,{
+            "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED":"1",
+            "LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED":"1",
+            "EMAIL_MCP_HTTP_URL":"http://127.0.0.1:4193",
+        }), patch.object(MHS,"live_hub_health",return_value={"ok":False}), \
+             patch.object(ORC.SIGNED_HEALTH,"audit",side_effect=AssertionError("shared outage must stop first")):
+            for fn in (ORC._step_inbound_sync,ORC._step_bounce_sync):
+                with self.assertRaises(ORC.OrchestratorStepError) as exc:fn(2)
+                self.assertEqual(exc.exception.result["error"],"unified 4193 shared business health unavailable")
+        self.old_reply.assert_not_called()
+        self.old_bounce.assert_not_called()
+
+    def test_new_4193_cutover_does_not_require_retired_m715_flag(self):
+        import mailbox_health_scope as MHS
+        with patch.object(MHS,"live_hub_health",return_value={
+            "ok":True,"runtime_policy_current":True,
+            "scheduler_paused_for_policy_reload":False,"signed_control_ready":True,
+            "account_isolated":True,"service":"lanjing-unified-email-hub"}), patch.dict(os.environ,{
             "CRM_LEGACY_INBOUND_CUTOVER_ACCOUNT_ID":"",
             "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED":"1",
             "LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED":"1",
@@ -79,7 +97,11 @@ class SignedCutoverStepTests(unittest.TestCase):
         self.old_reply.assert_not_called()
 
     def test_unified_4193_stale_signed_scan_stays_fail_closed(self):
-        with patch.dict(os.environ,{
+        import mailbox_health_scope as MHS
+        with patch.object(MHS,"live_hub_health",return_value={
+            "ok":True,"runtime_policy_current":True,
+            "scheduler_paused_for_policy_reload":False,"signed_control_ready":True,
+            "account_isolated":True,"service":"lanjing-unified-email-hub"}), patch.dict(os.environ,{
             "CRM_LEGACY_INBOUND_CUTOVER_ACCOUNT_ID":"",
             "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED":"1",
             "LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED":"1",

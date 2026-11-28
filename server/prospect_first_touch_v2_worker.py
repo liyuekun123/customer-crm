@@ -22,6 +22,7 @@ import prospect_research_v2_worker as BUSINESS
 import lanjing_contact_priority as PURPOSE
 import prospect_first_touch_v3 as FT
 import sqlite_connection_policy as SQLITE
+from mailbox_health_scope import ScopeRevoked
 from db import IdGen, get_conn, now_str
 
 VERSION = 'prospect-human-approved-first-touch-v2'
@@ -132,7 +133,7 @@ def preview(conn, *, owner_user_id: str, limit: int = 3) -> dict:
             'items':selected,'send_capable':False}
 
 
-def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
+def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None, mailbox_scope=None) -> dict:
     """Prepare at most one audited draft. Never bypass signed owner review."""
     if SCOPE.active_company()!='LANJING' or not BUSINESS._enabled():
         return {'enabled':False,'processed':0,'reason':'canary_disabled'}
@@ -172,7 +173,12 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
             # a crash never causes an unbounded repeat. Human must decide
             # whether an uncertain/failed draft attempt merits a retry.
             try:
+                scope_observation=mailbox_scope.observe() if mailbox_scope else None
                 SQLITE.begin_write(conn)
+                if mailbox_scope:
+                    if mailbox_scope.owner!=owner_user_id:
+                        raise ScopeRevoked("owner_scope_mismatch")
+                    mailbox_scope.require(conn,item['customer_id'],scope_observation)
                 waiting=_quota_resume_task(conn,item['customer_id'],item['review_id'])
                 if waiting is False or FT.communication(conn,item['customer_id']) or FT.outboxes(conn,item['customer_id']):
                     conn.rollback();continue
@@ -199,12 +205,18 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                                      'approved':False,'sent':False},ensure_ascii=False),
                          stamp,stamp))
                 conn.commit()
+            except ScopeRevoked:
+                conn.rollback()
+                output.append({'review_id':item['review_id'],'blocked':'mailbox_scope_revoked_before_claim'})
+                break
             except Exception:
                 conn.rollback()
                 raise
             diagnostics={}
             try:
                 SQLITE.require_no_transaction(conn)
+                if mailbox_scope:
+                    mailbox_scope.require(conn,item['customer_id'],mailbox_scope.observe())
                 subject,body,origin=(copy_fn or LEGACY._ai_first_touch_copy)(
                     conn,customer,contact,
                     warm_context={'full_historical_relationship':history,
@@ -215,7 +227,13 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                     raise ValueError('ai_provider_copy_unavailable')
                 if FIRST.copy_errors(subject,body):
                     raise ValueError('copy_factual_guard')
+                scope_observation=mailbox_scope.observe() if mailbox_scope else None
                 SQLITE.begin_write(conn)
+                if mailbox_scope:
+                    sender=mailbox_scope.require(conn,item['customer_id'],scope_observation)
+                    binding=diagnostics.get('sender_binding') or {}
+                    if any(binding.get(k)!=sender.get(k) for k in ('user_id','mailbox_account_id','signature_hash')):
+                        raise ScopeRevoked('provider_sender_scope_changed')
                 current=dict(conn.execute('SELECT * FROM contacts WHERE id=?',
                                           (contact['id'],)).fetchone())
                 current_customer=conn.execute("SELECT * FROM customers WHERE id=? AND owner_user_id=? AND excluded=0 AND IFNULL(merged_into,'')=''",(item['customer_id'],owner_user_id)).fetchone()
@@ -257,6 +275,11 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                     raise ValueError('approval_draft_guard')
                 mail=dict(conn.execute('SELECT * FROM email_outbox WHERE id=?',
                                       (created['outbox_id'],)).fetchone())
+                if mailbox_scope and (mail.get('sales_owner_user_id')!=owner_user_id
+                        or mail.get('mailbox_account_id')!=mailbox_scope.account
+                        or mail.get('status')!='awaiting_approval'
+                        or mail.get('approval_status')!='awaiting_approval'):
+                    raise ScopeRevoked('created_draft_scope_mismatch')
                 if (FIRST.approval_errors(conn,mail)
                     or EOS.outbound_closing_errors(mail,conn=conn)
                     or EOS.compute_content_hash(mail)!=mail['content_hash']):
@@ -272,10 +295,28 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                 conn.commit()
                 output.append({'task_id':tid,'outbox_id':created['outbox_id'],
                                'state':'awaiting_email_approval'})
+            except ScopeRevoked:
+                conn.rollback()
+                # Never replay a possibly billable provider call; if ownership
+                # changed, do not mutate the transferred customer's task.
+                changed=conn.execute(
+                    """UPDATE tasks SET processing_state='needs_human',note=?,updated_at=?
+                       WHERE id=? AND status='open' AND processing_state='prospect_draft_running'
+                         AND EXISTS(SELECT 1 FROM customers c WHERE c.id=tasks.customer_id
+                           AND c.owner_user_id=?)""",
+                    (json.dumps({'version':VERSION,'blocked':'mailbox_scope_revoked',
+                                 'auto_retry':False,'approved':False,'sent':False}),
+                     now_str(),tid,owner_user_id)).rowcount
+                conn.commit()
+                output.append({'task_id':tid,'blocked':'mailbox_scope_revoked',
+                               'review_recorded':bool(changed)})
+                break
             except AIP.ProviderQuotaError:
                 conn.rollback()
-                conn.execute("UPDATE tasks SET processing_state='prospect_quota_wait',note=?,updated_at=? WHERE id=? AND status='open' AND processing_state='prospect_draft_running'",
-                    (json.dumps({'version':VERSION,'contact_id':contact['id'],'blocked':'provider_quota_wait','approved':False,'sent':False}),now_str(),tid))
+                conn.execute("UPDATE tasks SET processing_state='prospect_quota_wait',note=?,updated_at=? WHERE id=? AND status='open' AND processing_state='prospect_draft_running'"
+                    + (" AND EXISTS(SELECT 1 FROM customers c WHERE c.id=tasks.customer_id AND c.owner_user_id=?)" if mailbox_scope else ""),
+                    (json.dumps({'version':VERSION,'contact_id':contact['id'],'blocked':'provider_quota_wait','approved':False,'sent':False}),now_str(),tid,
+                     *((owner_user_id,) if mailbox_scope else ())))
                 conn.commit()
                 output.append({'task_id':tid,'blocked':'provider_quota_wait','provider_calls':0})
                 break
@@ -283,11 +324,12 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None) -> dict:
                 conn.rollback()
                 conn.execute(
                     """UPDATE tasks SET processing_state='needs_human',
-                       note=?,updated_at=? WHERE id=?""",
+                       note=?,updated_at=? WHERE id=?"""
+                    + (" AND status='open' AND processing_state='prospect_draft_running' AND EXISTS(SELECT 1 FROM customers c WHERE c.id=tasks.customer_id AND c.owner_user_id=?)" if mailbox_scope else ""),
                     (json.dumps({'version':VERSION,'blocked':type(exc).__name__,
                                  'approved':False,'sent':False,
                                  'auto_retry':False},ensure_ascii=False),
-                     now_str(),tid))
+                     now_str(),tid,*((owner_user_id,) if mailbox_scope else ())))
                 conn.commit()
                 output.append({'task_id':tid,'blocked':type(exc).__name__})
     finally:

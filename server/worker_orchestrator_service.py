@@ -749,6 +749,11 @@ def _signed_cutover_inbound_preflight(stream: str) -> dict | None:
                 or os.environ.get("LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED") != "1"
                 or os.environ.get("EMAIL_MCP_HTTP_URL") != "http://127.0.0.1:4193"):
             return {"ok": False, "error": "unified 4193 signed inbound not commissioned"}
+        # A recent signed scan is not a certificate that the shared mail
+        # service still runs the current safety policy.
+        import mailbox_health_scope as MHS
+        if not MHS.hub_ready(MHS.live_hub_health()):
+            return {"ok":False,"error":"unified 4193 shared business health unavailable"}
         root = Path(__file__).resolve().parents[1]
         conn = get_conn()
         try:
@@ -1252,6 +1257,80 @@ def _isolated_intake_evidence_after_inbound_failure(
     return {"index": index, "name": "intake_research", "status": state,
             "duration_ms": duration, "result": result,
             **({"error": error} if error else {})}
+
+
+def _isolated_first_touch_after_inbound_failure(
+    conn, *, run_id, failed_index, failed_name, failure_result, requested_by,
+):
+    """One reviewed first-touch lane; all other mixed commercial lanes stay fenced.
+
+    Actual hub health plus both signed streams and the current owner/account
+    must be proven again by the draft worker at claim and persistence.
+    """
+    import release_drain as DRAIN
+    import mailbox_health_scope as MHS
+    import multi_sales_inbound_worker as INBOUND
+    import multi_sales_email_policy as PERSONAL
+    name="prospect_worker"
+    index=STEP_ORDER.index(name)+1
+    if (failed_name not in ("inbound_sync","bounce_sync") or failed_index>=index
+            or failure_result.get("error")!="unified signed inbox worker not healthy"
+            or requested_by!="orchestrator_background"
+            # Isolated first-touch is an independently commissioned pilot.
+            # The ordinary V2 drafting flag is not permission for partial mode.
+            or os.environ.get("CRM_MAILBOX_ISOLATION_FIRST_TOUCH_ENABLED")!="1"
+            or DRAIN.holding("crm")
+            or not RUNTIME_CONTROL.automation_enabled()
+            or SCOPE.active_company()!="LANJING"
+            or os.environ.get("CRM_LANJING_PROACTIVE_WORKERS_READY")!="1"
+            or os.environ.get("LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED")!="1"
+            or os.environ.get("LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED")!="1"
+            or os.environ.get("EMAIL_MCP_HTTP_URL")!=MHS.HUB_ENDPOINT
+            or not INBOUND.enabled() or set(INBOUND.selected_streams())!=set(MHS.STREAMS)
+            or not PERSONAL.native_employee_drafts_enabled() or not PERSONAL.legacy_alex_retired()
+            or os.environ.get("CRM_PROSPECT_AI_RESEARCH_V2_FIRST_TOUCH_DRAFTS")!="1"
+            or not PROSPECT_RESEARCH_V2._enabled()):
+        return None
+    root=Path(__file__).resolve().parents[1]
+    options=dict(accounts={"Alex":"mail_alex_lanjing","Iris":"mail_a6e786a997ce430bb9f5"},
+        commissioned=INBOUND.native_account_allowlist(),
+        key_file=root/"runtime/step5_imap_attestation_public_keys.json",
+        activation_marker=root/"runtime/alex_inbound_cutover_m715.active",
+        alex_account_id="mail_alex_lanjing")
+    try:
+        plan=MHS.plan(conn,hub_health=MHS.live_hub_health(),**options)
+        if not plan["global_ready"] or not plan["eligible"] or not plan["blocked"]:
+            return None
+    except (OSError,ValueError,sqlite3.Error):
+        return None
+    step_id=_step_start(conn,run_id,index,name)
+    started=time.monotonic()
+    outcomes=[]
+    state="completed";error=None
+    try:
+        with SV.audit_scope(run_id=run_id,evidence={
+                "orchestrator_step":name,"isolated_first_touch_only":True,
+                "inbound_failure":failed_name}):
+            # One at most across the entire partial cycle; don't invoke the
+            # mixed prospect worker, global cleanup, reassignment or quota repair.
+            for account,owner in sorted(plan["eligible"].items()):
+                if DRAIN.holding("crm") or not RUNTIME_CONTROL.automation_enabled():break
+                if not PROSPECT_DRAFT_V2.preview(conn,owner_user_id=owner,limit=1)["eligible"]:
+                    continue
+                scope=MHS.ScopedDraft(owner=owner,account=account,options=options,
+                                      probe=MHS.live_hub_health)
+                out=PROSPECT_DRAFT_V2.run_batch(owner_user_id=owner,limit=1,mailbox_scope=scope)
+                outcomes.append({"owner_user_id":owner,"mailbox_account_id":account,"result":out})
+                break
+    except Exception as exc:
+        state="failed";error=type(exc).__name__
+    result={"ok":state=="completed","isolated_first_touch_only":True,
+        "blocked_by":failed_name,"mailbox_scope":plan,"outcomes":outcomes,
+        "approved":False,"scheduled":False,"sent":False}
+    duration=int((time.monotonic()-started)*1000)
+    _step_finish(conn,step_id,status_value=state,duration_ms=duration,result=result,error=error)
+    return {"index":index,"name":name,"status":state,"duration_ms":duration,
+            "result":result,**({"error":error} if error else {})}
 
 
 def _run_owner_scoped_prospect_v2() -> tuple[dict, dict]:
@@ -2279,7 +2358,7 @@ def _persist_orchestrator_step_failure(
         title=titles.get(step_name, f"Orchestrator 步骤失败：{step_name}"),
         body=(
             f"运行 {run_id} 在步骤 {step_name} 失败：{error}。"
-            "Orchestrator 已 fail-closed，后续步骤本轮不会继续执行；"
+            "Orchestrator 已 fail-closed，依赖故障的业务停止；仅经过独立安全核验的隔离流程可继续，详见本轮步骤日志；"
             "不会自动批准、排程或发送。"
         ),
     )
@@ -2456,6 +2535,11 @@ def run_once(
                     requested_by=str(requested_by or "web"))
                 if isolated is not None:
                     results.append(isolated)
+                scoped=_isolated_first_touch_after_inbound_failure(
+                    conn,run_id=run_id,failed_index=index,failed_name=name,
+                    failure_result=failure_result,requested_by=str(requested_by or "web"))
+                if scoped is not None:
+                    results.append(scoped)
                 _insert_skipped(
                     conn,
                     run_id,
@@ -2473,6 +2557,7 @@ def run_once(
                     "run_id": run_id,
                     "version": ORCHESTRATOR_VERSION,
                     "stopped_after": name,
+                    "completed_steps":sum(x["status"]=="completed" for x in results),
                     "steps": results,
                     "recovered_stale_run_id": recovered_stale_run_id,
                     "approved": False,
@@ -2482,11 +2567,12 @@ def run_once(
                 conn.execute(
                     """UPDATE worker_orchestrator_runs
                        SET status='failed',finished_at=?,stopped_after=?,
-                           error=?,result_json=?,updated_at=?
+                           completed_steps=?,error=?,result_json=?,updated_at=?
                        WHERE id=?""",
                     (
                         now_str(),
                         name,
+                        payload["completed_steps"],
                         str(exc),
                         LOG_CODEC.encode(conn, run_id, payload),
                         now_str(),

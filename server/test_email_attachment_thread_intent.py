@@ -60,6 +60,36 @@ class AttachmentThreadIntentTests(unittest.TestCase):
                 self.assertFalse(result["requested"],line)
                 self.assertEqual(result["errors"],[])
 
+    def test_document_offers_and_mentions_are_not_current_attachments(self):
+        for line in (
+            "If you have a target specification in mind, I can send over the corresponding technical data sheets for your review.",
+            "We can provide TDS for AO-1010 upon request.",
+            "We would be happy to send the safety data sheets for your evaluation.",
+            "Technical data sheets for AO-168 are available.",
+            "If needed, we will attach the COA.",
+            "We will attach the TDS in a separate email.",
+            "We can attach the COA.",
+            "Could you send the TDS for AO-168?",
+            "Would you like the attached TDS?",
+            "The COA was attached in our last email.",
+            "We discussed attachments for AO-168.",
+        ):
+            with self.subTest(line=line):
+                result=self.audit(line)
+                self.assertFalse(result["requested"],line)
+                self.assertEqual(result["warnings"],[])
+                self.assertEqual(ATT.auto_select("Technical data sheets for AO-168",line)["attachments"],[])
+
+    def test_real_current_attachment_and_optional_later_document(self):
+        result=self.audit("Please find the TDS attached. We can send SDS for your review if needed.")
+        self.assertTrue(result["requested"])
+        self.assertEqual(result["doc_types"],["TDS"])
+        for line in ("COA attached", "Attached: COA", "I've attached the COA to this email.",
+                     "We have already attached the AO-168 TDS to this message.",
+                     "Please see the attached COA."):
+            with self.subTest(line=line):
+                self.assertTrue(self.audit(line)["requested"])
+
     def test_explicit_current_attachment_promises_warn_but_do_not_block(self):
         for line in (
             "Please find attached the COA for AO-168.",

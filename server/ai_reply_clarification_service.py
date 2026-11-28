@@ -68,6 +68,41 @@ def list_pending(conn, *, limit=50) -> list[dict]:
     return items
 
 
+def _employee_scope(conn, uid):
+    import multi_sales_private_channels as PRIVATE
+    import multi_sales_employee_operations as OPS
+    OPS._verify(conn, uid)
+    mail, args = PRIVATE.email_row(conn, uid, "i", "email_inbound")
+    return ("c.owner_user_id=? AND i.customer_id=q.customer_id AND "+mail,
+            [uid, *args])
+
+
+def employee_pending(conn, uid, *, limit=50):
+    predicate, args = _employee_scope(conn, uid)
+    joins = (" FROM ai_reply_clarifications q JOIN email_inbound i ON i.id=q.inbound_id"
+             " JOIN customers c ON c.id=q.customer_id WHERE "+predicate)
+    counts={r["state"]:r["n"] for r in conn.execute(
+        "SELECT q.state,COUNT(*) n"+joins+" GROUP BY q.state",args)}
+    rows=conn.execute("SELECT q.*,i.subject inbound_subject,i.from_addr,c.name customer_name"
+                      +joins+" AND q.state='pending' ORDER BY q.created_at,q.id LIMIT ?",
+                      (*args,max(1,min(limit,100))))
+    items=[]
+    for row in rows:
+        d=dict(row)
+        d["questions"]=json.loads(d.pop("questions_json"))
+        d.pop("answers_json",None)
+        items.append(d)
+    return {"ok":True,"items":items,"counts":counts,"scope":"current_employee_mailbox_and_customer"}
+
+
+def employee_can_answer(conn, uid, question_id):
+    predicate,args=_employee_scope(conn,uid)
+    return bool(conn.execute(
+        "SELECT 1 FROM ai_reply_clarifications q JOIN email_inbound i ON i.id=q.inbound_id"
+        " JOIN customers c ON c.id=q.customer_id WHERE q.id=? AND "+predicate,
+        (question_id,*args)).fetchone())
+
+
 def _questions(raw: dict) -> list[dict]:
     source=raw.get("blocking_questions") or []
     if not isinstance(source,list):

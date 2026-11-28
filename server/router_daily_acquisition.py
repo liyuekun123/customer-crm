@@ -57,12 +57,23 @@ def daily_acquisition_inventory_v3(limit: int=100):
         conn.close()
 
 
+@router.get("/today-results")
+def daily_acquisition_today_results():
+    """Alex's original dashboard: stored results, not live analysis."""
+    import multi_sales_shared_prospect_pipeline_m720 as PIPE
+    conn = get_conn()
+    try:
+        return PIPE.today_results(conn, "usr_alex")
+    finally:
+        conn.close()
+
+
 @router.get("/workbench")
-def daily_acquisition_business_workbench():
+def daily_acquisition_business_workbench(compact: int=0):
     """Customer-development results and next actions; read-only."""
     conn=get_conn()
     try:
-        return BUSINESS_WORKBENCH.report(conn)
+        return BUSINESS_WORKBENCH.report(conn,compact=bool(compact))
     finally:
         conn.close()
 

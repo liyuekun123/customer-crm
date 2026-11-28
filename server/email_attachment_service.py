@@ -20,10 +20,10 @@ _TYPE_PATTERNS = {
     "SDS": re.compile(r"\b(?:SDS|MSDS|SAFETY\s+DATA\s+SHEETS?)\b", re.I),
     "COA": re.compile(r"\b(?:COA|CERTIFICATES?\s+OF\s+ANALYSIS)\b", re.I),
 }
+# A document name or an offer to send a document is not an attachment.
+# Only affirmative statements that refer to this message may select files.
 _ATTACH_INTENT = re.compile(
-    r"\b(?:ATTACH(?:ED|MENT|MENTS|ING)?|PLEASE\s+FIND\s+ATTACHED|ENCLOSED)\b|"
-    r"\b(?:DATA\s+SHEETS?|DATASHEETS?)\s+FOR\b",
-    re.I,
+    r"\b(?:attach(?:ed|ing|ment|ments)?|enclose(?:d)?|enclosing)\b", re.I,
 )
 _QUOTED_THREAD_START = re.compile(
     r"(?im)^\s*(?:"
@@ -54,11 +54,24 @@ _PRIOR_ATTACHMENT = re.compile(
     re.I,
 )
 _PRESENT_ATTACHMENT_COMMITMENT = re.compile(
-    r"\b(?:please|kindly)\s+(?:find|see)\s+(?:\w+\s+){0,7}attached\b|"
-    r"\b(?:i|we)\s+(?:have|am|are|will)\s+(?:now\s+)?"
-    r"(?:attach|enclos|includ)\w*\b|"
+    r"\b(?:please|kindly)\s+(?:find|see|review|refer\s+to)\s+(?:\w+\s+){0,10}(?:attached|enclosed)\b|"
+    r"\b(?:i|we)(?:\s+(?:have|am|are)|['’](?:ve|m|re))\s+(?:(?:now|also|already)\s+){0,3}"
+    r"(?:attached|attaching|enclosed|enclosing)\b|"
+    r"\b(?:i|we)\s+(?:attached|enclosed)\b|"
     r"\b(?:is|are)\s+(?:now\s+)?(?:attached|enclosed)\b|"
-    r"\battached\s+(?:is|are)\b", re.I,
+    r"\b(?:attached|enclosed)\s+(?:is|are)\b|"
+    r"^\s*(?:attached|enclosed)\s*[:\-]?\s+(?:herewith\s+|the\s+|our\s+)?\S+|"
+    r"^\s*[^.!?;:]{1,120}\s+(?:attached|enclosed)\s*[.!]?\s*$|"
+    r"\b(?:i|we)\s+will\s+(?:attach|enclose)\b[^.!?]*\b(?:this|current)\s+(?:email|message)\b",
+    re.I,
+)
+_FUTURE_OR_CONDITIONAL = re.compile(
+    r"^\s*(?:if|once|when|after|upon|subject to)\b[^,;]*[,;]|"
+    r"\b(?:if\s+(?:needed|required|requested|you\s+(?:need|require|request|would like|want))|"
+    r"on\s+request|upon\s+request|in\s+(?:a|the|our|my)\s+(?:next|future|separate|following)\s+(?:email|message)|"
+    r"later|tomorrow|next\s+week)\b|"
+    r"\b(?:i|we)\s+(?:can|could|may|might|would)\s+(?:\w+\s+){0,5}(?:attach|enclose)\b",
+    re.I,
 )
 
 
@@ -75,13 +88,15 @@ def _current_message(body: str) -> str:
 def _current_attachment_intent(chunk: str) -> bool:
     if not _ATTACH_INTENT.search(chunk):
         return False
-    if _NEGATED_ATTACHMENT.search(chunk) or _OPTIONAL_ATTACHMENT.search(chunk):
+    if (_NEGATED_ATTACHMENT.search(chunk) or _OPTIONAL_ATTACHMENT.search(chunk)
+            or _FUTURE_OR_CONDITIONAL.search(chunk) or chunk.rstrip().endswith("?")):
         return False
-    # "We attached it last week" refers to a past send. An explicit new
-    # statement ("please find attached") still counts as a current promise.
-    if _PRIOR_ATTACHMENT.search(chunk) and not _PRESENT_ATTACHMENT_COMMITMENT.search(chunk):
+    # Prior-message references cannot authorize new attachments. A statement
+    # explicitly referring to this email remains eligible.
+    if _PRIOR_ATTACHMENT.search(chunk) and not re.search(
+            r"\b(?:this|current)\s+(?:email|message)\b",chunk,re.I):
         return False
-    return True
+    return bool(_PRESENT_ATTACHMENT_COMMITMENT.search(chunk))
 
 
 def _loads(value: Any) -> list[str]:

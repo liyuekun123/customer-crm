@@ -941,6 +941,7 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
                    summary_only: int = 0, ids: str = ""):
     conn = get_conn()
     try:
+        read_only = bool(conn.execute("PRAGMA query_only").fetchone()[0])
         where, args = ["1=1"], []
         selected_ids = [x.strip() for x in str(ids or "").split(",") if x.strip()][:200]
         if selected_ids:
@@ -977,7 +978,7 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
         for row in rows:
             d = _candidate_fields(dict(row))
             if summary_only:
-                score = PSS.get_score(conn, d["id"])
+                score = PSS.get_score(conn, d["id"],recalculate_if_missing=not read_only) or {}
                 contacts = [dict(x) for x in conn.execute(
                     """SELECT role_type,is_gateway,verification_status
                        FROM prospect_contacts WHERE candidate_id=?""",
@@ -1063,7 +1064,7 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
             if dup.get("prospect_id") == d["id"]:
                 dup = {**dup, "status": "new", "prospect_id": None}
             d["duplicate"] = dup
-            d["v2_score"] = PSS.get_score(conn, d["id"])
+            d["v2_score"] = PSS.get_score(conn, d["id"],recalculate_if_missing=not read_only) or {}
             contacts = [dict(x) for x in conn.execute(
                 """SELECT id,name,job_title,department,role_type,email,phone,whatsapp,linkedin,
                           is_gateway,gateway_reason,wa_lookup_status,wa_checked_at,wa_lookup_source,
