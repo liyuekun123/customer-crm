@@ -124,6 +124,19 @@ QUERIES.update({
 })
 
 
+QUERIES.update({
+    "recovery_current":("SELECT * FROM crm_contact_recovery_jobs WHERE id=?","SELECT * FROM crm_contact_recovery_jobs WHERE id=%s"),
+    "recovery_customer":("SELECT * FROM customers WHERE id=?","SELECT * FROM customers WHERE id=%s"),
+    "recovery_original":(
+        "SELECT status,verdict,safe_to_send,accept_all,disposable,valid_until FROM crm_qev_verifications WHERE email=?",
+        "SELECT status,verdict,safe_to_send,accept_all,disposable,valid_until FROM crm_qev_verifications WHERE translate(email,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=%s"),
+    "recovery_checked":("UPDATE crm_contact_recovery_jobs SET candidates_checked=? WHERE id=?","UPDATE crm_contact_recovery_jobs SET candidates_checked=%s WHERE id=%s"),
+    "recovery_retry_wait":(
+        "UPDATE crm_contact_recovery_jobs SET state='retry_wait',last_reason=?,next_worker_at=?,updated_at=? WHERE id=?",
+        "UPDATE crm_contact_recovery_jobs SET state='retry_wait',last_reason=%s,next_worker_at=%s,updated_at=%s WHERE id=%s"),
+})
+
+
 class QEVRepository:
     def __init__(self,conn,*,dialect="sqlite"):
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")
@@ -135,6 +148,19 @@ class QEVRepository:
 
     def query(self,key,*args):
         return self.conn.execute(QUERIES[key][self.index],args)
+
+    def recovery_due(self,now,limit,customer_ids=None):
+        if customer_ids is not None and not customer_ids:return []
+        marker="%s" if self.index else "?"
+        sql="""SELECT * FROM crm_contact_recovery_jobs
+           WHERE state NOT IN ('completed','needs_human','closed','awaiting_approval')
+             AND (next_worker_at IS NULL OR next_worker_at<="""+marker+")"
+        args=[now]
+        if customer_ids is not None:
+            sql+=" AND customer_id IN ("+",".join(marker for _ in customer_ids)+")"
+            args.extend(customer_ids)
+        sql+=(" ORDER BY created_at NULLS FIRST,id LIMIT " if self.index else " ORDER BY created_at,id LIMIT ")+marker
+        return self.conn.execute(sql,(*args,limit)).fetchall()
 
     def has_table(self,name):
         if name!="crm_qev_api_evidence":raise ValueError("Unsupported QEV relation")

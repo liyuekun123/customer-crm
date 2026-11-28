@@ -284,15 +284,14 @@ def _existing_outbox_protection(conn,job,*,repository=None):
 
 def advance_one(conn,job,*,evaluate_only=False):
     """P0-2/3: no AI, no SMTP, no EML writes; fully idempotent."""
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
     if job["state"] in TERMINAL or job["state"]=="awaiting_approval":
         return job
-    current=conn.execute(
-        "SELECT * FROM crm_contact_recovery_jobs WHERE id=?",(job["id"],)
-    ).fetchone()
+    current=repo.query("recovery_current",job["id"]).fetchone()
     if not current:return job
     job=dict(current)
-    customer=conn.execute(
-        "SELECT * FROM customers WHERE id=?",(job["customer_id"],)).fetchone()
+    customer=repo.query("recovery_customer",job["customer_id"]).fetchone()
     if not customer or customer["owner_user_id"]!=job["owner_user_id"] or (
             customer["excluded"] or customer["merged_into"]):
         return _transition(conn,job,"needs_human","customer_owner_or_state_changed")
@@ -300,10 +299,7 @@ def advance_one(conn,job,*,evaluate_only=False):
     if research_paused(conn,job["customer_id"]):
         return _transition(conn,job,"needs_human","consecutive_mailbox_full_research_paused")
     temporary=job["verification_reason"]==RECOVERY_REASON
-    original=conn.execute(
-        """SELECT status,verdict,safe_to_send,accept_all,disposable,valid_until
-           FROM crm_qev_verifications WHERE email=?""",
-        (job["failed_email"],)).fetchone()
+    original=repo.query("recovery_original",job["failed_email"]).fetchone()
     if temporary:
         if not cooldown(conn,job["failed_email"]):
             return _transition(conn,job,"needs_human","mailbox_full_cooldown_ended_review_before_contact")
@@ -324,9 +320,7 @@ def advance_one(conn,job,*,evaluate_only=False):
                          contact_id=c["id"],lane="qev_contact_recovery")
         checked.append({"contact_id":c["id"],
                         "qev":verdict["reason"] or "passed"})
-        fresh=conn.execute(
-            "SELECT * FROM crm_qev_verifications WHERE email=?",
-            (QEV.normalize(c["email"]),)).fetchone()
+        fresh=repo.query("verification",QEV.normalize(c["email"])).fetchone()
         # This recovery worker never accepts an unverified address, even in
         # an isolated test runtime that disables the ordinary QEV switch.
         checked_qev=QEV.assess_cached(conn,fresh,c["email"],customer_id=job["customer_id"],contact_id=c["id"])["allowed"]
@@ -365,10 +359,7 @@ def advance_one(conn,job,*,evaluate_only=False):
                         "no_eligible_existing_contact",checked=checked)
     research=_queue_research(conn,job)
     if checked:
-        conn.execute(
-            """UPDATE crm_contact_recovery_jobs
-               SET candidates_checked=? WHERE id=?""",
-            (json.dumps(checked,ensure_ascii=False),job["id"]))
+        repo.query("recovery_checked",json.dumps(checked,ensure_ascii=False),job["id"])
     return research
 
 
@@ -377,23 +368,16 @@ def reconcile(conn,*,limit=20,seed=True,customer_ids=None):
     ensure_schema(conn)
     QEV.ensure_schema(conn)
     initiated=backfill_invalid(conn) if seed else {"created":0}
-    params=[]
-    where=""
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
+    allowed=None
     if customer_ids is not None:
         allowed=[str(x) for x in customer_ids]
         if not allowed:
             return {"created":initiated["created"],"processed":0,"items":[],
                     "sent":False,"approved":False,"ai_called":False}
-        where=" AND customer_id IN ("+",".join("?" for _ in allowed)+")"
-        params.extend(allowed)
     now=nowstr()
-    rows=conn.execute(
-        """SELECT * FROM crm_contact_recovery_jobs
-           WHERE state NOT IN ('completed','needs_human','closed',
-                              'awaiting_approval')
-             AND (next_worker_at IS NULL OR next_worker_at<=?)"""+where+
-        " ORDER BY created_at,id LIMIT ?",(now,*params,max(1,min(int(limit),100)))
-    ).fetchall()
+    rows=repo.recovery_due(now,max(1,min(int(limit),100)),allowed)
     results=[]
     for row in rows:
         try:
@@ -404,11 +388,7 @@ def reconcile(conn,*,limit=20,seed=True,customer_ids=None):
         except Exception as exc:
             # Record one owner-visible failure. Never let one corrupted
             # contact block other customers or burn paid research indefinitely.
-            conn.execute(
-                """UPDATE crm_contact_recovery_jobs
-                   SET state='retry_wait',last_reason=?,next_worker_at=?,
-                       updated_at=? WHERE id=?""",
-                ("worker_"+type(exc).__name__,later(60),nowstr(),row["id"]))
+            repo.query("recovery_retry_wait","worker_"+type(exc).__name__,later(60),nowstr(),row["id"])
             _event(conn,row["id"],row["state"],"retry_wait",
                    "worker_"+type(exc).__name__)
             results.append({"customer_id":row["customer_id"],

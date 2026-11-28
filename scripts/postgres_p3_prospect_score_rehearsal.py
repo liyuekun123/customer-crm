@@ -1496,6 +1496,47 @@ def run(admin,root,source):
                 assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id LIKE 'QCHAIN-%'").fetchone()[0]==0;queue_checks+=1
         local.commit()
         print(json.dumps({"qev_recovery_queue_database_checks":queue_checks}),flush=True)
+        protection_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            stamp="2026-12-20 09:00:00"
+            def normalize_jobs(rows):
+                return [{k:v for k,v in dict(r).items() if k!="id"} for r in rows]
+            for ids in (None,[],["QCHAIN-NEW"],["QCHAIN-LIMIT","QCHAIN-COOL"],["QCHAIN-RUN","QCHAIN-OLD"]):
+                for limit in (1,100):
+                    assert normalize_jobs(repo.recovery_due(stamp,limit,ids))==normalize_jobs(sqrepo.recovery_due(stamp,limit,ids))
+                    protection_checks+=1
+            for cid,status,reply,expected in (
+                ("QMAIL-DRAFT","draft",False,"existing_unapproved_or_queued_email_requires_safe_replacement"),
+                ("QMAIL-APPROVED","approved",False,"existing_unapproved_or_queued_email_requires_safe_replacement"),
+                ("QMAIL-SCHEDULED","scheduled",False,"existing_unapproved_or_queued_email_requires_safe_replacement"),
+                ("QMAIL-SENT","sent",False,None),
+                ("QMAIL-REPLY","sent",True,"existing_customer_reply_requires_thread_review"),
+                ("QMAIL-ARCHIVE","sent_archive_failed",True,"existing_customer_reply_requires_thread_review"),
+                ("QMAIL-CANCELLED","cancelled",False,None),
+                ("QMAIL-FAILED","failed",False,None),
+            ):
+                both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",(cid,cid,MS.ALEX_ID))
+                both("INSERT INTO email_outbox(id,customer_id,to_addr,status,created_at) VALUES(?,?,?,?,?)",("EML-"+cid,cid,"fixture@example.invalid",status,stamp))
+                if reply:
+                    both("INSERT INTO events(id,customer_id,channel,direction,event_type) VALUES(?,?,?,?,?)",("EVT-"+cid,cid,"email","in","客户回复"))
+                a=REC._existing_outbox_protection(admin,{"customer_id":cid},repository=repo)
+                assert a==REC._existing_outbox_protection(local,{"customer_id":cid})==expected;protection_checks+=1
+                assert [dict(r) for r in repo.query("recovery_recent_mails",cid)]==[dict(r) for r in sqrepo.query("recovery_recent_mails",cid)];protection_checks+=1
+            for r in (repo,sqrepo):
+                job=r.recovery_due(stamp,1,["QCHAIN-NEW"])[0]
+                assert r.query("recovery_current",job["id"]).fetchone()["customer_id"]=="QCHAIN-NEW";protection_checks+=1
+                assert r.query("recovery_customer","QCHAIN-NEW").fetchone()["owner_user_id"]==MS.ALEX_ID;protection_checks+=1
+                r.query("recovery_checked",'[{"contact_id":"fixture"}]',job["id"])
+                assert r.query("recovery_current",job["id"]).fetchone()["candidates_checked"]=='[{"contact_id":"fixture"}]';protection_checks+=1
+                r.query("recovery_retry_wait","worker_fixture",stamp,stamp,job["id"])
+                assert r.query("recovery_current",job["id"]).fetchone()["state"]=="retry_wait";protection_checks+=1
+            assert dict(repo.query("recovery_original","RESULT-1@worker.example".lower()).fetchone())==dict(sqrepo.query("recovery_original","result-1@worker.example").fetchone());protection_checks+=1
+            assert normalize_jobs(repo.recovery_due(stamp,100,["QCHAIN-NEW"]))==normalize_jobs(sqrepo.recovery_due(stamp,100,["QCHAIN-NEW"]));protection_checks+=1
+        local.commit()
+        print(json.dumps({"qev_recovery_entry_sql_checks":protection_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
