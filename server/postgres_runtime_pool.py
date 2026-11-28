@@ -21,6 +21,7 @@ ROLES={
     "p3_worker_ledger":"p3_worker",
     "p3_task_claim":"p3_task_claim",
     "p3_notification_recovery":"p3_worker",
+    "p3_task_context_reader":"p3_task_claim",
     "p3_identity_reader":"p3_evidence",
     "p3_cdc_replica":"p3_cdc",
     "p3_budget_worker":"p3_budget","p3_budget_config":"p3_budget",
