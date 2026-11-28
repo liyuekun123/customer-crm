@@ -123,11 +123,11 @@ def original_card_route(conn, customer_id, contact,*,repository=None):
     return _card_contact(conn,{"id":customer_id},contact,repository=repository)
 
 
-def original_material_route(conn, customer_id, contact):
+def original_material_route(conn, customer_id, contact,*,repository=None):
     """Exact owner-source contact, distinct from any later research."""
     from lanjing_intake_trial_service import _original_claim
     return bool(str(contact.get("source") or "").startswith(("Customer Intake business card:","Customer Intake original material:","External Agent API:"))
-                and _original_claim(conn,customer_id,contact))
+                and _original_claim(conn,customer_id,contact,repository=repository))
 
 def effective_prospect_role(contact: dict) -> str:
     purpose=classification(contact)

@@ -2,6 +2,51 @@
 from prospect_score_repository import ProspectScoreRepository
 
 QUERIES={
+    "research_duplicate_email":("SELECT id,customer_id FROM contacts WHERE lower(email)=?",
+        "SELECT id,customer_id FROM contacts WHERE lower(email)=%s"),
+    "research_duplicate_name":("SELECT id,customer_id FROM contacts WHERE customer_id=? AND lower(trim(name))=lower(trim(?))",
+        "SELECT id,customer_id FROM contacts WHERE customer_id=%s AND lower(trim(name))=lower(trim(%s))"),
+    "research_existing_contact":("SELECT * FROM contacts WHERE id=? AND customer_id=?",
+        "SELECT * FROM contacts WHERE id=%s AND customer_id=%s"),
+    "research_enrich_contact":(
+        """UPDATE contacts SET name=?,role=?,role_class=?,notes=? WHERE id=? AND customer_id=?
+           AND is_do_not_send=0 AND (name IS NULL OR trim(name)='' OR lower(name)=lower(?))""",
+        """UPDATE contacts SET name=%s,role=%s,role_class=%s,notes=%s WHERE id=%s AND customer_id=%s
+           AND is_do_not_send=0 AND (name IS NULL OR trim(name)='' OR lower(name)=lower(%s))"""),
+    "research_insert_contact":(
+        """INSERT INTO contacts(id,customer_id,name,role,role_class,email,email_type,is_primary,is_fallback,
+           is_do_not_send,source,verify_result,verify_note,verified_at,email_mx,notes)
+           VALUES(?,?,?,?,?,?,?,0,0,0,?,'待核验',?,NULL,NULL,?)""",
+        """INSERT INTO contacts(id,customer_id,name,role,role_class,email,email_type,is_primary,is_fallback,
+           is_do_not_send,source,verify_result,verify_note,verified_at,email_mx,notes)
+           VALUES(%s,%s,%s,%s,%s,%s,%s,0,0,0,%s,'待核验',%s,NULL,NULL,%s)"""),
+    "research_context_contacts":(
+        """SELECT id,name,role,role_class,email,source,verify_result,email_mx,verified_at,verify_note,notes,is_do_not_send,email_type
+           FROM contacts WHERE customer_id=? ORDER BY id""",
+        """SELECT id,name,role,role_class,email,source,verify_result,email_mx,verified_at,verify_note,notes,is_do_not_send,email_type
+           FROM contacts WHERE customer_id=%s ORDER BY id COLLATE "C" """),
+    "research_audit":("SELECT queries_json FROM crm_procurement_research WHERE customer_id=?",
+        "SELECT queries_json FROM crm_procurement_research WHERE customer_id=%s"),
+    "research_source_urls":(
+        "SELECT source_url,source_title FROM prospect_evidence WHERE candidate_id=? AND evidence_type='website_page' ORDER BY id LIMIT 20",
+        """SELECT source_url,source_title FROM prospect_evidence WHERE candidate_id=%s AND evidence_type='website_page' ORDER BY id COLLATE "C" LIMIT 20"""),
+    "research_contact_hints":(
+        """SELECT name,job_title,department,email,source_url,source_text,verification_status
+           FROM prospect_contacts WHERE candidate_id=? AND verification_status<>'rejected' ORDER BY confidence DESC,id LIMIT 12""",
+        """SELECT name,job_title,department,email,source_url,source_text,verification_status
+           FROM prospect_contacts WHERE candidate_id=%s AND verification_status<>'rejected'
+           ORDER BY confidence DESC NULLS LAST,id COLLATE "C" LIMIT 12"""),
+    "original_material_rows":(
+        """SELECT id,notes FROM crm_customer_intake WHERE customer_id=? AND status='created_hold'
+           AND source IN ('manual','manual_quick','business_card','card_import','crm_api','external_agent') ORDER BY created_at,id""",
+        """SELECT id,notes FROM crm_customer_intake WHERE customer_id=%s AND status='created_hold'
+           AND source IN ('manual','manual_quick','business_card','card_import','crm_api','external_agent')
+           ORDER BY created_at NULLS FIRST,id COLLATE "C" """),
+    "original_card_email_rows":(
+        """SELECT id,notes FROM crm_customer_intake WHERE customer_id=? AND status='created_hold'
+           AND source IN ('external_agent','manual_quick','manual','business_card','crm_api','card_import')""",
+        """SELECT id,notes FROM crm_customer_intake WHERE customer_id=%s AND status='created_hold'
+           AND source IN ('external_agent','manual_quick','manual','business_card','crm_api','card_import')"""),
     "official_named_pages":(
         """SELECT id,raw_text FROM prospect_evidence WHERE candidate_id=? AND evidence_type='website_page'
              AND source_url=? AND created_at>=? AND created_at<=? ORDER BY created_at DESC,id DESC LIMIT 8""",
@@ -133,6 +178,20 @@ class PromotionRepository(ProspectScoreRepository):
     def _query(self,key,*args):
         if key in QUERIES:return self._lookup(key,*args)
         return super()._query(key,*args)
+
+    def available(self,table):
+        if table!="crm_customer_intake":raise ValueError("Unknown contact source table")
+        return self.row("post_link_table",table) is not None
+
+    def card_rows(self,cid):
+        from approval_evidence_repository import CARD_ROWS
+        sql,args=CARD_ROWS.bind({"cid":cid},dialect="postgresql" if self.index else "sqlite")
+        return self.conn.execute(sql,args).fetchall()
+
+    def card_receipt(self,cid,actor,reason,source):
+        from approval_evidence_repository import CARD_RECEIPT
+        sql,args=CARD_RECEIPT.bind(dict(cid=cid,actor=actor,reason=reason,source=source),dialect="postgresql" if self.index else "sqlite")
+        return self.conn.execute(sql,args).fetchone()
 
     def audit_row(self,record):
         fields=("entity","entity_id","field","old_value","new_value","actor","reason","worker_run_id","evidence_json","changed_at")

@@ -589,6 +589,74 @@ def run(admin,root,source):
             assert PROCUREMENT.source_proof(local,candidate,crm_contact)==PROCUREMENT.source_proof(admin,candidate,crm_contact,repository=repo)==False;role_checks+=1
         local.commit()
         print(json.dumps({"prospect_contact_role_checks":role_checks}),flush=True)
+        import copy
+        import lanjing_procurement_contact_research_service as PCR
+        import lanjing_contact_research_context as CONTEXT
+        import shared_business_evidence as SHARED
+        procurement_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql",id_allocator=lambda t:admin.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0])
+            def both(sql_text,args=()):
+                local.execute(sql_text,args)
+                admin.execute(sql_text.replace("?","%s"),args)
+            customer_id="CUS-PROC-SYN"
+            both("INSERT INTO customers(id,name,domain,country,status,owner_user_id,source_primary) VALUES(?,?,?,?,?,?,?)",
+                 (customer_id,"Synthetic Polymer Ltd","example.org","India","待背调",MS.ALEX_ID,"Customer Intake"))
+            both("INSERT INTO contacts(id,customer_id,name,email,role,role_class,source,verify_result,is_do_not_send) VALUES(?,?,?,?,?,?,?,?,?)",
+                 ("CON-PROC-CARD",customer_id,"Card Buyer","cardbuyer@example.org","Procurement Manager","procurement","Customer Intake business card:INT-PROC-SYN","待核验",0))
+            both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,status,customer_id,notes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                 ("INT-PROC-SYN",MS.ALEX_ID,"business_card","fixture","created_hold",customer_id,"历史展会名片；候选联系人：姓名：Card Buyer；邮箱：cardbuyer@example.org；岗位：Procurement Manager",stamp,stamp))
+            for id_,name,email,role,dnc,owner in (
+                ("CON-PROC-OLD",None,"existing@example.org","sales",0,customer_id),
+                ("CON-PROC-HOLD",None,"held@example.org","sales",1,customer_id),
+                ("CON-PROC-CONFLICT","Other Buyer","other@example.org","Procurement",0,"CRM-SYN"),
+            ):
+                both("INSERT INTO contacts(id,customer_id,name,email,role,verify_result,is_do_not_send) VALUES(?,?,?,?,?,?,?)",
+                     (id_,owner,name,email,role,"待核验",dnc))
+            leads=[{"category":"ai_live_public_source","unopened_research_hints":[{"name":"Unopened Lead",
+                "reported_role":"Purchasing","source_url":"https://example.org/unopened",
+                "evidence_grade":"model_citation_unopened","model_excerpt_for_followup":"Unconfirmed excerpt"}]}]
+            both("INSERT INTO crm_procurement_research(customer_id,version,status,queries_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                 (customer_id,PCR.VERSION,"deferred",json.dumps(leads),stamp,stamp))
+            customer=dict(repo.row("post_customer",customer_id))
+            def finding(name,email,excerpt=None,source="https://example.org/team"):
+                return {"name":name,"email":email,"role":"Procurement Manager","role_class":"procurement",
+                        "source_url":source,"excerpt":excerpt if excerpt is not None else name+" "+str(email or ""),
+                        "fetched":True,"category":"official_company_website","company_association":"same_domain"}
+            result={"findings":[finding("New Buyer","newbuyer@example.org"),
+                    finding("Existing Buyer","existing@example.org"),
+                    finding("Held Buyer","held@example.org"),
+                    finding("Other Buyer","other@example.org"),
+                    finding("Name Only",None),
+                    finding("No Literal","invented@example.org","No Literal Procurement Manager")]}
+            before={table:admin.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in ("email_outbox","whatsapp_outbox","tasks")}
+            expected=PCR.persist(local,customer,copy.deepcopy(result))
+            actual=PCR.persist(admin,customer,copy.deepcopy(result),repository=repo)
+            assert actual==expected,(actual,expected);procurement_checks+=1
+            assert len(actual["created"])==3 and len(actual["conflicts"])==1;procurement_checks+=1
+            assert PCR.persist(admin,customer,copy.deepcopy(result),repository=repo)==PCR.persist(local,customer,copy.deepcopy(result));procurement_checks+=1
+            assert not PCR.persist(admin,customer,copy.deepcopy(result),repository=repo)["created"];procurement_checks+=1
+            cols="id,name,email,role,role_class,notes,verify_result,email_mx,verified_at,is_do_not_send,source"
+            assert [tuple(r) for r in admin.execute("SELECT "+cols+" FROM contacts WHERE customer_id=%s ORDER BY id COLLATE \"C\"",(customer_id,))]==[tuple(r) for r in local.execute("SELECT "+cols+" FROM contacts WHERE customer_id=? ORDER BY id",(customer_id,))];procurement_checks+=1
+            assert tuple(admin.execute("SELECT name,role,verify_result,email_mx,is_do_not_send FROM contacts WHERE id='CON-PROC-HOLD'").fetchone())==(None,"sales","待核验",None,1);procurement_checks+=1
+            assert tuple(admin.execute("SELECT name,role,verify_result FROM contacts WHERE id='CON-PROC-OLD'").fetchone())==("Existing Buyer","Procurement Manager","待核验");procurement_checks+=1
+            assert not admin.execute("SELECT 1 FROM contacts WHERE email='invented@example.org'").fetchone();procurement_checks+=1
+            for x in actual["created"]:
+                assert tuple(admin.execute("SELECT verify_result,verified_at,email_mx FROM contacts WHERE id=%s",(x["id"],)).fetchone())==("待核验",None,None);procurement_checks+=1
+            with patch.object(SHARED,"enabled",return_value=True),patch.object(PROCUREMENT,"enabled",return_value=True):
+                context=CONTEXT.compact_context(admin,customer,repository=repo)
+                assert context==CONTEXT.compact_context(local,customer);procurement_checks+=1
+                assert context["known_contacts"][0]["contact_id"]=="CON-PROC-CARD" and context["known_contacts"][0]["original_card_route"];procurement_checks+=1
+                assert context["prior_unopened_leads"][0]["may_create_outreach"] is False;procurement_checks+=1
+                assert all(not c["current_affiliation_verified"] for c in context["known_contacts"]);procurement_checks+=1
+                linked_customer=dict(repo.row("post_customer","CUS-0001"))
+                linked_context=CONTEXT.compact_context(admin,linked_customer,repository=repo)
+                assert linked_context==CONTEXT.compact_context(local,linked_customer);procurement_checks+=1
+                assert linked_context["prior_prospect_contact_hints"];procurement_checks+=1
+            assert before=={table:admin.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in before};procurement_checks+=1
+        local.commit()
+        print(json.dumps({"procurement_context_persistence_checks":procurement_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

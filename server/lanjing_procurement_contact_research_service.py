@@ -1010,10 +1010,17 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
             "research_only":True,"sent":False}
 
 
-def persist(conn,customer,result):
+def persist(conn,customer,result,*,repository=None):
     """Only tentative contacts with preserved citations. Never unlock DNC."""
     created=[];existing=[];conflicts=[];enriched=[]
-    idgen=IdGen(conn,"contacts","CON")
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
+    idgen=repo.idgen("contacts","CON")
     for item in (result.get("findings") or [])[:16]:
         email=str(item.get("email") or "").strip().lower() or None
         name=str(item.get("name") or "").strip() or None
@@ -1032,13 +1039,9 @@ def persist(conn,customer,result):
             email=None
         if not _safe_url(url) or not (email or name):continue
         if email:
-            duplicate=conn.execute("SELECT id,customer_id FROM contacts WHERE lower(email)=?",
-                                   (email,)).fetchall()
+            duplicate=repo.rows("research_duplicate_email",email)
         else:
-            duplicate=conn.execute(
-                "SELECT id,customer_id FROM contacts WHERE customer_id=? "
-                "AND lower(trim(name))=lower(trim(?))",
-                (customer["id"],name)).fetchall()
+            duplicate=repo.rows("research_duplicate_name",customer["id"],name)
         if any(x["customer_id"]!=customer["id"] for x in duplicate):
             conflicts.append({"email":email,"reason":"other_customer_email_or_identity"})
             continue
@@ -1049,9 +1052,7 @@ def persist(conn,customer,result):
             if (email and name and item.get("fetched")
                     and RESEARCH_CONTEXT.domain_match(
                         url,customer.get("domain") or "")):
-                old=conn.execute(
-                    "SELECT * FROM contacts WHERE id=? AND customer_id=?",
-                    (duplicate[0]["id"],customer["id"])).fetchone()
+                old=repo.row("research_existing_contact",duplicate[0]["id"],customer["id"])
                 if old:
                     old=dict(old)
                     if (not old.get("name") or
@@ -1063,17 +1064,11 @@ def persist(conn,customer,result):
                         evidence="【官方页面新线索·任职待核】"+url[:450]+"；"+str(
                             item.get("excerpt") or "")[:340]
                         if changed and evidence not in str(old.get("notes") or ""):
-                            conn.execute(
-                                """UPDATE contacts SET name=?,
-                                   role=?,role_class=?,notes=?
-                                   WHERE id=? AND customer_id=?
-                                     AND is_do_not_send=0
-                                     AND (name IS NULL OR trim(name)='' OR lower(name)=lower(?))""",
-                                (name,
+                            repo._lookup("research_enrich_contact",name,
                                  item.get("role") if update_role else old.get("role"),
                                  item.get("role_class") if update_role else old.get("role_class"),
                                  (str(old.get("notes") or "")+"\n"+evidence)[-4000:],
-                                 old["id"],customer["id"],name))
+                                 old["id"],customer["id"],name)
                             enriched.append({"id":old["id"],"source_url":url,
                                              "identity_verified":False,
                                              "email_verified_here":False})
@@ -1094,18 +1089,13 @@ def persist(conn,customer,result):
             if fit:note+="\n产品线匹配判断："+fit
             if authority:note+="\n供应商引入职责假设："+authority
         cid=idgen.next()
-        conn.execute("""INSERT INTO contacts(
-          id,customer_id,name,role,role_class,email,email_type,
-          is_primary,is_fallback,is_do_not_send,source,verify_result,
-          verify_note,verified_at,email_mx,notes)
-          VALUES(?,?,?,?,?,?,?,0,0,0,?,'待核验',?,NULL,NULL,?)""",
-          (cid,customer["id"],name,item.get("role"),
+        repo._lookup("research_insert_contact",cid,customer["id"],name,item.get("role"),
            item.get("role_class") or _role_class(item.get("role")),
            email,mailbox_kind(email,name),SOURCE_PREFIX+url[:550],
            ("external_agent_unverified_needs_research"
             if item.get("company_association")=="same_domain" and not item.get("identity_unconfirmed") else
             "public_cross_domain_or_identity_unverified_needs_research"),
-           note))
+           note)
         created.append({"id":cid,"email":email,"name":name,
                         "source_url":url,"verified":False})
     return {"created":created,"existing":existing,"conflicts":conflicts,

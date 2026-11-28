@@ -145,12 +145,12 @@ def _intake_card_leads(conn,cid,*,repository=None):
     return out
 
 
-def _intake_original_leads(conn,cid):
+def _intake_original_leads(conn,cid,*,repository=None):
     """Exact saved original contact claims, not generic external research hints."""
-    out=_intake_card_leads(conn,cid)
-    rows=conn.execute("""SELECT id,notes FROM crm_customer_intake WHERE customer_id=?
-        AND status='created_hold' AND source IN ('manual','manual_quick','business_card','card_import','crm_api','external_agent')
-        ORDER BY created_at,id""",(cid,)).fetchall()
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    out=_intake_card_leads(conn,cid,repository=repo)
+    rows=repo.rows("original_material_rows",cid)
     explicit=re.compile(r"用户(?:上传|提供)(?:的)?(?:原始)?(?:资料|文档|名单|展会资料)|展会(?:联系人名单|资料)|owner[- ]supplied (?:document|contact list)|exhibition contact list",re.I)
     for row in rows:
         for line in str(row['notes'] or '').splitlines():
@@ -185,25 +185,25 @@ def _ledger_card_claim(store,cid,contact):
         "role":str(contact.get("role") or ""),"phone":"","source":source}
 
 
-def _original_claim(conn,cid,contact):
+def _original_claim(conn,cid,contact,*,repository=None):
     if not contact:return None
     source=str(contact.get('source') or '')
     if source and not source.startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")):return None
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_customer_intake'").fetchone():return None
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.available("crm_customer_intake"):return None
     addr=str(contact.get('email') or '').strip().lower()
     name=str(contact.get('name') or '').strip().casefold()
     if source.startswith(LEDGER_CARD_PREFIX):
-        from approval_evidence_repository import EvidenceRepository
-        return _ledger_card_claim(EvidenceRepository(conn),cid,contact)
+        return _ledger_card_claim(repo,cid,contact)
     if name:
-        return next((x for x in _intake_original_leads(conn,cid)
+        return next((x for x in _intake_original_leads(conn,cid,repository=repo)
             if x['name'].casefold()==name and x['email']==addr
             and (not source or source==x['source'] or source.startswith("External Agent API:"))),None)
     # An explicitly recorded card email can be original evidence even if
     # the handwritten name was unreadable. Never infer a person from it.
     if not addr:return None
-    for row in conn.execute("""SELECT id,notes FROM crm_customer_intake
-        WHERE customer_id=? AND status='created_hold' AND source IN ('external_agent','manual_quick','manual','business_card','crm_api','card_import')""",(cid,)):
+    for row in repo.rows("original_card_email_rows",cid):
         ref=CARD_SOURCE_PREFIX+row["id"]
         if source and source!=ref and not source.startswith("External Agent API:"):continue
         for line in str(row["notes"] or "").splitlines():

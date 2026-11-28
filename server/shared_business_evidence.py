@@ -318,8 +318,8 @@ def queue_intake(conn,*,limit=3,now=None):
             queued.append(r["customer_id"])
     return queued
 
-def context(conn,customer):
-    p=stored(conn,customer)
+def context(conn,customer,*,repository=None):
+    p=stored(conn,customer,repository=repository)
     return {"ready":p["ready"],"categories":p.get("categories",[]),
       "sources":[{"source_url":x["source_url"],"source_type":x["source_type"],
           "operations":x.get("operations",[]),"scope":"independent_company_business_profile_not_purchase_or_contact_proof"}
