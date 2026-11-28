@@ -13,6 +13,7 @@ import postgres_p3_approval_schema as APPROVAL_SCHEMA
 import postgres_p3_approval_authorization as AUTH_SCHEMA
 import postgres_p3_approval_replay as REPLAY_SCHEMA
 import postgres_p3_approval_lifecycle as LIFECYCLE
+import postgres_p3_approval_write_scope as WRITE_SCOPE
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -1228,6 +1229,34 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
         prior=EOS.compute_content_hash({**row,"send_at_beijing":oldtime})
         add(admin,"email_engagement_manifests",dict(email_id=row["id"],customer_id="ca",contact_id="con-good",sender_user_id=uid,rendered_hash=prior,policy_version="fixture",created_at_utc=STAMP,enabled=1),True)
         add(admin,"change_log",dict(entity="email_outbox",entity_id=row["id"],field="send_at_beijing",old_value=oldtime,new_value=row["send_at_beijing"],actor=uid,changed_at=STAMP),True)
+        scoped=0
+        for statement in (
+            "UPDATE email_engagement_manifests SET rendered_hash='forbidden'",
+            "INSERT INTO email_account_signatures(account_id) VALUES('forbidden')",
+        ):
+            try:
+                with pool.transaction() as c:c.execute(statement)
+            except psycopg.errors.InsufficientPrivilege:scoped+=1
+            else:raise AssertionError("Direct ancillary write allowed")
+        ticket=issue(uid,row["id"],row["content_hash"])
+        with pool.transaction() as c:
+            def track(token,actor,eid,new):
+                return c.execute("SELECT rebind_approval_tracking(%s,%s,%s,%s,%s)",
+                    (token,actor,eid,prior,new)).fetchone()[0]
+            assert not track(ticket,uid,row["id"],row["content_hash"])
+            assert c.execute("SELECT bind_human_approval(%s,%s,%s,%s)",(ticket,uid,row["id"],row["content_hash"])).fetchone()[0]
+            assert not track(ticket,other,row["id"],row["content_hash"])
+            assert not track(ticket,uid,"tx-tracking-bad",row["content_hash"])
+            assert not track(ticket,uid,row["id"],"0"*64)
+            assert not c.execute("SELECT initialize_approval_legacy_signature(%s,%s,%s,%s,%s,%s,%s,%s)",
+                (ticket,uid,row["id"],account,"fake","fake",0,STAMP)).fetchone()[0]
+            scoped+=5
+        with pool.transaction() as c:
+            assert not c.execute("SELECT rebind_approval_tracking(%s,%s,%s,%s,%s)",
+                (ticket,uid,row["id"],prior,row["content_hash"])).fetchone()[0]
+            scoped+=1
+        assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==prior
+        counts["ancillary_write_scope"]=scoped
         assert action(row)["ok"]
         assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==row["content_hash"]
         counts["tracking"]+=1
@@ -1310,7 +1339,6 @@ def lifecycle_checks(admin,writer,authorizer,reader):
     old,consumed,live,recent=(uuid.uuid4() for _ in range(4))
     fp=hashlib.sha256(b"retained replay fixture").hexdigest()
     with admin.transaction():
-        assert LIFECYCLE.install(admin)
         assert not LIFECYCLE.install(admin)
         admin.execute("""INSERT INTO approval_request_authorizations
           (token,actor,email_id,expected_digest,expires_at,consumed_at)
@@ -1390,6 +1418,27 @@ def main():
             assert not AUTH_SCHEMA.install(admin)
             assert REPLAY_SCHEMA.install(admin)
             assert not REPLAY_SCHEMA.install(admin)
+            assert LIFECYCLE.install(admin)
+            assert not LIFECYCLE.install(admin)
+            assert WRITE_SCOPE.install(admin)
+            assert not WRITE_SCOPE.install(admin)
+        class UndoScope(Exception):pass
+        scope_checks=0
+        for mutation in (
+            "GRANT UPDATE(rendered_hash) ON email_engagement_manifests TO p3_approval_writer",
+            "GRANT INSERT(account_id) ON email_account_signatures TO p3_approval_writer",
+            "ALTER FUNCTION p3_evidence.rebind_approval_tracking(uuid,text,text,text,text) SECURITY INVOKER",
+        ):
+            try:
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO p3_evidence,pg_catalog")
+                    admin.execute(mutation)
+                    try:WRITE_SCOPE.install(admin)
+                    except RuntimeError:scope_checks+=1
+                    else:raise AssertionError("Ancillary privilege drift accepted")
+                    raise UndoScope()
+            except UndoScope:pass
+        print(json.dumps({"ancillary_schema_drift_checks":scope_checks}),flush=True)
         authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:

@@ -65,20 +65,16 @@ class Store(EvidenceRepository):
     def legacy_signature(self):
         return self.conn.execute("SELECT signature_text,signature_html,show_logo FROM email_signature_settings WHERE company_id='LANJING'").fetchone()
     def create_legacy_signature(self,account,payload,uid,stamp):
-        return self.conn.execute("""INSERT INTO email_account_signatures
-            (account_id,signature_text,signature_html,show_logo,version,updated_by_user_id,updated_at)
-            VALUES(%s,%s,%s,%s,1,%s,%s) ON CONFLICT(account_id) DO NOTHING""",
-            (account,payload["text"],payload["html"],payload["show_logo"],uid,stamp)).rowcount
+        return int(self.conn.execute("SELECT initialize_approval_legacy_signature(%s::uuid,%s,%s,%s,%s,%s,%s,%s)",
+            (self.authorization,uid,self.approval_email_id,account,payload["text"],payload["html"],payload["show_logo"],stamp)).fetchone()[0])
     def bind_legacy_signature(self,row,uid,old,after,digest,stamp):
         return int(self.conn.execute("SELECT rebind_human_approval(%s::uuid,%s,%s,%s,%s,%s,%s,%s,%s)",
             (self.authorization,uid,row["id"],row["mailbox_account_id"],old,
              after["sender_identity_hash"],after["signature_snapshot_hash"],digest,stamp)).fetchone()[0])
 
     def rebind_tracking(self,row,old,new,uid):
-        if self.conn.execute("""UPDATE email_engagement_manifests SET rendered_hash=%s
-          WHERE email_id=%s AND rendered_hash=%s AND enabled=1 AND revoked_at_utc IS NULL
-          AND customer_id=%s AND contact_id=%s AND sender_user_id=%s""",
-          (new,row["id"],old,row["customer_id"],row["contact_id"],row["sales_owner_user_id"])).rowcount!=1:
+        if not self.conn.execute("SELECT rebind_approval_tracking(%s::uuid,%s,%s,%s,%s)",
+          (self.authorization,uid,row["id"],old,new)).fetchone()[0]:
             raise ENG.EngagementError("Tracking schedule snapshot changed concurrently")
         self.audit(row["id"],"rendered_hash",old,new,uid,"仅更新发送时间；追踪 HTML/Token 未变，仍需本人重新审批",now_str(),entity="email_engagement_manifests")
 
@@ -107,6 +103,7 @@ def approve(pool,uid,eid,payload,*,authorization,knowledge,health_reader):
             (authorization,uid,eid,digest)).fetchone()[0]:
             raise HTTPException(403,"缺少有效的本人审批授权")
         store.authorization=authorization
+        store.approval_email_id=eid
         try:
             rebound=LEGACY.bind_in_approval(conn,uid,row,digest,repository=store,health_reader=health_reader)
         except ValueError as exc:
