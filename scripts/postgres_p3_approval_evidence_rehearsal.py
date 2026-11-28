@@ -14,6 +14,7 @@ import postgres_p3_approval_authorization as AUTH_SCHEMA
 import postgres_p3_approval_replay as REPLAY_SCHEMA
 import postgres_p3_approval_lifecycle as LIFECYCLE
 import postgres_p3_approval_write_scope as WRITE_SCOPE
+import postgres_p3_approval_receipt_scope as RECEIPT_SCOPE
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -1105,18 +1106,59 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
         with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):reject(lambda:action(row))
         counts["permission"]+=1
         row=draft("tx-held")
+        receipt_scope=0
+        for statement in (
+            "UPDATE email_outbox SET review_held_at='forbidden'",
+            "UPDATE email_outbox SET updated_at='forbidden'",
+            "UPDATE lanjing_generic_draft_reviews SET state='released'",
+            "INSERT INTO change_log(entity) VALUES('forbidden')",
+            "INSERT INTO personal_email_attachment_receipts(email_id) VALUES('forbidden')",
+            "DELETE FROM personal_email_attachment_receipts",
+            "INSERT INTO personal_email_attachment_receipt_history(email_id) VALUES('forbidden')",
+        ):
+            try:
+                with pool.transaction() as c:c.execute(statement)
+            except psycopg.errors.InsufficientPrivilege:receipt_scope+=1
+            else:raise AssertionError("Direct receipt/review/audit write allowed")
+        with pool.transaction() as c:
+            assert not c.execute("SELECT change_approval_review_hold(%s,%s,true,%s)",(other,row["id"],STAMP)).fetchone()[0]
+        receipt_scope+=1
         assert change_review_hold(pool,uid,row["id"],held=True)["changed"]==1
         reject(lambda:action(row))
         assert change_review_hold(pool,uid,row["id"],held=False)["changed"]==1
         assert persisted(row["id"])["status"]=="awaiting_approval"
         assert not persisted(row["id"])["approved_at"]
+        assert admin.execute("SELECT count(*) FROM change_log WHERE entity_id=%s AND field='review_held_at' AND actor=%s",(row["id"],uid)).fetchone()[0]==2
+        receipt_scope+=1
         counts["resume"]+=3
         row=draft("tx-hard-held",review_held_at=STAMP)
         add(admin,"change_log",dict(entity="email_outbox",entity_id=row["id"],field="review_held_at",new_value=STAMP,
             actor="qev_delivery_policy",reason="QEV invalid",changed_at=STAMP),True)
         reject(lambda:change_review_hold(pool,uid,row["id"],held=False))
+        with pool.transaction() as c:
+            assert not c.execute("SELECT change_approval_review_hold(%s,%s,false,%s)",(uid,row["id"],STAMP)).fetchone()[0]
+        receipt_scope+=1
         assert persisted(row["id"])["review_held_at"]==STAMP;counts["resume"]+=1
         row=draft("tx-file",attachments_json=json.dumps([str(file)]))
+        ticket=issue(uid,row["id"],row["content_hash"])
+        for statement,args in (
+            ("SELECT freeze_approval_receipt(%s,%s,%s,%s,%s)",(ticket,uid,row["id"],"[]","0"*64)),
+            ("SELECT archive_approval_receipt(%s,%s,%s)",(ticket,uid,row["id"])),
+            ("SELECT remove_archived_approval_receipt(%s,%s,%s)",(ticket,uid,row["id"])),
+        ):
+            try:
+                with pool.transaction() as c:c.execute(statement,args)
+            except psycopg.errors.InsufficientPrivilege:receipt_scope+=1
+            else:raise AssertionError("Receipt mutation accepted before approval")
+        try:
+            with pool.transaction() as c:
+                assert c.execute("SELECT bind_human_approval(%s,%s,%s,%s)",(ticket,uid,row["id"],row["content_hash"])).fetchone()[0]
+                assert c.execute("SELECT apply_human_approval(%s,%s,%s,%s,%s,%s)",(ticket,uid,row["id"],account,row["content_hash"],STAMP)).fetchone()[0]
+        except psycopg.errors.CheckViolation:receipt_scope+=1
+        else:raise AssertionError("Approval committed without required attachment receipt")
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        assert not admin.execute("SELECT 1 FROM personal_email_attachment_receipts WHERE email_id=%s",(row["id"],)).fetchone()
+        counts["receipt_review_scope"]=receipt_scope
         res=action(row)
         assert res["attachment_receipt"]["attachment_count"]==1
         with pool.transaction() as c:
@@ -1257,7 +1299,18 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
             scoped+=1
         assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==prior
         counts["ancillary_write_scope"]=scoped
+        ticket=issue(uid,row["id"],row["content_hash"])
+        try:
+            with pool.transaction() as c:
+                assert c.execute("SELECT bind_human_approval(%s,%s,%s,%s)",(ticket,uid,row["id"],row["content_hash"])).fetchone()[0]
+                assert c.execute("SELECT rebind_approval_tracking(%s,%s,%s,%s,%s)",(ticket,uid,row["id"],prior,row["content_hash"])).fetchone()[0]
+        except psycopg.errors.CheckViolation:counts["receipt_review_scope"]+=1
+        else:raise AssertionError("Tracking repair committed without approval")
+        assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==prior
+        assert not admin.execute("SELECT 1 FROM change_log WHERE entity='email_engagement_manifests' AND entity_id=%s",(row["id"],)).fetchone()
         assert action(row)["ok"]
+        assert admin.execute("SELECT count(*) FROM change_log WHERE entity='email_engagement_manifests' AND entity_id=%s AND actor=%s",(row["id"],uid)).fetchone()[0]==1
+        counts["receipt_review_scope"]+=1
         assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==row["content_hash"]
         counts["tracking"]+=1
         row=draft("tx-tracking-repair-rollback",to_addr="bad@example.invalid")
@@ -1422,6 +1475,8 @@ def main():
             assert not LIFECYCLE.install(admin)
             assert WRITE_SCOPE.install(admin)
             assert not WRITE_SCOPE.install(admin)
+            assert RECEIPT_SCOPE.install(admin)
+            assert not RECEIPT_SCOPE.install(admin)
         class UndoScope(Exception):pass
         scope_checks=0
         for mutation in (
@@ -1439,6 +1494,23 @@ def main():
                     raise UndoScope()
             except UndoScope:pass
         print(json.dumps({"ancillary_schema_drift_checks":scope_checks}),flush=True)
+        scope_checks=0
+        for mutation in (
+            "GRANT UPDATE(review_held_at) ON email_outbox TO p3_approval_writer",
+            "GRANT INSERT(entity) ON change_log TO p3_approval_writer",
+            "GRANT DELETE ON personal_email_attachment_receipts TO p3_approval_writer",
+            "ALTER TABLE email_engagement_manifests DISABLE TRIGGER approval_tracking_commit",
+        ):
+            try:
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO p3_evidence,pg_catalog")
+                    admin.execute(mutation)
+                    try:RECEIPT_SCOPE.install(admin)
+                    except RuntimeError:scope_checks+=1
+                    else:raise AssertionError("Receipt/review privilege drift accepted")
+                    raise UndoScope()
+            except UndoScope:pass
+        print(json.dumps({"receipt_schema_drift_checks":scope_checks}),flush=True)
         authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:

@@ -9,7 +9,7 @@ human approval transaction and rollback boundary.
 from fastapi import HTTPException
 from approval_evidence_repository import EvidenceRepository
 from mailbox_identity_repository import IdentityRepository
-from approval_draft_persistence import HOLD
+from types import SimpleNamespace
 import email_outbox_service as EOS
 import multi_sales_mailbox as MAIL
 import multi_sales_original_approval_m634 as REVIEW
@@ -53,14 +53,17 @@ class Store(EvidenceRepository):
     def receipt(self,eid):
         return self.conn.execute("SELECT * FROM personal_email_attachment_receipts WHERE email_id=%s",(eid,)).fetchone()
     def insert_receipt(self,values):
-        return self.conn.execute("INSERT INTO personal_email_attachment_receipts("+",".join(_FIELDS)+") VALUES("+",".join(["%s"]*8)+") ON CONFLICT(email_id) DO NOTHING",values)
+        changed=self.conn.execute("SELECT freeze_approval_receipt(%s::uuid,%s,%s,%s,%s)",
+            (self.authorization,values[2],values[0],values[6],values[7])).fetchone()[0]
+        return SimpleNamespace(rowcount=int(changed))
     def archive_receipt(self,values,stamp):
-        self.conn.execute("INSERT INTO personal_email_attachment_receipt_history("+",".join(_FIELDS)+",archived_at) VALUES("+",".join(["%s"]*9)+") ON CONFLICT(email_id,approved_content_hash,approval_timestamp) DO NOTHING",(*values,stamp))
+        self.conn.execute("SELECT archive_approval_receipt(%s::uuid,%s,%s)",(self.authorization,values[2],values[0]))
     def archived_receipt(self,eid,digest,stamp):
         return self.conn.execute("""SELECT mailbox_account_id,sales_owner_user_id,approved_by_user_id,manifest_json,manifest_hash
           FROM personal_email_attachment_receipt_history WHERE email_id=%s AND approved_content_hash=%s AND approval_timestamp=%s""",(eid,digest,stamp)).fetchone()
     def remove_receipt(self,eid):
-        return self.conn.execute("DELETE FROM personal_email_attachment_receipts WHERE email_id=%s",(eid,)).rowcount
+        return int(self.conn.execute("SELECT remove_archived_approval_receipt(%s::uuid,%s,%s)",
+            (self.authorization,self.approval_actor,eid)).fetchone()[0])
 
     def legacy_signature(self):
         return self.conn.execute("SELECT signature_text,signature_html,show_logo FROM email_signature_settings WHERE company_id='LANJING'").fetchone()
@@ -76,11 +79,6 @@ class Store(EvidenceRepository):
         if not self.conn.execute("SELECT rebind_approval_tracking(%s::uuid,%s,%s,%s,%s)",
           (self.authorization,uid,row["id"],old,new)).fetchone()[0]:
             raise ENG.EngagementError("Tracking schedule snapshot changed concurrently")
-        self.audit(row["id"],"rendered_hash",old,new,uid,"仅更新发送时间；追踪 HTML/Token 未变，仍需本人重新审批",now_str(),entity="email_engagement_manifests")
-
-    def audit(self,eid,field,old,new,uid,reason,stamp,*,entity="email_outbox"):
-        self.conn.execute("""INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at)
-          VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",(entity,eid,field,old,new,uid,reason,stamp))
 
 
 def approve(pool,uid,eid,payload,*,authorization,knowledge,health_reader):
@@ -104,6 +102,7 @@ def approve(pool,uid,eid,payload,*,authorization,knowledge,health_reader):
             raise HTTPException(403,"缺少有效的本人审批授权")
         store.authorization=authorization
         store.approval_email_id=eid
+        store.approval_actor=uid
         try:
             rebound=LEGACY.bind_in_approval(conn,uid,row,digest,repository=store,health_reader=health_reader)
         except ValueError as exc:
@@ -142,11 +141,7 @@ def change_review_hold(pool,uid,eid,*,held):
         if not held and not HELD.manual_resume_allowed(conn,eid,repository=store):
             raise HTTPException(409,"业务安全挂起不能直接恢复旧稿")
         stamp=now_str()
-        new=stamp if held else None
-        sql,args=HOLD.bind(dict(new=new,stamp=stamp,id=eid,uid=uid,held=int(held)),dialect="postgresql")
-        if conn.execute(sql,args).rowcount!=1:raise HTTPException(409,"邮件状态已改变")
-        if not held:
-            conn.execute("""UPDATE lanjing_generic_draft_reviews SET state='released',reason='human_manual_resume',updated_at=%s
-              WHERE email_id=%s AND held_at=%s AND state='research' AND reason='bounded_contact_research'""",(stamp,eid,old))
-        store.audit(eid,"review_held_at",old,new,uid,"本人挂起待审；不批准、不排程、不发送" if held else "本人恢复待审；需要重新审批",stamp)
+        if not conn.execute("SELECT change_approval_review_hold(%s,%s,%s,%s)",
+                            (uid,eid,held,stamp)).fetchone()[0]:
+            raise HTTPException(409,"邮件状态已改变或不能恢复")
         return {"ok":True,"changed":1,"item":store.mine(uid,eid)}
