@@ -385,6 +385,73 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM email_outbox").fetchone()[0]==0;promotion_checks+=1
             assert admin.execute("SELECT count(*) FROM whatsapp_outbox").fetchone()[0]==0;promotion_checks+=1
         print(json.dumps({"prospect_promotion_preflight_checks":promotion_checks}),flush=True)
+        # Exercise the original manual promotion entry (not a second writer).
+        # The fixture explicitly enables procurement initialization but not
+        # the still-unadapted post-promotion worker.
+        import os
+        import multi_sales_identity as MS
+        import prospect_procurement_first_v3 as PROCUREMENT
+        stamp="2026-11-28 10:00:00"
+        def add_promotion(c,marker,cid):
+            def insert(table,fields):
+                c.execute("INSERT INTO "+table+"("+",".join(fields)+") VALUES("+",".join([marker]*len(fields))+")",tuple(fields.values()))
+            host=cid+".example"
+            insert("prospect_candidates",dict(id=cid,company_name="Synthetic "+cid+" Polymer Ltd",
+                domain=host,website="https://"+host+"/",country="India",target_country="India",
+                country_validation_status="confirmed",buyer_fit="target_buyer",discovery_status="qualified",
+                review_priority=90,total_score=85,created_at=stamp,updated_at=stamp))
+            insert("prospect_product_matches",dict(id=cid+"-match",candidate_id=cid,product_code="AO-1010",match_type="strong",match_score=40,reason="Synthetic official grade evidence",evidence_count=1,created_at=stamp,updated_at=stamp))
+            insert("prospect_evidence",dict(id=cid+"-page",candidate_id=cid,evidence_type="website_page",
+                source_url="https://"+host+"/products",source_title="products",
+                raw_text="Our products include AO-1010 antioxidant for polypropylene masterbatch. We manufacture polymer compounds in India.",
+                confidence=.9,created_at=stamp,observed_at=stamp))
+            for suffix,verification in (("accepted","accepted"),("likely","likely")):
+                insert("prospect_contacts",dict(id=cid+"-"+suffix,candidate_id=cid,name="Synthetic "+suffix,
+                    email=suffix+"@"+host,role_type="procurement",job_title="Procurement",verification_status=verification,
+                    source_type="company_contact",source_url="https://"+host+"/contact",confidence=.9,created_at=stamp,updated_at=stamp))
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+            admin.execute("CREATE TABLE events_fts(event_id text PRIMARY KEY,customer_id text,customer_name text,subject text,body text,outcome text,products text)")
+            admin.execute("CREATE TABLE business_id_counters(entity text PRIMARY KEY,n bigint NOT NULL CHECK(n>=0))")
+            for table in ("customers","contacts","events","tasks"):
+                admin.execute("INSERT INTO business_id_counters VALUES(%s,0)",(table,))
+            admin.execute("INSERT INTO crm_users(id,username,display_name,role,status) VALUES(%s,'synthetic-owner','Synthetic Owner','admin','active') ON CONFLICT(id) DO NOTHING",(MS.ALEX_ID,))
+            add_promotion(admin,"%s","manual-promotion")
+            add_promotion(admin,"%s","rollback-promotion")
+        add_promotion(local,"?","manual-promotion")
+        add_promotion(local,"?","rollback-promotion")
+        local.commit()
+        writes=0
+        with patch.dict(os.environ,{"CRM_PROSPECT_PROCUREMENT_FIRST_V3":"1","CRM_PROSPECT_POST_PROMOTION_V3":"0"}),patch.object(db,"now_str",return_value=stamp),patch.object(PPS,"now_str",return_value=stamp),patch.object(TRANSFER,"now_str",return_value=stamp),patch.object(PROCUREMENT,"now_str",return_value=stamp):
+            expected=PPS.promote_candidate(local,"manual-promotion",actor="test",actor_user_id=MS.ALEX_ID)
+            local.commit()
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                repo=PromotionRepository(admin,dialect="postgresql",id_allocator=lambda t:admin.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0])
+                actual=PPS.promote_candidate(admin,"manual-promotion",actor="test",actor_user_id=MS.ALEX_ID,repository=repo)
+                keys=("created","customer_id","contact_ids","event_id","task_id","next_action","research_only_admission")
+                assert {k:actual[k] for k in keys}=={k:expected[k] for k in keys};writes+=1
+                cid=actual["customer_id"]
+                assert len(actual["contact_ids"])==1;writes+=1
+                assert tuple(admin.execute("SELECT status,owner_user_id,source_ref FROM customers WHERE id=%s",(cid,)).fetchone())==("待背调",MS.ALEX_ID,"manual-promotion");writes+=1
+                assert tuple(admin.execute("SELECT task_type,processing_state,is_send,requires_approval FROM tasks WHERE id=%s",(actual["task_id"],)).fetchone())==("prospect_business_research_v2","research_due",0,0);writes+=1
+                assert admin.execute("SELECT status FROM crm_procurement_research WHERE customer_id=%s",(cid,)).fetchone()[0]=="deferred";writes+=1
+                assert admin.execute("SELECT count(*) FROM customer_assignment_history WHERE customer_id=%s",(cid,)).fetchone()[0]==1;writes+=1
+                assert admin.execute("SELECT count(*) FROM change_log WHERE entity='prospect_candidates' AND entity_id='manual-promotion'").fetchone()[0]==2;writes+=1
+                assert admin.execute("SELECT count(*) FROM crm_prospect_research_snapshots WHERE customer_id=%s",(cid,)).fetchone()[0]==1;writes+=1
+                assert tuple(admin.execute("SELECT event_id,customer_id,subject,body FROM events_fts WHERE event_id=%s",(actual["event_id"],)).fetchone())==tuple(local.execute("SELECT event_id,customer_id,subject,body FROM events_fts WHERE event_id=?",(expected["event_id"],)).fetchone());writes+=1
+                assert PPS.promote_candidate(admin,"manual-promotion",actor="test",actor_user_id=MS.ALEX_ID,repository=repo)["idempotent"];writes+=1
+                assert admin.execute("SELECT count(*) FROM email_outbox").fetchone()[0]==0 and admin.execute("SELECT count(*) FROM whatsapp_outbox").fetchone()[0]==0;writes+=1
+                admin.execute("ALTER TABLE events ADD CONSTRAINT fixture_promotion_fail CHECK(customer_id<>'CUS-0002')")
+                try:PPS.promote_candidate(admin,"rollback-promotion",actor="test",actor_user_id=MS.ALEX_ID,repository=repo)
+                except errors.CheckViolation:writes+=1
+                else:raise AssertionError("Expected original promotion savepoint rollback")
+                assert not admin.execute("SELECT 1 FROM customers WHERE source_ref='rollback-promotion'").fetchone();writes+=1
+                assert tuple(admin.execute("SELECT discovery_status,crm_customer_id FROM prospect_candidates WHERE id='rollback-promotion'").fetchone())==("qualified",None);writes+=1
+                assert not admin.execute("SELECT 1 FROM crm_prospect_research_snapshots WHERE candidate_id='rollback-promotion'").fetchone();writes+=1
+                assert not admin.execute("SELECT 1 FROM prospect_scores WHERE candidate_id='rollback-promotion'").fetchone();writes+=1
+                assert admin.execute("SELECT n FROM business_id_counters WHERE entity='customers'").fetchone()[0]==1;writes+=1
+        print(json.dumps({"prospect_promotion_write_checks":writes}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

@@ -298,18 +298,20 @@ _FIELDS = ["country", "region", "customer_type", "size_match", "priority", "scor
 
 
 def upsert_customer(conn, idgen, *, name, source_file=None, source_ref=None,
-                    domain=None, aliases=None, exclude_reason=None, **fields):
+                    domain=None, aliases=None, exclude_reason=None, repository=None, **fields):
     """按归并键查找或新建客户；已存在则合并非空字段并追加来源。返回 (id, action)。"""
     from db import now_str
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     domain = extract_domain(domain) if domain else None
     email = fields.pop("email", None)
     phone = fields.pop("phone", None)
-    cid = find_customer(conn, name=name, domain=domain, email=email, phone=phone)
+    cid = find_customer(conn, name=name, domain=domain, email=email, phone=phone,repository=repo)
 
     src_entry = {"file": source_file, "ref": source_ref} if source_file else None
 
     if cid:
-        row = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+        row = repo._lookup("customer_row",*(cid,)).fetchone()
         sets, vals = [], []
         for f in _FIELDS:
             v = fields.get(f)
@@ -348,33 +350,28 @@ def upsert_customer(conn, idgen, *, name, source_file=None, source_ref=None,
         sets.append("updated_at=?")
         vals.append(now_str())
         vals.append(cid)
-        conn.execute(f"UPDATE customers SET {', '.join(sets)} WHERE id=?", vals)
+        repo.update_import("customers",sets,vals)
         return cid, "merged"
 
     cid = idgen.next()
     aliases_json = json.dumps(aliases if isinstance(aliases, list) else ([aliases] if aliases else []),
                               ensure_ascii=False)
-    conn.execute(
-        """INSERT INTO customers
-           (id,name,norm_name,domain,aliases,country,region,customer_type,size_match,
-            priority,score,status,source_primary,sources,excluded,exclude_reason,
-            notes,profile_md,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (cid, name, norm_name(name), domain, aliases_json,
+    repo._lookup("customer_insert",*(cid, name, norm_name(name), domain, aliases_json,
          fields.get("country"), fields.get("region"), fields.get("customer_type"),
          fields.get("size_match"), fields.get("priority"), fields.get("score"),
          fields.get("status"), fields.get("source_primary"),
          json.dumps([src_entry], ensure_ascii=False) if src_entry else None,
          1 if exclude_reason else 0, exclude_reason,
-         fields.get("notes"), fields.get("profile_md"), now_str(), now_str()),
-    )
+         fields.get("notes"), fields.get("profile_md"), now_str(), now_str()))
     return cid, "created"
 
 
 def add_contact(conn, idgen, customer_id, *, name=None, role=None, role_class=None,
                 level=None, email=None, email_type=None, phone=None, whatsapp=None,
                 email_status=None, is_primary=0, is_fallback=0, is_do_not_send=0,
-                source=None, notes=None):
+                source=None, notes=None, repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     email = norm_email(email) or None
     phone = norm_phone(phone) or None
     whatsapp = norm_phone(whatsapp) or None
@@ -382,14 +379,11 @@ def add_contact(conn, idgen, customer_id, *, name=None, role=None, role_class=No
         return None
     row = None
     if email:
-        row = conn.execute("SELECT * FROM contacts WHERE customer_id=? AND email=?",
-                           (customer_id, email)).fetchone()
+        row = repo._lookup("contact_email",*(customer_id, email)).fetchone()
     if row is None and whatsapp:
-        row = conn.execute("SELECT * FROM contacts WHERE customer_id=? AND whatsapp=?",
-                           (customer_id, whatsapp)).fetchone()
+        row = repo._lookup("contact_wa",*(customer_id, whatsapp)).fetchone()
     if row is None and name and role:
-        row = conn.execute("SELECT * FROM contacts WHERE customer_id=? AND name=? AND role=?",
-                           (customer_id, name, role)).fetchone()
+        row = repo._lookup("contact_name_role",*(customer_id, name, role)).fetchone()
     if row:
         sets, vals = [], []
         for f, v in [("role", role), ("role_class", role_class), ("level", level),
@@ -405,46 +399,34 @@ def add_contact(conn, idgen, customer_id, *, name=None, role=None, role_class=No
             sets.append("is_fallback=1")
         if sets:
             vals.append(row["id"])
-            conn.execute(f"UPDATE contacts SET {', '.join(sets)} WHERE id=?", vals)
+            repo.update_import("contacts",sets,vals)
         return row["id"]
 
     cid = idgen.next()
-    conn.execute(
-        """INSERT INTO contacts
-           (id,customer_id,name,role,role_class,level,email,email_type,phone,whatsapp,
-            email_status,is_primary,is_fallback,is_do_not_send,source,notes)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (cid, customer_id, name, role, role_class, level, email, email_type, phone,
-         whatsapp, email_status, is_primary, is_fallback, is_do_not_send, source, notes),
-    )
+    repo._lookup("contact_insert",*(cid, customer_id, name, role, role_class, level, email, email_type, phone,
+         whatsapp, email_status, is_primary, is_fallback, is_do_not_send, source, notes))
     return cid
 
 
 def add_event(conn, idgen, customer_id, *, channel, direction, event_type=None,
               occurred_at_bj=None, occurred_at_local=None, tz=None, subject=None,
               body=None, summary=None, attachments=None, related_products=None,
-              outcome=None, source=None, contact_id=None, message_id=None):
+              outcome=None, source=None, contact_id=None, message_id=None, repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     from db import now_str
     recipient = None
     if contact_id:
-        row = conn.execute("SELECT email,whatsapp,phone FROM contacts WHERE id=?",
-                           (contact_id,)).fetchone()
+        row = repo._lookup("event_recipient",*(contact_id,)).fetchone()
         if row:
             recipient = row["email"] or row["whatsapp"] or row["phone"]
     h = make_source_hash(channel, direction, occurred_at_bj, recipient, subject, body)
     cid = idgen.next()
-    cur = conn.execute(
-        """INSERT OR IGNORE INTO events
-           (id,customer_id,contact_id,channel,direction,event_type,occurred_at_bj,
-            occurred_at_local,tz,subject,body,summary,attachments,related_products,
-            outcome,message_id,source,source_hash,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (cid, customer_id, contact_id, channel, direction, event_type, occurred_at_bj,
+    cur = repo._lookup("event_insert",*(cid, customer_id, contact_id, channel, direction, event_type, occurred_at_bj,
          occurred_at_local, tz, subject, body, summary,
          json.dumps(attachments, ensure_ascii=False) if attachments else None,
          json.dumps(related_products, ensure_ascii=False) if related_products else None,
-         outcome, message_id, source, h, now_str()),
-    )
+         outcome, message_id, source, h, now_str()))
     if cur.rowcount == 0:
         return None  # 幂等：已存在
     return cid
@@ -452,34 +434,21 @@ def add_event(conn, idgen, customer_id, *, channel, direction, event_type=None,
 
 def add_task(
     conn, idgen, customer_id, *, action, due_date=None, event_id=None,
-    opportunity_id=None,
+    opportunity_id=None, repository=None,
 ):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     from db import now_str
     if not action:
         return None
     if opportunity_id:
-        row = conn.execute(
-            """SELECT id FROM tasks
-               WHERE customer_id=? AND action=? AND IFNULL(due_date,'')=IFNULL(?,'')
-                 AND opportunity_id=?""",
-            (customer_id, action, due_date, opportunity_id),
-        ).fetchone()
+        row = repo._lookup("task_with_opp",*(customer_id, action, due_date, opportunity_id)).fetchone()
     else:
-        row = conn.execute(
-            """SELECT id FROM tasks
-               WHERE customer_id=? AND action=? AND IFNULL(due_date,'')=IFNULL(?,'')
-                 AND opportunity_id IS NULL""",
-            (customer_id, action, due_date),
-        ).fetchone()
+        row = repo._lookup("task_without_opp",*(customer_id, action, due_date)).fetchone()
     if row:
         return row["id"]
     tid = idgen.next()
-    conn.execute(
-        """INSERT INTO tasks
-           (id,customer_id,event_id,opportunity_id,action,due_date,status,created_at)
-           VALUES (?,?,?,?,?,?,'open',?)""",
-        (tid, customer_id, event_id, opportunity_id, action, due_date, now_str()),
-    )
+    repo._lookup("task_insert",*(tid, customer_id, event_id, opportunity_id, action, due_date, now_str()))
     return tid
 
 

@@ -319,8 +319,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         (ALEX_ID, ALEX_EMAIL_ACCOUNT_ID, ALEX_WA_ACCOUNT_ID))
 
 
-def _active_user(conn: sqlite3.Connection, user_id: str) -> None:
-    row = conn.execute("SELECT status FROM crm_users WHERE id=?", (user_id,)).fetchone()
+def _active_user(conn: sqlite3.Connection, user_id: str, *, repository=None) -> None:
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    row = repo._lookup('owner_status',*(user_id,)).fetchone()
     if row is None or row[0] != "active":
         raise AssignmentError("Sales user is missing or suspended")
 
@@ -342,10 +344,12 @@ def trusted_new_customer_actor(request=None, *, automated: bool = False) -> tupl
 
 
 def assign_new_customer(conn: sqlite3.Connection, customer_id: str, *,
-                        user_id: str, source: str, performed_by_user_id: str | None = None) -> bool:
+                        user_id: str, source: str, performed_by_user_id: str | None = None, repository=None) -> bool:
     """Only first owner wins; caller owns the same transaction as customer insert."""
-    _active_user(conn, user_id)
-    row = conn.execute("SELECT owner_user_id FROM customers WHERE id=?", (customer_id,)).fetchone()
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    _active_user(conn, user_id,repository=repo)
+    row = repo._lookup('customer_owner',*(customer_id,)).fetchone()
     if row is None:
         raise AssignmentError("Customer does not exist")
     if row[0]:
@@ -353,20 +357,10 @@ def assign_new_customer(conn: sqlite3.Connection, customer_id: str, *,
             raise AssignmentError("Existing customer belongs to a different sales user")
         return False
     from db import now_str
-    changed = conn.execute(
-        """UPDATE customers SET owner_user_id=?,assignment_source=?,assigned_by_user_id=?,
-           assigned_at=?,owner=(SELECT display_name FROM crm_users WHERE id=?)
-           WHERE id=? AND owner_user_id IS NULL""",
-        (user_id, source, performed_by_user_id, now_str(), user_id, customer_id),
-    ).rowcount
+    changed = repo._lookup('assign_owner',*(user_id, source, performed_by_user_id, now_str(), user_id, customer_id)).rowcount
     if not changed:
         raise AssignmentError("Concurrent ownership assignment conflict")
-    conn.execute(
-        """INSERT INTO customer_assignment_history(customer_id,old_user_id,new_user_id,
-           assignment_source,performed_by_user_id,reason)
-           VALUES(?,NULL,?,?,?,?)""",
-        (customer_id, user_id, source, performed_by_user_id, "initial_customer_assignment"),
-    )
+    repo._lookup('assignment_history',*(customer_id, user_id, source, performed_by_user_id, "initial_customer_assignment"))
     return True
 
 

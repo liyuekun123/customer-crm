@@ -312,25 +312,36 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
                       category_review_hash: str | None = None,
                       category_confirmation: str | None = None,
                       category_note: str | None = None,
-                      actor_user_id: str | None = None) -> dict:
+                      actor_user_id: str | None = None, repository=None) -> dict:
     """Promote one reviewed candidate atomically. Caller may commit afterwards."""
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Promotion repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        # Unsupported dependencies must not silently change the original
+        # business result or permit partial admission on PostgreSQL.
+        import prospect_post_promotion_v3 as POST
+        if actor in {"agent","daily_acquisition","worker"} or POST.enabled():
+            raise NotImplementedError("PostgreSQL automatic/post-promotion dependencies not yet adapted")
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
     conn.execute("SAVEPOINT prospect_promotion")
     try:
-        candidate, evidence, matches = _candidate_bundle(conn, candidate_id)
+        candidate, evidence, matches = _candidate_bundle(conn, candidate_id,repository=repo)
         if candidate["discovery_status"] == "promoted_to_crm":
             if category_review_hash is not None:
                 raise PromotionError("候选已经入库，类别审批不可重复确认；请打开原客户")
             existing = candidate.get("crm_customer_id")
-            if existing and conn.execute("SELECT 1 FROM customers WHERE id=?", (existing,)).fetchone():
+            if existing and repo._lookup("promotion_existing",*(existing,)).fetchone():
                 conn.execute("RELEASE SAVEPOINT prospect_promotion")
                 return {"ok": True, "created": False, "customer_id": existing, "idempotent": True}
             raise PromotionError("潜客已标记入库，但正式客户引用缺失，需要人工修复")
-        guard = promotion_guard(conn, candidate_id, persist_v2_score=True)
+        guard = promotion_guard(conn, candidate_id, persist_v2_score=True,repository=repo)
         if actor in {"agent","daily_acquisition","worker"}:
             import prospect_inventory_v3 as INV
             _,duplicates=INV.canonical(conn)
             if candidate_id in duplicates:raise PromotionError("候选与既有潜客重复，自动晋级已停止")
-            origin=conn.execute("SELECT created_by FROM discovery_runs WHERE id=?",(candidate.get("discovery_run_id"),)).fetchone()
+            origin=repo._lookup("promotion_origin",*(candidate.get("discovery_run_id"),)).fetchone()
             if origin and origin[0] in {"ds04_pilot","lookalike_pilot"}:raise PromotionError("独立来源试点候选未获自动晋级授权")
         category_mode = category_review_hash is not None
         category_check = None
@@ -341,7 +352,7 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
                 raise PromotionError("请明确确认类别适配不代表实际采购 SKU，且不授权自动外联")
             if not 12 <= len(str(category_note or "").strip()) <= 800:
                 raise PromotionError("请填写 12–800 个字符的人工判断理由")
-            category_check = category_promotion_preflight(conn, candidate_id)
+            category_check = category_promotion_preflight(conn, candidate_id,repository=repo)
             if not category_check["eligible"]:
                 raise PromotionError("类别晋升前置校验未通过：" + "；".join(category_check["reasons"]))
             if category_check["review_hash"] != category_review_hash:
@@ -368,7 +379,7 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             name=checked_name,
             domain=domain,
             email=candidate.get("email"),
-            phone=candidate.get("phone"),
+            phone=candidate.get("phone"),repository=repo,
         )
         if found:
             raise PromotionError(f"CRM 已存在匹配客户 {found}，禁止重复创建")
@@ -415,10 +426,10 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             actor_user_id=actor_user_id,promotion_note=summary,
             product_admission={"version":PRODUCT.VERSION,"research_only":bool(guard.get("category_research_eligible")),
                 "category_evidence":guard["category_evidence"],"official_grade_evidence":guard["product_evidence_v3"]["official_grade_evidence"],
-                "current_purchase_proven":False})
+                "current_purchase_proven":False},repository=repo)
         customer_id, action = C.upsert_customer(
             conn,
-            IdGen(conn, "customers", "CUS"),
+            repo.idgen("customers", "CUS"),
             name=category_check["canonical_name"] if category_mode else candidate["company_name"],
             domain=domain,
             country=C.normalize_country(candidate.get("country")) or candidate.get("country"),
@@ -430,7 +441,7 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             source_file="Prospect Discovery",
             source_ref=candidate_id,
             notes=summary,
-            profile_md=research_transfer["profile_md"],
+            profile_md=research_transfer["profile_md"],repository=repo,
         )
         if action != "created":
             raise PromotionError(f"Promotion 期间命中已有 CRM 客户 {customer_id}，已停止")
@@ -446,20 +457,14 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
         MULTI_SALES.assign_new_customer(
             conn, customer_id, user_id=sales_user_id,
             source=assign_source if automatic_actor else "prospect_promotion",
-            performed_by_user_id=actor_user_id if not automatic_actor else None,
+            performed_by_user_id=actor_user_id if not automatic_actor else None,repository=repo,
         )
         RESEARCH_TRANSFER.persist(
-            conn,customer_id,candidate_id,research_transfer)
-        conn.execute(
-            "UPDATE customers SET source_ref=? WHERE id=?",
-            (candidate_id, customer_id),
-        )
+            conn,customer_id,candidate_id,research_transfer,repository=repo)
+        repo._lookup("promotion_source_ref",*(candidate_id, customer_id))
 
         contact_ids = []
-        accepted_contacts = [dict(r) for r in conn.execute(
-            """SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted'
-               ORDER BY is_primary DESC,confidence DESC,created_at,id""", (candidate_id,)
-        )]
+        accepted_contacts = [dict(r) for r in repo._lookup("accepted_ordered",*(candidate_id,))]
         if category_mode:
             allowed = set(category_check["eligible_contact_ids"])
             accepted_contacts = [pc for pc in accepted_contacts if pc["id"] in allowed]
@@ -492,13 +497,13 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             notes+=f" / Prospect confidence: {pc.get('confidence')}"
             from contact_identity_policy import mailbox_kind,person_name
             cid = C.add_contact(
-                conn, IdGen(conn, "contacts", "CON"), customer_id,
+                conn, repo.idgen("contacts", "CON"), customer_id,
                 name=person_name(pc.get("name")), role=pc.get("job_title") or pc.get("department"),
                 email_type=mailbox_kind(pc.get("email"),pc.get("name")),
                 role_class=pc.get("role_type"), email=pc.get("email"), phone=pc.get("phone"),
                 whatsapp=None if category_mode else pc.get("whatsapp"),
                 is_primary=int(pc["id"]==preferred_id),
-                source=f"Prospect Discovery / {pc.get('source_type') or 'manual'}", notes=notes,
+                source=f"Prospect Discovery / {pc.get('source_type') or 'manual'}", notes=notes,repository=repo,
             )
             if cid and cid not in contact_ids:
                 contact_ids.append(cid)
@@ -512,7 +517,7 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             )
         )
         event_id = C.add_event(
-            conn, IdGen(conn, "events", "EVT"), customer_id,
+            conn, repo.idgen("events", "EVT"), customer_id,
             channel="other", direction="out", event_type="准备",
             occurred_at_bj=now_str(),
             subject="潜客发现入库",
@@ -521,10 +526,10 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             related_products=product_codes,
             outcome=promotion_outcome,
             source="Prospect Discovery",
-            contact_id=contact_id,
+            contact_id=contact_id,repository=repo,
         )
         if event_id:
-            S.index_events(conn, [event_id])
+            S.index_events(conn, [event_id],repository=repo)
 
         # An admitted customer must have a concrete next action even when no
         # procurement mailbox or specific purchased SKU has been verified.
@@ -534,26 +539,17 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             "确定可验证的联系人及下一步开发策略（未经审批不得发送）"
         )
         task_id = C.add_task(
-            conn, IdGen(conn, "tasks", "TSK"), customer_id,
-            action=next_action, due_date=now_str()[:10], event_id=event_id,
+            conn, repo.idgen("tasks", "TSK"), customer_id,
+            action=next_action, due_date=now_str()[:10], event_id=event_id,repository=repo,
         )
         if not task_id:
             raise PromotionError("入库后背调任务创建失败；已回滚客户入库")
         # This owner-scoped V2 task must not be consumed by the old generic
         # contact-only classifier (which can defer work for 30 days).
-        conn.execute(
-            """UPDATE tasks SET task_type='prospect_business_research_v2',
-               processing_state='research_due',is_send=0,requires_approval=0
-               WHERE id=?""", (task_id,),
-        )
+        repo._lookup("promotion_research_task",*(task_id,))
 
         old_status = candidate["discovery_status"]
-        conn.execute(
-            """UPDATE prospect_candidates
-               SET discovery_status='promoted_to_crm',crm_customer_id=?,updated_at=?
-               WHERE id=?""",
-            (customer_id, now_str(), candidate_id),
-        )
+        repo._lookup("promotion_candidate_update",*(customer_id, now_str(), candidate_id))
         SV.log_change(
             conn, "prospect_candidates", candidate_id, "discovery_status",
             old_status, "promoted_to_crm",
@@ -568,22 +564,22 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
                     )
                 )
             ),
-            actor=actor,
+            actor=actor,write_row=repo.audit_row,
         )
         SV.log_change(
             conn, "prospect_candidates", candidate_id, "crm_customer_id",
             candidate.get("crm_customer_id"), customer_id,
-            reason="Prospect Promotion", actor=actor,
+            reason="Prospect Promotion", actor=actor,write_row=repo.audit_row,
         )
         import prospect_first_touch_v3 as FIRST_V3
         import prospect_procurement_first_v3 as PROCUREMENT_STAGE
-        PROCUREMENT_STAGE.seed(conn,customer_id)
+        PROCUREMENT_STAGE.seed(conn,customer_id,repository=repo)
         next_action=FIRST_V3.promote_next_action(conn,customer_id,candidate_id,task_id,
             actor=actor,category_mode=category_mode,research_only=guard.get("category_research_eligible"))
         if next_action=="research":
             import prospect_post_promotion_v3 as POST
             if POST.enabled():
-                row=dict(conn.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone())
+                row=dict(repo._lookup("promotion_task_row",*(task_id,)).fetchone())
                 POST.migrate_one(conn,row)
         conn.execute("RELEASE SAVEPOINT prospect_promotion")
         return {

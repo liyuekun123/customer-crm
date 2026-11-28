@@ -190,14 +190,14 @@ def admission(conn,cid,contact):
     allowed=a["ready"] and contact.get("id")==a["selected_contact_id"]
     return {"allowed":allowed,**a,"reason":None if allowed else "procurement_first:"+a["state"]}
 
-def seed(conn,cid):
+def seed(conn,cid,*,repository=None):
     if not enabled():return
     import lanjing_procurement_contact_research_service as R
-    R.ensure_schema(conn)
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.index:R.ensure_schema(conn)
     stamp=now_str()
-    conn.execute("""INSERT OR IGNORE INTO crm_procurement_research
-        (customer_id,version,status,next_due_at,created_at,updated_at)
-        VALUES(?,?,'deferred',?,?,?)""",(cid,R.VERSION,stamp,stamp,stamp))
+    repo._lookup("procurement_seed",cid,R.VERSION,stamp,stamp,stamp)
 
 def reconcile(conn,limit=5):
     """Reuse one open original research task; only automatic admissions.

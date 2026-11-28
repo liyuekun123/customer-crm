@@ -59,7 +59,8 @@ def _fts_row(r) -> tuple:
             fts_text(r[5]), fts_text(r[6]))
 
 
-def index_events(conn,event_ids) -> int:
+def index_events(conn,event_ids,*,repository=None) -> int:
+    if repository is not None:return repository.index_events(event_ids,_fts_row)
     return REPO.index_events(conn,event_ids,_fts_row)
 
 
