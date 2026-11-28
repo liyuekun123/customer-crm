@@ -387,6 +387,32 @@ class DynamicReadyWorkbenchTests(unittest.TestCase):
                 self.assertEqual(w['worker_research_backlog']['total'],1)
                 self.assertEqual([r['id'] for r in w['worker_research_backlog']['items']],['TSK-RESEARCH-OWN'])
 
+    def test_compact_preserves_wa_groups_and_counts_without_unused_customer_counters(self):
+        import datetime
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+        now=datetime.datetime.now(ZoneInfo("Asia/Shanghai"))
+        first=(now-datetime.timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
+        last=(now-datetime.timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S")
+        with db.get_conn() as c:
+            c.execute("INSERT INTO crm_users(id,username,display_name,role) VALUES('usr_test_iris','iris','iris','sales')")
+            for key,owner in (("OWN","usr_alex"),("FOREIGN","usr_test_iris")):
+                c.execute("""INSERT INTO customers(id,name,owner_user_id,status,country,tz,first_touch_at,last_touch_at)
+                    VALUES(?,?,?,'已发邮件','Poland','Europe/Warsaw',?,?)""",
+                    ("CUS-"+key,key,owner,first,last))
+            c.commit()
+            with patch.dict(os.environ,{"CRM_NATIVE_EMPLOYEE_ROUTING":"1"}):
+                full=Q.workbench(c,wa_in_hours=False)
+                fast=Q.workbench(c,wa_in_hours=False,compact=True)
+            self.assertEqual(full["counts"],fast["counts"])
+            self.assertEqual(full["wa"]["counts"],fast["wa"]["counts"])
+            self.assertTrue(fast["wa"]["items"])
+            for group in ("items","no_tz","touched_today","closed"):
+                self.assertEqual([r["id"] for r in full["wa"][group]],[r["id"] for r in fast["wa"][group]])
+                self.assertTrue(all(r["id"]=="CUS-OWN" for r in fast["wa"][group]))
+            self.assertIn("n_events",full["wa"]["items"][0])
+            self.assertNotIn("n_events",fast["wa"]["items"][0])
+
     def test_iris_owned_customer_is_excluded_from_alex_workbench(self):
         self._customer("CUS-IRIS", status="待背调", owner="iris")
         conn = db.get_conn()

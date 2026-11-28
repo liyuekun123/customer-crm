@@ -79,6 +79,10 @@ SAFE_READONLY_TOOL_POSTS=frozenset({
 })
 
 
+class EmployeeClarificationAnswerIn(BaseModel):
+    answers: list[dict]
+
+
 class ScopedInboundReviewDecision(BaseModel):
     stream:Literal["replies","bounces"]
     folder:str=Field(min_length=1,max_length=255)
@@ -164,6 +168,7 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
         if method=="POST" and re.fullmatch(
                 r"/api/daily-acquisition/commercial-review/[^/]+",path):return True
         if method=="POST" and path=="/api/email-ai/analyze-pending":return True
+        if method=="POST" and re.fullmatch(r"/api/ai-reply/clarifications/[^/]+/answer",path):return True
         if method=="POST" and re.fullmatch(
             r"/api/email-inbound/[^/]+/(ignore-ai|reanalyze|analysis-draft|manual-review-draft)",path):return True
         if method=="POST" and path=="/api/email-followups/generate-due":return True
@@ -1236,11 +1241,67 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
                 discovery_run_id=discovery_run_id,offset=offset)
             except ValueError as exc:raise HTTPException(422,str(exc)) from exc
 
-    @app.get("/api/daily-acquisition/workbench")
-    def original_employee_shared_acquisition_pipeline(request:Request):
+    @app.get("/api/daily-acquisition/report-snapshots")
+    def original_employee_acquisition_snapshots(request:Request,kind:str="diagnostics"):
+        import acquisition_report_snapshots as SNAP
         uid=current(request)["id"]
         with closing(open_business()) as conn:
-            return SHARED_PIPELINE.report(conn,uid)
+            try:
+                return SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind=kind)
+            except ValueError as exc:
+                raise HTTPException(400,str(exc)) from exc
+
+    @app.get("/api/ai-reply/clarifications")
+    def employee_ai_clarifications(request:Request):
+        import ai_reply_clarification_service as CL
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            return CL.employee_pending(conn,uid)
+
+    @app.post("/api/ai-reply/clarifications/{question_id}/answer")
+    def employee_ai_clarification_answer(request:Request,question_id:str,payload:EmployeeClarificationAnswerIn):
+        import ai_reply_clarification_service as CL
+        uid=current(request)["id"]
+        def work(conn):
+            if not CL.employee_can_answer(conn,uid,question_id):
+                raise HTTPException(404,"Question not found")
+            try:
+                result=CL.answer(conn,question_id,payload.answers,actor=uid)
+                return {"ok":True,"status":result["state"],"id":result["id"],
+                        "next_step":"AI resume after human answer; approval still required"}
+            except ValueError as exc:
+                # Commit the original service's deliberate stale-source transition only.
+                if "\u5df2\u6807\u8bb0\u8fc7\u671f" in str(exc):
+                    return JSONResponse(status_code=409,content={"detail":str(exc)})
+                raise HTTPException(409,str(exc)) from exc
+        return BUSINESS._tx(business,work)
+
+    @app.get("/api/today/owner-work")
+    def original_employee_today_owner_work(request:Request):
+        import acquisition_report_snapshots as SNAP
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            conn.execute("BEGIN")
+            tasks=ORIGINAL_VIEWS.original_task_worker(conn,uid)
+            agent=ORIGINAL_VIEWS.original_agent_queue(conn,uid)
+            health=SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind="health")["reports"].get("operational-health")
+            return {"task_work":tasks,"agent_work":agent,"health":health}
+
+    @app.get("/api/daily-acquisition/today-results")
+    def original_employee_acquisition_today_results(request:Request):
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            import acquisition_report_snapshots as SNAP
+            result=SHARED_PIPELINE.today_results(conn,uid)
+            result["worker_outcomes"]=SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind="outcomes")["reports"]["outcomes"]
+            result["review_candidates"]=SNAP.today_review_candidates(conn,uid,root=SNAP.root_for(business))
+            return result
+
+    @app.get("/api/daily-acquisition/workbench")
+    def original_employee_shared_acquisition_pipeline(request:Request,compact:int=0):
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            return SHARED_PIPELINE.report(conn,uid,compact=bool(compact))
 
     @app.get("/api/discovery/runs")
     def original_employee_shared_discovery_runs(request:Request,limit:int=30):

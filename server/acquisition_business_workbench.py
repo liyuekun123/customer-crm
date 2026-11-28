@@ -58,7 +58,7 @@ def _classify(row,gate):
     return "grade","还不能将类别业务关联当成具体型号采购"
 
 
-def report(conn,*,now=None):
+def report(conn,*,now=None,compact=False,include_autonomy=True):
     now=now or dt.datetime.now()
     today=now.strftime("%Y-%m-%d")
     cutoff=(now-dt.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
@@ -308,8 +308,8 @@ def report(conn,*,now=None):
         "held_contact_cache":HELD_CONTACT_CACHE.report(conn),
         "provider_evidence_recovery":PROVIDER_GAP.report(conn),
         "autonomous_acquisition_audit":AUTONOMY_AUDIT.report(
-            conn,now=now,readiness=gate_by_id
-        ),
+            conn,now=now,readiness=gate_by_id,include_mature_cohort=not compact
+        ) if include_autonomy else None,
         "held_backlog":{
             "total":states["held"],"due_for_evidence_review":due,
             "verified_gateway_but_grade_blocked":held_outcomes.get("relevant_gateway_guard_blocked",0),
