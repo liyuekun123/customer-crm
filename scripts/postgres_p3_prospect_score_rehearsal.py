@@ -973,6 +973,45 @@ def run(admin,root,source):
                 assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id IN ('REC-A','REC-B')").fetchone()[0]==0;recovery_checks+=1
         local.commit()
         print(json.dumps({"qev_recovery_database_checks":recovery_checks}),flush=True)
+        import email_ai_provider as AIP
+        import provider_context_monitor as MON
+        from provider_audit_repository import ProviderAuditRepository
+        provider_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=ProviderAuditRepository(admin,dialect="postgresql")
+            sqrepo=ProviderAuditRepository(local)
+            for i,source in enumerate(("new_codex_execution","cached","deduplicated_no_call","new_http_execution")):
+                meta={"audit_id":f"PCA-FIXTURE-{i}","task_name":"fixture_provider_audit",
+                    "prompt_version":"fixture-v1","provider_mode":"fixture","model":"fixture-model",
+                    "refs":{"customer_id":"REC-A","prospect_candidate_id":"manual-promotion","crm_task_id":"TSK-FIXTURE"},
+                    "skill_routing":{"version":"fixture","jev_routing":{"scope":"fixture scope"}},
+                    "skills_loaded":["fixture-skill"],"skill_manifests":[{"name":"fixture-skill","bytes":10}],
+                    "receipt_source":source,"receipt_id":f"receipt-{i}",
+                    "started_at":f"2026-12-03 10:0{i}:00","finished_at":f"2026-12-03 10:0{i}:01",
+                    "context_metrics":{"total_input_bytes":100+i,"skill_excerpt_bytes":10,"context_json_bytes":20,
+                                       "warnings":["fixture_warning"],"largest_context_components":{"fixture":20}}}
+                status="completed" if i!=2 else "deduplicated_no_call"
+                AIP._write_provider_audit(admin,meta,status=status,repository=repo)
+                AIP._write_provider_audit(local,meta,status=status)
+                key=meta["audit_id"]
+                assert dict(admin.execute("SELECT * FROM provider_call_audit WHERE id=%s",(key,)).fetchone())==dict(local.execute("SELECT * FROM provider_call_audit WHERE id=?",(key,)).fetchone());provider_checks+=1
+                assert dict(admin.execute("SELECT * FROM provider_prompt_context_audit WHERE audit_id=%s",(key,)).fetchone())==dict(local.execute("SELECT * FROM provider_prompt_context_audit WHERE audit_id=?",(key,)).fetchone());provider_checks+=1
+                meta["context_metrics"]["total_input_bytes"]+=10
+                AIP._write_provider_audit(admin,meta,status=status,repository=repo)
+                AIP._write_provider_audit(local,meta,status=status)
+                assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE id=%s",(key,)).fetchone()[0]==1;provider_checks+=1
+                assert admin.execute("SELECT input_bytes FROM provider_prompt_context_audit WHERE audit_id=%s",(key,)).fetchone()[0]==110+i;provider_checks+=1
+            assert AIP._recent_provider_audits(admin,4,repository=repo)==AIP._recent_provider_audits(local,4);provider_checks+=1
+            assert MON.aggregate(admin,since="2026-12-03",repository=repo)==MON.aggregate(local,since="2026-12-03");provider_checks+=1
+            assert EFF.audit_rows(admin,since="2026-12-03",repository=repo)==EFF.audit_rows(local,since="2026-12-03");provider_checks+=1
+            with admin.transaction(force_rollback=True):
+                AIP._write_provider_audit(admin,{**meta,"audit_id":"PCA-ROLLBACK-FIXTURE"},status="failed",error="fixture error",repository=repo)
+                assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE id='PCA-ROLLBACK-FIXTURE'").fetchone()[0]==1;provider_checks+=1
+            assert not admin.execute("SELECT 1 FROM provider_call_audit WHERE id='PCA-ROLLBACK-FIXTURE'").fetchone();provider_checks+=1
+            assert not admin.execute("SELECT 1 FROM provider_prompt_context_audit WHERE audit_id='PCA-ROLLBACK-FIXTURE'").fetchone();provider_checks+=1
+        local.commit()
+        print(json.dumps({"provider_audit_database_checks":provider_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

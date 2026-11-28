@@ -458,3 +458,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原backfill_invalid、_event、_transition、_hard_bounced、_research_state和customer_snapshot的数据库访问适配，复用原状态与审计逻辑、原通知upsert/resolve逻辑。保留原客户与地址唯一性、状态比较更新及人工保护；PG以RETURNING获取编号，ON CONFLICT匹配原迁移NOCASE表达式唯一索引，不改变约束或业务规则。
 - [x] 真PG新增20/20、潜客/采购/QEV累计478/478；SQLite原QEV、恢复、可见性、投递、历史证据及首封依赖97/97。合成同邮箱跨客户独立恢复、重复创建、暂停客户人工保护、原DNC不变、状态审计、通知创建/解决、过期状态更新拒绝、无外发记录通过对照。首次PG因冲突目标未匹配表达式唯一索引失败，已按现有索引修正后通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。已有框架弃用告警保留。
 - [ ] 仅恢复记录子事务和查询验收；完整advance_one/reconcile及候选证据、采购研究队列、首封写信与正式权限/连接/并发锁仍未接通，不视为完整D07验收。后续与原D08/09依赖统一联调，只做数据库适配，不改业务逻辑，不部署、不切换、不双写。
+
+### P3-3D-08 原Provider调用账本与上下文审计（部分验收）
+- [x] 原_persist_provider_call_audit的字段构建与写入提取共用，ProviderAuditRepository适配SQLite REPLACE及PG按原ID冲突更新、原JSON字段、回执来源及归属、上下文指标写入、最近调用记录及原aggregate。SQLite原事务提交及best-effort异常处理不变；PG调用方显式事务，schema由迁移创建，不在运行时补DDL。不修改原调用、计费、结果、权限或本地回执文件机制。
+- [x] 真PG新增22/22、专项累计500/500；合成新CLI/HTTP调用、缓存、无调用去重审计与上下文、原读取和计费分类、同ID更新、事务回滚一致。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] SQLite广泛回归66项中65项通过、1项错误（独立worktree缺少git忽略的server/provider_product_identity.json，原开发激活测试依赖；此前D03亦记录同一缺失）。不复制生产数据、不修改原业务逻辑以绕过。原ResourceWarning保留。PG正式连接工厂、完整审计入口及正式角色权限、其他Provider统计/额度、孤儿回执与恢复联调仍未完成；仅为隔离账本事务子流程验收。继续按原D08/09/10推进，不部署、不切换、不双写。

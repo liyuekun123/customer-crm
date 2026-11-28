@@ -1,0 +1,63 @@
+"""Explicit dialect operations for the existing provider metadata ledger."""
+from prospect_promotion_repository import PromotionRepository
+
+AUDIT_FIELDS=("id","task_name","prompt_version","provider_mode","model","status",
+    "customer_id","crm_task_id","event_id","inbound_id","skill_routing_version",
+    "skill_routing_json","skills_loaded_json","skill_manifests_json","jev_policy_json",
+    "error","started_at","finished_at","created_at","receipt_source","receipt_id",
+    "prospect_candidate_id")
+
+class ProviderAuditRepository(PromotionRepository):
+    def __init__(self,conn,*,dialect="sqlite"):
+        super().__init__(conn,dialect=dialect)
+        if self.index:
+            from postgres_rehearsal_adapter import require_transaction
+            require_transaction(conn)
+
+    def available(self,table):
+        if table not in {"provider_call_audit","provider_prompt_context_audit"}:
+            raise ValueError("Unsupported audit relation")
+        return self.row("post_link_table",table) is not None
+
+    def audit_columns(self):
+        fields={r[1] for r in self.rows("provider_audit_fields")}
+        for col in ("receipt_source","receipt_id"):
+            if col not in fields:
+                if self.index:raise RuntimeError("Provider receipt schema migration required")
+                self.conn.execute("ALTER TABLE provider_call_audit ADD COLUMN "+col+" TEXT")
+                fields.add(col)
+        return fields
+
+    def save_audit(self,columns,values):
+        if tuple(columns) not in (AUDIT_FIELDS,AUDIT_FIELDS[:-1]):
+            raise ValueError("Unexpected audit field projection")
+        marker="%s" if self.index else "?"
+        sql=("INSERT INTO " if self.index else "INSERT OR REPLACE INTO ")+"provider_call_audit("+",".join(columns)+") VALUES("+",".join(marker for _ in columns)+")"
+        if self.index:
+            sql+=" ON CONFLICT(id) DO UPDATE SET "+",".join(c+"=excluded."+c for c in columns if c!="id")
+        self.conn.execute(sql,values)
+
+    def ensure_metrics(self):
+        if self.index:
+            if not self.available("provider_prompt_context_audit"):
+                raise RuntimeError("Provider context audit schema migration required")
+        else:
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS provider_prompt_context_audit(
+                    audit_id TEXT PRIMARY KEY,input_bytes INTEGER NOT NULL,
+                    skill_bytes INTEGER NOT NULL,context_bytes INTEGER NOT NULL,
+                    context_metrics_json TEXT NOT NULL)""")
+
+    def save_metrics(self,*values):
+        sql=("INSERT INTO provider_prompt_context_audit(audit_id,input_bytes,skill_bytes,context_bytes,context_metrics_json) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(audit_id) DO UPDATE SET input_bytes=excluded.input_bytes,skill_bytes=excluded.skill_bytes,context_bytes=excluded.context_bytes,context_metrics_json=excluded.context_metrics_json" if self.index else
+             "INSERT OR REPLACE INTO provider_prompt_context_audit(audit_id,input_bytes,skill_bytes,context_bytes,context_metrics_json) VALUES(?,?,?,?,?)")
+        self.conn.execute(sql,values)
+
+    def recent(self,limit):
+        sql=('SELECT * FROM provider_call_audit ORDER BY created_at DESC NULLS LAST,id COLLATE "C" DESC LIMIT %s' if self.index else
+             "SELECT * FROM provider_call_audit ORDER BY created_at DESC,id DESC LIMIT ?")
+        return self.conn.execute(sql,(limit,)).fetchall()
+
+    def context_rows(self,since):
+        sql=("SELECT p.id,p.task_name,p.started_at,p.status,m.input_bytes,m.skill_bytes,m.context_bytes,m.context_metrics_json FROM provider_call_audit p JOIN provider_prompt_context_audit m ON m.audit_id=p.id WHERE p.started_at>=%s ORDER BY p.started_at DESC NULLS LAST LIMIT 1200" if self.index else
+             "SELECT p.id,p.task_name,p.started_at,p.status,m.input_bytes,m.skill_bytes,m.context_bytes,m.context_metrics_json FROM provider_call_audit p JOIN provider_prompt_context_audit m ON m.audit_id=p.id WHERE p.started_at>=? ORDER BY p.started_at DESC LIMIT 1200")
+        return self.conn.execute(sql,(since,))
