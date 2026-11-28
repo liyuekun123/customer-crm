@@ -36,6 +36,49 @@ QUERIES={
         "DELETE FROM prospect_evidence WHERE candidate_id=%s AND provenance IN ('hq03:application:v1','hq03:purchase:v1')"),
     "clear_purchase":("DELETE FROM prospect_evidence WHERE candidate_id=? AND provenance='hq03:purchase:v1'",
         "DELETE FROM prospect_evidence WHERE candidate_id=%s AND provenance='hq03:purchase:v1'"),
+    "research_products":("SELECT * FROM discovery_products WHERE is_active=1",
+        "SELECT * FROM discovery_products WHERE is_active=1"),
+    "research_state":("SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?",
+        "SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=%s"),
+    "latest_signals":(
+        """SELECT candidate_id,evidence_type,metadata_json,created_at,observed_at FROM prospect_evidence
+           WHERE (evidence_type='application_signal' AND provenance='hq03:application:v1')
+              OR (evidence_type='purchase_signal' AND provenance='hq03:purchase:v1') ORDER BY created_at,id""",
+        """SELECT candidate_id,evidence_type,metadata_json,created_at,observed_at FROM prospect_evidence
+           WHERE (evidence_type='application_signal' AND provenance='hq03:application:v1')
+              OR (evidence_type='purchase_signal' AND provenance='hq03:purchase:v1') ORDER BY created_at NULLS FIRST,id COLLATE "C" """),
+    "verified_contacts":(
+        """SELECT DISTINCT candidate_id FROM prospect_contacts WHERE verification_status IN ('accepted','verified')
+           AND (IFNULL(email,'')<>'' OR IFNULL(phone,'')<>'' OR IFNULL(whatsapp,'')<>'' OR IFNULL(linkedin,'')<>'' OR COALESCE(is_gateway,0)=1)""",
+        """SELECT DISTINCT candidate_id FROM prospect_contacts WHERE verification_status IN ('accepted','verified')
+           AND (COALESCE(email,'')<>'' OR COALESCE(phone,'')<>'' OR COALESCE(whatsapp,'')<>'' OR COALESCE(linkedin,'')<>'' OR COALESCE(is_gateway,0)=1)"""),
+    "specific_products":("SELECT DISTINCT candidate_id FROM prospect_product_matches WHERE COALESCE(match_score,0)>0",
+        "SELECT DISTINCT candidate_id FROM prospect_product_matches WHERE COALESCE(match_score,0)>0"),
+    "all_candidates":("SELECT * FROM prospect_candidates","SELECT * FROM prospect_candidates"),
+    "transition_table":("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_quality_transitions'",
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='prospect_quality_transitions' AND table_type='BASE TABLE'"),
+    "transition_exists":("SELECT 1 FROM prospect_quality_transitions WHERE candidate_id=? AND stage=?",
+        "SELECT 1 FROM prospect_quality_transitions WHERE candidate_id=%s AND stage=%s"),
+    "transition_insert":(
+        "INSERT OR IGNORE INTO prospect_quality_transitions(id,candidate_id,stage,event_kind,source,observed_at,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO prospect_quality_transitions(id,candidate_id,stage,event_kind,source,observed_at,metadata_json,created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING"),
+    "transition_counts":(
+        "SELECT stage,COUNT(DISTINCT candidate_id) n FROM prospect_quality_transitions WHERE event_kind='entered' AND observed_at>=? AND observed_at<? GROUP BY stage",
+        "SELECT stage,COUNT(DISTINCT candidate_id) n FROM prospect_quality_transitions WHERE event_kind='entered' AND observed_at>=%s AND observed_at<%s GROUP BY stage"),
+    "research_binding":(
+        """SELECT p.id FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id WHERE c.id=?
+           AND c.source_primary='Prospect Discovery' AND IFNULL(c.merged_into,'')='' AND c.excluded=0 ORDER BY p.id LIMIT 2""",
+        """SELECT p.id FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id WHERE c.id=%s
+           AND c.source_primary='Prospect Discovery' AND COALESCE(c.merged_into,'')='' AND c.excluded=0 ORDER BY p.id COLLATE "C" LIMIT 2"""),
+    "verified_ledger":(
+        "SELECT source_url,raw_text,metadata_json,observed_at,id FROM prospect_evidence WHERE candidate_id=? AND evidence_type=? AND provenance=? ORDER BY observed_at DESC,id DESC LIMIT ?",
+        'SELECT source_url,raw_text,metadata_json,observed_at,id FROM prospect_evidence WHERE candidate_id=%s AND evidence_type=%s AND provenance=%s ORDER BY observed_at DESC NULLS LAST,id COLLATE "C" DESC LIMIT %s'),
+    "secondary_ledger":(
+        "SELECT source_url,raw_text,metadata_json FROM prospect_evidence WHERE candidate_id=? AND evidence_type=? AND provenance=? ORDER BY observed_at DESC,id DESC LIMIT ?",
+        'SELECT source_url,raw_text,metadata_json FROM prospect_evidence WHERE candidate_id=%s AND evidence_type=%s AND provenance=%s ORDER BY observed_at DESC NULLS LAST,id COLLATE "C" DESC LIMIT %s'),
+    "ledger_duplicate":(
+        "SELECT 1 FROM prospect_evidence WHERE candidate_id=? AND evidence_type=? AND provenance=? AND raw_text=? AND source_url=? AND json_extract(metadata_json,'$.dimension')=? LIMIT 1",
+        "SELECT 1 FROM prospect_evidence WHERE candidate_id=%s AND evidence_type=%s AND provenance=%s AND raw_text=%s AND source_url=%s AND metadata_json::jsonb->>'dimension'=%s LIMIT 1"),
 }
 FIELDS=("candidate_id","trade_score","product_score","industry_score","contact_score","china_source_score",
         "freshness_score","total_score","grade","score_reason_json","score_signals_json","calculated_at","score_version")
@@ -68,6 +111,9 @@ class ProspectScoreRepository:
 
     def rows(self,key,*args):return self._query(key,*args).fetchall()
     def row(self,key,*args):return self._query(key,*args).fetchone()
+
+    def insert_transition(self,*args):
+        return self._query("transition_insert",*args).rowcount==1
 
     def clear_profile(self,cid,*,purchase_only=False):
         self._query("clear_purchase" if purchase_only else "clear_profiles",cid)

@@ -10,6 +10,7 @@ import hashlib
 import json
 
 from db import IdGen, now_str
+from prospect_score_repository import ProspectScoreRepository
 
 VERSION = 'prospect-research-ledger-v2'
 EVIDENCE_TYPE = 'research_v2_first_party_checked'
@@ -63,29 +64,20 @@ def normalize_verified(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     return accepted, rejected
 
 
-def _candidate_id(conn, customer_id: str) -> str | None:
-    rows = conn.execute(
-        """SELECT p.id FROM prospect_candidates p JOIN customers c
-             ON c.id=p.crm_customer_id WHERE c.id=?
-               AND c.source_primary='Prospect Discovery'
-               AND IFNULL(c.merged_into,'')='' AND c.excluded=0
-             ORDER BY p.id LIMIT 2""", (customer_id,)
-    ).fetchall()
+def _candidate_id(conn, customer_id: str, *, repository=None) -> str | None:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    rows = repo.rows("research_binding",customer_id)
     # Multiple candidates for one account might mean a mistaken merge.
     # Do not silently attribute one company's source to another candidate.
     return rows[0]['id'] if len(rows) == 1 else None
 
 
-def read_verified(conn, customer_id: str, *, limit: int = 50) -> list[dict]:
-    candidate_id = _candidate_id(conn, customer_id)
+def read_verified(conn, customer_id: str, *, limit: int = 50,repository=None) -> list[dict]:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    candidate_id = _candidate_id(conn, customer_id,repository=repo)
     if not candidate_id:
         return []
-    rows = conn.execute(
-        """SELECT source_url,raw_text,metadata_json,observed_at,id
-           FROM prospect_evidence WHERE candidate_id=? AND evidence_type=?
-             AND provenance=? ORDER BY observed_at DESC,id DESC LIMIT ?""",
-        (candidate_id, EVIDENCE_TYPE, PROVENANCE, max(0, min(limit, 100))),
-    ).fetchall()
+    rows = repo.rows("verified_ledger",candidate_id,EVIDENCE_TYPE,PROVENANCE,max(0,min(limit,100)))
     verified = []
     for row in rows:
         try:
@@ -107,14 +99,15 @@ def read_verified(conn, customer_id: str, *, limit: int = 50) -> list[dict]:
 
 
 def append_verified(conn, customer_id: str, verified_rows: list[dict],
-                    *, secondary: bool = False) -> dict:
+                    *, secondary: bool = False,repository=None,next_id=None) -> dict:
     """Call only on independently fetched, exact-quote verifier output.
 
     The verifier label alone is not permission for arbitrary external callers
     to write evidence. The owner-scoped research worker invokes this after its
     own fetch/verification step and never exposes it through an API.
     """
-    candidate_id = _candidate_id(conn, customer_id)
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    candidate_id = _candidate_id(conn, customer_id,repository=repo)
     if not candidate_id:
         return {'linked':False, 'inserted':0, 'duplicates':0,
                 'reason':'missing_or_ambiguous_candidate_binding'}
@@ -123,7 +116,9 @@ def append_verified(conn, customer_id: str, verified_rows: list[dict],
     evidence_type = SECONDARY_TYPE if secondary else EVIDENCE_TYPE
     provenance = SECONDARY_PROVENANCE if secondary else PROVENANCE
     expected_verification = SECONDARY_VERIFICATION if secondary else VERIFICATION
-    idgen = IdGen(conn, 'prospect_evidence', 'PEV')
+    if repo.index and next_id is None:
+        raise ValueError('PostgreSQL evidence ID allocator required')
+    allocate=next_id or IdGen(conn, 'prospect_evidence', 'PEV').next
     accepted_rows, rejected_dimensions = normalize_verified(verified_rows)
     for row in accepted_rows:
         if not isinstance(row, dict):
@@ -136,12 +131,7 @@ def append_verified(conn, customer_id: str, verified_rows: list[dict],
                 or len(excerpt.strip()) < 20):
             continue
         digest = hashlib.sha256((url+'\n'+dimension+'\n'+excerpt).encode()).hexdigest()
-        already = conn.execute(
-            """SELECT 1 FROM prospect_evidence WHERE candidate_id=?
-               AND evidence_type=? AND provenance=? AND raw_text=? AND source_url=?
-               AND json_extract(metadata_json,'$.dimension')=? LIMIT 1""",
-            (candidate_id,evidence_type,provenance,excerpt,url,dimension),
-        ).fetchone()
+        already = repo.row("ledger_duplicate",candidate_id,evidence_type,provenance,excerpt,url,dimension)
         if already:
             duplicates += 1
             continue
@@ -155,31 +145,20 @@ def append_verified(conn, customer_id: str, verified_rows: list[dict],
             'claim_status':'model_interpretation_unverified',
             'buyer_purchase_proven':False,'contact_current_role_proven':False,
         }
-        conn.execute(
-            """INSERT INTO prospect_evidence(
-                id,candidate_id,product_code,evidence_type,source_url,source_title,
-                raw_text,confidence,metadata_json,provenance,observed_at,created_at)
-               VALUES(?,?,NULL,?,?,NULL,?,?,?,?,?,?)""",
-            (idgen.next(),candidate_id,evidence_type,url,excerpt,1.0,
-             json.dumps(metadata,ensure_ascii=False),provenance,moment,moment),
-        )
+        repo.insert_signal((allocate(),candidate_id,None,evidence_type,url,None,excerpt,1.0,json.dumps(metadata,ensure_ascii=False),provenance,moment,moment))
         created += 1
     return {'linked':True,'candidate_id':candidate_id,
             'inserted':created,'duplicates':duplicates,
             'rejected_dimensions':rejected_dimensions}
 
 
-def read_secondary(conn, customer_id: str, *, limit: int = 25) -> list[dict]:
-    candidate_id=_candidate_id(conn,customer_id)
+def read_secondary(conn, customer_id: str, *, limit: int = 25,repository=None) -> list[dict]:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    candidate_id=_candidate_id(conn,customer_id,repository=repo)
     if not candidate_id:
         return []
     output=[]
-    for row in conn.execute(
-        """SELECT source_url,raw_text,metadata_json FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type=? AND provenance=?
-           ORDER BY observed_at DESC,id DESC LIMIT ?""",
-        (candidate_id,SECONDARY_TYPE,SECONDARY_PROVENANCE,max(0,min(limit,50))),
-    ):
+    for row in repo.rows("secondary_ledger",candidate_id,SECONDARY_TYPE,SECONDARY_PROVENANCE,max(0,min(limit,50))):
         try: meta=json.loads(row['metadata_json'] or '{}')
         except (TypeError,ValueError): continue
         if (meta.get('verification') != SECONDARY_VERIFICATION or

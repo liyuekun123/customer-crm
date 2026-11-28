@@ -175,6 +175,88 @@ def run(admin,root,source):
                     assert comparable(H.calculate_v3(c,cid,repository=repo))==comparable(expected);quality_checks+=1
                 assert tuple(admin.execute("SELECT discovery_status,total_score,crm_customer_id FROM p3_prospect.prospect_candidates WHERE id=%s",(cid,)).fetchone())==tuple(local.execute("SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?",(cid,)).fetchone());quality_checks+=1
             print(json.dumps({"prospect_quality_checks":quality_checks}),flush=True)
+            # Original research entry points on both engines; network inputs
+            # are deterministic fixtures and transaction ownership stays external on PG.
+            import acquisition_quality_transition as AQT
+            research_checks=0
+            def research_stub(website,products,**kwargs):
+                return {"pages":[{"url":website,"page_type":"homepage",
+                    "text":"We manufacture PP woven sacks and PVC compounds for electric wire and cable."}],"errors":[]}
+            def search_stub(*args,**kwargs):
+                return [{"url":"https://trade.example/hint","title":"Synthetic importer",
+                    "description":"Shipment search snippet only","provider":"fixture"}]
+            def comparable_research(r):
+                out={k:v for k,v in r.items() if k!="signal_ids"}
+                if out.get("v3_score"):out["v3_score"]=comparable(out["v3_score"])
+                # Freshly researched pages include an observation timestamp.
+                return out
+            with patch.object(H,"now_str",return_value="2026-11-28 10:00:00"):
+                for cid in ("valid","unverified","empty"):
+                    before=H.research_candidate(local,cid,researcher=research_stub,searcher=search_stub)
+                    with admin.transaction():
+                        admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                        admin.execute("SELECT pg_advisory_xact_lock(76431004)")
+                        repo=ProspectScoreRepository(admin,dialect="postgresql")
+                        actual=H.research_candidate(admin,cid,researcher=research_stub,searcher=search_stub,repository=repo,next_id=lambda:_allocate(admin,"PEV"))
+                        assert comparable_research(actual)==comparable_research(before),(cid,actual,before);research_checks+=1
+                        assert actual["safety"]["status_unchanged"] and actual["safety"]["v2_unchanged"];research_checks+=1
+                    before=H.research_trade_only(local,cid,searcher=search_stub)
+                    with admin.transaction():
+                        admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                        admin.execute("SELECT pg_advisory_xact_lock(76431004)")
+                        repo=ProspectScoreRepository(admin,dialect="postgresql")
+                        actual=H.research_trade_only(admin,cid,searcher=search_stub,repository=repo,next_id=lambda:_allocate(admin,"PEV"))
+                        assert comparable_research(actual)==comparable_research(before);research_checks+=1
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                repo=ProspectScoreRepository(admin,dialect="postgresql")
+                assert AQT.current_states(admin,repository=repo)==AQT.current_states(local);research_checks+=1
+                stamp="2026-11-28 10:00:00"
+                baseline=AQT.capture(local,stamp,baseline_existing=True)
+                assert AQT.capture(admin,stamp,baseline_existing=True,repository=repo)==baseline;research_checks+=1
+                assert baseline["baseline"]>0 and baseline["inserted"]==0;research_checks+=1
+                assert AQT.daily_counts(admin,"2026-11-28","2026-11-29",repository=repo)==dict.fromkeys(AQT.STAGES,0);research_checks+=1
+                assert AQT.capture(admin,stamp,repository=repo)["inserted"]==0;research_checks+=1
+                admin.execute("UPDATE prospect_candidates SET buyer_fit='target_buyer',country_validation_status='confirmed' WHERE id='empty'")
+                local.execute("UPDATE prospect_candidates SET buyer_fit='target_buyer',country_validation_status='confirmed' WHERE id='empty'")
+                later=AQT.capture(local,"2026-11-28 11:00:00")
+                assert AQT.capture(admin,"2026-11-28 11:00:00",repository=repo)==later;research_checks+=1
+                assert later["inserted"]>0;research_checks+=1
+                assert AQT.daily_counts(admin,"2026-11-28","2026-11-29",repository=repo)==AQT.daily_counts(local,"2026-11-28","2026-11-29");research_checks+=1
+            local.commit()
+            import prospect_research_ledger_v2 as LEDGER
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                admin.execute("SELECT pg_advisory_xact_lock(76431004)")
+                admin.execute("INSERT INTO customers(id,name,source_primary,domain) VALUES('ledger-fixture','Synthetic research','Prospect Discovery','ledger.example')")
+                admin.execute("INSERT INTO prospect_candidates(id,company_name,crm_customer_id) VALUES('ledger-prospect','Synthetic research','ledger-fixture')")
+                local.execute("INSERT INTO customers(id,name,source_primary,domain) VALUES('ledger-fixture','Synthetic research','Prospect Discovery','ledger.example')")
+                local.execute("INSERT INTO prospect_candidates(id,company_name,crm_customer_id) VALUES('ledger-prospect','Synthetic research','ledger-fixture')")
+                repo=ProspectScoreRepository(admin,dialect="postgresql")
+                rows=[{"dimension":d,"claim":"Synthetic "+d,"source_url":"https://ledger.example/"+d,
+                    "excerpt":"Synthetic official original quotation for "+d,"verification":LEDGER.VERIFICATION}
+                    for d in ("identity","business","category")]
+                def append_both(cid,rows,secondary=False):
+                    expected=LEDGER.append_verified(local,cid,rows,secondary=secondary)
+                    actual=LEDGER.append_verified(admin,cid,rows,secondary=secondary,repository=repo,next_id=lambda:_allocate(admin,"PEV"))
+                    assert actual==expected
+                    return actual
+                assert append_both("ledger-fixture",rows)["inserted"]==3;research_checks+=1
+                assert append_both("ledger-fixture",rows)["duplicates"]==3;research_checks+=1
+                assert append_both("ledger-fixture",[dict(rows[0],verification="model_claim")])["inserted"]==0;research_checks+=1
+                assert not append_both("missing",rows)["linked"];research_checks+=1
+                assert append_both("ledger-fixture",[dict(rows[0],verification=LEDGER.SECONDARY_VERIFICATION)],True)["inserted"]==1;research_checks+=1
+                def verified(r):
+                    return sorted([{k:v for k,v in x.items() if k not in {"evidence_id","observed_at"}} for x in r],key=lambda x:x["dimension"])
+                assert verified(LEDGER.read_verified(admin,"ledger-fixture",repository=repo))==verified(LEDGER.read_verified(local,"ledger-fixture"));research_checks+=1
+                assert LEDGER.read_secondary(admin,"ledger-fixture",repository=repo)==LEDGER.read_secondary(local,"ledger-fixture");research_checks+=1
+                admin.execute("INSERT INTO prospect_candidates(id,company_name,crm_customer_id) VALUES('ledger-ambiguous','Synthetic ambiguous','ledger-fixture')")
+                local.execute("INSERT INTO prospect_candidates(id,company_name,crm_customer_id) VALUES('ledger-ambiguous','Synthetic ambiguous','ledger-fixture')")
+                assert not append_both("ledger-fixture",rows)["linked"];research_checks+=1
+                # Keep the protected synthetic customer until the disposable
+                # cluster is torn down; do not bypass customer_guard.
+            local.commit()
+            print(json.dumps({"prospect_research_checks":research_checks}),flush=True)
         from postgres_prospect_discovery import PrivateProspectDiscovery
         from prospect_discovery_repository import DiscoveryRepository,INSERT_FIELDS
         import prospect_discovery_service as D
@@ -266,7 +348,7 @@ def run(admin,root,source):
             except errors.CheckViolation:discovery_checks+=1
             else:raise AssertionError("Expected atomic evidence rollback")
             assert not admin.execute("SELECT 1 FROM p3_prospect.prospect_candidates WHERE domain='rollbackpolymer.example'").fetchone();discovery_checks+=1
-            assert admin.execute("SELECT count(*) FROM p3_prospect.customers").fetchone()[0]==1;discovery_checks+=1
+            assert admin.execute("SELECT count(*) FROM p3_prospect.customers").fetchone()[0]==2;discovery_checks+=1
         print(json.dumps({"prospect_discovery_checks":discovery_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 

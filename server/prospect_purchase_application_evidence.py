@@ -198,13 +198,14 @@ def _official_pages(conn, candidate: dict, *, repository=None) -> list[dict]:
     return pages
 
 
-def _research_official(candidate: dict, conn, *, researcher=None) -> tuple[list[dict], list[dict]]:
-    pages = _official_pages(conn, candidate)
+def _research_official(candidate: dict, conn, *, researcher=None, repository=None) -> tuple[list[dict], list[dict]]:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    pages = _official_pages(conn, candidate,repository=repo)
     errors = []
     if not candidate.get("website"):
         return pages, errors
     research = researcher or PWR.research_website
-    products = [dict(r) for r in conn.execute("SELECT * FROM discovery_products WHERE is_active=1")]
+    products = [dict(r) for r in repo.rows("research_products")]
     try:
         result = research(candidate["website"], products, max_pages=5)
     except TypeError:
@@ -687,12 +688,15 @@ def persist_purchase_only(conn, candidate: dict, app: dict, purchase: dict, *, r
     )
 
 
-def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
-    row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (candidate_id,)).fetchone()
+def research_trade_only(conn, candidate_id: str, *, searcher=None,repository=None,next_id=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    if repo.conn is not conn or (repo.index and next_id is None):
+        raise ValueError("Research repository and ID allocator required")
+    row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
     candidate = dict(row)
-    profile = read_profile(conn, candidate_id)
+    profile = read_profile(conn, candidate_id,repository=repo)
     app = profile.get("application") or {}
     if not app or app.get("strength") not in {"strong", "moderate"}:
         return {
@@ -701,7 +705,7 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
             "candidate_id": candidate_id,
             "reason": "application_evidence_required",
             "profile": profile,
-            "v3_score": get_v3(conn, candidate_id, recalculate_if_missing=False),
+            "v3_score": get_v3(conn, candidate_id, recalculate_if_missing=False,repository=repo),
             "research": {"search_hint_count": 0, "search_errors": []},
         }
     before = {
@@ -710,15 +714,12 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
         "crm_customer_id": candidate.get("crm_customer_id"),
     }
     search_hints, search_errors = _search_trade_hints(candidate, searcher=searcher)
-    purchase = _purchase_profile(conn, candidate, app, search_hints)
-    purchase_id = persist_purchase_only(conn, candidate, app, purchase)
-    profile = read_profile(conn, candidate_id)
-    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile))
-    conn.commit()
-    after = dict(conn.execute(
-        "SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?",
-        (candidate_id,),
-    ).fetchone())
+    purchase = _purchase_profile(conn, candidate, app, search_hints,repository=repo)
+    purchase_id = persist_purchase_only(conn, candidate, app, purchase,repository=repo,next_id=next_id)
+    profile = read_profile(conn, candidate_id,repository=repo)
+    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile,repository=repo),repository=repo)
+    if not repo.index:conn.commit()
+    after = dict(repo.row("research_state",candidate_id))
     return {
         "ok": True,
         "status": "completed",
@@ -738,8 +739,11 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
     }
 
 
-def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=None) -> dict:
-    row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (candidate_id,)).fetchone()
+def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=None,repository=None,next_id=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    if repo.conn is not conn or (repo.index and next_id is None):
+        raise ValueError("Research repository and ID allocator required")
+    row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
     candidate = dict(row)
@@ -749,18 +753,16 @@ def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=Non
         "crm_customer_id": candidate.get("crm_customer_id"),
     }
 
-    pages, website_errors = _research_official(candidate, conn, researcher=researcher)
-    app = _app_profile(conn, candidate, pages)
+    pages, website_errors = _research_official(candidate, conn, researcher=researcher,repository=repo)
+    app = _app_profile(conn, candidate, pages,repository=repo)
     search_hints, search_errors = _search_trade_hints(candidate, searcher=searcher)
-    purchase = _purchase_profile(conn, candidate, app, search_hints)
-    ids = persist_profile(conn, candidate, app, purchase)
-    profile = read_profile(conn, candidate_id)
-    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile))
-    conn.commit()
+    purchase = _purchase_profile(conn, candidate, app, search_hints,repository=repo)
+    ids = persist_profile(conn, candidate, app, purchase,repository=repo,next_id=next_id)
+    profile = read_profile(conn, candidate_id,repository=repo)
+    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile,repository=repo),repository=repo)
+    if not repo.index:conn.commit()
 
-    after_row = dict(conn.execute(
-        "SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?", (candidate_id,)
-    ).fetchone())
+    after_row = dict(repo.row("research_state",candidate_id))
     safety = {
         "v2_unchanged": int(after_row.get("total_score") or 0) == int(before.get("total_score") or 0),
         "status_unchanged": after_row.get("discovery_status") == before.get("discovery_status"),
