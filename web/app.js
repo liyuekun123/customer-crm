@@ -9507,6 +9507,11 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
             ["已排除",businessPipeline.headline.rejected],
           ].map(([label,v])=>`<div><b>${v==null?"—":esc(v)}</b><span>${esc(label)}</span></div>`).join("")}
         </div>
+        <div class="today-human-title"><b>今日自主获客成果</b><span class="faint">公司级 Controller 成果 · Worker 更新</span></div>
+        ${businessPipeline.worker_outcomes?.data&&businessPipeline.worker_outcomes.data.business_date===businessPipeline.as_of?.slice(0,10)?`
+          <div class="faint">更新 ${esc(businessPipeline.worker_outcomes.updated_at||"")}${businessPipeline.worker_outcomes.status==="stale"?" · 旧结果":""}</div>
+          <div class="today-pool-metrics">${[["发现","discovered"],["研究","researched"],["合格","qualified"],["晋升","promoted"],["首触达草稿","first_touch_drafts"]].map(([label,key])=>`<div><b>${esc(businessPipeline.worker_outcomes.data.metrics?.[key]??"—")}</b><span>${label}</span></div>`).join("")}</div>
+        `:'<div class="faint">今日后台成果尚未更新，不计为零。</div>'}
         <div class="today-human-title"><b>本人已晋升潜客的邮件进度</b><span class="faint">按客户去重，各阶段可能重叠</span></div>
         <div class="today-pool-metrics">
           ${[
@@ -13450,10 +13455,11 @@ function invalidateCategoryReviewReadyCache(){
 async function loadCategoryReviewReadyIds(){
   if(Date.now()<categoryReviewReadyCache.expires)return categoryReviewReadyCache.ids;
   if(categoryReviewReadyCache.pending)return categoryReviewReadyCache.pending;
-  categoryReviewReadyCache.pending=api("/api/daily-acquisition/workbench?compact=1")
+  categoryReviewReadyCache.pending=api("/api/daily-acquisition/report-snapshots?kind=qualification")
     .then(data=>{
-      const rows=data?.conversion_priorities?.human_category_review_preflight||[];
-      categoryReviewReadyCache.ids=new Set(rows.map(x=>String(x.id||"")).filter(Boolean));
+      const report=data?.reports?.qualification;
+      const ids=report?.status==="ready"?report.data?.ids||[]:[];
+      categoryReviewReadyCache.ids=new Set(ids.map(x=>String(x||"")).filter(Boolean));
       categoryReviewReadyCache.expires=Date.now()+30000;
       return categoryReviewReadyCache.ids;
     }).catch(()=>{
@@ -13476,34 +13482,36 @@ async function renderProspectAcquisitionDiagnostics() {
   button.disabled=true;
   body.textContent="正在读取获客诊断与商业资格复核…";
   try {
-  const entries=[
-      ["/api/daily-acquisition/status","获客状态"],
-      ["/api/acquisition/supply-slo","供应时效"],
-      ["/api/lanjing/pool-research/status","客户池研究"],
-      ["/api/daily-acquisition/source-effectiveness","来源效果"],
-      ["/api/daily-acquisition/quality-conversion","质量转化"],
-      ["/api/daily-acquisition/commercial-priority","商业优先级"],
-      ["/api/daily-acquisition/development-readiness","开发准备"],
-      ["/api/daily-acquisition/source-quality","来源质量"],
-      ["/api/daily-acquisition/strategy-feedback","策略反馈"],
-      ["/api/daily-acquisition/search-novelty","搜索去重"],
-      ["/api/daily-acquisition/commercial-review","商业复核"],
-      ["/api/daily-acquisition/ai-action-routing","AI 路由"],
-      ["/api/daily-acquisition/independent-evidence","独立证据"],
-      ["/api/daily-acquisition/source-verification","来源核验"],
-      ["/api/daily-acquisition/buyer-supply","买家供应"],
-      ["/api/daily-acquisition/candidate-conversion","候选转化"],
-      ["/api/daily-acquisition/held-independent-watch","暂停观察"],
-    ].map(([url,label])=>({url,label}));
-
-    const results=await readTodayModules(entries,url=>readTodayModule(url,api,undefined,20000));
+    const entries=[
+      ["status","获客状态"],["supply-slo","供应时效"],["pool-research","客户池研究"],
+      ["source-effectiveness","来源效果"],["quality-conversion","质量转化"],
+      ["commercial-priority","商业优先级"],["development-readiness","开发准备"],
+      ["source-quality","来源质量"],["strategy-feedback","策略反馈"],
+      ["search-novelty","搜索去重"],["commercial-review","商业复核"],
+      ["ai-action-routing","AI 路由"],["independent-evidence","独立证据"],
+      ["source-verification","来源核验"],["buyer-supply","买家供应"],
+      ["candidate-conversion","候选转化"],["held-independent-watch","暂停观察"],
+    ];
+    const snapshot=await api("/api/daily-acquisition/report-snapshots");
     if(currentView!=="prospects"||currentSignedActorId!==actor)return;
-    const [da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=results.map(x=>x?.value);
-    const failed=entries.filter((_,i)=>results[i]?.error).map(x=>x.label);
-    body.innerHTML=(failed.length?`<div class="alert warn">部分诊断未加载：${esc(failed.join("、"))}。可重新读取。</div>`:"")+`
+    const reports=snapshot.reports||{};
+    const [da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=entries.map(([key])=>reports[key]?.data);
+    const cohort=reports.cohort;
+    const metadata=[...entries,["cohort","D7 / D30 / D60 历史转化"],["qualification","产品及资格"],["outcomes","Worker 成果"],["conversion-summary","转化总览"],["autonomy-audit","自主获客质量审计"]].filter(([key])=>reports[key]);
+    body.innerHTML=`<div class="faint">后台自动计算 · 本按钮仅重新读取已保存的结果，不触发计算。<br>
+      ${metadata.map(([key,label])=>{const r=reports[key];return esc(label)+"："+esc(r.status==="missing"?"尚未计算":r.updated_at||"未知时间")+(r.status==="stale"?"（旧结果）":"")+(r.last_error?" · 上次计算失败":"");}).join("<br>")}
+    </div>`+`
     <details class="today-automation" id="prospectAcquisitionEngineDiagnostics" open>
       <summary><span><b>获客引擎诊断与商业资格复核</b></span><span class="faint">搜索策略、证据来源、Provider 用量与历史研究 · 仅需要时展开</span></summary>
       <div class="today-automation-body">
+      ${reports["conversion-summary"]?.data?`<section class="today-pool-card"><h3>潜客转化总览</h3><div class="faint">公司级开发结果 · 更新 ${esc(reports["conversion-summary"].updated_at||"")}</div>
+      <div class="today-pool-metrics">${[["晋升","promoted_customers"],["待审批","promoted_customer_waiting_approval"],["已发出","promoted_customer_sent"],["真实回复","promoted_customer_with_real_reply"],["退信待核查","promoted_customer_bounce_pending"]].map(([label,k])=>`<div><b>${esc(reports["conversion-summary"].data.discovery_outreach?.[k]??"—")}</b><span>${label}</span></div>`).join("")}</div></section>`:""}
+      ${reports["autonomy-audit"]?.data?`<section class="today-pool-card"><h3>自主获客质量 · 24小时</h3><div class="faint">更新 ${esc(reports["autonomy-audit"].updated_at||"")}</div>
+      <div class="today-pool-metrics">${[["后台周期",reports["autonomy-audit"].data.orchestration?.background_cycles],["候选发现",reports["autonomy-audit"].data.crm_sourced_24h?.crm_controller_discovered_candidates],["身份／买家／国家通过",reports["autonomy-audit"].data.crm_sourced_24h?.identity_buyer_country_verified],["官网联系人核验",reports["autonomy-audit"].data.crm_sourced_24h?.official_domain_verified_contact],["Provider 调用",reports["autonomy-audit"].data.provider?.total_audited_calls_24h]].map(([label,v])=>`<div><b>${esc(v??"—")}</b><span>${label}</span></div>`).join("")}</div></section>`:""}
+      ${cohort?.data?`<section class="today-pool-card"><h3>D7 / D30 / D60 历史转化审计</h3>
+        <div class="faint">仅成熟样本 · 更新 ${esc(cohort.updated_at||"")} · 不包含人工发现</div>
+        <div class="today-pool-metrics">${Object.entries(cohort.data.windows||{}).map(([name,w])=>`<div><b>${esc(name)}</b><span>成熟样本 ${esc(w.mature_candidates)} · 晋升 ${esc(w.metrics?.promoted?.numerator??"—")} · 草稿 ${esc(w.metrics?.drafted?.numerator??"—")} · 发出 ${esc(w.metrics?.sent?.numerator??"—")} · 回复 ${esc(w.metrics?.replied?.numerator??"—")}</span></div>`).join("")}</div></section>`:""}
+
     ${poolResearch ? `<section class="today-pool-card" aria-label="澜晶客户池AI自动研究">
       <div class="today-pool-title"><div><b>客户池 AI 自动研究</b> <span class="pill ok">独立后台队列</span>
         <p>按历史采购证据优先研究官网及联系人；不占人工待办，不自动发信。</p></div>
@@ -13516,9 +13524,9 @@ async function renderProspectAcquisitionDiagnostics() {
       </div><div class="faint">研究不等于客户合格。新公司联系权、邮箱验证和发送审批仍需独立通过。</div>
     </section>` : ""}
 
-    ${supplySloCardHtml(supplySlo)}
+    ${reports["supply-slo"]?supplySloCardHtml(supplySlo):""}
 
-    ${dailyAcquisitionCardHtml(da)}
+    ${reports.status?dailyAcquisitionCardHtml(da):""}
     ${qg13Held ? `<details class="today-pool-card">
       <summary><b>QG-13 暂停潜客独立补证</b> ·
         搜寻 ${Number(qg13Held.total_runs||0)} 轮 ·
@@ -13704,7 +13712,7 @@ async function renderProspectAcquisitionDiagnostics() {
     </details>` : ""}
     ${qg08Routing ? `<details class="today-pool-card">
       <summary><b>QG-08 AI 判断后的自动研究</b> ·
-        ${Number(qg08Routing.real_research_assigned||0)} 家已进入真实 Agent 研究队列 ·
+        ${qg08Routing.real_research_assigned==null?"真实队列数量未记录":Number(qg08Routing.real_research_assigned)+" 家已进入真实 Agent 研究队列"} ·
         ${Number(qg08Routing.grounded_actions||0)} 条有效 AI 建议</summary>
       <div class="faint">高置信度建议直接用于安排额外官网证据/联系渠道研究；只有通过原有研究次数及冷却限制的任务才进入 Agent。低置信度保留人工例外处理。AI 判断不能授权晋升正式客户或发信。</div>
       <div class="today-pool-metrics">
@@ -13714,7 +13722,7 @@ async function renderProspectAcquisitionDiagnostics() {
           ["AI 有效建议",qg08Routing.grounded_actions],
           ["需人工核对",qg08Routing.human_required],
           ["临时降频",qg08Routing.cooldown],
-        ].map(([label,val])=>`<div><b>${Number(val||0)}</b><span>${esc(label)}</span></div>`).join("")}
+        ].map(([label,val])=>`<div><b>${val==null?"—":esc(val)}</b><span>${esc(label)}</span></div>`).join("")}
       </div>
       ${(qg08Routing.real_agent_research_queue||[]).slice(0,7).map(x=>`
         <div class="faint"><b>${esc(x.company_name)}</b> · 已分配到 ${esc(x.state)} ·

@@ -1236,11 +1236,24 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
                 discovery_run_id=discovery_run_id,offset=offset)
             except ValueError as exc:raise HTTPException(422,str(exc)) from exc
 
+    @app.get("/api/daily-acquisition/report-snapshots")
+    def original_employee_acquisition_snapshots(request:Request,kind:str="diagnostics"):
+        import acquisition_report_snapshots as SNAP
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            try:
+                return SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind=kind)
+            except ValueError as exc:
+                raise HTTPException(400,str(exc)) from exc
+
     @app.get("/api/daily-acquisition/today-results")
     def original_employee_acquisition_today_results(request:Request):
         uid=current(request)["id"]
         with closing(open_business()) as conn:
-            return SHARED_PIPELINE.today_results(conn,uid)
+            import acquisition_report_snapshots as SNAP
+            result=SHARED_PIPELINE.today_results(conn,uid)
+            result["worker_outcomes"]=SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind="outcomes")["reports"]["outcomes"]
+            return result
 
     @app.get("/api/daily-acquisition/workbench")
     def original_employee_shared_acquisition_pipeline(request:Request,compact:int=0):

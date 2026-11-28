@@ -65,7 +65,7 @@ class SharedProspectPipelineTests(unittest.TestCase):
                          str(b["discovery_outreach"]["customers"]))
         self.assertEqual(self.fake.client.get(
             "/api/daily-acquisition/workbench").status_code,401)
-        self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',
+        self.assertIn('api("/api/daily-acquisition/report-snapshots?kind=qualification")',
                       self.fake.get("/app.js").text)
 
     def test_today_results_are_persisted_only_and_account_scoped(self):

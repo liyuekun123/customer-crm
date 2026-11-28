@@ -79,6 +79,7 @@ import notification_recovery_service as NOTIFICATION_RECOVERY     # noqa: E402
 import p1_retry_lifecycle as P1RL                                # noqa: E402
 import prospect_discovery_worker as DISCOVERY_WORKER             # noqa: E402
 import worker_orchestrator_service as ORCHESTRATOR                # noqa: E402
+import acquisition_report_snapshots as ACQUISITION_REPORTS
 import orchestrator_supervisor as ORCHESTRATOR_SUPERVISOR        # noqa: E402
 import process_recovery_service as PROCESS_RECOVERY               # noqa: E402
 import crm_runtime_control as RUNTIME_CONTROL                      # noqa: E402
@@ -404,6 +405,8 @@ def _start_background_workers():
     ):
         module.start()
         started.append(name)
+    if ACQUISITION_REPORTS.start():
+        started.append("acquisition_report_snapshots")
     if PERSONAL_INBOX.start():
         started.append("personal_email_inbound")
     if PERSONAL_RECEIPTS.start(COMPANY_SCOPE.selected_db()):
@@ -427,6 +430,7 @@ def _start_cutover_passive_workers():
 
 
 def _stop_background_workers():
+    ACQUISITION_REPORTS.stop()
     PERSONAL_INBOX.stop()
     PERSONAL_RECEIPTS.stop()
     ORCHESTRATOR.stop()

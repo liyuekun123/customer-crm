@@ -37,80 +37,84 @@ def acquisition_health_v3():
 def acquisition_supply_slo():
     conn = get_conn()
     try:
-        runtime = ORC.status()
-        daily_snapshot = DAILY_ACQ_STATE.preview(conn, runtime=runtime)
-        out = SUPPLY_SLO.snapshot(
-            conn,
-            runtime=runtime,
-            daily_snapshot=daily_snapshot,
-        )
-        out["controller_phase"] = "SLO-09"
-        out["recovery_plan"] = SUPPLY_CONTROLLER.plan(
-            conn,
-            runtime=runtime,
-            supply_snapshot=out,
-        )
-        effective_overlay = DAILY_ACQ_CONTROLLER._effective_supply_lane(
-            daily_snapshot,
-            out["recovery_plan"],
-        )
-        out["recovery_execution"] = {
-            "phase": "SLO-04",
-            "enabled": bool(DAILY_ACQ_STATE.CONTROLLER_ENABLED and (out.get("policy") or {}).get("enabled", True)),
-            "executor": "existing_daily_acquisition_controller",
-            "new_worker_created": False,
-            "one_lane_per_cycle": True,
-            "existing_caps_preserved": True,
-            "research_discovery_only_overlay": True,
-            "auto_approve": False,
-            "auto_schedule": False,
-            "auto_send": False,
-            "overlay": effective_overlay,
-        }
-        diagnostics = out.setdefault("diagnostics", {})
-        diagnostics["recovery_planner_enabled"] = True
-        diagnostics["recovery_planner_phase"] = "SLO-03"
-        diagnostics["recovery_execution_enabled"] = bool(
-            out["recovery_execution"]["enabled"]
-        )
-        diagnostics["recovery_execution_phase"] = "SLO-04"
-        diagnostics["recovery_executor"] = "existing_daily_acquisition_controller"
-        out["alerts"] = SUPPLY_ALERTS.preview(
-            conn,
-            runtime=runtime,
-            supply_snapshot=out,
-            recovery_plan=out["recovery_plan"],
-            execution_overlay=effective_overlay,
-        )
-        diagnostics["alerts_enabled"] = True
-        diagnostics["alerts_phase"] = "SLO-05"
-        diagnostics["human_push_kinds"] = sorted(SUPPLY_ALERTS.PUSH_KINDS)
-        out["history"] = SUPPLY_HISTORY.seven_day_summary(
-            conn, through_date=out.get("business_date")
-        )
-        diagnostics["state_history_available"] = True
-        diagnostics["state_history_phase"] = "SLO-06"
-        diagnostics["history_writer"] = "existing_daily_acquisition_and_web_push_cycles"
-        out["trend_review"] = SUPPLY_TREND.analyze(conn, through_date=out.get("business_date"))
-        diagnostics["trend_review_available"] = True
-        diagnostics["trend_review_phase"] = "SLO-07"
-        diagnostics["trend_review_mode"] = "read_only"
-        out["policy_gate"] = SUPPLY_POLICY_GATE.evaluate(conn, through_date=out.get("business_date"), trend_review=out["trend_review"])
-        diagnostics["policy_gate_available"] = True
-        diagnostics["policy_gate_phase"] = "SLO-08"
-        diagnostics["policy_gate_mode"] = "human_decision_only"
-        transition_total = conn.execute("SELECT COUNT(*) FROM prospect_quality_transitions").fetchone()[0]
-        transition_entered = conn.execute("SELECT COUNT(*) FROM prospect_quality_transitions WHERE event_kind='entered'").fetchone()[0]
-        out["quality_transition"] = {"phase":"SLO-09","total":int(transition_total or 0),"entered":int(transition_entered or 0),"mode":"transition" if transition_entered else "baseline_or_legacy"}
-        diagnostics["quality_transition_phase"] = "SLO-09"
-        out["source_roi_maturation"] = SOURCE_ROI_OBSERVATION.maturation_read_model(
-            conn, days=30, through_date=out.get("business_date")
-        )
-        diagnostics["source_roi_observation_phase"] = "PRO-01/02"
-        diagnostics["source_roi_observation_mode"] = "persistent_daily_observation"
-        return out
+        return build_supply_slo_report(conn)
     finally:
         conn.close()
+
+
+def build_supply_slo_report(conn):
+    runtime = ORC.status()
+    daily_snapshot = DAILY_ACQ_STATE.preview(conn, runtime=runtime)
+    out = SUPPLY_SLO.snapshot(
+        conn,
+        runtime=runtime,
+        daily_snapshot=daily_snapshot,
+    )
+    out["controller_phase"] = "SLO-09"
+    out["recovery_plan"] = SUPPLY_CONTROLLER.plan(
+        conn,
+        runtime=runtime,
+        supply_snapshot=out,
+    )
+    effective_overlay = DAILY_ACQ_CONTROLLER._effective_supply_lane(
+        daily_snapshot,
+        out["recovery_plan"],
+    )
+    out["recovery_execution"] = {
+        "phase": "SLO-04",
+        "enabled": bool(DAILY_ACQ_STATE.CONTROLLER_ENABLED and (out.get("policy") or {}).get("enabled", True)),
+        "executor": "existing_daily_acquisition_controller",
+        "new_worker_created": False,
+        "one_lane_per_cycle": True,
+        "existing_caps_preserved": True,
+        "research_discovery_only_overlay": True,
+        "auto_approve": False,
+        "auto_schedule": False,
+        "auto_send": False,
+        "overlay": effective_overlay,
+    }
+    diagnostics = out.setdefault("diagnostics", {})
+    diagnostics["recovery_planner_enabled"] = True
+    diagnostics["recovery_planner_phase"] = "SLO-03"
+    diagnostics["recovery_execution_enabled"] = bool(
+        out["recovery_execution"]["enabled"]
+    )
+    diagnostics["recovery_execution_phase"] = "SLO-04"
+    diagnostics["recovery_executor"] = "existing_daily_acquisition_controller"
+    out["alerts"] = SUPPLY_ALERTS.preview(
+        conn,
+        runtime=runtime,
+        supply_snapshot=out,
+        recovery_plan=out["recovery_plan"],
+        execution_overlay=effective_overlay,
+    )
+    diagnostics["alerts_enabled"] = True
+    diagnostics["alerts_phase"] = "SLO-05"
+    diagnostics["human_push_kinds"] = sorted(SUPPLY_ALERTS.PUSH_KINDS)
+    out["history"] = SUPPLY_HISTORY.seven_day_summary(
+        conn, through_date=out.get("business_date")
+    )
+    diagnostics["state_history_available"] = True
+    diagnostics["state_history_phase"] = "SLO-06"
+    diagnostics["history_writer"] = "existing_daily_acquisition_and_web_push_cycles"
+    out["trend_review"] = SUPPLY_TREND.analyze(conn, through_date=out.get("business_date"))
+    diagnostics["trend_review_available"] = True
+    diagnostics["trend_review_phase"] = "SLO-07"
+    diagnostics["trend_review_mode"] = "read_only"
+    out["policy_gate"] = SUPPLY_POLICY_GATE.evaluate(conn, through_date=out.get("business_date"), trend_review=out["trend_review"])
+    diagnostics["policy_gate_available"] = True
+    diagnostics["policy_gate_phase"] = "SLO-08"
+    diagnostics["policy_gate_mode"] = "human_decision_only"
+    transition_total = conn.execute("SELECT COUNT(*) FROM prospect_quality_transitions").fetchone()[0]
+    transition_entered = conn.execute("SELECT COUNT(*) FROM prospect_quality_transitions WHERE event_kind='entered'").fetchone()[0]
+    out["quality_transition"] = {"phase":"SLO-09","total":int(transition_total or 0),"entered":int(transition_entered or 0),"mode":"transition" if transition_entered else "baseline_or_legacy"}
+    diagnostics["quality_transition_phase"] = "SLO-09"
+    out["source_roi_maturation"] = SOURCE_ROI_OBSERVATION.maturation_read_model(
+        conn, days=30, through_date=out.get("business_date")
+    )
+    diagnostics["source_roi_observation_phase"] = "PRO-01/02"
+    diagnostics["source_roi_observation_mode"] = "persistent_daily_observation"
+    return out
 
 
 @router.get("/supply-slo/history")

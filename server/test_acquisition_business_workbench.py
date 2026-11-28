@@ -229,7 +229,7 @@ class BusinessPipelineTests(unittest.TestCase):
         self.assertIn('function renderProspectAcquisitionDiagnostics()',web)
         self.assertIn('data-business-all-prospects',web)
         self.assertIn('data-today-view="approvals"',web)
-        self.assertIn('api("/api/daily-acquisition/workbench?compact=1")',web)
+        self.assertIn('api("/api/daily-acquisition/report-snapshots?kind=qualification")',web)
         self.assertIn('已发出（未确认送达）',web)
 
 

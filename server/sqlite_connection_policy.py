@@ -6,6 +6,7 @@ do not set journal mode, synchronous, or retry any transaction body/commit.
 """
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import sqlite3
 import sqlite_performance_monitor as METRICS
@@ -14,8 +15,25 @@ CRM_TIMEOUT = 20
 MAIL_QUEUE_TIMEOUT = 8
 
 
+_report_readonly = ContextVar("crm_report_readonly", default=False)
+
+@contextmanager
+def report_read_only():
+    """Only the current statistics execution context may open read-only DBs."""
+    token = _report_readonly.set(True)
+    try:
+        yield
+    finally:
+        _report_readonly.reset(token)
+
+def is_report_read_only():
+    return _report_readonly.get()
+
+
 def open_connection(path, *, mode, timeout, rows=False, foreign_keys=False,
                     isolation_level=""):
+    if is_report_read_only():
+        mode = "ro"
     if mode not in ("ro", "rw", "create"):
         raise ValueError("Explicit SQLite mode required")
     if not 0 <= timeout <= 60:
