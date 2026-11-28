@@ -244,49 +244,38 @@ def _identity_name_matches(name, norm_value, aliases_value) -> bool:
     return False
 
 
-def find_customer(conn, name=None, domain=None, email=None, phone=None) -> str | None:
+def find_customer(conn, name=None, domain=None, email=None, phone=None, *, repository=None) -> str | None:
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    def lookup(key,args):return repo._lookup(key,*args)
     if domain:
-        r = conn.execute("SELECT id FROM customers WHERE domain=?", (domain,)).fetchone()
+        r = lookup("crm_domain",(domain,)).fetchone()
         if r:
             return r["id"]
         stem = domain_company_stem(domain)
         if stem:
-            rows = conn.execute(
-                """SELECT id,norm_name,aliases FROM customers
-                   WHERE lower(coalesce(domain,'')) LIKE ?""",
-                (f"{stem}.%",),
-            ).fetchall()
+            rows = lookup("crm_domain_stem",(f"{stem}.%",)).fetchall()
             for r in rows:
                 if _cross_tld_stem_can_merge(stem, name, r["norm_name"], r["aliases"]):
                     return r["id"]
-            rows = conn.execute(
-                """SELECT c.customer_id,u.norm_name,u.aliases
-                   FROM contacts c
-                   JOIN customers u ON u.id=c.customer_id
-                   WHERE lower(coalesce(c.email,'')) LIKE ?""",
-                (f"%@{stem}.%",),
-            ).fetchall()
+            rows = lookup("crm_contact_stem",(f"%@{stem}.%",)).fetchall()
             for r in rows:
                 if _cross_tld_stem_can_merge(stem, name, r["norm_name"], r["aliases"]):
                     return r["customer_id"]
     ed = email_domain(email) if email else None
     if ed:
-        r = conn.execute("SELECT id FROM customers WHERE domain=?", (ed,)).fetchone()
+        r = lookup("crm_domain",(ed,)).fetchone()
         if r:
             return r["id"]
-        r = conn.execute(
-            "SELECT customer_id FROM contacts WHERE email LIKE ? LIMIT 1", (f"%@{ed}",)
-        ).fetchone()
+        r = lookup("crm_email_domain",(f"%@{ed}",)).fetchone()
         if r:
             return r["customer_id"]
     nn = norm_name(name)
     if nn:
-        r = conn.execute("SELECT id FROM customers WHERE norm_name=? LIMIT 1", (nn,)).fetchone()
+        r = lookup("crm_name",(nn,)).fetchone()
         if r:
             return r["id"]
-        rows = conn.execute(
-            "SELECT id,aliases FROM customers WHERE aliases IS NOT NULL AND aliases<>''"
-        ).fetchall()
+        rows = lookup("crm_aliases",()).fetchall()
         for r in rows:
             try:
                 aliases = json.loads(r["aliases"]) if r["aliases"] else []
@@ -298,9 +287,7 @@ def find_customer(conn, name=None, domain=None, email=None, phone=None) -> str |
     if phone:
         p = norm_phone(phone)
         if p:
-            r = conn.execute(
-                "SELECT customer_id FROM contacts WHERE phone=? OR whatsapp=? LIMIT 1", (p, p)
-            ).fetchone()
+            r = lookup("crm_phone",(p, p)).fetchone()
             if r:
                 return r["customer_id"]
     return None

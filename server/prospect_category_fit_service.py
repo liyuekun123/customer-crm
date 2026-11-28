@@ -69,10 +69,12 @@ def assess(candidate, review):
                and identity=="verified_official" and categories else "blocked_pending_evidence"}
 
 
-def read_shadow(conn,candidate_id):
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_category_fit_shadow'").fetchone():
+def read_shadow(conn,candidate_id,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.row("shadow_table"):
         return None
-    row=conn.execute("SELECT * FROM prospect_category_fit_shadow WHERE candidate_id=?",(candidate_id,)).fetchone()
+    row=repo.row("shadow",candidate_id)
     if not row:
         return None
     r=dict(row)

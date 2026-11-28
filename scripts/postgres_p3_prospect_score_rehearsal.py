@@ -350,6 +350,41 @@ def run(admin,root,source):
             assert not admin.execute("SELECT 1 FROM p3_prospect.prospect_candidates WHERE domain='rollbackpolymer.example'").fetchone();discovery_checks+=1
             assert admin.execute("SELECT count(*) FROM p3_prospect.customers").fetchone()[0]==2;discovery_checks+=1
         print(json.dumps({"prospect_discovery_checks":discovery_checks}),flush=True)
+        import prospect_promotion_service as PPS
+        import prospect_crm_research_transfer as TRANSFER
+        from prospect_promotion_repository import PromotionRepository
+        from importers import common as C
+        promotion_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+            repo=PromotionRepository(admin,dialect="postgresql")
+            for name in ("valid","unverified","wrong-buyer","hs-only","peer","mismatch","empty","unauthorized"):
+                actual=PPS.promotion_guard(admin,name,repository=repo)
+                expected=PPS.promotion_guard(local,name)
+                actual["v2_score"]=comparable(actual["v2_score"])
+                expected["v2_score"]=comparable(expected["v2_score"])
+                assert actual==expected,(name,actual,expected);promotion_checks+=1
+                assert PPS.category_promotion_preflight(admin,name,repository=repo)==PPS.category_promotion_preflight(local,name);promotion_checks+=1
+            for kw in ({"domain":"existing.example"},{"name":"Syn Alias"},{"name":"Existing Polymers Ltd","domain":"existing.net"},
+                       {"email":"buyer@existing.example"},{"name":"No such customer"},{"phone":"+15550001001"}):
+                assert C.find_customer(admin,repository=repo,**kw)==C.find_customer(local,**kw);promotion_checks+=1
+            with patch.object(TRANSFER,"now_str",return_value="2026-11-28 10:00:00"):
+                # Compare full original snapshot on a fixture with identical source rows.
+                candidate,evidence,matches=PPS._candidate_bundle(local,"evidence-parity")
+                pg_candidate,pg_evidence,pg_matches=PPS._candidate_bundle(admin,"evidence-parity",repository=repo)
+                # Insertion timestamps may differ; normalize only the generated fixture timestamps.
+                for old,new in ((candidate,pg_candidate),*zip(evidence,pg_evidence),*zip(matches,pg_matches)):
+                    for k in ("created_at","updated_at","observed_at"):
+                        if k in old:old[k]=new[k]
+                expected=TRANSFER.prepare(local,candidate,evidence,matches)
+                actual=TRANSFER.prepare(admin,pg_candidate,pg_evidence,pg_matches,repository=repo)
+                assert actual==expected,(actual,expected);promotion_checks+=1
+                assert TRANSFER.persist(admin,"CRM-SYN","evidence-parity",actual,repository=repo)==TRANSFER.persist(local,"CRM-SYN","evidence-parity",expected);promotion_checks+=1
+                assert TRANSFER.persist(admin,"CRM-SYN","evidence-parity",{**actual,"snapshot_hash":"different"},repository=repo)==actual["snapshot_hash"];promotion_checks+=1
+            assert admin.execute("SELECT count(*) FROM customers").fetchone()[0]==2;promotion_checks+=1
+            assert admin.execute("SELECT count(*) FROM email_outbox").fetchone()[0]==0;promotion_checks+=1
+            assert admin.execute("SELECT count(*) FROM whatsapp_outbox").fetchone()[0]==0;promotion_checks+=1
+        print(json.dumps({"prospect_promotion_preflight_checks":promotion_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

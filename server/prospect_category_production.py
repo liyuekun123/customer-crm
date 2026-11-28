@@ -16,6 +16,7 @@ import prospect_identity_risk as IDENTITY
 import qg03_development_readiness as READY
 from prospect_category_promotion_service import eligible_contact
 from prospect_category_promotion_service import REQUIRED_CONFIRMATION
+from prospect_promotion_repository import PromotionRepository
 
 VERSION="category-human-production-v2-localized"
 # First-party evidence may be published in the buyer's native language.
@@ -101,16 +102,13 @@ def _host(value):
     except ValueError:return ""
 
 
-def _evidence(conn,cid,domain,*,include_downstream=False):
+def _evidence(conn,cid,domain,*,include_downstream=False,repository=None):
     """First-party cached evidence; downstream use is human review only."""
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     found=[]
     seen=set()
     page_fingerprints=[]
-    for e in conn.execute(
-        """SELECT id,source_url,raw_text,created_at,provenance FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type='website_page'
-           ORDER BY created_at DESC,id DESC""",(cid,),
-    ):
+    for e in repo.rows("category_pages",cid):
         if e["provenance"]=="cross_domain_identity_quarantined":continue
         url=e["source_url"]
         if not url or not str(url).startswith("https://") or _host(url)!=domain:continue
@@ -178,13 +176,14 @@ def _evidence(conn,cid,domain,*,include_downstream=False):
                 break
     if include_downstream and not found:
         import prospect_product_readiness_v3 as PRODUCT
-        candidate=conn.execute("SELECT * FROM prospect_candidates WHERE id=?",(cid,)).fetchone()
+        candidate=repo.row("candidate",cid)
         if candidate:
-            found.extend(PRODUCT.semantic_category_evidence(conn,dict(candidate)))
+            found.extend(PRODUCT.semantic_category_evidence(conn,dict(candidate),repository=repo))
     return found,page_fingerprints
 
 
-def evaluate(conn,candidate,guard,*,now):
+def evaluate(conn,candidate,guard,*,now,repository=None):
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     reasons=[]
     cid=candidate["id"]
     domain=_host(candidate.get("domain") or candidate.get("website"))
@@ -203,17 +202,14 @@ def evaluate(conn,candidate,guard,*,now):
         reasons.append("CRM 已存在该企业或相似主体")
     if guard.get("override_blocks"):
         reasons.extend(guard["override_blocks"])
-    accepted=[dict(x) for x in conn.execute(
-        "SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted' ORDER BY id",
-        (cid,),
-    )]
+    accepted=[dict(x) for x in repo.rows("accepted_id",cid)]
     contacts=[x for x in accepted if eligible_contact(x,domain)]
     if not contacts:reasons.append("缺经核验、官网同域业务邮箱/转介渠道")
-    evidence,page_hashes=_evidence(conn,cid,domain,include_downstream=True)
+    evidence,page_hashes=_evidence(conn,cid,domain,include_downstream=True,repository=repo)
     if not evidence:reasons.append("官网产品正文没有可核验的添加剂类别与应用证据，导航词和招聘页不足以通过")
     # Distinguish unconfirmed matching candidates from SKU proof. The
     # official source must independently substantiate a model grade.
-    grade=READY.evidence_profile(conn,cid,domain)
+    grade=READY.evidence_profile(conn,cid,domain,repository=repo)
     if grade["explicit_grade_verified"]:
         reasons.append("已有官网明确牌号证据，应通过普通产品匹配晋升而非类别审批")
     # Stored strong scores alone are not original grade proof.
