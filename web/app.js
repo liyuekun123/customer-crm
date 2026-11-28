@@ -13579,7 +13579,7 @@ async function checkProspectPromotionReceipt(id,actor){
   if(state?.phase!=="unknown" || state.checking)return;
   state.checking=true;
   try{
-    const read=await readTodayModule("/api/prospects?summary_only=1&limit=1&ids="+encodeURIComponent(id),api,undefined,8000);
+    const read=await readTodayModule("/api/prospects?compact=1&limit=1&ids="+encodeURIComponent(id),api,undefined,8000);
     if(read.error)throw read.error;
     if(actor!==currentSignedActorId)return;
     const row=(read.value?.items||[]).find(x=>String(x.id)===id);

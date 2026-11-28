@@ -16,7 +16,7 @@ function fixture(){
   toast:(s,k)=>messages.push([s,k]),invalidateCategoryReviewReadyCache:()=>{},
   api:(p,o)=>{calls.push([p,o.method]);return new Promise((res,rej)=>{resolve=res;reject=rej;});},
   loadStats:()=>new Promise(()=>{}),
-  readTodayModule:async()=>{reads++;return {value:{items:[]}};},
+  readTodayModule:async(url)=>{assert.equal(url,"/api/prospects?compact=1&limit=1&ids=PRO-FAKE");reads++;return {value:{items:[]}};},
   openCustomerFromAnywhere:async(id)=>{opened=id;}});
  vm.runInContext(code,ctx);
  return {ctx,b,zone,badge,next,calls,messages,start:()=>ctx.submitProspectPromotion(b,'PRO-FAKE','/synthetic',{}),resolve:x=>resolve(x),reject:x=>reject(x),reads:()=>reads,opened:()=>opened};
