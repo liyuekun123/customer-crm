@@ -50,10 +50,11 @@ def technical(contact):
         and not contact.get("is_do_not_send")
         and norm(contact.get("email_status")) not in {"hard_bounce","invalid","bounce","退信","封禁"})
 
-def official_prospect_contact(conn,p,contact):
+def official_prospect_contact(conn,p,contact,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     email=norm(contact.get("email"))
-    for row in conn.execute("""SELECT * FROM prospect_contacts WHERE candidate_id=?
-         AND verification_status='accepted' AND lower(trim(email))=?""",(p["id"],email)):
+    for row in repo.rows("official_accepted_contact",p["id"],email):
         r=dict(row)
         if not str(r.get("source_type") or "").startswith("company_"):continue
         if not same_domain(r.get("source_url"),p["domain"]):continue
@@ -70,12 +71,12 @@ def official_prospect_contact(conn,p,contact):
                 # Management is not a purchasing role; require a fresh
                 # independent named-role verifier instead of a loose excerpt.
                 continue
-            if not RI.named_buyer_page_proof(conn,{**p,"discovery_status":"qualified"},r):continue
+            if not RI.named_buyer_page_proof(conn,{**p,"discovery_status":"qualified"},r,repository=repo):continue
         if P.classification(contact)=="procurement_department" and not (P.BUYER.search(excerpt) or P.BUYER_ALIAS.fullmatch(email.partition("@")[0])):continue
         return True
     return False
 
-def source_proof(conn,p,contact):
+def source_proof(conn,p,contact,*,repository=None):
     purpose=P.classification(contact)
     email=norm(contact.get("email"))
     if not email or not same_domain(email.rpartition("@")[2],p["domain"]):return False
@@ -91,7 +92,7 @@ def source_proof(conn,p,contact):
             return True
     if purpose=="procurement_department" and note.startswith("公开名录采购部门邮箱MX技术通过") and "证据等级：已读取源页面" in str(contact.get("notes") or ""):
         return True
-    if official_prospect_contact(conn,p,contact):return True
+    if official_prospect_contact(conn,p,contact,repository=repository):return True
     if source.startswith("Agent官网研究:") and same_domain(source.split(":",1)[1],p["domain"]) and email in notes:
         if purpose=="general_inquiry":return True
         if purpose=="procurement_department" and P.BUYER.search(notes):return True
@@ -141,7 +142,7 @@ def assessment(conn,cid,*,repository=None):
                 q=repo._lookup("procurement_qev",*(d["email"],)).fetchone()
                 if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"])["allowed"]:held.add(ct["id"])
     usable=[x for x in usable if x["id"] not in held]
-    proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x)]
+    proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x,repository=repo)]
     qev_ready=[]
     if table(conn,"crm_qev_verifications",repository=repo):
         for x in usable:

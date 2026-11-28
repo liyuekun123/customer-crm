@@ -95,7 +95,7 @@ def role_evidence(contact: dict) -> dict:
     }
 
 
-def named_buyer_page_proof(conn, candidate: dict, contact: dict, *, now=None) -> dict | None:
+def named_buyer_page_proof(conn, candidate: dict, contact: dict, *, now=None,repository=None) -> dict | None:
     """Verify same original official page names ONE mailbox holder and role.
 
     Requires name, role title and email within one tight text span, with no
@@ -130,13 +130,9 @@ def named_buyer_page_proof(conn, candidate: dict, contact: dict, *, now=None) ->
         r"(?<![a-z0-9.!#$%&'*+/=?^_\x60{|}~-])" + re.escape(email)
         + r"(?![a-z0-9-]|\.[a-z0-9-])",re.I
     )
-    for page in conn.execute(
-        """SELECT id,raw_text FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type='website_page'
-             AND source_url=? AND created_at>=? AND created_at<=?
-           ORDER BY created_at DESC,id DESC LIMIT 8""",
-        (candidate["id"],url,since,until),
-    ):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    for page in repo.rows("official_named_pages",candidate["id"],url,since,until):
         raw=str(page["raw_text"] or "")
         for match in pattern.finditer(raw):
             span=raw[max(0,match.start()-120):min(len(raw),match.end()+100)]

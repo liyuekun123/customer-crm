@@ -2,6 +2,14 @@
 from prospect_score_repository import ProspectScoreRepository
 
 QUERIES={
+    "official_named_pages":(
+        """SELECT id,raw_text FROM prospect_evidence WHERE candidate_id=? AND evidence_type='website_page'
+             AND source_url=? AND created_at>=? AND created_at<=? ORDER BY created_at DESC,id DESC LIMIT 8""",
+        """SELECT id,raw_text FROM prospect_evidence WHERE candidate_id=%s AND evidence_type='website_page'
+             AND source_url=%s AND created_at>=%s AND created_at<=%s ORDER BY created_at DESC NULLS LAST,id COLLATE "C" DESC LIMIT 8"""),
+    "official_accepted_contact":(
+        """SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted' AND lower(trim(email))=?""",
+        """SELECT * FROM prospect_contacts WHERE candidate_id=%s AND verification_status='accepted' AND lower(trim(email))=%s"""),
     "procurement_seed":(
         "INSERT OR IGNORE INTO crm_procurement_research(customer_id,version,status,next_due_at,created_at,updated_at) VALUES(?,?,'deferred',?,?,?)",
         "INSERT INTO crm_procurement_research(customer_id,version,status,next_due_at,created_at,updated_at) VALUES(%s,%s,'deferred',%s,%s,%s) ON CONFLICT(customer_id) DO NOTHING"),

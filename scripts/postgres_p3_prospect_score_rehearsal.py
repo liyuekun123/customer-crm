@@ -493,6 +493,102 @@ def run(admin,root,source):
                     assert PROCUREMENT.assessment(admin,cid,repository=repo)==PROCUREMENT.assessment(local,cid);auto_checks+=1
                     assert repo.row("shadow_table") is not None;auto_checks+=1
         print(json.dumps({"prospect_post_promotion_checks":auto_checks}),flush=True)
+        # Reuse the original production-category test's synthetic rows, not
+        # historical CRM snapshots or actual customer records.
+        import test_prospect_category_production as CAT_FIX
+        import prospect_category_promotion_service as CAT
+        fixture=CAT_FIX.ProductionCategoryTests()
+        category_checks=0
+        try:
+            fixture.setUp()
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                for table in ("prospect_candidates","prospect_evidence","prospect_contacts"):
+                    for row in fixture.conn.execute("SELECT * FROM "+table):
+                        values=dict(row)
+                        columns=list(values)
+                        sql_text="INSERT INTO "+table+"("+",".join(columns)+") VALUES("
+                        local.execute(sql_text+",".join(["?"]*len(columns))+")",tuple(values.values()))
+                        admin.execute(sql_text+",".join(["%s"]*len(columns))+")",tuple(values.values()))
+            local.commit()
+            with patch.dict(os.environ,{PROCUREMENT.FLAG:"1","CRM_PROSPECT_POST_PROMOTION_V3":"1",V2.COHORT_FLAG:"",V2.ROLLOUT_FLAG:"",V2.FLAG:"1"}),patch.object(db,"now_str",return_value=stamp),patch.object(PPS,"now_str",return_value=stamp),patch.object(TRANSFER,"now_str",return_value=stamp),patch.object(PROCUREMENT,"now_str",return_value=stamp),patch.object(POST,"now_str",return_value=stamp):
+                cid="PRO-PROD"
+                expected=PPS.category_promotion_preflight(local,cid)
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    repo=PromotionRepository(admin,dialect="postgresql",id_allocator=lambda t:admin.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0])
+                    actual=PPS.category_promotion_preflight(admin,cid,repository=repo)
+                    assert actual==expected and actual["eligible"],(actual,expected);category_checks+=1
+                    args=dict(actor="human_category_review",actor_user_id=MS.ALEX_ID,
+                        category_review_hash=actual["review_hash"],category_confirmation=CAT.REQUIRED_CONFIRMATION,category_note=CAT_FIX.NOTE)
+                    for invalid in (dict(category_review_hash="stale-review"),dict(category_confirmation=""),dict(category_note=""),dict(actor="daily_acquisition")):
+                        try:PPS.promote_candidate(admin,cid,repository=repo,**{**args,**invalid})
+                        except PPS.PromotionError:category_checks+=1
+                        else:raise AssertionError("Invalid category review accepted")
+                    assert not admin.execute("SELECT 1 FROM customers WHERE source_ref=%s",(cid,)).fetchone();category_checks+=1
+                    assert not admin.execute("SELECT 1 FROM prospect_scores WHERE candidate_id=%s",(cid,)).fetchone();category_checks+=1
+                    expected=PPS.promote_candidate(local,cid,**args)
+                    local.commit()
+                    actual=PPS.promote_candidate(admin,cid,repository=repo,**args)
+                    for k in ("created","customer_id","contact_ids","event_id","task_id","next_action","category_promotion","category_review_hash","outbound_authorized"):
+                        assert actual[k]==expected[k],(k,actual[k],expected[k])
+                    category_checks+=1
+                    assert actual["category_promotion"] and actual["outbound_authorized"] is False;category_checks+=1
+                    customer=actual["customer_id"]
+                    assert admin.execute("SELECT count(*) FROM contacts WHERE customer_id=%s",(customer,)).fetchone()[0]==1;category_checks+=1
+                    assert admin.execute("SELECT count(*) FROM tasks WHERE customer_id=%s",(customer,)).fetchone()[0]==1;category_checks+=1
+                    assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id=%s",(customer,)).fetchone()[0]==0;category_checks+=1
+                    assert admin.execute("SELECT count(*) FROM whatsapp_outbox WHERE customer_id=%s",(customer,)).fetchone()[0]==0;category_checks+=1
+                    assert "具体 SKU 采购未证实" in admin.execute("SELECT notes FROM customers WHERE id=%s",(customer,)).fetchone()[0];category_checks+=1
+                    assert admin.execute("SELECT count(*) FROM change_log WHERE entity='prospect_candidates' AND entity_id=%s AND actor='human_category_review'",(cid,)).fetchone()[0]==2;category_checks+=1
+                    try:PPS.promote_candidate(admin,cid,repository=repo,**args)
+                    except PPS.PromotionError:category_checks+=1
+                    else:raise AssertionError("Category review replay accepted")
+                    assert admin.execute("SELECT count(*) FROM customers WHERE source_ref=%s",(cid,)).fetchone()[0]==1;category_checks+=1
+        finally:
+            fixture.doCleanups()
+        print(json.dumps({"prospect_category_promotion_checks":category_checks}),flush=True)
+        import datetime as dt
+        import prospect_contact_role_intelligence as RI
+        role_checks=0
+        candidate={"id":"manual-promotion","domain":"manual-promotion.example",
+                   "website":"https://manual-promotion.example","discovery_status":"qualified"}
+        url="https://manual-promotion.example/team"
+        contact={"name":"Alice Example","job_title":"Procurement Manager","role_type":"procurement",
+                 "email":"alice@manual-promotion.example","verification_status":"accepted",
+                 "source_type":"company_team_page","source_url":url}
+        excerpt="Alice Example, Procurement Manager, alice@manual-promotion.example handles supplier onboarding."
+        moment=dt.datetime.now()
+        fresh=moment.strftime("%Y-%m-%d %H:%M:%S")
+        old=(moment-dt.timedelta(days=RI.MAX_SOURCE_AGE_DAYS+1)).strftime("%Y-%m-%d %H:%M:%S")
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql")
+            def proof():
+                sq=RI.named_buyer_page_proof(local,candidate,contact,now=moment)
+                pg=RI.named_buyer_page_proof(admin,candidate,contact,now=moment,repository=repo)
+                assert sq==pg
+                return pg
+            assert proof() is None;role_checks+=1
+            for c,marker in ((local,"?"),(admin,"%s")):
+                c.execute("INSERT INTO prospect_contacts(id,candidate_id,name,job_title,role_type,email,verification_status,source_type,source_url,source_text) VALUES("+",".join([marker]*10)+")",
+                    ("role-fixture","manual-promotion",contact["name"],contact["job_title"],contact["role_type"],contact["email"],"accepted",contact["source_type"],url,excerpt))
+                c.execute("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at) VALUES("+",".join([marker]*6)+")",
+                    ("role-page","manual-promotion","website_page",url,excerpt,old))
+            assert proof() is None;role_checks+=1
+            local.execute("UPDATE prospect_evidence SET created_at=? WHERE id='role-page'",(fresh,))
+            admin.execute("UPDATE prospect_evidence SET created_at=%s WHERE id='role-page'",(fresh,))
+            result=proof()
+            assert result["kind"]=="named_official_buyer_role" and result["purchase_proven"] is False and result["outbound_authorized"] is False;role_checks+=1
+            crm_contact={"name":contact["name"],"role":contact["job_title"],"email":contact["email"],"role_class":"procurement","email_type":"personal"}
+            assert PROCUREMENT.source_proof(local,candidate,crm_contact)==PROCUREMENT.source_proof(admin,candidate,crm_contact,repository=repo)==True;role_checks+=1
+            ambiguous=excerpt+" bob@manual-promotion.example"
+            local.execute("UPDATE prospect_evidence SET raw_text=? WHERE id='role-page'",(ambiguous,))
+            admin.execute("UPDATE prospect_evidence SET raw_text=%s WHERE id='role-page'",(ambiguous,))
+            assert proof() is None;role_checks+=1
+            assert PROCUREMENT.source_proof(local,candidate,crm_contact)==PROCUREMENT.source_proof(admin,candidate,crm_contact,repository=repo)==False;role_checks+=1
+        local.commit()
+        print(json.dumps({"prospect_contact_role_checks":role_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
