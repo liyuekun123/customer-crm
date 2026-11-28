@@ -386,13 +386,12 @@ def _aliases(value: Any) -> list[str]:
     return [x.strip() for x in re.split(r"[,，;；/]+", str(value or "")) if x.strip()]
 
 
-def allowed_products(conn) -> list[dict[str, Any]]:
+def allowed_products(conn,*,repository=None) -> list[dict[str, Any]]:
     """Full sellable pool: CRM product catalog + explicit exceptions if absent."""
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw in conn.execute(
-        "SELECT code,name,cas,category,applications,aliases,source FROM products ORDER BY category,code"
-    ):
+    from approval_evidence_repository import EvidenceRepository
+    for raw in (repository or EvidenceRepository(conn)).product_rows():
         row = dict(raw)
         code = str(row.get("code") or "").strip()
         if not code:

@@ -142,7 +142,7 @@ def signature_payload_consistent(row: Mapping[str, Any], conn=None) -> bool:
     return False
 
 
-def outbound_closing_errors(row: Mapping[str, Any], conn=None) -> list[str]:
+def outbound_closing_errors(row: Mapping[str, Any], conn=None,*,identity_repository=None) -> list[str]:
     """Ensure OUR sign-off appears in both MIME alternatives, not a quote.
 
     For replies, the quoted customer's own 'Best regards' must never count.
@@ -174,7 +174,8 @@ def outbound_closing_errors(row: Mapping[str, Any], conn=None) -> list[str]:
             return ["缺少本人邮箱签名核验数据库连接"]
         import multi_sales_mailbox as PERSONAL_MAIL
         try:
-            personal=PERSONAL_MAIL.signature_snapshot(conn,row["mailbox_account_id"])
+            personal=(PERSONAL_MAIL.signature_snapshot(conn,row["mailbox_account_id"],repository=identity_repository)
+                      if identity_repository is not None else PERSONAL_MAIL.signature_snapshot(conn,row["mailbox_account_id"]))
             signature=personal["signature_text"].strip()
             html_signature=personal["signature_html"].strip()
         except PERSONAL_MAIL.MailboxIdentityError:
@@ -363,7 +364,7 @@ def _verified_user_editor_origin(conn, row: Mapping[str, Any],*,repository=None)
         return False
 
 
-def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None) -> list[str]:
+def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None,*,repository=None) -> list[str]:
     """Legacy function name retained for compatibility; NO origin requirement.
 
     Manually written, revised, old-template and imported drafts are all
@@ -376,7 +377,7 @@ def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None) -> list[str]:
     if str(row.get("ai_provider") or "").strip().casefold() in ("codex","http"):
         import first_touch_evidence_brief as GRADE_EVIDENCE
         import first_touch_business_quality as BUSINESS_SCOPE
-        return (GRADE_EVIDENCE.approval_grade_errors(conn,row)+
+        return (GRADE_EVIDENCE.approval_grade_errors(conn,row,repository=repository)+
                 BUSINESS_SCOPE.draft_errors(conn,row))
     return []
 

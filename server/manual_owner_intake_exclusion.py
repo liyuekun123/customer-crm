@@ -13,7 +13,7 @@ SOFT_INTAKE_REASON="新接入客户待核验，禁止自动发信；人工确认
 VERSION="manual-owner-soft-intake-exclusion-v1"
 _STOPPED={"暂停","不再开发","无效联系人"}
 
-def permitted(conn,row:dict,customer:dict|None)->bool:
+def permitted(conn,row:dict,customer:dict|None,*,repository=None)->bool:
     if not customer or not int(customer.get("excluded") or 0):
         return False
     if (customer.get("exclude_reason")!=SOFT_INTAKE_REASON or
@@ -31,7 +31,7 @@ def permitted(conn,row:dict,customer:dict|None)->bool:
         row.get("customer_id")!=customer.get("id")):
         return False
     import email_outbox_service as EOS
-    if not EOS._verified_user_editor_origin(conn,row):
+    if not EOS._verified_user_editor_origin(conn,row,repository=repository):
         return False
     # The exception is not a free pass for another recipient manually
     # substituted after creation. If changed, require another normal human

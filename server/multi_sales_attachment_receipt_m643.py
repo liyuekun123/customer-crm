@@ -59,15 +59,15 @@ HISTORY_SCHEMA="""CREATE TABLE IF NOT EXISTS personal_email_attachment_receipt_h
 )"""
 
 
-def archive_superseded_receipt(conn:sqlite3.Connection,row:dict,actor:str):
+def archive_superseded_receipt(conn:sqlite3.Connection,row:dict,actor:str,*,repository=None):
     """Rotate an *unsent* older proof within the new approval transaction.
 
     The original row is copied exactly to an append-only audit table before
     removal. If the new approval or its file snapshot fails, SQLite rolls
     both operations back; the former receipt remains untouched.
     """
-    old=conn.execute("""SELECT * FROM personal_email_attachment_receipts
-        WHERE email_id=?""",(row["id"],)).fetchone()
+    old=(repository.receipt(row["id"]) if repository else conn.execute("""SELECT * FROM personal_email_attachment_receipts
+        WHERE email_id=?""",(row["id"],)).fetchone())
     if old is None:return False
     previous=dict(old)
     if (row.get("status")!="approved" or row.get("approval_status")!="approved"
@@ -82,30 +82,35 @@ def archive_superseded_receipt(conn:sqlite3.Connection,row:dict,actor:str):
         or previous["approved_by_user_id"]!=actor):
         raise AttachmentReceiptError("Cannot supersede dispatched or foreign approval evidence")
     from datetime import datetime,timezone
-    conn.execute(HISTORY_SCHEMA)
+    if repository is None:conn.execute(HISTORY_SCHEMA)
     values=tuple(previous[k] for k in (
         "email_id","mailbox_account_id","sales_owner_user_id",
         "approved_by_user_id","approved_content_hash","approval_timestamp",
         "manifest_json","manifest_hash"))
-    conn.execute("""INSERT INTO personal_email_attachment_receipt_history(
-      email_id,mailbox_account_id,sales_owner_user_id,approved_by_user_id,
-      approved_content_hash,approval_timestamp,manifest_json,manifest_hash,
-      archived_at) VALUES(?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(email_id,approved_content_hash,approval_timestamp) DO NOTHING""",
-      (*values,datetime.now(timezone.utc).isoformat()))
-    frozen=conn.execute("""SELECT mailbox_account_id,sales_owner_user_id,
-       approved_by_user_id,manifest_json,manifest_hash
-       FROM personal_email_attachment_receipt_history
-       WHERE email_id=? AND approved_content_hash=? AND approval_timestamp=?""",
-       (previous["email_id"],previous["approved_content_hash"],
-        previous["approval_timestamp"])).fetchone()
+    if repository:
+        repository.archive_receipt(values,datetime.now(timezone.utc).isoformat())
+        frozen=repository.archived_receipt(previous["email_id"],previous["approved_content_hash"],previous["approval_timestamp"])
+    else:
+        conn.execute("""INSERT INTO personal_email_attachment_receipt_history(
+          email_id,mailbox_account_id,sales_owner_user_id,approved_by_user_id,
+          approved_content_hash,approval_timestamp,manifest_json,manifest_hash,
+          archived_at) VALUES(?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(email_id,approved_content_hash,approval_timestamp) DO NOTHING""",
+          (*values,datetime.now(timezone.utc).isoformat()))
+        frozen=conn.execute("""SELECT mailbox_account_id,sales_owner_user_id,
+           approved_by_user_id,manifest_json,manifest_hash
+           FROM personal_email_attachment_receipt_history
+           WHERE email_id=? AND approved_content_hash=? AND approval_timestamp=?""",
+           (previous["email_id"],previous["approved_content_hash"],
+            previous["approval_timestamp"])).fetchone()
     if (frozen is None or tuple(frozen)!=(
         previous["mailbox_account_id"],previous["sales_owner_user_id"],
         previous["approved_by_user_id"],previous["manifest_json"],
         previous["manifest_hash"])):
         raise AttachmentReceiptError("Historical attachment proof conflicts with frozen audit")
-    if conn.execute("DELETE FROM personal_email_attachment_receipts WHERE email_id=?",
-                    (row["id"],)).rowcount!=1:
+    removed=(repository.remove_receipt(row["id"]) if repository else conn.execute(
+        "DELETE FROM personal_email_attachment_receipts WHERE email_id=?",(row["id"],)).rowcount)
+    if removed!=1:
         raise AttachmentReceiptError("Previous approval proof changed concurrently")
     return True
 
@@ -191,7 +196,7 @@ def _canonical(items):
     return raw,hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def freeze_after_human_approval(conn:sqlite3.Connection,row:dict,actor:str):
+def freeze_after_human_approval(conn:sqlite3.Connection,row:dict,actor:str,*,repository=None):
     """Must be called INSIDE the same future transactional approval write.
 
     Not currently exposed as a production route: no personal mail approvals
@@ -211,7 +216,10 @@ def freeze_after_human_approval(conn:sqlite3.Connection,row:dict,actor:str):
     if not items:raise AttachmentReceiptError("Attachment receipt requires files")
     data,version=_canonical(items)
     try:
-        inserted=conn.execute("""INSERT INTO personal_email_attachment_receipts
+        if repository:
+            inserted=repository.insert_receipt((row["id"],row["mailbox_account_id"],actor,actor,digest,row["approved_at"],data,version))
+        else:
+            inserted=conn.execute("""INSERT INTO personal_email_attachment_receipts
            (email_id,mailbox_account_id,sales_owner_user_id,approved_by_user_id,
              approved_content_hash,approval_timestamp,manifest_json,manifest_hash)
              VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(email_id) DO NOTHING""",
@@ -222,8 +230,8 @@ def freeze_after_human_approval(conn:sqlite3.Connection,row:dict,actor:str):
         # Re-approval of edited content needs a NEW outbox ID and fresh human
         # review, not a transparent overwrite of the original approved bytes.
         if inserted.rowcount!=1:
-            existing=conn.execute("""SELECT * FROM personal_email_attachment_receipts
-                          WHERE email_id=?""",(row["id"],)).fetchone()
+            existing=(repository.receipt(row["id"]) if repository else conn.execute("""SELECT * FROM personal_email_attachment_receipts
+                          WHERE email_id=?""",(row["id"],)).fetchone())
             if (not existing or existing["mailbox_account_id"]!=row["mailbox_account_id"]
                     or existing["sales_owner_user_id"]!=actor
                     or existing["approved_by_user_id"]!=actor
@@ -238,13 +246,13 @@ def freeze_after_human_approval(conn:sqlite3.Connection,row:dict,actor:str):
             "attachment_count":len(items),"content_hash":digest}
 
 
-def verify_at_dispatch(conn:sqlite3.Connection,row:dict):
+def verify_at_dispatch(conn:sqlite3.Connection,row:dict,*,repository=None):
     """Re-read the *actual file bytes* on every queue/SMTP attempt."""
     items=_attachments(row)
     if not items:return True
     try:
-        result=conn.execute("""SELECT * FROM personal_email_attachment_receipts
-                       WHERE email_id=?""",(row["id"],)).fetchone()
+        result=(repository.receipt(row["id"]) if repository else conn.execute("""SELECT * FROM personal_email_attachment_receipts
+                       WHERE email_id=?""",(row["id"],)).fetchone())
     except sqlite3.Error as exc:
         raise AttachmentReceiptError("Attachment approval receipt schema is unavailable") from exc
     if not result:raise AttachmentReceiptError("No personally approved attachment snapshot")

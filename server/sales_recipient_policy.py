@@ -12,7 +12,7 @@ import lanjing_contact_priority as PRIORITY
 REASON="sales_referral_prohibited"
 MESSAGE="销售/出口/营销及 Product Sales Inquiries 公共邮箱禁止主动开发或无回复跟进；请研究合适采购/技术联系人"
 
-def sales_address(conn,customer_id,address,contact=None):
+def sales_address(conn,customer_id,address,contact=None,*,repository=None):
     address=str(address or "").strip().casefold()
     if not address:return False
     if PRIORITY.classification({"email":address})=="sales_department":return True
@@ -20,16 +20,19 @@ def sales_address(conn,customer_id,address,contact=None):
         if PRIORITY.classification(contact)=="sales_department":return True
     if conn is not None and customer_id:
         try:
-            return any(PRIORITY.classification(dict(r))=="sales_department" for r in conn.execute(
-                "SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=?",(customer_id,address)))
+            from approval_evidence_repository import EvidenceRepository
+            store=repository or EvidenceRepository(conn)
+            return any(PRIORITY.classification(dict(r))=="sales_department"
+                       for r in store.recipient_contacts(customer_id,address))
         except sqlite3.OperationalError:
             return False
     return False
 
-def actual_reply(conn,row,address):
+def actual_reply(conn,row,address,*,repository=None):
     if not row.get("reply_to_inbound_id") or not str(row.get("in_reply_to") or "").strip().strip("<>"):return False
     try:
-        raw=conn.execute("SELECT * FROM email_inbound WHERE id=?",(row["reply_to_inbound_id"],)).fetchone()
+        from approval_evidence_repository import EvidenceRepository
+        raw=(repository or EvidenceRepository(conn)).inbound_parent(row["reply_to_inbound_id"])
         if not raw:return False
         inbound=dict(raw)
         if not (inbound.get("kind")=="reply" and inbound.get("match_status")=="applied"
@@ -44,10 +47,10 @@ def actual_reply(conn,row,address):
         return True
     except (sqlite3.Error,TypeError,ValueError):return False
 
-def errors(conn,row):
+def errors(conn,row,*,repository=None):
     addresses=[a.casefold() for _,a in getaddresses([str(row.get("to_addr") or ""),str(row.get("cc") or "")]) if a]
     return [MESSAGE+": "+a for a in dict.fromkeys(addresses)
-            if sales_address(conn,row.get("customer_id"),a) and not actual_reply(conn,row,a)]
+            if sales_address(conn,row.get("customer_id"),a,repository=repository) and not actual_reply(conn,row,a,repository=repository)]
 
 def log_pre_provider(conn,*,lane,customer_id=None,contact_id=None,task_id=None,email_id=None):
     import ai_mail_validation_log as LOG

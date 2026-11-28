@@ -266,10 +266,10 @@ def freeze_new_draft(conn: sqlite3.Connection, email_id: str) -> dict:
             "content_hash": new_hash}
 
 
-def approval_identity_errors(conn: sqlite3.Connection, row: dict) -> list[str]:
+def approval_identity_errors(conn: sqlite3.Connection, row: dict,*,identity_repository=None,repository=None) -> list[str]:
     """Called by both human approval and dispatch, and never mutates records."""
     from multi_sales_sender_claim_guard import approval_errors as CLAIM_ERRORS
-    claims=CLAIM_ERRORS(conn,row)
+    claims=CLAIM_ERRORS(conn,row,repository=identity_repository)
     if claims:
         return claims
     # Native M6-40 keeps CRM_MULTI_USER_AUTH=0 for Alex's old router, while
@@ -283,8 +283,8 @@ def approval_identity_errors(conn: sqlite3.Connection, row: dict) -> list[str]:
     if not row.get("sales_owner_user_id") or not row.get("mailbox_account_id"):
         return ["邮件缺少已冻结的销售负责人或本人邮箱账号；不可批准或发送"]
     try:
-        MAIL.validate_outbox_account(conn, row)
-        signature = MAIL.signature_snapshot(conn, row["mailbox_account_id"])
+        MAIL.validate_outbox_account(conn, row,repository=identity_repository)
+        signature = MAIL.signature_snapshot(conn, row["mailbox_account_id"],repository=identity_repository)
     except MAIL.MailboxIdentityError as exc:
         return [f"发送身份未通过校验：{exc}"]
     # The previous global Alex signature must never be approved as Sales B.
@@ -306,7 +306,7 @@ def approval_identity_errors(conn: sqlite3.Connection, row: dict) -> list[str]:
             and str(row.get("ai_prompt_version") or "").startswith(
                 "customer-followup-")):
         import multi_sales_sent_parent_proof as PARENT_PROOF
-        if not PARENT_PROOF.exact_parent(conn,row):
+        if not PARENT_PROOF.exact_parent(conn,row,repository=repository):
             return ["同收件人跟进的原邮件主题、Message-ID、签名或引用不一致；"
                     "禁止批准或发送，等待 CRM 线程自检恢复"]
     # Routing 4192→4193 does not break a real Alex conversation.

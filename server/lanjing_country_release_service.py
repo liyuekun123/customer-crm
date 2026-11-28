@@ -105,14 +105,11 @@ def plan(conn, *, archive_path: str | Path | None=None,
             "held":held, "counts":{"release":len(release),"held":len(held)}}
 
 
-def has_owner_release(conn, customer_id: str) -> bool:
+def has_owner_release(conn, customer_id: str,*,repository=None) -> bool:
     """Stable authorization ledger, unaffected by lifecycle worker projections."""
     try:
-        return conn.execute(
-            "SELECT 1 FROM lanjing_country_release_audit "
-            "WHERE customer_id=? AND release_policy=? LIMIT 1",
-            (customer_id,VERSION),
-        ).fetchone() is not None
+        from approval_evidence_repository import EvidenceRepository
+        return (repository or EvidenceRepository(conn)).country_release(customer_id,VERSION) is not None
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
             return False

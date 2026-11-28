@@ -93,20 +93,13 @@ def verify_headers(method:str,path:str,headers,*,now=None,key:bytes|None=None)->
     return actor,account_id
 
 
-def _mailbox(conn:sqlite3.Connection,actor:str,account_id:str)->dict:
+def _mailbox(conn:sqlite3.Connection,actor:str,account_id:str,*,repository=None)->dict:
     """No account list, cross-user inspection or ambiguous account bindings."""
     if not USERS.fullmatch(actor or "") or not IDS.fullmatch(account_id or ""):
         raise MailHubRegistryError("Unknown account")
-    rows=conn.execute("""SELECT u.id owner_user_id,u.username,u.role,u.status user_status,
-        c.id account_id,c.address_normalized email,c.enabled,
-        c.verification_status,b.active binding_active,b.permission,
-        p.status transport_status,p.transport_key
-        FROM channel_accounts c
-        JOIN user_channel_bindings b ON b.account_id=c.id
-        JOIN crm_users u ON u.id=b.user_id
-        LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=c.id
-        WHERE c.id=? AND b.user_id=? AND c.company_id='LANJING'
-        AND c.channel='email'""",(account_id,actor)).fetchall()
+    from mailbox_identity_repository import IdentityRepository
+    store=repository or IdentityRepository(conn)
+    rows=store.hub_owner(actor,account_id)
     if len(rows)!=1:
         raise MailHubRegistryError("Unknown or ambiguous owner mailbox")
     data=dict(rows[0])
@@ -119,10 +112,7 @@ def _mailbox(conn:sqlite3.Connection,actor:str,account_id:str)->dict:
     if (not email or email!=data["email"]
             or len(email)>254 or email.count("@")!=1):
         raise MailHubRegistryError("Invalid sender identity")
-    others=conn.execute("""SELECT count(*) FROM user_channel_bindings b
-            JOIN crm_users u ON u.id=b.user_id
-            WHERE b.account_id=? AND b.permission='owner'""",
-        (account_id,)).fetchone()[0]
+    others=store.owner_count(account_id)
     if others!=1:
         raise MailHubRegistryError("Mailbox ownership is not unique")
     return data

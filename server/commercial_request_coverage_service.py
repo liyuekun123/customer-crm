@@ -409,7 +409,7 @@ def requested_document_promise_errors(requirements: dict, outbox: dict) -> list[
     ]
 
 
-def approval_errors(conn, outbox: dict) -> list[str]:
+def approval_errors(conn, outbox: dict,*,repository=None) -> list[str]:
     """Compare authored reply with full original request, even for old drafts."""
     try:
         meta=json.loads(outbox.get("ai_metadata_json") or "{}")
@@ -429,13 +429,12 @@ def approval_errors(conn, outbox: dict) -> list[str]:
     iid=outbox.get("reply_to_inbound_id")
     if not iid:
         return ["自动报价缺少客户原文关联，停止审批"]
-    source=conn.execute("SELECT body_text FROM email_inbound WHERE id=?",(iid,)).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    source=store.inbound_parent(iid)
     if not source:
         return ["无法获取原始客户邮件，停止审批"]
-    analyzed=conn.execute(
-        "SELECT requested_products_json FROM email_reply_analysis WHERE inbound_id=?",
-        (iid,)
-    ).fetchone()
+    analyzed=store.reply_analysis(iid)
     products=[]
     if analyzed:
         try:

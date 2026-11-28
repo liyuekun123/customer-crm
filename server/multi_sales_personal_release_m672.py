@@ -47,18 +47,28 @@ def _health(endpoint:str|None=None)->dict:
 
 
 def inspect(conn:sqlite3.Connection,uid:str,account_id:str,*,
-            health_reader:Callable[[],dict]|None=None)->dict:
+            health_reader:Callable[[],dict]|None=None,repository=None)->dict:
     """Resolve exactly one active owner binding; no customer or mail body."""
-    row=conn.execute("""SELECT u.username,u.role,u.status user_status,a.company_id,
-          a.channel,a.address_normalized,a.enabled,
-          a.verification_status,b.permission,b.active binding_active,
-          p.status transport_status,p.transport_key endpoint
-        FROM crm_users u
-        JOIN user_channel_bindings b ON b.user_id=u.id
-        JOIN channel_accounts a ON a.id=b.account_id
-        LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=a.id
-        WHERE u.id=? AND a.id=? AND b.permission='owner' AND b.active=1""",
-        (uid,account_id)).fetchall()
+    if repository is not None:
+        if not getattr(repository,"full_registry",False):
+            raise RuntimeError("Full registry required for release projection")
+        row=[dict(x) for x in repository.hub_owner(uid,account_id)
+             if x["permission"]=="owner" and x["binding_active"]==1]
+        for item in row:
+            item.update(company_id="LANJING",channel="email",address_normalized=item["email"],endpoint=item["transport_key"])
+        if health_reader is None:
+            raise RuntimeError("Isolated release requires explicit health fixture")
+    else:
+        row=conn.execute("""SELECT u.username,u.role,u.status user_status,a.company_id,
+              a.channel,a.address_normalized,a.enabled,
+              a.verification_status,b.permission,b.active binding_active,
+              p.status transport_status,p.transport_key endpoint
+            FROM crm_users u
+            JOIN user_channel_bindings b ON b.user_id=u.id
+            JOIN channel_accounts a ON a.id=b.account_id
+            LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=a.id
+            WHERE u.id=? AND a.id=? AND b.permission='owner' AND b.active=1""",
+            (uid,account_id)).fetchall()
     identity_ok=False
     signature_ok=False
     email=None
@@ -77,7 +87,7 @@ def inspect(conn:sqlite3.Connection,uid:str,account_id:str,*,
         owner_proven=False
         if unified:
             try:
-                owner=HUB._mailbox(conn,uid,account_id)
+                owner=HUB._mailbox(conn,uid,account_id,repository=repository)
                 owner_proven=(owner['email']==email
                     and owner['transport_key']==IRIS_ENDPOINT)
             except (HUB.MailHubRegistryError,HUB.MailHubAuthError,
@@ -93,7 +103,7 @@ def inspect(conn:sqlite3.Connection,uid:str,account_id:str,*,
             and a["transport_status"]=="ready")
         if identity_ok:
             try:
-                signature=MAIL.signature_snapshot(conn,account_id)
+                signature=MAIL.signature_snapshot(conn,account_id,repository=repository)
                 signature_ok=bool(signature.get("signature_text")
                     and signature.get("signature_html")
                     and signature.get("snapshot_hash"))

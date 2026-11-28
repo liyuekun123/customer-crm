@@ -36,25 +36,21 @@ def wrong_employee_claim(body: str, expected_name: str,
     return False
 
 
-def approval_errors(conn,row: dict) -> list[str]:
+def approval_errors(conn,row: dict,*,repository=None) -> list[str]:
     if str(row.get("status") or "") not in (
             "draft","awaiting_approval","approved","scheduled","sending"):
         return []
     # Use the customer's true owner, not the UI account that happened to
     # render an unbound legacy row.
-    owner=conn.execute(
-        "SELECT owner_user_id FROM customers WHERE id=?",
-        (row.get("customer_id"),)).fetchone()
+    from mailbox_identity_repository import IdentityRepository
+    store=repository or IdentityRepository(conn)
+    owner=store.owner(row.get("customer_id"))
     if not owner or not owner[0]:
         return ["发件人归属未明确；禁止审批或发送"]
-    u=conn.execute(
-        "SELECT display_name FROM crm_users WHERE id=?",(owner[0],)
-    ).fetchone()
+    u=store.display(owner[0])
     if not u:
         return ["客户负责人已失效；禁止审批或发送"]
-    names=tuple(x[0] for x in conn.execute(
-        "SELECT display_name FROM crm_users WHERE status='active'"
-    ) if x[0])
+    names=tuple(x[0] for x in store.active_names() if x[0])
     if wrong_employee_claim(row.get("body_text") or "",u[0],names):
         return ["正文使用了其他员工的第一人称身份；请按客户归属重写并重新审核"]
     return []

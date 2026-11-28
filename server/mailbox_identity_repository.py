@@ -48,5 +48,27 @@ class IdentityRepository:
     def user(self,uid):return self.execute(USER,uid=uid).fetchone()
     def signature(self,account):return self.execute(SIGNATURE,account=account).fetchone()
     def owner(self,cid):return self.execute(CUSTOMER,cid=cid).fetchone()
+    def hub_owner(self,uid,account):return self.execute(HUB_OWNER,uid=uid,account=account).fetchall()
+    def owner_count(self,account):return self.execute(OWNER_COUNT,account=account).fetchone()[0]
+    def display(self,uid):return self.execute(DISPLAY,uid=uid).fetchone()
+    def active_names(self):return self.execute(ACTIVE_NAMES).fetchall()
+
     def account_ids(self,uid,channel="email"):
         return tuple(r[0] for r in self.execute(ACCOUNTS,uid=uid,channel=channel)) if uid else ()
+
+HUB_OWNER=Statement("""SELECT u.id owner_user_id,u.username,u.role,u.status user_status,
+ c.id account_id,c.address_normalized email,c.enabled,c.verification_status,b.active binding_active,b.permission,
+ p.status transport_status,p.transport_key FROM channel_accounts c
+ JOIN user_channel_bindings b ON b.account_id=c.id JOIN crm_users u ON u.id=b.user_id
+ LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=c.id
+ WHERE c.id=:account AND b.user_id=:uid AND c.company_id='LANJING' AND c.channel='email'""",
+ """SELECT u.id owner_user_id,u.username,u.role,u.status user_status,
+ c.id account_id,c.address_normalized email,c.enabled,c.verification_status,b.active binding_active,b.permission,
+ p.status transport_status,p.transport_key FROM channel_accounts c
+ JOIN user_channel_bindings b ON b.account_id=c.id JOIN crm_users u ON u.id=b.user_id
+ LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=c.id
+ WHERE c.id=%(account)s AND b.user_id=%(uid)s AND c.company_id='LANJING' AND c.channel='email'""",("uid","account"))
+OWNER_COUNT=Statement("SELECT count(*) FROM user_channel_bindings b JOIN crm_users u ON u.id=b.user_id WHERE b.account_id=:account AND b.permission='owner'",
+ "SELECT count(*) FROM user_channel_bindings b JOIN crm_users u ON u.id=b.user_id WHERE b.account_id=%(account)s AND b.permission='owner'",("account",))
+DISPLAY=Statement("SELECT display_name FROM crm_users WHERE id=:uid","SELECT display_name FROM crm_users WHERE id=%(uid)s",("uid",))
+ACTIVE_NAMES=Statement("SELECT display_name FROM crm_users WHERE status='active'","SELECT display_name FROM crm_users WHERE status='active'",())

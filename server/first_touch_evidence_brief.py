@@ -243,7 +243,7 @@ def select_intro_offer_options(options, application_terms, *, limit=2):
             return selected[:limit]
     return eligible[:limit]
 
-def approval_grade_errors(conn, row):
+def approval_grade_errors(conn, row,*,repository=None):
     """Independent seller-grade and material-claim validation.
 
     A supplier portfolio introduction does NOT need a successfully parsed
@@ -265,7 +265,7 @@ def approval_grade_errors(conn, row):
         return []
     import luoke_business_context as SELLER
     try:
-        catalog=SELLER.allowed_products(conn)
+        catalog=SELLER.allowed_products(conn,repository=repository)
         indices=SELLER._product_index(catalog)
     except Exception:
         return ["澜晶当前可供应产品库不可访问，暂不能确认型号真实性"]

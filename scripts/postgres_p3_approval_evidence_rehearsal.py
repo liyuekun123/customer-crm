@@ -8,7 +8,16 @@ from postgres_isolated_rehearsal import cluster,PG
 from postgres_catalog_shape import verify_shape
 from postgres_p3_approval_rehearsal import authenticate
 from postgres_runtime_pool import RuntimePool
-from approval_evidence_repository import EvidenceRepository
+from approval_evidence_repository import EvidenceRepository,TABLES
+from postgres_p3_permissions import definer
+from postgres_approval_transaction import approve,change_review_hold,Store
+import multi_sales_original_draft_m632 as DRAFT
+import multi_sales_mailbox as MAIL
+import multi_sales_attachment_receipt_m643 as FILES
+import email_engagement_service as ENG
+from fastapi import HTTPException
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import db
 import quickemailverification_service as Q
 import qev_delivery_policy as D
@@ -24,6 +33,18 @@ import customer_intake as INTAKE
 import lanjing_intake_trial_service as TRIAL
 import email_outbox_service as EOS
 import lanjing_development_followup_service as CAD
+import sales_recipient_policy as SALES
+import lanjing_initial_outreach_service as FIRST
+import manual_owner_intake_exclusion as SOFT
+import email_country_policy_exception as COUNTRY
+import customer_knowledge_service as KNOWLEDGE
+import customer_knowledge_projection as KNOWLEDGE_SCHEMA
+import ai_reply_clarification_service as CLAR
+import commercial_request_coverage_service as COVER
+import luoke_business_context as BRAND
+import sqlite3
+from functools import partial
+from types import SimpleNamespace
 
 ROLE="p3_evidence_reader"
 SCHEMA="p3_evidence"
@@ -59,6 +80,27 @@ def fixtures(c,pg):
             add(c,"channel_accounts",dict(id=aid,company_id="LANJING",channel="email",address_normalized=addr,verification_status="verified",enabled=1),pg)
     for cid,country,tz in (("ca","韩国","Asia/Seoul"),("cb",None,None),("us","美国","America/New_York"),("form",None,None),("replace",None,None)):
         add(c,"customers",dict(id=cid,name="Fixture "+cid,owner_user_id="usr_fixture_a",country=country,tz=tz),pg)
+    if not pg:
+        c.execute("""CREATE TABLE IF NOT EXISTS email_engagement_manifests(
+            email_id TEXT PRIMARY KEY,rendered_hash TEXT,enabled INTEGER,revoked_at_utc TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS email_engagement_tokens(
+            token_hash TEXT PRIMARY KEY,email_id TEXT,kind TEXT,revoked_at_utc TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS lanjing_company_configuration(
+            company_id TEXT PRIMARY KEY,legal_name TEXT,display_name TEXT,sender_email TEXT,
+            signature_brand TEXT,old_history_company TEXT,operational_status TEXT,created_at TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS lanjing_history_links(
+            lanjing_customer_id TEXT PRIMARY KEY,legacy_customer_id TEXT,shared_identity_id TEXT,
+            verified_at TEXT,verified_by TEXT,linked_at TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS lanjing_country_release_audit(
+            customer_id TEXT PRIMARY KEY,release_policy TEXT)""")
+    add(c,"lanjing_company_configuration",dict(company_id="LANJING",legal_name="Fixture",display_name="Fixture",
+        sender_email="alex@lanjingchemical.com",signature_brand="lanjing",old_history_company="LUOKE",
+        operational_status="ready_for_manual_approval",created_at=AT),pg)
+    add(c,"lanjing_history_links",dict(lanjing_customer_id="ca",legacy_customer_id="CUS-90001",
+        shared_identity_id="KID:CUS-90001",verified_at=AT,verified_by="fixture",linked_at=AT),pg)
+    if not pg:c.execute("DELETE FROM products")
+    add(c,"products",dict(code="AO-1010",name="Fixture AO-1010",category="AO",cas="6683-19-8",
+        applications="Fixture",aliases="1010",source="fixture"),pg)
     # Independent fixture customers for actual cadence stages. A historical
     # duplicate Message-ID (different case) and a scheduled row must not
     # count as a real send. Keep other evidence scenarios unchanged.
@@ -90,6 +132,7 @@ def fixtures(c,pg):
         add(c,"tasks",dict(id=tid,customer_id="cad1",action="Synthetic purpose",task_type=kind,status="open",note=note),pg)
     for name in ("good","bad","uncertain","risk","unproven","card","history","reply","later","cool","oldcool"):
         row=dict(id="con-"+name,customer_id="ca",name="Fixture "+name,email=name+"@example.invalid",verify_result="通过",email_mx=1,verified_at=AT,is_do_not_send=0)
+        if name=="good":row.update(source="Fixture verified website")
         if name=="risk":
             row.update(source="Agent官网研究: fixture",notes="页面摘录：risk@example.invalid")
         if name=="card":
@@ -132,6 +175,24 @@ def fixtures(c,pg):
     add(c,"email_outbox",{**PARENT,"id":"sent-legacy","email_mcp_msgid":"job-legacy-fixture","sent_at":"2026-11-26 09:00:00","smtp_message_id":LEGACY_MID,"mailbox_account_id":None,"sales_owner_user_id":"usr_alex"},pg)
     add(c,"email_outbox",{**PARENT,"id":"sent-later","email_mcp_msgid":"job-later-fixture","to_addr":"later@example.invalid","contact_id":"con-later","smtp_message_id":"<later@example.invalid>"},pg)
     add(c,"email_inbound",INBOUND,pg)
+    add(c,"ai_reply_clarifications",dict(id="clar-fixture",inbound_id=INBOUND["id"],customer_id="ca",
+       round=1,source_hash="fixture",questions_json="[]",answers_json="[]",state="pending",created_at=AT,updated_at=AT),pg)
+    add(c,"email_reply_analysis",dict(id="analysis-fixture",inbound_id=INBOUND["id"],customer_id="ca",
+       provider="fixture",prompt_version="fixture",input_hash="fixture",status="analyzed",requested_products_json='["AO-1010"]'),pg)
+
+    add(c,"contacts",dict(id="con-sales",customer_id="ca",name="Fixture Sales",email="sales@example.invalid",source="Fixture"),pg)
+    add(c,"email_inbound",{**INBOUND,"id":"in-sales","imap_uid":"55","contact_id":"con-sales",
+        "from_addr":"sales@example.invalid","message_id":"<sales-fixture@example.invalid>",
+        "cc_json":json.dumps(["buyer@example.invalid"])},pg)
+    for cid,fields in (
+        ("soft",dict(excluded=1,source_primary="Customer Intake",exclude_reason=SOFT.SOFT_INTAKE_REASON,
+          lifecycle_source="customer-lifecycle-v1",lifecycle_state="do_not_contact")),
+        ("country",dict(country="中国",excluded=1,exclude_reason=COUNTRY.EXCLUDED_COUNTRY_REASON)),
+        ("hard",dict(country="中国",excluded=1,exclude_reason="Explicit refusal"))):
+        add(c,"customers",dict(id=cid,name="Fixture "+cid,owner_user_id="usr_fixture_a",**fields),pg)
+    add(c,"change_log",dict(entity="email_outbox",entity_id="soft-draft",field="created",
+        actor="web",new_value="awaiting_approval",changed_at=STAMP),pg)
+
     add(c,"email_bounces",dict(id="bounce-fixture",recipient="later@example.invalid",imap_folder="INBOX",imap_uid="2",match_status="applied",bounced_at="2026-11-27 10:00:00"),pg)
     for name,at,uid in (("cool",AT,"3"),("oldcool","2026-11-10 09:00:00","4")):
         add(c,"email_temporary_delivery_failures",dict(id="temp-"+name,recipient=name+"@example.invalid",status_code="4.2.2",occurred_at=at,imap_folder="INBOX",imap_uid=uid,created_at=at),pg)
@@ -162,27 +223,68 @@ def setup(admin,source_path=None):
     from psycopg import sql
     report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source_path)
     pw=secrets.token_urlsafe(32)
+    writer_pw=secrets.token_urlsafe(32)
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_evidence,pg_catalog")
         admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
         admin.execute("REVOKE TEMPORARY ON DATABASE postgres FROM PUBLIC")
         admin.execute("SET LOCAL password_encryption='scram-sha-256'")
         admin.execute(sql.SQL("CREATE ROLE p3_evidence_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(pw)))
+        admin.execute(sql.SQL("CREATE ROLE p3_approval_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(writer_pw)))
+        admin.execute("CREATE ROLE p3_approval_guard NOLOGIN NOSUPERUSER NOBYPASSRLS")
         fixtures(admin,True)
-        admin.execute("GRANT USAGE ON SCHEMA p3_evidence TO p3_evidence_reader")
+        # The existing immediate route lazily creates this table. Materialize
+        # its exact checked-in DDL before opening the synthetic writer.
+        from multi_sales_personal_immediate_m700 import SCHEMA as IMMEDIATE_SCHEMA
+        admin.execute(IMMEDIATE_SCHEMA)
+        admin.execute("GRANT USAGE ON SCHEMA p3_evidence TO p3_evidence_reader,p3_approval_writer,p3_approval_guard")
         # Trusted internal-only cross-mailbox read scope. No account credentials,
         # audit history mutation, outbox mutation or sending privileges.
-        admin.execute("GRANT SELECT ON crm_qev_verifications,email_outbox,email_inbound,contacts,email_bounces,email_temporary_delivery_failures TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id) ON crm_qev_api_audit TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,country,tz,excluded,merged_into) ON customers TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,customer_id,task_type,trigger_type,source_event_id,note) ON tasks TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,customer_id,contact_id,direction,channel,source,message_id) ON events TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,entity,entity_id,field,actor,reason,old_value,new_value,changed_at,evidence_json) ON change_log TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,customer_id,source,status,created_at,notes) ON crm_customer_intake TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(outbox_id,stage) ON crm_intake_trial_jobs TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(email_id,state,reason) ON lanjing_generic_draft_reviews TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,address_normalized,company_id,channel,verification_status,enabled) ON channel_accounts TO p3_evidence_reader")
-    return report,pw
+        admin.execute("GRANT SELECT ON crm_qev_verifications,email_outbox,email_inbound,contacts,email_bounces,email_temporary_delivery_failures TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id) ON crm_qev_api_audit TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT ON customers TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(code,name,cas,category,applications,aliases,source) ON products TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT ON ai_reply_clarifications TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(inbound_id,requested_products_json) ON email_reply_analysis TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(company_id,sender_email) ON lanjing_company_configuration TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(lanjing_customer_id,legacy_customer_id) ON lanjing_history_links TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(customer_id,release_policy) ON lanjing_country_release_audit TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(customer_id,sent_event_id,extension_status,status) ON whatsapp_outbox TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id,customer_id,task_type,trigger_type,source_event_id,note) ON tasks TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id,customer_id,contact_id,direction,channel,source,message_id) ON events TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id,entity,entity_id,field,actor,reason,old_value,new_value,changed_at,evidence_json) ON change_log TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id,customer_id,source,status,created_at,notes) ON crm_customer_intake TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(outbox_id,stage) ON crm_intake_trial_jobs TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(email_id,state,reason) ON lanjing_generic_draft_reviews TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id,address_normalized,company_id,channel,verification_status,enabled) ON channel_accounts TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT ON email_engagement_manifests,email_engagement_tokens TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(attachments) ON events TO p3_evidence_reader,p3_approval_writer")
+        admin.execute("GRANT SELECT(id,username,role,status,display_name) ON crm_users TO p3_approval_writer")
+        admin.execute("GRANT SELECT ON channel_accounts,user_channel_bindings,crm_user_preferences,email_account_signatures TO p3_approval_writer")
+        admin.execute("GRANT SELECT(mailbox_account_id,transport_key,status) ON mailbox_transport_profiles TO p3_approval_writer")
+        admin.execute("GRANT SELECT(email_id) ON personal_email_handoff_intents,personal_email_immediate_intents TO p3_approval_writer")
+        admin.execute("GRANT SELECT,INSERT,DELETE ON personal_email_attachment_receipts TO p3_approval_writer")
+        admin.execute("GRANT SELECT,INSERT ON personal_email_attachment_receipt_history TO p3_approval_writer")
+        admin.execute("GRANT UPDATE(status,approval_status,approved_at,approved_by_user_id,approved_by,approved_content_hash,updated_at,review_held_at,sender_identity_hash,signature_snapshot_hash,content_hash) ON email_outbox TO p3_approval_writer")
+        admin.execute("GRANT SELECT(held_at),UPDATE(state,reason,updated_at) ON lanjing_generic_draft_reviews TO p3_approval_writer")
+        admin.execute("GRANT INSERT(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) ON change_log TO p3_approval_writer")
+        for table in ("change_log","personal_email_attachment_receipt_history"):
+            seq=admin.execute("SELECT pg_get_serial_sequence(%s,'id')",(SCHEMA+"."+table,)).fetchone()[0]
+            if seq:admin.execute("GRANT USAGE ON SEQUENCE "+seq+" TO p3_approval_writer")
+        admin.execute("GRANT SELECT(signature_text,signature_html,show_logo,company_id) ON email_signature_settings TO p3_approval_writer")
+        admin.execute("GRANT INSERT(account_id,signature_text,signature_html,show_logo,version,updated_by_user_id,updated_at) ON email_account_signatures TO p3_approval_writer")
+        admin.execute("GRANT UPDATE(rendered_hash) ON email_engagement_manifests TO p3_approval_writer")
+        # Stable singleton lock shared by every fixture evidence mutation,
+        # not just approvals. No worker or user login receives approval grants.
+        admin.execute("CREATE TABLE approval_runtime(id integer PRIMARY KEY CHECK(id=1))")
+        admin.execute("INSERT INTO approval_runtime VALUES(1)")
+        admin.execute("GRANT SELECT,UPDATE ON approval_runtime TO p3_approval_guard")
+        definer(admin,SCHEMA,"lock_approval_evidence","","void","BEGIN PERFORM id FROM approval_runtime WHERE id=1 FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'missing approval fence'; END IF; END","p3_approval_guard",("p3_approval_writer",))
+        definer(admin,SCHEMA,"serialize_approval_evidence","","trigger","BEGIN PERFORM lock_approval_evidence(); RETURN NULL; END","p3_approval_guard",())
+        guarded=TABLES|{"email_signature_settings","crm_users","user_channel_bindings","crm_user_preferences","mailbox_transport_profiles","email_account_signatures","personal_email_handoff_intents","personal_email_immediate_intents","personal_email_attachment_receipts","personal_email_attachment_receipt_history"}
+        for table in sorted(guarded):
+            admin.execute(sql.SQL("CREATE TRIGGER approval_evidence_fence BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON {} FOR EACH STATEMENT EXECUTE FUNCTION serialize_approval_evidence()").format(sql.Identifier(table)))
+    return report,pw,writer_pw
 
 def outbound(mid=MID,**kw):
     return {**BASE,"id":"draft-fixture","in_reply_to":mid,"references_json":json.dumps([mid]),
@@ -195,10 +297,106 @@ def inbound(**kw):
         references_json=json.dumps(refs),body_text=R.build_reply_body("Fixture reply",INBOUND),
         body_html=R.build_reply_html("Fixture reply",INBOUND),**kw)
 
-def run(s,pool,admin):
-    counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,purpose=0,negative=0)
+def make_archive(path):
+    with closing(sqlite3.connect(path)) as c:
+        c.executescript(KNOWLEDGE_SCHEMA.SCHEMA)
+        add(c,"customer_identity",dict(identity_id="KID:CUS-90001",legacy_customer_id="CUS-90001",
+            name="Fixture ca",normalized_name="fixtureca",domain="fixture.example.invalid",legacy_status="待开发"),False)
+        add(c,"contact_restrictions",dict(restriction_id="fixture-hard",customer_identity_id="KID:CUS-90001",
+            channel="email",address="sales@example.invalid",category="explicit",severity="hard_block",
+            evidence_ref="fixture archive evidence"),False)
+        c.commit()
+    return SimpleNamespace(search_companies=partial(KNOWLEDGE.search_companies,database=path),
+        history=partial(KNOWLEDGE.history,database=path))
+
+def run(s,pool,admin,archive):
+    counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,purpose=0,recipient=0,full_initial=0,commercial=0,negative=0)
     with pool.transaction(read_only=True) as p:
         store=EvidenceRepository(p,dialect="postgresql")
+        sale=dict(customer_id="ca",contact_id="con-sales",to_addr="sales@example.invalid",
+            reply_to_inbound_id="in-sales",in_reply_to="<sales-fixture@example.invalid>",
+            mailbox_account_id="mail-fixture-a",cc="buyer@example.invalid")
+        for row,allowed in ((sale,True),({**sale,"reply_to_inbound_id":None},False),
+            ({**sale,"mailbox_account_id":"mail-fixture-b"},False),({**sale,"customer_id":"cb"},False),
+            ({**sale,"contact_id":"con-good"},False),({**sale,"in_reply_to":"<other@example.invalid>"},False),
+            ({**sale,"cc":"sales2@example.invalid, export@example.invalid"},False),
+            ({**sale,"to_addr":"buyer@example.invalid","cc":"sales@example.invalid"},True)):
+            sq=SALES.errors(s,row);pg=SALES.errors(p,row,repository=store)
+            assert sq==pg and (not pg)==allowed,(row,sq,pg)
+            counts["recipient"]+=1
+        for row,expected in ((sale,"sales@example.invalid"),
+            ({**sale,"ai_metadata_json":json.dumps({"source_inbound_id":"in-sales"})},"sales@example.invalid"),
+            ({**sale,"ai_metadata_json":json.dumps({"source_inbound_id":"missing"})},None),
+            ({**sale,"in_reply_to":"<wrong@example.invalid>"},None),
+            ({**sale,"customer_id":"cb"},None),({**sale,"contact_id":"con-good"},None)):
+            sq=FIRST._inbound_reply_address(s,row)
+            pg=FIRST._inbound_reply_address(p,row,repository=store)
+            assert sq==pg==expected
+            assert FIRST._verified_inbound_reply_thread(s,row)==FIRST._verified_inbound_reply_thread(p,row,repository=store)
+            assert FIRST._original_reply_cc_addresses(s,row,sq)==FIRST._original_reply_cc_addresses(p,row,pg,repository=store)
+            counts["recipient"]+=3
+        assert FIRST._original_reply_cc_addresses(p,sale,"sales@example.invalid",repository=store)=={"buyer@example.invalid"}
+        for cid,eligible in (("ca",False),("country",True),("hard",False)):
+            sq=dict(EvidenceRepository(s).customer_policy(cid));pg=dict(store.customer_policy(cid))
+            assert sq==pg and COUNTRY.eligibility(pg)==eligible
+            errors1=FIRST._restriction_errors(sq,{"restrictions":[]},country_exception=COUNTRY.eligibility(sq))
+            errors2=FIRST._restriction_errors(pg,{"restrictions":[]},country_exception=COUNTRY.eligibility(pg))
+            assert errors1==errors2 and (not errors2)==(cid!="hard")
+            # Explicit archived hard restriction survives commercial exception.
+            hard={"restrictions":[{"severity":"hard_block","channel":"all","evidence_ref":"fixture"}]}
+            assert FIRST._restriction_errors(pg,hard,country_exception=eligible)
+            counts["recipient"]+=3
+        draft=dict(id="soft-draft",customer_id="soft",sales_owner_user_id="usr_fixture_a",
+          created_at=STAMP,to_addr="buyer@example.invalid",ai_metadata_json=json.dumps({
+            "manual_recipient_authorization":{"source":"crm_user_editor","addresses":["buyer@example.invalid"]}}))
+        sc=dict(EvidenceRepository(s).customer_policy("soft"));pc=dict(store.customer_policy("soft"))
+        assert sc==pc
+        for row,allowed in ((draft,True),({**draft,"id":"fake"},False),
+            ({**draft,"sales_owner_user_id":"usr_fixture_b"},False),({**draft,"cc":"new@example.invalid"},False),
+            ({**draft,"ai_provider":"codex"},False),({**draft,"customer_id":"ca"},False)):
+            assert SOFT.permitted(s,row,sc)==SOFT.permitted(p,row,pc,repository=store)==allowed
+            counts["recipient"]+=1
+        for key,value in (("stop_reason","explicit refusal"),("exclude_reason","hard stop"),
+            ("lifecycle_source","manual-stop"),("status","不再开发")):
+            assert not SOFT.permitted(p,draft,{**pc,key:value},repository=store)
+            counts["recipient"]+=1
+        with patch.object(BRAND,"PUBLIC_BRAND","lanjing"):
+            assert BRAND.allowed_products(s)==BRAND.allowed_products(p,repository=store)
+            counts["commercial"]+=1
+            for grade,allowed in (("AO-1010",True),("UV-99999",False)):
+                row=dict(ai_provider="http",ai_metadata_json='{"trial_inquiry_only":true}',subject="Fixture "+grade,body_text="We supply "+grade)
+                x=EOS.mandatory_ai_source_errors(row,s)
+                y=EOS.mandatory_ai_source_errors(row,p,repository=store)
+                assert x==y and (not y)==allowed,(grade,x,y)
+                counts["commercial"]+=1
+            for row,allowed in (({"reply_to_inbound_id":INBOUND["id"]},False),
+                ({"reply_to_inbound_id":"missing"},True),({},True)):
+                x=CLAR.approval_errors(s,row);y=CLAR.approval_errors(p,row,repository=store)
+                assert x==y and (not y)==allowed
+                counts["commercial"]+=1
+            for row in (
+                {"reply_to_inbound_id":INBOUND["id"],"ai_metadata_json":'{'},
+                {"reply_to_inbound_id":INBOUND["id"],"ai_metadata_json":'{"quote_preparation_policy":"lanjing-editable-quote-v3","commercial_blocking":true}'},
+                {"reply_to_inbound_id":"missing","ai_metadata_json":'{"quote_preparation_policy":"lanjing-editable-quote-v3"}'},
+                {"reply_to_inbound_id":INBOUND["id"],"ai_metadata_json":'{"quote_preparation_policy":"lanjing-editable-quote-v3"}',"body_text":"Fixture reply"},
+                {"body_text":"Fixture ordinary reply"}):
+                assert COVER.approval_errors(s,row)==COVER.approval_errors(p,row,repository=store)
+                counts["commercial"]+=1
+            good=dict(customer_id="ca",contact_id="con-good",to_addr="good@example.invalid",subject="Fixture supply",body_text="We supply AO-1010.")
+            for row,allowed in ((good,True),({**good,"to_addr":"bad@example.invalid"},False),
+                ({**good,"to_addr":"sales@example.invalid"},False),
+                ({**good,"cc":"sales@example.invalid"},False),
+                ({**good,"to_addr":"unknown@example.invalid"},False),
+                ({**good,"customer_id":"hard"},False)):
+                a=FIRST.approval_errors(s,row,knowledge=archive)
+                b=FIRST.approval_errors(p,row,repository=store,knowledge=archive)
+                assert a==b and (not b)==allowed,(row,a,b)
+                counts["full_initial"]+=1
+            assert FIRST.approval_errors(p,good,repository=store)==["PG隔离历史档案未提供"]
+            counts["full_initial"]+=1
+            hard=FIRST.approval_errors(p,sale,repository=store,knowledge=archive)
+            assert any("历史收件人限制" in x for x in hard),hard
+            counts["full_initial"]+=1
         # Call the exact production approval/dispatch gate, not a replica.
         cases=[
             ({"customer_id":"cad1"},True),
@@ -342,18 +540,311 @@ def run(s,pool,admin):
         try:T.cooldown(p,"good@example.invalid",STAMP,repository=EvidenceRepository(p,dialect="postgresql"))
         except RuntimeError:counts["negative"]+=1
         else:raise AssertionError("missing evidence silently accepted")
+    admin.execute("ALTER TABLE p3_evidence.missing_temp_fixture RENAME TO email_temporary_delivery_failures")
     print(json.dumps(counts),flush=True)
+
+def run_writer(admin,pool,archive,tmp):
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+    uid="usr_fixture_a"
+    account="mail-fixture-a"
+    other="usr_fixture_b"
+    admin.execute("SET search_path TO p3_evidence,pg_catalog")
+    with admin.transaction():
+        for u,a,addr,name in ((uid,account,"a@lanjingchemical.com","Fixture Alpha"),
+            (other,"mail-fixture-b","b@lanjingchemical.com","Fixture Beta"),
+            ("usr_alex","mail_alex_lanjing","alex@lanjingchemical.com","Fixture Admin")):
+            admin.execute("UPDATE crm_users SET username=%s,display_name=%s WHERE id=%s",("alexli" if u=="usr_alex" else addr,name,u))
+            admin.execute("UPDATE channel_accounts SET address_normalized=%s WHERE id=%s",(addr,a))
+            add(admin,"user_channel_bindings",dict(user_id=u,account_id=a,permission="owner",active=1),True)
+            add(admin,"mailbox_transport_profiles",dict(mailbox_account_id=a,transport_key="http://127.0.0.1:4193",status="ready"),True)
+            add(admin,"email_account_signatures",dict(account_id=a,signature_text=name,signature_html="<div>"+name+"</div>",version=1,show_logo=0,updated_at=STAMP),True)
+        add(admin,"customers",dict(id="admin-customer",name="Fixture admin customer",owner_user_id="usr_alex",country="韩国",tz="Asia/Seoul"),True)
+        add(admin,"contacts",dict(id="admin-contact",customer_id="admin-customer",name="Fixture",email="adminbuyer@example.invalid",source="fixture",email_mx=1,verified_at=AT,verify_result="通过",is_do_not_send=0),True)
+        add(admin,"events",dict(id="admin-touch",customer_id="admin-customer",direction="out",channel="email",event_type="fixture",source="fixture"),True)
+        add(admin,"crm_qev_verifications",dict(email="adminbuyer@example.invalid",status="passed",verdict="valid",safe_to_send=1,accept_all=0,role_email=0,disposable=0,checked_at=AT,updated_at=AT),True)
+    uploads=tmp/"uploads"
+    folder=uploads/uid/"fixture";folder.mkdir(parents=True)
+    file=folder/"fixture.txt";file.write_text("Synthetic approved bytes",encoding="utf-8")
+    foreign=uploads/other/"fixture";foreign.mkdir(parents=True)
+    otherfile=foreign/"fixture.txt";otherfile.write_text("Foreign synthetic file",encoding="utf-8")
+    def draft(eid,**kw):
+        owner=kw.pop("owner",uid)
+        acct=account if owner==uid else "mail_alex_lanjing"
+        sig=admin.execute("SELECT signature_text,signature_html,version,show_logo FROM email_account_signatures WHERE account_id=%s",(acct,)).fetchone()
+        import hashlib
+        sh=hashlib.sha256(json.dumps(dict(sig),sort_keys=True,ensure_ascii=False).encode("utf-8")).hexdigest()
+        addr=admin.execute("SELECT address_normalized FROM channel_accounts WHERE id=%s",(acct,)).fetchone()[0]
+        row=dict(id=eid,customer_id="ca" if owner==uid else "admin-customer",
+            contact_id="con-good" if owner==uid else "admin-contact",
+            to_addr="good@example.invalid" if owner==uid else "adminbuyer@example.invalid",
+            subject="Fixture supply",body_text="We supply AO-1010.\n\nBest regards,\n"+sig["signature_text"],
+            body_html="<p>We supply AO-1010.</p><p>Best regards,</p>"+sig["signature_html"],
+            sales_owner_user_id=owner,created_by_user_id=owner,mailbox_account_id=acct,
+            sender_identity_hash=MAIL.sender_snapshot_hash({"id":acct,"address_normalized":addr}),
+            signature_snapshot_hash=sh,status="awaiting_approval",approval_status="awaiting_approval",
+            attachments_json="[]",references_json="[]",send_at_beijing="2030-01-07 09:00",
+            created_at=STAMP,updated_at=STAMP,**{})
+        row.update(kw)
+        row["content_hash"]=EOS.compute_content_hash(row)
+        add(admin,"email_outbox",row,True)
+        return row
+    def request(row,**kw):return DRAFT.ApprovalIn(expected_content_hash=row["content_hash"],**kw)
+    def action(row,actor=uid,**kw):return approve(pool,actor,row["id"],request(row,**kw),knowledge=archive,health_reader=lambda:{})
+    def persisted(eid):
+        return dict(admin.execute("SELECT * FROM email_outbox WHERE id=%s",(eid,)).fetchone())
+    def reject(fn,code=409):
+        try:fn()
+        except HTTPException as exc:
+            assert exc.status_code==code,(exc.status_code,exc.detail)
+        else:raise AssertionError("Unexpected approval")
+    env=dict(CRM_ACTIVE_COMPANY="LANJING",CRM_OUTBOUND_BRAND="lanjing",
+      CRM_EMPLOYEE_SCOPED_WRITES_ENABLED="1",CRM_PERSONAL_APPROVAL_RELEASE_ENABLED="1",
+      LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED="1",LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED="1")
+    counts=dict(approval=0,resume=0,attachment=0,tracking=0,race=0,permission=0)
+    with ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ,env))
+        stack.enter_context(patch.object(BRAND,"PUBLIC_BRAND","lanjing"))
+        stack.enter_context(patch.object(FILES,"ROOT",uploads))
+        # No network call is permitted, even if a future gate regresses.
+        stack.enter_context(patch("socket.socket.connect",side_effect=AssertionError("external connection forbidden")))
+        good=draft("tx-good")
+        result=action(good);assert result["ok"] and not result["remote_queued"] and not result["email_sent"]
+        assert EOS.approval_valid(persisted(good["id"]));counts["approval"]+=1
+        reject(lambda:action(good));counts["approval"]+=1
+        for label,changes in (("bad-recipient",dict(to_addr="bad@example.invalid")),
+            ("bad-owner",dict(sender_identity_hash="bad")),
+            ("bad-closing",dict(body_text="No signoff")),
+            ("bad-thread",dict(in_reply_to="<forged@example.invalid>")),
+            ("unknown-grade",dict(ai_provider="http",ai_metadata_json='{"trial_inquiry_only":true}',body_text="We supply UV-99999.\n\nBest regards,\nFixture Alpha"))):
+            row=draft("tx-"+label,**changes)
+            reject(lambda:action(row));assert persisted(row["id"])["status"]=="awaiting_approval"
+            counts["approval"]+=1
+        row=draft("tx-other")
+        reject(lambda:action(row,actor=other),404)
+        reject(lambda:action(row,approved_by=other))
+        reject(lambda:approve(pool,uid,row["id"],DRAFT.ApprovalIn(expected_content_hash="0"*64),knowledge=archive,health_reader=lambda:{}))
+        assert persisted(row["id"])["status"]=="awaiting_approval";counts["permission"]+=3
+        row=draft("tx-admin",owner="usr_alex")
+        assert action(row,actor="usr_alex")["ok"];counts["approval"]+=1
+        row=draft("tx-release-off")
+        with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):reject(lambda:action(row))
+        counts["permission"]+=1
+        row=draft("tx-held")
+        assert change_review_hold(pool,uid,row["id"],held=True)["changed"]==1
+        reject(lambda:action(row))
+        assert change_review_hold(pool,uid,row["id"],held=False)["changed"]==1
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        assert not persisted(row["id"])["approved_at"]
+        counts["resume"]+=3
+        row=draft("tx-hard-held",review_held_at=STAMP)
+        add(admin,"change_log",dict(entity="email_outbox",entity_id=row["id"],field="review_held_at",new_value=STAMP,
+            actor="qev_delivery_policy",reason="QEV invalid",changed_at=STAMP),True)
+        reject(lambda:change_review_hold(pool,uid,row["id"],held=False))
+        assert persisted(row["id"])["review_held_at"]==STAMP;counts["resume"]+=1
+        row=draft("tx-file",attachments_json=json.dumps([str(file)]))
+        res=action(row)
+        assert res["attachment_receipt"]["attachment_count"]==1
+        with pool.transaction() as c:
+            store=Store(c);assert FILES.verify_at_dispatch(c,store.mine(uid,row["id"]),repository=store)
+        counts["attachment"]+=1
+        file.write_text("Changed synthetic bytes",encoding="utf-8")
+        with pool.transaction() as c:
+            store=Store(c)
+            try:FILES.verify_at_dispatch(c,store.mine(uid,row["id"]),repository=store)
+            except FILES.AttachmentReceiptError:counts["attachment"]+=1
+            else:raise AssertionError("Changed bytes accepted")
+        # Reapproval after a synthetic unsent edit archives the original
+        # receipt exactly once. Failure after rotation restores both rows.
+        row=draft("tx-rotate",attachments_json=json.dumps([str(file)]))
+        assert action(row)["ok"]
+        old_receipt=dict(admin.execute("SELECT * FROM personal_email_attachment_receipts WHERE email_id=%s",(row["id"],)).fetchone())
+        row["body_text"]="Edited fixture.\n\nBest regards,\nFixture Alpha"
+        row["body_html"]="<p>Edited fixture.</p><p>Best regards,</p><div>Fixture Alpha</div>"
+        row["content_hash"]=EOS.compute_content_hash(row)
+        admin.execute("""UPDATE email_outbox SET body_text=%s,body_html=%s,content_hash=%s,
+            status='awaiting_approval',approval_status='awaiting_approval',approved_at=NULL,
+            approved_content_hash=NULL,approved_by=NULL,approved_by_user_id=NULL WHERE id=%s""",
+            (row["body_text"],row["body_html"],row["content_hash"],row["id"]))
+        file.write_text("New synthetic bytes for reapproval",encoding="utf-8")
+        with patch.object(FILES,"verify_at_dispatch",side_effect=FILES.AttachmentReceiptError("synthetic rotation failure")):
+            try:action(row)
+            except FILES.AttachmentReceiptError:pass
+            else:raise AssertionError("Receipt rotation committed after failure")
+        assert dict(admin.execute("SELECT * FROM personal_email_attachment_receipts WHERE email_id=%s",(row["id"],)).fetchone())==old_receipt
+        assert not admin.execute("SELECT 1 FROM personal_email_attachment_receipt_history WHERE email_id=%s",(row["id"],)).fetchone()
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        counts["attachment"]+=1
+        assert action(row)["previous_attachment_receipt_archived"]
+        frozen=dict(admin.execute("SELECT * FROM personal_email_attachment_receipt_history WHERE email_id=%s",(row["id"],)).fetchone())
+        assert all(frozen[k]==old_receipt[k] for k in ("email_id","mailbox_account_id","sales_owner_user_id","approved_by_user_id","approved_content_hash","approval_timestamp","manifest_json","manifest_hash"))
+        assert admin.execute("SELECT count(*) FROM personal_email_attachment_receipt_history WHERE email_id=%s",(row["id"],)).fetchone()[0]==1
+        new_receipt=dict(admin.execute("SELECT * FROM personal_email_attachment_receipts WHERE email_id=%s",(row["id"],)).fetchone())
+        assert new_receipt["manifest_hash"]!=old_receipt["manifest_hash"] and new_receipt["approved_content_hash"]==row["content_hash"]
+        counts["attachment"]+=1
+        row=draft("tx-foreign-file",attachments_json=json.dumps([str(otherfile)]))
+        try:action(row)
+        except FILES.AttachmentReceiptError:pass
+        else:raise AssertionError("Foreign file approved")
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        assert not admin.execute("SELECT 1 FROM personal_email_attachment_receipts WHERE email_id=%s",(row["id"],)).fetchone()
+        counts["attachment"]+=1
+        row=draft("tx-missing-file",attachments_json=json.dumps([str(folder/"missing.txt")]))
+        reject(lambda:action(row));counts["attachment"]+=1
+        # The original migration proof is exact-byte, not a visible-footer
+        # heuristic. Rebinding and a subsequent gate failure roll back together.
+        admin.execute("UPDATE email_account_signatures SET signature_text=%s,signature_html=%s WHERE account_id='mail_alex_lanjing'",
+            ("Fixture Admin alex@lanjingchemical.com","<div>Fixture Admin alex@lanjingchemical.com</div>"))
+        for label,valid,bad in (("legacy",True,False),("legacy-fake",False,False),("legacy-rollback",True,True)):
+            row=draft("tx-"+label,owner="usr_alex",sender_identity_hash=None,signature_snapshot_hash=None,
+                      body_text="We supply AO-1010.\n\nBest regards,\n\nFixture Admin alex@lanjingchemical.com",
+                      body_html="<p>We supply AO-1010.</p><p>Best regards,</p><div>Fixture Admin alex@lanjingchemical.com</div>")
+            proof=EOS.compute_content_hash({**row,"mailbox_account_id":None,"sales_owner_user_id":None})
+            if bad:
+                admin.execute("UPDATE crm_qev_verifications SET verdict='invalid',status='failed',safe_to_send=0 WHERE email='adminbuyer@example.invalid'")
+            metadata=json.dumps({"step6_migrated_legacy":{"old_queue_status":"cancelled",
+                "original_send_at_beijing":row["send_at_beijing"],"approved_content_hash":proof if valid else "0"*64,
+                "original_mail_msgid":"fixture-old-job"}})
+            admin.execute("UPDATE email_outbox SET ai_metadata_json=%s WHERE id=%s",(metadata,row["id"]))
+            if valid and not bad:
+                assert action(row,actor="usr_alex")["ok"]
+                saved=persisted(row["id"])
+                assert EOS.approval_valid(saved) and saved["content_hash"]!=row["content_hash"]
+                assert saved["body_text"]==row["body_text"] and saved["body_html"]==row["body_html"]
+            else:
+                reject(lambda:action(row,actor="usr_alex"))
+                saved=persisted(row["id"])
+                assert saved["status"]=="awaiting_approval" and not saved["sender_identity_hash"] and saved["content_hash"]==row["content_hash"]
+            if bad:
+                admin.execute("UPDATE crm_qev_verifications SET verdict='valid',status='passed',safe_to_send=1 WHERE email='adminbuyer@example.invalid'")
+            counts["approval"]+=1
+        # Missing account signature may be initialized ONLY from exact
+        # legacy content proof. A later failure must roll back the insertion.
+        legacy_text="Fixture Admin alex@lanjingchemical.com"
+        legacy_html="<div>"+legacy_text+"</div>"
+        add(admin,"email_signature_settings",dict(company_id="LANJING",signature_text=legacy_text,
+            signature_html=legacy_html,show_logo=0,version=1,updated_at=STAMP),True)
+        admin.execute("DELETE FROM email_account_signatures WHERE account_id='mail_alex_lanjing'")
+        # draft() reads the active signature, so build the old unsigned row
+        # with the original authored bytes before clearing the account signature.
+        for label,bad in (("legacy-init-rollback",True),("legacy-init",False)):
+            add(admin,"email_account_signatures",dict(account_id="mail_alex_lanjing",signature_text=legacy_text,
+                signature_html=legacy_html,version=1,show_logo=0,updated_at=STAMP),True)
+            row=draft("tx-"+label,owner="usr_alex",sender_identity_hash=None,signature_snapshot_hash=None,
+                body_text="We supply AO-1010.\n\nBest regards,\n\n"+legacy_text,
+                body_html="<p>We supply AO-1010.</p><p>Best regards,</p>"+legacy_html)
+            admin.execute("DELETE FROM email_account_signatures WHERE account_id='mail_alex_lanjing'")
+            proof=EOS.compute_content_hash({**row,"mailbox_account_id":None,"sales_owner_user_id":None})
+            metadata=json.dumps({"step6_migrated_legacy":{"old_queue_status":"cancelled",
+                "original_send_at_beijing":row["send_at_beijing"],"approved_content_hash":proof,
+                "original_mail_msgid":"fixture-old-init"}})
+            admin.execute("UPDATE email_outbox SET ai_metadata_json=%s WHERE id=%s",(metadata,row["id"]))
+            if bad:
+                admin.execute("UPDATE crm_qev_verifications SET verdict='invalid',status='failed',safe_to_send=0 WHERE email='adminbuyer@example.invalid'")
+                reject(lambda:action(row,actor="usr_alex"))
+                assert not admin.execute("SELECT 1 FROM email_account_signatures WHERE account_id='mail_alex_lanjing'").fetchone()
+                assert not persisted(row["id"])["sender_identity_hash"]
+                admin.execute("UPDATE crm_qev_verifications SET verdict='valid',status='passed',safe_to_send=1 WHERE email='adminbuyer@example.invalid'")
+            else:
+                assert action(row,actor="usr_alex")["ok"]
+                assert EOS.approval_valid(persisted(row["id"]))
+                assert admin.execute("SELECT signature_text FROM email_account_signatures WHERE account_id='mail_alex_lanjing'").fetchone()[0]==legacy_text
+            counts["approval"]+=1
+        row=draft("tx-tracking-repair")
+        oldtime="2030-01-07 10:00"
+        prior=EOS.compute_content_hash({**row,"send_at_beijing":oldtime})
+        add(admin,"email_engagement_manifests",dict(email_id=row["id"],customer_id="ca",contact_id="con-good",sender_user_id=uid,rendered_hash=prior,policy_version="fixture",created_at_utc=STAMP,enabled=1),True)
+        add(admin,"change_log",dict(entity="email_outbox",entity_id=row["id"],field="send_at_beijing",old_value=oldtime,new_value=row["send_at_beijing"],actor=uid,changed_at=STAMP),True)
+        assert action(row)["ok"]
+        assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==row["content_hash"]
+        counts["tracking"]+=1
+        row=draft("tx-tracking-repair-rollback",to_addr="bad@example.invalid")
+        prior=EOS.compute_content_hash({**row,"send_at_beijing":oldtime})
+        add(admin,"email_engagement_manifests",dict(email_id=row["id"],customer_id="ca",contact_id="con-good",sender_user_id=uid,rendered_hash=prior,policy_version="fixture",created_at_utc=STAMP,enabled=1),True)
+        add(admin,"change_log",dict(entity="email_outbox",entity_id=row["id"],field="send_at_beijing",old_value=oldtime,new_value=row["send_at_beijing"],actor=uid,changed_at=STAMP),True)
+        reject(lambda:action(row))
+        assert admin.execute("SELECT rendered_hash FROM email_engagement_manifests WHERE email_id=%s",(row["id"],)).fetchone()[0]==prior
+        assert not admin.execute("SELECT 1 FROM change_log WHERE entity='email_engagement_manifests' AND entity_id=%s",(row["id"],)).fetchone()
+        counts["tracking"]+=1
+        row=draft("tx-tracking-bad")
+        add(admin,"email_engagement_manifests",dict(email_id=row["id"],customer_id="ca",contact_id="con-good",sender_user_id=uid,rendered_hash="wrong",policy_version="fixture",created_at_utc=STAMP,enabled=1),True)
+        reject(lambda:action(row));counts["tracking"]+=1
+        row=draft("tx-tracking-good")
+        add(admin,"email_engagement_manifests",dict(email_id=row["id"],customer_id="ca",contact_id="con-good",sender_user_id=uid,rendered_hash=row["content_hash"],policy_version="fixture",created_at_utc=STAMP,enabled=1),True)
+        assert action(row)["ok"];counts["tracking"]+=1
+        row=draft("tx-race")
+        start=threading.Barrier(2)
+        def racer():
+            start.wait()
+            try:action(row);return True
+            except HTTPException as exc:assert exc.status_code==409;return False
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            out=list(ex.map(lambda _:racer(),range(2)))
+        assert sum(out)==1 and EOS.approval_valid(persisted(row["id"]));counts["race"]+=1
+        # Evidence mutation already owns the shared fence; approval must
+        # wait, then observe the committed invalidation. No stale snapshot.
+        row=draft("tx-qev-race")
+        from time import monotonic,sleep
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            with admin.transaction():
+                admin.execute("UPDATE crm_qev_verifications SET verdict='invalid',status='failed',safe_to_send=0 WHERE email='good@example.invalid'")
+                future=ex.submit(action,row)
+                # Prove actual server-side lock wait, not merely a slow caller.
+                deadline=monotonic()+3
+                waiting=False
+                while monotonic()<deadline:
+                    admin.execute("SELECT pg_stat_clear_snapshot()")
+                    waiting=bool(admin.execute("SELECT 1 FROM pg_stat_activity WHERE usename='p3_approval_writer' AND wait_event_type='Lock' AND query LIKE '%lock_approval_evidence%'").fetchone())
+                    if waiting:break
+                    sleep(.02)
+                assert waiting and not future.done(),"approval did not wait on evidence fence"
+            reject(lambda:future.result(timeout=5))
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        admin.execute("UPDATE crm_qev_verifications SET verdict='valid',status='passed',safe_to_send=1 WHERE email='good@example.invalid'")
+        counts["race"]+=1
+        # Hold and approve race: a held draft cannot also become approved.
+        row=draft("tx-hold-race")
+        barrier=threading.Barrier(2)
+        def contend(hold):
+            barrier.wait()
+            try:
+                if hold:change_review_hold(pool,uid,row["id"],held=True)
+                else:action(row)
+                return True
+            except HTTPException as exc:
+                assert exc.status_code==409
+                return False
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert sum(ex.map(contend,(True,False)))==1
+        current=persisted(row["id"])
+        assert bool(current["review_held_at"]) != EOS.approval_valid(current)
+        counts["race"]+=1
+        # Force failure *after* the CAS and receipt insertion, verify atomic rollback.
+        row=draft("tx-rollback",attachments_json=json.dumps([str(file)]))
+        with patch.object(FILES,"verify_at_dispatch",side_effect=FILES.AttachmentReceiptError("forced post-insert failure")):
+            try:action(row)
+            except FILES.AttachmentReceiptError:pass
+            else:raise AssertionError("Post-write failure committed")
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        assert not admin.execute("SELECT 1 FROM personal_email_attachment_receipts WHERE email_id=%s",(row["id"],)).fetchone()
+        counts["attachment"]+=1
+    assert admin.execute("SELECT count(*) FROM email_outbox WHERE id LIKE 'tx-%' AND (sent_at IS NOT NULL OR email_mcp_msgid IS NOT NULL OR smtp_message_id IS NOT NULL)").fetchone()[0]==0
+    assert admin.execute("SELECT count(*) FROM personal_email_handoff_intents").fetchone()[0]==0
+    print(json.dumps({"native_approval_transaction":counts,"fixture_approved":admin.execute("SELECT count(*) FROM email_outbox WHERE id LIKE 'tx-%' AND status='approved'").fetchone()[0]}),flush=True)
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
-        report,pw=setup(admin,a.schema_source);authenticate(root,a.bin)
+        report,pw,writer_pw=setup(admin,a.schema_source);authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);Q.ensure_schema(s);INTAKE.ensure_schema(s);GENERIC.ensure_schema(s)
                 fixtures(s,False);s.commit()
                 with patch.object(T,"now_str",lambda:STAMP),patch.object(Q,"_now",lambda:dt.datetime.fromisoformat(STAMP)),RuntimePool(root,ROLE,pw,max_size=1) as pool:
-                    run(s,pool,admin)
-        print(json.dumps(dict(mapped_tables=report["ordinary_tables"],production_rows=0,approval_writes=0)),flush=True)
+                    archive=make_archive(Path(tmp)/"knowledge.sqlite")
+                    run(s,pool,admin,archive)
+                    with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer:
+                        run_writer(admin,writer,archive,Path(tmp))
+        print(json.dumps(dict(mapped_tables=report["ordinary_tables"],production_rows=0,production_approval_writes=0)),flush=True)
 if __name__=="__main__":main()

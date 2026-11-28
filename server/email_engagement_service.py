@@ -396,17 +396,13 @@ def clean_verified_replacement_html(conn: sqlite3.Connection,
     return markup
 
 
-def tracking_artifacts_valid(conn: sqlite3.Connection, row: dict) -> bool:
+def tracking_artifacts_valid(conn: sqlite3.Connection, row: dict,*,repository=None) -> bool:
     """Only CRM-owned, unrevoked tokens may appear in the tracked HTML."""
-    if not schema_ready(conn):
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if not store.available("email_engagement_manifests"):
         return False
-    expected = [
-        (item[0], item[1]) for item in conn.execute(
-            """SELECT token_hash,kind FROM email_engagement_tokens
-                 WHERE email_id=? AND revoked_at_utc IS NULL""",
-            (row.get("id"),),
-        )
-    ]
+    expected=[(item[0],item[1]) for item in store.tracking_tokens(row.get("id"))]
     if not expected:
         return False
     found = re.findall(
@@ -756,33 +752,29 @@ def prepare(conn: sqlite3.Connection, email_id: str, actor: str,
             "render_version": "engagement-v1"}
 
 
-def require_consistent(conn: sqlite3.Connection, row: dict) -> None:
+def require_consistent(conn: sqlite3.Connection, row: dict,*,repository=None) -> None:
     """Call at approval and at the final transport boundary when tracking exists."""
-    if not schema_ready(conn):
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if not store.available("email_engagement_manifests"):
         return
-    manifest = conn.execute(
-        "SELECT rendered_hash,enabled,revoked_at_utc FROM email_engagement_manifests "
-        "WHERE email_id=?", (row.get("id"),),
-    ).fetchone()
+    manifest=store.tracking_manifest(row.get("id"))
     if not manifest:
         return
     if manifest[1] != 1 or manifest[2]:
         return  # Revoking tracking never revokes a previously approved email.
     if manifest[0] != OUTBOX.compute_content_hash(row):
         raise EngagementError("Approved tracking HTML changed; fresh review required")
-    if conn.execute(
-            "SELECT 1 FROM email_engagement_tokens WHERE email_id=?",
-            (row.get("id"),)).fetchone() and not tracking_artifacts_valid(conn, row):
+    if store.any_tracking_token(row.get("id")) and not tracking_artifacts_valid(conn, row,repository=store):
         raise EngagementError("Tracking pixel or link tokens missing; prepare again")
 
 
-def _active_manifest(conn, row):
-    if not schema_ready(conn):
+def _active_manifest(conn, row,*,repository=None):
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if not store.available("email_engagement_manifests"):
         return None
-    manifest = conn.execute(
-        """SELECT rendered_hash,customer_id,contact_id,sender_user_id,
-                  enabled,revoked_at_utc FROM email_engagement_manifests
-           WHERE email_id=?""", (row.get("id"),)).fetchone()
+    manifest=store.active_tracking_manifest(row.get("id"))
     if not manifest or manifest[4] != 1 or manifest[5]:
         return None
     if tuple(manifest[i] for i in (1, 2, 3)) != (
@@ -792,7 +784,10 @@ def _active_manifest(conn, row):
     return manifest
 
 
-def _rebind_schedule_hash(conn, row, old_hash, new_hash, actor):
+def _rebind_schedule_hash(conn, row, old_hash, new_hash, actor,*,repository=None):
+    if repository is not None:
+        repository.rebind_tracking(row,old_hash,new_hash,actor)
+        return
     changed = conn.execute(
         """UPDATE email_engagement_manifests SET rendered_hash=?
            WHERE email_id=? AND rendered_hash=? AND enabled=1
@@ -828,9 +823,9 @@ def rebind_on_schedule_edit(conn, before, after, actor):
     return True
 
 
-def schedule_only_repairable(conn, row):
+def schedule_only_repairable(conn, row,*,repository=None):
     """Read-only proof for a schedule changed by an older draft editor."""
-    manifest = _active_manifest(conn, row)
+    manifest = _active_manifest(conn, row,repository=repository)
     if not manifest or row.get("status") not in {"draft", "awaiting_approval"}:
         return False
     if (row.get("approved_at") or row.get("sent_at") or
@@ -840,16 +835,13 @@ def schedule_only_repairable(conn, row):
         return False
     if manifest[0] == row["content_hash"]:
         return False
-    if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='change_log'"
-    ).fetchone():
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if not store.available("change_log"):
         return False
     previous = dict(row)
     current_time = str(row.get("send_at_beijing") or "")
-    for audit in conn.execute(
-        """SELECT old_value,new_value FROM change_log
-           WHERE entity='email_outbox' AND entity_id=? AND field='send_at_beijing'
-           ORDER BY rowid DESC LIMIT 32""", (row["id"],)):
+    for audit in store.schedule_edits(row["id"]):
         if str(audit[1] or "") != current_time:
             break
         current_time = str(audit[0] or "")
@@ -859,12 +851,12 @@ def schedule_only_repairable(conn, row):
     return False
 
 
-def repair_verified_schedule_edit(conn, row, actor):
+def repair_verified_schedule_edit(conn, row, actor,*,repository=None):
     """Repair proved legacy time-only edits on explicit human approval."""
-    if not schedule_only_repairable(conn, row):
+    if not schedule_only_repairable(conn, row,repository=repository):
         return False
-    manifest = _active_manifest(conn, row)
-    _rebind_schedule_hash(conn, row, manifest[0], row["content_hash"], actor)
+    manifest = _active_manifest(conn, row,repository=repository)
+    _rebind_schedule_hash(conn, row, manifest[0], row["content_hash"], actor,repository=repository)
     return True
 
 
