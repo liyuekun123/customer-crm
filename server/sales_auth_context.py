@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
+import secrets
 import sqlite3
 import sqlite_connection_policy as SQLITE
 from contextlib import closing
@@ -21,6 +23,7 @@ from urllib.parse import urlsplit
 HDR_USER = "x-crm-signed-user"
 HDR_TIME = "x-crm-auth-timestamp"
 HDR_MAC = "x-crm-auth-signature"
+HDR_NONCE = "x-crm-auth-nonce"
 TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC})
 MAX_SKEW_SECONDS = 45
 
@@ -91,6 +94,41 @@ def verify_headers(method: str, target: str, body: bytes, headers,
     if abs(int(time.time() if now is None else now) - ts) > MAX_SKEW_SECONDS:
         raise IdentityAssertionError("Stale identity assertion")
     expected = make_headers(method, target, body, user_id, secret, timestamp=ts)[HDR_MAC]
+    if not hmac.compare_digest(expected, signature):
+        raise IdentityAssertionError("Identity assertion does not match request")
+    return user_id
+
+
+def make_nonce_headers(method: str, target: str, body: bytes, user_id: str,
+                       secret: str, *, timestamp: int | None = None,
+                       nonce: str | None = None) -> dict[str, str]:
+    """Versioned assertion for isolated PG approval only; legacy stays unchanged."""
+    nonce = secrets.token_hex(16) if nonce is None else nonce
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        raise IdentityAssertionError("Invalid assertion nonce")
+    headers = make_headers(method, target, body, user_id, secret, timestamp=timestamp)
+    msg = b"crm-approval-v2\n" + _canonical(
+        method, target, user_id, int(headers[HDR_TIME]), body) + b"\n" + nonce.encode("ascii")
+    headers[HDR_NONCE] = nonce
+    headers[HDR_MAC] = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return headers
+
+
+def verify_nonce_headers(method: str, target: str, body: bytes, headers,
+                         secret: str, *, now: int | None = None) -> str:
+    user_id = str(headers.get(HDR_USER, "")).strip()
+    signature = str(headers.get(HDR_MAC, "")).strip()
+    nonce = headers.get(HDR_NONCE, "")
+    if not user_id or len(user_id) > 128 or not re.fullmatch(r"[0-9a-f]{64}", signature):
+        raise IdentityAssertionError("Missing or malformed identity assertion")
+    try:
+        ts = int(headers.get(HDR_TIME, ""))
+    except (TypeError, ValueError) as exc:
+        raise IdentityAssertionError("Invalid identity timestamp") from exc
+    if abs(int(time.time() if now is None else now) - ts) > MAX_SKEW_SECONDS:
+        raise IdentityAssertionError("Stale identity assertion")
+    expected = make_nonce_headers(method, target, body, user_id, secret,
+                                  timestamp=ts, nonce=nonce)[HDR_MAC]
     if not hmac.compare_digest(expected, signature):
         raise IdentityAssertionError("Identity assertion does not match request")
     return user_id

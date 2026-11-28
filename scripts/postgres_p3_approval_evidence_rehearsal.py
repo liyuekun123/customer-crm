@@ -683,29 +683,37 @@ def run_writer(admin,pool,authorizer,archive,tmp):
         row=draft("tx-http-auth")
         target="/api/email-outbox/"+row["id"]+"/approve"
         body=json.dumps({"expected_content_hash":row["content_hash"]}).encode()
-        headers=AUTH.make_headers("POST",target,body,uid,fixture_secret)
+        headers=AUTH.make_nonce_headers("POST",target,body,uid,fixture_secret)
         def submit(h=None,b=body,path=target):
             return client.post(path,content=b,headers=h or {})
         with TestClient(app) as client:
             assert submit().status_code==401
+            assert submit(AUTH.make_headers("POST",target,body,uid,fixture_secret)).status_code==401
+            assert submit({k:v for k,v in headers.items() if k!=AUTH.HDR_NONCE}).status_code==401
+            assert submit({**headers,AUTH.HDR_NONCE:"g"*32}).status_code==401
+            assert submit({**headers,AUTH.HDR_NONCE:("0" if headers[AUTH.HDR_NONCE][0]!="0" else "1")+headers[AUTH.HDR_NONCE][1:]}).status_code==401
+            assert submit({**headers,AUTH.HDR_NONCE:""}).status_code==401
             assert submit({**headers,AUTH.HDR_USER:other}).status_code==401
             assert submit(headers,b=body+b" ").status_code==401
             assert submit(headers,path=target+"?extra=1").status_code==401
-            expired=AUTH.make_headers("POST",target,body,uid,fixture_secret,
+            expired=AUTH.make_nonce_headers("POST",target,body,uid,fixture_secret,
                 timestamp=int(__import__("time").time())-AUTH.MAX_SKEW_SECONDS-1)
             assert submit(expired).status_code==401
-            other_headers=AUTH.make_headers("POST",target,body,other,fixture_secret)
+            other_headers=AUTH.make_nonce_headers("POST",target,body,other,fixture_secret)
             assert submit(other_headers).status_code==404
             malformed=b"{}"
-            assert submit(AUTH.make_headers("POST",target,malformed,uid,fixture_secret),b=malformed).status_code==422
+            assert submit(AUTH.make_nonce_headers("POST",target,malformed,uid,fixture_secret),b=malformed).status_code==422
             forged_body=json.dumps({"expected_content_hash":row["content_hash"],"approved_by":other}).encode()
-            assert submit(AUTH.make_headers("POST",target,forged_body,uid,fixture_secret),b=forged_body).status_code==409
+            assert submit(AUTH.make_nonce_headers("POST",target,forged_body,uid,fixture_secret),b=forged_body).status_code==409
             assert persisted(row["id"])["status"]=="awaiting_approval"
             admin.execute("UPDATE crm_users SET status='suspended' WHERE id=%s",(uid,))
             assert submit(headers).status_code==403
             admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
             assert submit(headers).status_code==409
-            headers=AUTH.make_headers("POST",target,body,uid,fixture_secret,timestamp=int(headers[AUTH.HDR_TIME])+1)
+            fresh=AUTH.make_nonce_headers("POST",target,body,uid,fixture_secret,timestamp=int(headers[AUTH.HDR_TIME]))
+            assert fresh[AUTH.HDR_MAC]!=headers[AUTH.HDR_MAC]
+            assert fresh[AUTH.HDR_NONCE]!=headers[AUTH.HDR_NONCE]
+            headers=fresh
             response=submit(headers)
             assert response.status_code==200,response.text
             assert response.json()=={"ok":True,"email_id":row["id"],
@@ -724,7 +732,7 @@ def run_writer(admin,pool,authorizer,archive,tmp):
             row2=draft("tx-http-unknown")
             path2="/api/email-outbox/"+row2["id"]+"/approve"
             body2=json.dumps({"expected_content_hash":row2["content_hash"]}).encode()
-            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret)
+            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret)
             from postgres_runtime_pool import OutcomeUnknown
             with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=OutcomeUnknown("synthetic ambiguous commit")) as call:
                 result=submit(h2,b=body2,path=path2)
@@ -734,7 +742,7 @@ def run_writer(admin,pool,authorizer,archive,tmp):
                 call.assert_called_once()
             assert persisted(row2["id"])["status"]=="awaiting_approval"
             assert submit(h2,b=body2,path=path2).status_code==409
-            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME])+1)
+            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
             from psycopg.errors import LockNotAvailable
             with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=LockNotAvailable("synthetic lock timeout")) as call:
                 result=submit(h2,b=body2,path=path2)
@@ -743,12 +751,12 @@ def run_writer(admin,pool,authorizer,archive,tmp):
                 call.assert_called_once()
             assert persisted(row2["id"])["status"]=="awaiting_approval"
             assert submit(h2,b=body2,path=path2).status_code==409
-            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME])+1)
+            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
             with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):
                 assert submit(h2,b=body2,path=path2).status_code==409
             assert persisted(row2["id"])["status"]=="awaiting_approval"
             assert submit(h2,b=body2,path=path2).status_code==409
-            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME])+1)
+            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
             assert submit(h2,b=body2,path=path2).status_code==200
         # The same factory cannot accidentally mount on ordinary connections,
         # swap the issuer/writer roles, or run with test mode disabled.
@@ -765,6 +773,7 @@ def run_writer(admin,pool,authorizer,archive,tmp):
         counts["signed_http_fixture"]=11
         counts["original_approval_http_contract"]=12
         counts["signed_request_replay"]=4
+        counts["signed_nonce"]=6
         # Competing requests use separate database connections, not a
         # process-local cache. Only one can mint a ticket for this assertion.
         import hashlib,time,psycopg

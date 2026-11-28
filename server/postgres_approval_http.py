@@ -67,7 +67,7 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
                 raise HTTPException(413,"审批请求过大")
             body.extend(chunk)
         try:
-            actor=AUTH.verify_headers(request.method,AUTH.target_from_request(request),
+            actor=AUTH.verify_nonce_headers(request.method,AUTH.target_from_request(request),
                                       bytes(body),request.headers,auth_secret)
         except AUTH.IdentityAssertionError:
             raise HTTPException(401,"Signed employee session required")
