@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from db import IdGen, get_conn, now_str
 import orchestrator_log_codec as LOG_CODEC
+import orchestrator_checkpoint_repository as CHECKPOINTS
 import sqlite_connection_policy as SQLITE
 import orchestrator_log_lifecycle as LOG_LIFECYCLE
 import approval_budget_service as ABS
@@ -2226,13 +2227,7 @@ def _create_run(conn, *, limit: int, requested_by: str) -> tuple[str, str | None
     ).next()
     now = now_str()
     try:
-        conn.execute(
-            """INSERT INTO worker_orchestrator_runs(
-                 id,mode,status,requested_limit,requested_by,started_at,
-                 completed_steps,result_json,created_at,updated_at
-               ) VALUES(?,'execute','running',?,?,?,0,'{}',?,?)""",
-            (run_id, limit, requested_by, now, now, now),
-        )
+        CHECKPOINTS.CREATE_RUN.execute(conn,id=run_id,limit=limit,actor=requested_by,stamp=now)
         conn.commit()
     except sqlite3.IntegrityError as exc:
         conn.rollback()
@@ -2245,13 +2240,7 @@ def _create_run(conn, *, limit: int, requested_by: str) -> tuple[str, str | None
 def _step_start(conn, run_id: str, index: int, name: str) -> str:
     sid = f"{run_id}:{index:02d}"
     now = now_str()
-    conn.execute(
-        """INSERT INTO worker_orchestrator_steps(
-             id,run_id,step_index,step_name,status,started_at,
-             result_json,created_at,updated_at
-           ) VALUES(?,?,?,?,'running',?,'{}',?,?)""",
-        (sid, run_id, index, name, now, now, now),
-    )
+    CHECKPOINTS.START.execute(conn,id=sid,run=run_id,idx=index,name=name,stamp=now)
     conn.commit()
     return sid
 
@@ -2269,20 +2258,8 @@ def _step_finish(
     raw_result = _json(result or {})
     if step:
         raw_result = LOG_CODEC.encode_step(step[0], raw_result)
-    conn.execute(
-        """UPDATE worker_orchestrator_steps
-           SET status=?,finished_at=?,duration_ms=?,result_json=?,error=?,updated_at=?
-           WHERE id=?""",
-        (
-            status_value,
-            now_str(),
-            int(duration_ms),
-            raw_result,
-            error,
-            now_str(),
-            sid,
-        ),
-    )
+    CHECKPOINTS.FINISH.execute(conn,status=status_value,finished=now_str(),duration=int(duration_ms),
+        result=raw_result,error=error,updated=now_str(),id=sid)
     conn.commit()
 
 
@@ -2294,13 +2271,7 @@ def _insert_skipped(
         if index < start_index:
             continue
         sid = f"{run_id}:{index:02d}"
-        conn.execute(
-            """INSERT OR IGNORE INTO worker_orchestrator_steps(
-                 id,run_id,step_index,step_name,status,finished_at,
-                 result_json,error,created_at,updated_at
-               ) VALUES(?,?,?,?,'skipped',?,'{}',?,?,?)""",
-            (sid, run_id, index, name, now, reason, now, now),
-        )
+        CHECKPOINTS.SKIP.execute(conn,id=sid,run=run_id,idx=index,name=name,stamp=now,reason=reason)
     conn.commit()
 
 
