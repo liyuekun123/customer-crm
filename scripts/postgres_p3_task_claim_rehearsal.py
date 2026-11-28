@@ -1,0 +1,148 @@
+"""Real PG synthetic task claim/release and idempotency rehearsal."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
+import secrets
+import threading
+
+from postgres_isolated_rehearsal import cluster,PG
+from postgres_catalog_shape import verify_shape
+from postgres_runtime_pool import RuntimePool
+from task_claim_repository import PrivateTaskClaims,TaskClaimConflict
+
+ROLE="p3_task_claim"
+STAMP="2020-01-01 00:00:00"
+FUTURE="2099-01-01 00:00:00"
+
+def run(admin,root,source):
+    from psycopg import sql,errors
+    report=verify_shape(admin,extended=True,schema=ROLE,keep=True,source_path=source)
+    password=secrets.token_urlsafe(32)
+    with admin.transaction():
+        admin.execute("SET LOCAL search_path TO p3_task_claim,pg_catalog")
+        admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        admin.execute("REVOKE TEMPORARY ON DATABASE postgres FROM PUBLIC")
+        admin.execute(sql.SQL("CREATE ROLE p3_task_claim LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(password)))
+        admin.execute("GRANT USAGE ON SCHEMA p3_task_claim TO p3_task_claim")
+        admin.execute("""CREATE TABLE task_claim_requests(
+           request_id text PRIMARY KEY,fingerprint text NOT NULL,task_id text REFERENCES tasks(id),
+           token text UNIQUE,worker text NOT NULL,run_id text NOT NULL,state text NOT NULL
+           CHECK(state IN ('empty','claimed','released')),created_at text NOT NULL,
+           release_state text,retry_at text,
+           CHECK((state='empty')=(task_id IS NULL)),CHECK((task_id IS NULL)=(token IS NULL)))""")
+        admin.execute("CREATE UNIQUE INDEX task_claim_one_active ON task_claim_requests(task_id) WHERE state='claimed'")
+        admin.execute("GRANT SELECT,INSERT ON task_claim_requests TO p3_task_claim")
+        admin.execute("GRANT UPDATE(state,release_state,retry_at) ON task_claim_requests TO p3_task_claim")
+        admin.execute("""GRANT SELECT(id,customer_id,updated_at,status,kind,is_send,processing_state,
+          worker_state,claimed_by,claimed_at,lease_until,last_run_id,last_worker_at,next_worker_at,
+          due_date,task_type) ON tasks TO p3_task_claim""")
+        admin.execute("GRANT UPDATE(claimed_by,claimed_at,lease_until,last_run_id,processing_state,last_worker_at,updated_at,next_worker_at) ON tasks TO p3_task_claim")
+        admin.execute("GRANT SELECT(id,excluded,merged_into,status) ON customers TO p3_task_claim")
+        admin.execute("INSERT INTO customers(id,name,status) VALUES('c','Fixture','active'),('paused','Fixture paused','暂停')")
+        for name,state,retry,due,customer,typ,worker,lease in (
+            ("high","idle",None,STAMP,"c","internal_review",None,None),
+            ("low","idle",None,STAMP,"c","internal_review",None,None),
+            ("race","idle",None,STAMP,"c","internal_review",None,None),
+            ("future","idle",None,FUTURE,"c","internal_review",None,None),
+            ("deferred","deferred",FUTURE,STAMP,"c","internal_review",None,None),
+            ("missing","deferred",None,STAMP,"c","internal_review",None,None),
+            ("ready","deferred",STAMP,STAMP,"c","internal_review",None,None),
+            ("expired","claimed",None,STAMP,"c","internal_review","old",STAMP),
+            ("approval","awaiting_approval",None,STAMP,"c","internal_review",None,None),
+            ("frozen","loop_frozen",None,STAMP,"c","internal_review",None,None),
+            ("provider","provider_paused",None,STAMP,"c","internal_review",None,None),
+            ("human","needs_human",None,STAMP,"c","internal_review",None,None),
+            ("paused","idle",None,STAMP,"paused","internal_review",None,None),
+            ("dedicated","idle",None,STAMP,"c","prospect_post_promotion_v3",None,None),
+            ("locked","idle",None,STAMP,"c","internal_review",None,None),
+            ("rollback","idle",None,STAMP,"c","internal_review",None,None),
+            ("stale","idle",None,STAMP,"c","internal_review",None,None),
+        ):
+            admin.execute("""INSERT INTO tasks(id,customer_id,processing_state,next_worker_at,due_date,
+               task_type,claimed_by,lease_until,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+               (name,customer,state,retry,due,typ,worker,lease,STAMP))
+    checks=0
+    def conflict(fn):
+        nonlocal checks
+        try:fn()
+        except TaskClaimConflict:checks+=1
+        else:raise AssertionError("Expected task claim conflict")
+    with RuntimePool(root,ROLE,password,max_size=4,timeout=5) as pool:
+        repo=PrivateTaskClaims(pool)
+        def claim(ids,request,worker="w",run="r"):
+            return repo.claim([(x,STAMP) for x in ids],worker=worker,run=run,request_id=request)
+        for name in ("future","deferred","missing","expired","approval","frozen","provider","human","paused","dedicated"):
+            assert claim([name],name)["state"]=="empty";checks+=1
+        assert repo.claim([("stale","wrong")],worker="w",run="r",request_id="stale")["state"]=="empty";checks+=1
+        first=claim(["high","low"],"first")
+        assert first["task_id"]=="high";checks+=1
+        assert claim(["high","low"],"first")=={**first,"replayed":True};checks+=1
+        conflict(lambda:claim(["low","high"],"first"))
+        conflict(lambda:repo.release(first["token"],worker="w",run="wrong"))
+        assert repo.release(first["token"],worker="w",run="r",state="deferred",next_worker_at=FUTURE)
+        assert not repo.release(first["token"],worker="w",run="r",state="deferred",next_worker_at=FUTURE)
+        checks+=2
+        conflict(lambda:repo.release(first["token"],worker="w",run="r"))
+        assert claim(["high","low"],"second")["task_id"]=="low";checks+=1
+        assert claim(["ready"],"ready")["task_id"]=="ready";checks+=1
+        barrier=threading.Barrier(4)
+        def race(i):
+            barrier.wait()
+            return claim(["race"],"race-"+str(i),worker="w-"+str(i))
+        with ThreadPoolExecutor(max_workers=4) as ex:results=list(ex.map(race,range(4)))
+        assert sum(r["state"]=="claimed" for r in results)==1;checks+=1
+        # A row locked by another transaction is skipped, not modified.
+        with admin.transaction():
+            admin.execute("SELECT id FROM p3_task_claim.tasks WHERE id='locked' FOR UPDATE")
+            assert claim(["locked"],"locked")["state"]=="empty";checks+=1
+        # Committed claim persists after a new pool is established.
+        with RuntimePool(root,ROLE,password,max_size=1,timeout=5) as second:
+            assert PrivateTaskClaims(second).claim([("high",STAMP),("low",STAMP)],worker="w",run="r",request_id="first")["state"]=="released";checks+=1
+        for statement in ("SELECT * FROM email_outbox","UPDATE tasks SET status='done'","UPDATE customers SET status='active'","DELETE FROM task_claim_requests"):
+            try:
+                with pool.transaction() as c:c.execute(statement)
+            except errors.InsufficientPrivilege:checks+=1
+            else:raise AssertionError("Unexpected task claim role privilege")
+        with admin.transaction():
+            admin.execute("UPDATE p3_task_claim.tasks SET lease_until=%s WHERE id='ready'",(STAMP,))
+        with pool.transaction(read_only=True) as c:
+            token=c.execute("SELECT token FROM task_claim_requests WHERE request_id='ready'").fetchone()[0]
+        conflict(lambda:repo.release(token,worker="w",run="r"))
+        assert claim(["ready"],"new-ready")["state"]=="empty";checks+=1
+        # Roll back a claim mutation before the request ledger is written.
+        from unittest.mock import patch
+        execute=repo._execute
+        def abort(c,statement,**kwargs):
+            execute(c,statement,**kwargs)
+            raise RuntimeError("synthetic transaction abort")
+        with patch.object(repo,"_execute",side_effect=abort):
+            try:claim(["rollback"],"rollback")
+            except RuntimeError as exc:
+                assert str(exc)=="synthetic transaction abort";checks+=1
+            else:raise AssertionError("Expected transaction abort")
+        with pool.transaction(read_only=True) as c:
+            assert c.execute("SELECT processing_state FROM tasks WHERE id='rollback'").fetchone()[0]=="idle"
+            assert not c.execute("SELECT 1 FROM task_claim_requests WHERE request_id='rollback'").fetchone()
+            checks+=1
+        retried=claim(["rollback"],"rollback")
+        assert retried["state"]=="claimed";checks+=1
+        for retry in (None,STAMP,FUTURE+"+08:00"):
+            try:repo.release(retried["token"],worker="w",run="r",state="deferred",next_worker_at=retry)
+            except ValueError:checks+=1
+            else:raise AssertionError("Invalid defer time accepted")
+        assert repo.release(retried["token"],worker="w",run="r",state="needs_human")
+        assert claim(["rollback"],"after-human")["state"]=="empty";checks+=1
+    print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--bin",type=Path,required=True)
+    p.add_argument("--schema-source",type=Path)
+    args=p.parse_args()
+    if not __debug__:p.error("Assertions required")
+    with cluster(args.bin) as root,closing(PG.connect(root)) as admin:
+        run(admin,root,args.schema_source)
+
+if __name__=="__main__":main()

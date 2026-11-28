@@ -41,6 +41,7 @@ import prospect_score_service as PSS
 import services as SV
 import task_rule_policy as TRP
 import task_gate_service as TGS
+import task_claim_repository as CLAIMS
 import whatsapp_result_sync as WRS
 import whatsapp_scheduler_client as WSC
 
@@ -3386,33 +3387,8 @@ def claim_task(
     lease_s = (current + datetime.timedelta(seconds=max(60, lease_seconds))).strftime(
         "%Y-%m-%d %H:%M:%S"
     )
-    cur = conn.execute(
-        """UPDATE tasks
-           SET claimed_by=?,claimed_at=?,lease_until=?,last_run_id=?,
-               processing_state='claimed',last_worker_at=?,updated_at=?
-           WHERE id=? AND status='open'
-             AND processing_state<>'awaiting_approval'
-             AND processing_state<>'loop_frozen'
-             AND processing_state<>'provider_paused'
-             AND processing_state<>'prospect_draft_running'
-             AND (?=1 OR processing_state<>'needs_human')
-             AND (
-               processing_state<>'deferred'
-               OR (
-                 NULLIF(next_worker_at,'') IS NOT NULL
-                 AND next_worker_at<=?
-               )
-             )
-             AND (
-               lease_until IS NULL OR lease_until='' OR lease_until<=?
-               OR claimed_by=?
-             )""",
-        (
-            worker_id, current_s, lease_s, run_id,
-            current_s, current_s, task_id, int(bool(allow_needs_human_recovery)),
-            current_s, current_s, worker_id,
-        ),
-    )
+    cur = CLAIMS.CLAIM.execute(conn,worker=worker_id,stamp=current_s,lease=lease_s,run=run_id,
+        id=task_id,human=int(bool(allow_needs_human_recovery)))
     return cur.rowcount == 1
 
 
@@ -3421,13 +3397,7 @@ def release_task(
     state: str = "idle", now: datetime.datetime | None = None,
 ) -> bool:
     current_s = _now(now).strftime("%Y-%m-%d %H:%M:%S")
-    cur = conn.execute(
-        """UPDATE tasks
-           SET claimed_by=NULL,claimed_at=NULL,lease_until=NULL,last_run_id=?,
-               processing_state=?,last_worker_at=?,updated_at=?
-           WHERE id=? AND claimed_by=?""",
-        (run_id, state, current_s, current_s, task_id, worker_id),
-    )
+    cur = CLAIMS.RELEASE.execute(conn,run=run_id,state=state,stamp=current_s,id=task_id,worker=worker_id)
     return cur.rowcount == 1
 
 
