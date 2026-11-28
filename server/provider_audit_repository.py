@@ -83,3 +83,23 @@ class ProviderAuditRepository(PromotionRepository):
         sql=("SELECT COUNT(*) FROM qg07_ai_reviews WHERE started_at>=%s AND status='completed' AND decision='category_worth_researching'" if self.index else
              "SELECT COUNT(*) FROM qg07_ai_reviews WHERE started_at>=? AND status='completed' AND decision='category_worth_researching'")
         return self.conn.execute(sql,(today,)).fetchone()[0]
+
+    def procurement_owner_rows(self,day):
+        sql=("SELECT a.id,a.skill_routing_json,c.owner_user_id FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=%s" if self.index else
+             "SELECT a.id,a.skill_routing_json,c.owner_user_id FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?")
+        return self.conn.execute(sql,(day,))
+
+    def active_accounts(self):
+        sql=("SELECT id,display_name,role,status FROM crm_users WHERE status='active' ORDER BY role COLLATE \"C\",display_name COLLATE \"C\",id COLLATE \"C\"" if self.index else
+             "SELECT id,display_name,role,status FROM crm_users WHERE status='active' ORDER BY role,display_name,id")
+        return self.conn.execute(sql)
+
+    def active_owner(self,owner):
+        sql=("SELECT 1 FROM crm_users WHERE id=%s AND status='active'" if self.index else
+             "SELECT 1 FROM crm_users WHERE id=? AND status='active'")
+        return self.conn.execute(sql,(owner,)).fetchone()
+
+    def owner_for_customer(self,cid):
+        sql=("SELECT owner_user_id FROM customers WHERE id=%s" if self.index else
+             "SELECT owner_user_id FROM customers WHERE id=?")
+        return self.conn.execute(sql,(cid,)).fetchone()

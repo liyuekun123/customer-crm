@@ -61,15 +61,21 @@ def validate(value):
             raise ValueError("限额必须是0至10000的整数")
     return dict(value)
 
-def accounts(conn):
-    return [dict(r) for r in conn.execute("SELECT id,display_name,role,status FROM crm_users WHERE status='active' ORDER BY role,display_name,id")]
+def accounts(conn,*,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    return [dict(r) for r in repo.active_accounts()]
 
-def active_owner(conn,owner):
+def active_owner(conn,owner,*,repository=None):
     if not owner:return False
-    return bool(conn.execute("SELECT 1 FROM crm_users WHERE id=? AND status='active'",(owner,)).fetchone())
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    return bool(repo.active_owner(owner))
 
-def owner_for_customer(conn,cid):
-    row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(cid,)).fetchone()
+def owner_for_customer(conn,cid,*,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    row=repo.owner_for_customer(cid)
     return row[0] if row else None
 
 def per_account(conn,key=None):

@@ -468,3 +468,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原acquisition_provider_outcome.report、acquisition_provider_monitor.report、provider_quota_history_audit.report接入现有ProviderAuditRepository；适配表/列存在性、原可选历史字段、分类调用查询、原证据关联与建议统计SQL及原排序。共享原分类、时间范围、成果归属、质量暂停及费用未知逻辑，不修改业务判断或账本记录。
 - [x] 真PG新增15/15、专项累计515/515；原SQLite成果归属、效率、额度恢复、使用政策及ContextMonitorTests共47/47。合成8次失败的原质量暂停、8次有据成果的原恢复条件、存量客户与其他任务归属、错误证据归属、历史未归属、缓存、额度失败及历史分类报告双库对照通过；154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 本轮只读统计已验收，未接通正式PG调用入口、角色和完整运行链路；原provider_copy_yield及账户额度、恢复事务继续D09适配。历史CLI入口仍为原SQLite只读模式。上轮独立环境缺失provider_product_identity.json导致的1项开发激活回归错误仍未解决，本轮47项为相关模块范围，不宣称全量回归通过。仅数据库适配，不改业务逻辑，不部署、不切换、不双写。
+
+### P3-3D-09 原采购Provider额度与员工归属数据库查询（部分验收）
+- [x] 原provider_research_usage、_provider_research_budget和account_limit_config的accounts/active_owner/owner_for_customer查询接入既有ProviderAuditRepository。仅SQL及仓库传递适配，保留原员工/公司额度、已记录归属与历史归属估算、缓存和无调用排除、未知结果保守计数及原判断条件，不调整额度配置或业务策略。
+- [x] 真PG新增19/19、专项累计534/534；SQLite原员工额度、采购研究、V4质量、采购调度及Provider效率共73/73。合成历史归属、显式归属、未分配、缓存、无调用去重、未知结果、员工与公司模式切换后的原额度判断一致；154张映射表、0生产业务行、0真实外部调用，临时集群清理。SQLite既有ResourceWarning/DeprecationWarning保留。
+- [ ] 原account_limit_config的物理路径仍依赖SQLite，测试仅在独立临时目录对双方注入同一合成配置路径，使用原配置读取与原判断；尚未实现正式PG配置来源、全局连接工厂及跨进程额度锁，不可将当前查询适配作为生产额度入口启用。provider_copy_yield、其他额度、失败恢复及D07/D08正式角色与Worker事务仍需继续按原文档适配。上轮缺失测试依赖文件的既有问题保留。只做数据库适配，不改业务逻辑，不部署、不切换、不双写。

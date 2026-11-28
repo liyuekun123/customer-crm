@@ -1068,6 +1068,65 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM provider_call_audit").fetchone()[0]==before;provider_report_checks+=1
         local.commit()
         print(json.dumps({"provider_reporting_database_checks":provider_report_checks}),flush=True)
+        import account_limit_config as LIMIT
+        import lanjing_procurement_contact_research_service as RESEARCH
+        import tempfile
+        budget_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=ProviderAuditRepository(admin,dialect="postgresql")
+            day="2026-12-07"
+            owner="usr_budget_fixture"
+            both("INSERT INTO crm_users(id,username,display_name,role,status) VALUES(?,?,?,?,?)",(owner,"budget_fixture","Budget Fixture","sales","active"))
+            both("UPDATE customers SET owner_user_id=? WHERE id=?",(owner,"REC-B"))
+            for i,(cid,recorded,status,source) in enumerate((
+                ("REC-B",None,"completed","new_http_execution"),
+                ("REC-B",None,"completed","new_codex_execution"),
+                ("REC-B",MS.ALEX_ID,"result_uncertain",None),
+                ("REC-A",owner,"completed","cached"),
+                ("REC-A",MS.ALEX_ID,"deduplicated_no_call","deduplicated_no_call"),
+                (None,None,"completed",None),
+            )):
+                both("""INSERT INTO provider_call_audit(id,task_name,prompt_version,provider_mode,status,
+                    customer_id,skill_routing_version,skill_routing_json,started_at,receipt_source)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",(f"PCA-BUDGET-{i}","discover_procurement_contacts_v1","fixture","fixture",status,cid,"fixture",
+                        json.dumps({"procurement_budget_owner":recorded} if recorded else {}),day+" 09:00:00",source))
+            usage=RESEARCH.provider_research_usage(admin,day,repository=repo)
+            assert usage==RESEARCH.provider_research_usage(local,day);budget_checks+=1
+            assert usage["company"]["new_or_uncertain_calls"]==4;budget_checks+=1
+            assert usage["company"]["proven_receipt_reuses"]==2;budget_checks+=1
+            assert usage["owners"][owner]["new_or_uncertain_calls"]==2 and usage["owners"][owner]["legacy_current_owner_estimate"]==2;budget_checks+=1
+            assert usage["owners"][MS.ALEX_ID]["new_or_uncertain_calls"]==1;budget_checks+=1
+            assert usage["owners"][owner]["proven_receipt_reuses"]==1;budget_checks+=1
+            assert RESEARCH.provider_research_usage(admin,day,attribute=False,repository=repo)==RESEARCH.provider_research_usage(local,day,attribute=False);budget_checks+=1
+            assert LIMIT.owner_for_customer(admin,"REC-B",repository=repo)==LIMIT.owner_for_customer(local,"REC-B")==owner;budget_checks+=1
+            assert LIMIT.active_owner(admin,owner,repository=repo)==LIMIT.active_owner(local,owner)==True;budget_checks+=1
+            assert LIMIT.active_owner(admin,"missing-owner",repository=repo)==LIMIT.active_owner(local,"missing-owner")==False;budget_checks+=1
+            assert next(x for x in LIMIT.accounts(admin,repository=repo) if x["id"]==owner)==next(x for x in LIMIT.accounts(local) if x["id"]==owner);budget_checks+=1
+            # The live configuration store/connection factory is not enabled.
+            # Both engines use the original configuration reader against a
+            # disposable synthetic file for query/decision parity only.
+            with tempfile.TemporaryDirectory(prefix="crm-budget-fixture-") as folder:
+                config_path=Path(folder)/"crm_account_limits.json"
+                with patch.object(LIMIT,"path",return_value=config_path):
+                    caps={"email":25,"whatsapp":8,"procurement_daily":2,"prospect_daily":50}
+                    LIMIT.update(local,MS.ALEX_ID,"per_account",caps)
+                    def compare_budget(uid,expected,eligible):
+                        a=RESEARCH._provider_research_budget(admin,day,owner_user_id=uid,repository=repo)
+                        b=RESEARCH._provider_research_budget(local,day,owner_user_id=uid)
+                        assert a==b and a["new_or_uncertain_calls"]==expected and a["eligible"]==eligible,(a,b)
+                    compare_budget(owner,2,False);budget_checks+=1
+                    compare_budget(MS.ALEX_ID,1,True);budget_checks+=1
+                    compare_budget("missing-owner",0,False);budget_checks+=1
+                    LIMIT.update(local,MS.ALEX_ID,"company",caps)
+                    compare_budget(owner,4,False);budget_checks+=1
+                    compare_budget(MS.ALEX_ID,4,False);budget_checks+=1
+                    LIMIT.update(local,MS.ALEX_ID,"company",{**caps,"procurement_daily":5})
+                    compare_budget(MS.ALEX_ID,4,True);budget_checks+=1
+                    compare_budget(None,4,True);budget_checks+=1
+            assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE id LIKE 'PCA-BUDGET-%'").fetchone()[0]==6;budget_checks+=1
+        local.commit()
+        print(json.dumps({"provider_owner_budget_checks":budget_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

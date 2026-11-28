@@ -1211,18 +1211,18 @@ def _procurement_no_new_call(row):
             row["status"] in ("quota_exhausted","quota_paused","deduplicated_no_call","provider_quota_wait"))
 
 
-def provider_research_usage(conn, day, *, attribute=True):
+def provider_research_usage(conn, day, *, attribute=True,repository=None):
     """Single daily read of audit facts, including historical owner estimates.
 
     Keep the same outcome normalizer as the live admission guard. Unknown
     executions count; only proven no-call outcomes are excluded. Do not cache.
     """
     import provider_efficiency_guard as EFFICIENCY
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
     owners={}
     if attribute:
-        for a in conn.execute("""SELECT a.id,a.skill_routing_json,c.owner_user_id
-               FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id
-               WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?""",(day,)):
+        for a in repo.procurement_owner_rows(day):
             try: recorded=(json.loads(a[1] or "{}") or {}).get("procurement_budget_owner")
             except (ValueError,TypeError,AttributeError):recorded=None
             owners[a[0]]=(recorded or a[2],bool(recorded))
@@ -1231,7 +1231,7 @@ def provider_research_usage(conn, day, *, attribute=True):
                 "legacy_current_owner_estimate":0}
     total=empty()
     by_owner={}
-    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1"):
+    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1",repository=repo):
         if str(row["started_at"])[:10]!=day:continue
         key="proven_receipt_reuses" if _procurement_no_new_call(row) else "new_or_uncertain_calls"
         total[key]+=1
@@ -1246,7 +1246,7 @@ def provider_research_usage(conn, day, *, attribute=True):
     return {"company":total,"owners":by_owner}
 
 
-def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakdown=False):
+def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakdown=False,repository=None):
     """Count new/uncertain model attempts, not proven cached receipt replays.
 
     This is the CRM-local 12/day guard, unrelated to ChatGPT account UI
@@ -1255,6 +1255,8 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
     """
     day=str(current or now_str())[:10]
     import provider_efficiency_guard as EFFICIENCY
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
     import account_limit_config as LIMIT
     configured=LIMIT.enabled(conn)
     per_owner=LIMIT.per_account(conn,"procurement_daily")
@@ -1263,15 +1265,13 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
     owners={}
     historical=0
     if per_owner or usage_breakdown:
-        for a in conn.execute("""SELECT a.id,a.skill_routing_json,c.owner_user_id
-               FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id
-               WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?""",(day,)):
+        for a in repo.procurement_owner_rows(day):
             try: recorded=(json.loads(a[1] or "{}") or {}).get("procurement_budget_owner")
             except (ValueError,TypeError,AttributeError):recorded=None
             owners[a[0]]=(recorded or a[2],bool(recorded))
     new_or_uncertain=0
     proven_no_call=0
-    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1"):
+    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1",repository=repo):
         if str(row["started_at"])[:10]!=day:continue
         if (per_owner or usage_breakdown) and owner_user_id:
             attributed,recorded=owners.get(row["id"],(None,False))
@@ -1289,7 +1289,7 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
         "owner_user_id":owner_user_id,
         "scope":"owner" if per_owner and owner_user_id else ("company" if configured and not per_owner else "legacy"),
         "legacy_current_owner_estimate":historical,
-        "eligible":new_or_uncertain<maximum and (not configured or LIMIT.active_owner(conn,owner_user_id) or (not per_owner and owner_user_id is None)),
+        "eligible":new_or_uncertain<maximum and (not configured or LIMIT.active_owner(conn,owner_user_id,repository=repo) or (not per_owner and owner_user_id is None)),
     }
 
 
