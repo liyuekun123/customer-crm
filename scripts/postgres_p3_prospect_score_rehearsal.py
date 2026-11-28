@@ -1235,6 +1235,65 @@ def run(admin,root,source):
                 else:raise AssertionError("Completed run accepted reservation")
         local.commit()
         print(json.dumps({"prospect_continuity_budget_checks":continuity_checks}),flush=True)
+        import daily_acquisition_service as DAS
+        from daily_acquisition_repository import DailyAcquisitionRepository
+        daily_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=DailyAcquisitionRepository(admin,dialect="postgresql")
+            day="2026-12-12"
+            stamp_day=day+" 09:00:00"
+            for key,value in ((DAS.SETTING_KEY,{"daily_research_hard_cap":50,"daily_researched_target":10}),
+                              ("core",{"qualified_threshold":65})):
+                both("INSERT INTO discovery_settings(setting_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                     (key,json.dumps(value),stamp_day))
+            policy=DAS.get_policy(local)
+            assert DAS.get_policy(admin,repository=repo)==policy;daily_checks+=1
+            for rid,actor in (("DR-DA-FIXTURE","daily_acquisition"),("DR-MANUAL-FIXTURE","manual")):
+                both("INSERT INTO discovery_runs(id,created_by,status,started_at) VALUES(?,?,?,?)",(rid,actor,"completed",stamp_day))
+            for cid,rid,score,status in (
+                ("PRO-DA-01","DR-DA-FIXTURE",80,"qualified"),
+                ("PRO-DA-02","DR-DA-FIXTURE",60,"discovered"),
+                ("PRO-DA-MANUAL","DR-MANUAL-FIXTURE",90,"qualified")):
+                both("""INSERT INTO prospect_candidates(id,company_name,discovery_run_id,total_score,discovery_status,created_at,updated_at,last_contact_research_at,contact_research_status)
+                         VALUES(?,?,?,?,?,?,?,?,?)""",(cid,cid,rid,score,status,stamp_day,stamp_day,stamp_day,"contact_found"))
+            payload={"results":[
+                {"item":{"source_ref":"PRO-DA-01"},"status":"researched","research":{"accepted_contact_ids":["SYN"]}},
+                {"item":{"source_ref":"PRO-DA-01"},"status":"researched","research":{"state_after":"recommended"}},
+                {"item":{"source_ref":"PRO-DA-02"},"status":"waiting"},
+                {"item":{"source_ref":"PRO-DA-MANUAL"},"status":"error"}]}
+            both("INSERT INTO agent_work_runs(id,actor,status,started_at,requested_limit,result_json) VALUES(?,?,?,?,?,?)",
+                 ("AWR-DA-FIXTURE","daily_acquisition","completed",stamp_day,3,json.dumps(payload)))
+            both("INSERT INTO agent_work_runs(id,actor,status,started_at,requested_limit,result_json) VALUES(?,?,?,?,?,?)",
+                 ("AWR-DA-MANUAL","manual","completed",stamp_day,1,json.dumps({"results":[{"item":{"source_ref":"PRO-DA-MANUAL"},"status":"researched","research":{"accepted_contact_ids":["SYN"]}}]})))
+            a=DAS._funnel_metrics(admin,day,policy,repository=repo)
+            b=DAS._funnel_metrics(local,day,policy)
+            assert a==b,(a,b);daily_checks+=1
+            assert a["discovered"]==2;daily_checks+=1
+            assert a["researched"]==1;daily_checks+=1
+            assert a["qualified"]==1;daily_checks+=1
+            a=DAS._system_activity_metrics(admin,day,policy,repository=repo)
+            assert a==DAS._system_activity_metrics(local,day,policy);daily_checks+=1
+            assert a["discovered"]==3 and a["researched"]==3 and a["qualified"]==2;daily_checks+=1
+            assert DAS._funnel_metrics(admin,"2026-12-13",policy,repository=repo)==DAS._funnel_metrics(local,"2026-12-13",policy);daily_checks+=1
+            assert DAS._system_activity_metrics(admin,"2026-12-13",policy,repository=repo)==DAS._system_activity_metrics(local,"2026-12-13",policy);daily_checks+=1
+            # The original funnel errors on invalid JSON for an eligible run.
+            # Preserve that behavior, unlike the separate budget ledger parser.
+            import sqlite3
+            import psycopg
+            both("INSERT INTO agent_work_runs(id,actor,status,started_at,requested_limit,result_json) VALUES(?,?,?,?,?,?)",
+                 ("AWR-DA-INVALID","daily_acquisition","completed",day+" 11:00:00",1,"{invalid"))
+            try:
+                DAS._funnel_metrics(local,day,policy)
+            except sqlite3.OperationalError:daily_checks+=1
+            else:raise AssertionError("SQLite malformed JSON did not fail")
+            try:
+                with admin.transaction():
+                    DAS._funnel_metrics(admin,day,policy,repository=repo)
+            except psycopg.errors.InvalidTextRepresentation:daily_checks+=1
+            else:raise AssertionError("PG malformed JSON did not fail")
+        local.commit()
+        print(json.dumps({"daily_acquisition_database_checks":daily_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

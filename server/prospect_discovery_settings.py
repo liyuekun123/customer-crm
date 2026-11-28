@@ -70,8 +70,11 @@ def seed_defaults(conn, now:str|None=None)->None:
                         VALUES(?,?,?,0,'{"directory_urls":[]}',?,?)""",(pid,ptype,label,now,now))
 
 
-def get_core(conn)->dict:
-    row=conn.execute("SELECT value_json FROM discovery_settings WHERE setting_key='core'").fetchone()
+def get_core(conn,*,repository=None)->dict:
+    if repository is None:
+        row=conn.execute("SELECT value_json FROM discovery_settings WHERE setting_key='core'").fetchone()
+    else:
+        row=repository.setting("core")
     return validate_core(_json(row["value_json"],{}) if row else {})
 
 
