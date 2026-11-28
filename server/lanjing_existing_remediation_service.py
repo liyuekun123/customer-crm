@@ -601,6 +601,7 @@ def _ai_semantic_evidence_review(task,research):
                 "called":True,"advisory_only":True,
                 "decision":str(reply.get("decision") or "uncertain"),
                 "confidence":float(reply.get("confidence") or 0),
+                "reason":str(reply.get("reason") or "")[:600],
                 "grounded_evidence_refs":refs[:3]}
     except AIP.ProviderQuotaError:
         return {"status":"provider_quota_wait","called":False}
@@ -1074,6 +1075,11 @@ def run_batch(*,limit=MAX_BATCH,searcher=None,site_research=None,
                 except (TypeError,ValueError):policy={}
                 if not isinstance(policy,dict):policy={}
                 if next_action:policy["retained_agent_next_action"]=next_action
+                if processing=="needs_human":
+                    import retained_human_stop_reason as STOP
+                    policy["retained_human_stop"]=STOP.capture(next_action,research)
+                else:
+                    policy.pop("retained_human_stop",None)
                 policy["retained_agent_next_action_basis"]=(
                     "anchored_provider_verdict" if research["ai_semantic_review"].get(
                         "status")=="reviewed" else "source_quality_rule")

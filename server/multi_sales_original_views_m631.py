@@ -616,7 +616,9 @@ def _manual_action_items(conn,uid):
        WHERE c.owner_user_id=? AND (t.assigned_user_id IS NULL OR t.assigned_user_id=?)
        AND """+HUMAN_ACTION_WHERE+
        " ORDER BY t.due_date ASC,t.id DESC LIMIT 250",(uid,uid))]
+    import retained_human_stop_reason as STOP
     for t in items:
+        t.update(STOP.presentation(t))
         t.update(primary_email=None,fallback_email=None,
                  is_p1_attention=False,p1_latest_conclusion=None,
                  p1_latest_checked_at=None,p1_latest_checked_by=None,
