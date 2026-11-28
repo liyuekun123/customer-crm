@@ -27,12 +27,12 @@ def _require_gateway(request: Request) -> None:
 
 def _require_archive_reader(request: Request) -> None:
     # NativeEmployeeGate sets this server-side flag only after verifying the
-    # active administrator's signed request. Proxy client IP is not identity.
-    if getattr(request.state,"crm_native_signed_admin",False) is True:
+    # active employee's signed request. Proxy client IP is not identity.
+    if getattr(request.state,"crm_native_archive_reader",False) is True:
         return
     import multi_sales_native_asgi_m640 as NATIVE
     if NATIVE.native_ready():
-        raise HTTPException(status_code=403,detail="请使用已登录的 CRM 管理员账号查看历史资料")
+        raise HTTPException(status_code=403,detail="请登录 CRM 后查看历史资料")
     # Preserve local legacy-mode tooling, not a public or unsigned native route.
     _require_gateway(request)
 
