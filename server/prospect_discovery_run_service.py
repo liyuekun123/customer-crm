@@ -1081,38 +1081,11 @@ def _insert_evidence_once(
     raw_text: str, confidence: float, metadata: dict | None = None,
     provenance: str | None = None,
 ) -> bool:
-    if not source_url:
-        return False
-    if evidence_type == "category_opportunity":
-        row = conn.execute(
-            """SELECT id FROM prospect_evidence
-               WHERE candidate_id=? AND product_code IS NULL AND evidence_type=?
-                 AND source_url=? AND source_title IS ?
-               LIMIT 1""",
-            (candidate_id, evidence_type, source_url, source_title),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            """SELECT id FROM prospect_evidence
-               WHERE candidate_id=? AND product_code IS ? AND evidence_type=? AND source_url=?
-               LIMIT 1""",
-            (candidate_id, product_code, evidence_type, source_url),
-        ).fetchone()
-    if row:
-        return False
-    now = now_str()
-    conn.execute(
-        """INSERT INTO prospect_evidence
-           (id,candidate_id,product_code,evidence_type,source_url,source_title,raw_text,
-            confidence,metadata_json,provenance,observed_at,created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            evidence_gen.next(), candidate_id, product_code, evidence_type, source_url,
-            source_title, raw_text, confidence,
-            json.dumps(metadata or {}, ensure_ascii=False), provenance, now, now,
-        ),
-    )
-    return True
+    from prospect_discovery_repository import DiscoveryRepository
+    return DiscoveryRepository(conn,dialect="sqlite").evidence_once(evidence_gen.next,
+        candidate_id=candidate_id,product_code=product_code,evidence_type=evidence_type,
+        source_url=source_url,source_title=source_title,raw_text=raw_text,confidence=confidence,
+        metadata=metadata,provenance=provenance)
 
 
 def _insert_category_opportunity_once(
@@ -1181,53 +1154,8 @@ def _insert_candidate_signal_once(
 
 
 def _upsert_existing_match(conn, match_gen: IdGen, candidate_id: str, match: dict) -> bool:
-    product_code = str(match.get("product_code") or "").strip()
-    if not product_code:
-        return False
-    incoming_type = str(match.get("match_type") or "weak")
-    incoming_score = int(match.get("match_score") or 0)
-    incoming_count = int(match.get("evidence_count") or 0)
-    row = conn.execute(
-        """SELECT * FROM prospect_product_matches
-           WHERE candidate_id=? AND product_code=?""",
-        (candidate_id, product_code),
-    ).fetchone()
-    now = now_str()
-    if not row:
-        conn.execute(
-            """INSERT INTO prospect_product_matches
-               (id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (
-                match_gen.next(), candidate_id, product_code, incoming_type, incoming_score,
-                match.get("reason") or "", incoming_count, now, now,
-            ),
-        )
-        return True
-    current = dict(row)
-    stronger = (
-        _MATCH_RANK.get(incoming_type, 1) > _MATCH_RANK.get(str(current.get("match_type") or "weak"), 1)
-        or (
-            _MATCH_RANK.get(incoming_type, 1) == _MATCH_RANK.get(str(current.get("match_type") or "weak"), 1)
-            and incoming_score > int(current.get("match_score") or 0)
-        )
-    )
-    better_count = incoming_count > int(current.get("evidence_count") or 0)
-    if stronger or better_count:
-        conn.execute(
-            """UPDATE prospect_product_matches
-               SET match_type=?,match_score=?,reason=?,evidence_count=?,updated_at=?
-               WHERE id=?""",
-            (
-                incoming_type if stronger else current.get("match_type"),
-                incoming_score if stronger else int(current.get("match_score") or 0),
-                (match.get("reason") or current.get("reason") or "") if stronger else current.get("reason"),
-                max(incoming_count, int(current.get("evidence_count") or 0)),
-                now, current["id"],
-            ),
-        )
-        return True
-    return False
+    from prospect_discovery_repository import DiscoveryRepository
+    return DiscoveryRepository(conn,dialect="sqlite").upsert_match(match_gen.next,candidate_id,match)
 
 
 def _enrich_existing_prospect(

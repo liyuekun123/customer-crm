@@ -106,6 +106,99 @@ def run(admin,root,source):
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Score role must not promote")
                 assert admin.execute("SELECT count(*) FROM p3_prospect.customers").fetchone()[0]==0;checks+=1
+        from postgres_prospect_discovery import PrivateProspectDiscovery
+        from prospect_discovery_repository import DiscoveryRepository,INSERT_FIELDS
+        import prospect_discovery_service as D
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        discovery_password=secrets.token_urlsafe(32)
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+            admin.execute(sql.SQL("CREATE ROLE p3_prospect_discovery LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(discovery_password)))
+            admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_prospect_discovery")
+            admin.execute("GRANT SELECT ON prospect_candidates,prospect_product_matches,prospect_contacts,prospect_evidence,discovery_products,prospect_scores,discovery_runs TO p3_prospect_discovery")
+            admin.execute("GRANT SELECT(id,domain,norm_name,aliases) ON customers TO p3_prospect_discovery")
+            for table in INSERT_FIELDS:
+                admin.execute(sql.SQL("GRANT INSERT ({}) ON {} TO p3_prospect_discovery").format(
+                    sql.SQL(",").join(map(sql.Identifier,INSERT_FIELDS[table])),sql.Identifier(table)))
+            admin.execute("GRANT UPDATE(match_type,match_score,reason,evidence_count,updated_at) ON prospect_product_matches TO p3_prospect_discovery")
+            admin.execute("GRANT INSERT,UPDATE ON prospect_scores TO p3_prospect_discovery")
+            admin.execute("INSERT INTO discovery_runs(id,status) VALUES('fixture-discovery','running')")
+            admin.execute("INSERT INTO customers(id,name,norm_name,domain,aliases) VALUES('CRM-SYN','Existing Polymers Ltd','existing polymers','existing.example','[\"Syn Alias\"]')")
+            admin.execute("INSERT INTO prospect_candidates(id,company_name,normalized_name) VALUES('domainless','Domainless Polymer','domainless polymer')")
+        local.execute("INSERT INTO customers(id,name,norm_name,domain,aliases) VALUES('CRM-SYN','Existing Polymers Ltd','existing polymers','existing.example','[\"Syn Alias\"]')")
+        local.execute("INSERT INTO prospect_candidates(id,company_name,normalized_name) VALUES('domainless','Domainless Polymer','domainless polymer')")
+        local.commit()
+        discovery_checks=0
+        with RuntimePool(root,"p3_prospect_discovery",discovery_password,max_size=4,timeout=5) as pool:
+            discovery=PrivateProspectDiscovery(pool)
+            for name,url in (("Synthetic valid","https://valid.example/"),("Existing Polymers Ltd","https://existing.example/"),
+                    ("Existing Polymers Ltd","https://different.example/"),("Domainless Polymer","https://new-domain.example/"),
+                    ("Syn Alias",None),("About Us","https://unknown.example/")):
+                expected=D.dedup_candidate(local,company_name=name,website=url)
+                assert discovery.dedup(company_name=name,website=url)==expected;discovery_checks+=1
+            def intake(name="FictPolymer Ltd",host="fictpolymer.example",pages=None,**kw):
+                return discovery.persist_official_pages(run_id="fixture-discovery",researched_name=name,
+                    website="https://"+host+"/",target_country="India",
+                    pages=pages if pages is not None else [{"url":"https://"+host+"/","page_type":"homepage",
+                        "text":name+". We manufacture masterbatch in India using AO-1010 antioxidant."}],**kw)
+            first=intake()
+            assert first["status"]=="created" and first["evidence_added"]==2 and first["matches_changed"]==1,first;discovery_checks+=1
+            cid=first["candidate_id"]
+            assert intake()=={**first,"status":"existing","evidence_added":0,"matches_changed":0};discovery_checks+=1
+            assert admin.execute("SELECT discovery_status FROM p3_prospect.prospect_candidates WHERE id=%s",(cid,)).fetchone()[0]=="discovered";discovery_checks+=1
+            assert admin.execute("SELECT count(*) FROM p3_prospect.prospect_evidence WHERE candidate_id=%s",(cid,)).fetchone()[0]==2;discovery_checks+=1
+            assert admin.execute("SELECT total_score FROM p3_prospect.prospect_scores WHERE candidate_id=%s",(cid,)).fetchone()[0]==first["v2_score"];discovery_checks+=1
+            more=intake(pages=[{"url":"https://fictpolymer.example/","page_type":"homepage","text":"FictPolymer Ltd. We manufacture masterbatch in India using AO-1010 antioxidant."},
+                {"url":"https://fictpolymer.example/products","page_type":"product","text":"AO-1010 antioxidant"}])
+            assert more["status"]=="existing" and more["evidence_added"]==2 and more["matches_changed"]==1,more;discovery_checks+=1
+            assert admin.execute("SELECT evidence_count FROM p3_prospect.prospect_product_matches WHERE candidate_id=%s",(cid,)).fetchone()[0]==2;discovery_checks+=1
+            assert intake(name="Existing Polymers Ltd",host="existing.example")["status"]=="existing_crm_customer";discovery_checks+=1
+            assert intake(name="Domainless Polymer",host="new-domain.example")["status"]=="duplicate_requires_review";discovery_checks+=1
+            assert intake(name="Different Polymer Ltd",host="fictpolymer.example")["status"]=="duplicate_requires_review";discovery_checks+=1
+            assert intake(name="NoMatch Polymer Ltd",host="nomatch.example",pages=[
+                {"url":"https://nomatch.example/","page_type":"homepage","text":"NoMatch Polymer Ltd. We manufacture plastic products in India."}])["status"]=="no_specific_match";discovery_checks+=1
+            try:
+                discovery.persist_official_pages(run_id="missing",researched_name="FictPolymer Ltd",
+                    website="https://fictpolymer.example/",target_country="India",
+                    pages=[{"url":"https://fictpolymer.example/","page_type":"homepage","text":"FictPolymer Ltd. We manufacture masterbatch in India using AO-1010 antioxidant."}])
+            except ValueError:discovery_checks+=1
+            else:raise AssertionError("Missing run accepted")
+            try:intake(pages=[{"url":"https://foreign.example/","page_type":"homepage","text":"Synthetic"}])
+            except ValueError:discovery_checks+=1
+            else:raise AssertionError("Cross-domain evidence accepted")
+            # Common insert/update rules with NULL-safe keys and evidence count.
+            local.execute("INSERT INTO prospect_candidates(id,company_name) VALUES('evidence-parity','Synthetic evidence')")
+            with admin.transaction():
+                admin.execute("INSERT INTO p3_prospect.prospect_candidates(id,company_name) VALUES('evidence-parity','Synthetic evidence')")
+            for marker,conn in (("sqlite",local),):
+                repo=DiscoveryRepository(conn,dialect=marker)
+                with pool.transaction() as c:
+                    pg=DiscoveryRepository(c,dialect="postgresql")
+                    for i,title in enumerate(("AO category","HALS category","AO category")):
+                        kw=dict(candidate_id="evidence-parity",product_code=None,evidence_type="category_opportunity",
+                            source_url="https://example.invalid/category",source_title=title,raw_text="Synthetic",confidence=.5)
+                        assert repo.evidence_once(lambda:f"test-category-{i}",**kw)==pg.evidence_once(lambda:f"test-category-{i}",**kw);discovery_checks+=1
+                    for i,(typ,score,count) in enumerate((("medium",25,1),("strong",40,2),("medium",25,3),("weak",5,1))):
+                        m={"product_code":"AO-1010","match_type":typ,"match_score":score,"reason":typ,"evidence_count":count}
+                        assert repo.upsert_match(lambda:f"test-match-{i}","evidence-parity",m)==pg.upsert_match(lambda:f"test-match-{i}","evidence-parity",m);discovery_checks+=1
+                    assert tuple(c.execute("SELECT match_type,match_score,evidence_count FROM prospect_product_matches WHERE candidate_id='evidence-parity'").fetchone())==("strong",40,3);discovery_checks+=1
+            gate=threading.Barrier(2)
+            def race(_):
+                gate.wait()
+                return intake(name="RacePolymer Ltd",host="racepolymer.example")
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                race_results=list(ex.map(race,range(2)))
+            assert sorted(x["status"] for x in race_results)==["created","existing"];discovery_checks+=1
+            assert len({x["candidate_id"] for x in race_results})==1;discovery_checks+=1
+            with admin.transaction():
+                admin.execute("ALTER TABLE p3_prospect.prospect_evidence ADD CONSTRAINT fixture_discovery_failure CHECK(source_url<>'https://rollbackpolymer.example/')")
+            try:intake(name="RollbackPolymer Ltd",host="rollbackpolymer.example")
+            except errors.CheckViolation:discovery_checks+=1
+            else:raise AssertionError("Expected atomic evidence rollback")
+            assert not admin.execute("SELECT 1 FROM p3_prospect.prospect_candidates WHERE domain='rollbackpolymer.example'").fetchone();discovery_checks+=1
+            assert admin.execute("SELECT count(*) FROM p3_prospect.customers").fetchone()[0]==1;discovery_checks+=1
+        print(json.dumps({"prospect_discovery_checks":discovery_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

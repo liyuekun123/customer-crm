@@ -608,6 +608,11 @@ def normalize_candidate_identity(company_name: str | None, website: str | None) 
 
 
 def dedup_candidate(conn, *, company_name: str | None, website: str | None) -> dict:
+    from prospect_discovery_repository import DiscoveryRepository
+    return dedup_from_repository(DiscoveryRepository(conn,dialect="sqlite"),company_name=company_name,website=website)
+
+
+def dedup_from_repository(repo, *, company_name: str | None, website: str | None) -> dict:
     """Do not merge different websites just because a search title repeats.
 
     "About Us" and "Masterbatch Manufacturer" can be the title of hundreds
@@ -618,24 +623,15 @@ def dedup_candidate(conn, *, company_name: str | None, website: str | None) -> d
     domain, normalized = ident["domain"], ident["normalized_name"]
 
     if domain:
-        row = conn.execute(
-            "SELECT id FROM prospect_candidates WHERE domain=? ORDER BY id LIMIT 1", (domain,)
-        ).fetchone()
+        row = repo.prospect_domain(domain)
         if row:
             return {**ident, "status": "possible_duplicate", "prospect_id": row["id"], "crm_customer_id": None}
     identity_ok=not company_identity_quality(company_name,domain)["suspicious"]
     if normalized and identity_ok:
         if domain:
-            row = conn.execute(
-                """SELECT id FROM prospect_candidates WHERE normalized_name=?
-                   AND (domain IS NULL OR trim(domain)='') ORDER BY id LIMIT 1""",
-                (normalized,)
-            ).fetchone()
+            row = repo.prospect_name(normalized,without_domain=True)
         else:
-            row = conn.execute(
-                "SELECT id FROM prospect_candidates WHERE normalized_name=? ORDER BY id LIMIT 1",
-                (normalized,)
-            ).fetchone()
+            row = repo.prospect_name(normalized,without_domain=False)
         if row:
             return {**ident, "status": "possible_duplicate", "prospect_id": row["id"], "crm_customer_id": None}
 
@@ -644,12 +640,10 @@ def dedup_candidate(conn, *, company_name: str | None, website: str | None) -> d
     # identities until an authoritative company relationship is verified.
     crm_id = None
     if domain:
-        existing=conn.execute(
-            "SELECT id FROM customers WHERE domain=? ORDER BY id LIMIT 1",(domain,)
-        ).fetchone()
+        existing=repo.customer_domain(domain)
         crm_id=existing["id"] if existing else None
     elif identity_ok:
-        crm_id=find_customer(conn,name=company_name)
+        crm_id=repo.customer_name(company_name)
     if crm_id:
         return {**ident, "status": "existing_crm_customer", "prospect_id": None, "crm_customer_id": crm_id}
     return {**ident, "status": "new", "prospect_id": None, "crm_customer_id": None}
