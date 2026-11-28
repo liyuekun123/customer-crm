@@ -441,6 +441,64 @@ def run(admin,root,source):
                     assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='lf-rollback'").fetchone())==("open","claimed");checks+=1
                     assert not admin.execute("SELECT 1 FROM p3_task_claim.tasks WHERE source_task_id='lf-rollback'").fetchone();checks+=1
                     assert not admin.execute("SELECT 1 FROM p3_task_claim.task_claim_operations WHERE operation_id='lf-failure:roll'").fetchone();checks+=1
+                import postgres_p3_pause as PAUSE_SCHEMA
+                from postgres_pause_worker import PrivatePauseWorker
+                with admin.transaction():
+                    PAUSE_SCHEMA.install(admin)
+                    for name,status,typ,action in (
+                        ("pause-ok","已发邮件","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-rule","已发WhatsApp","pause_if_no_reply","无新变化则暂停"),
+                        ("pause-quote","样品/报价中","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-evidence","已发邮件","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-opportunity","已发邮件","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-other","已发邮件","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-draft","已发邮件","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-changed","已发邮件","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-rollback","已双渠道发送","internal_review","内部复核，无新变化则暂停"),
+                        ("pause-no-explicit","已发邮件","internal_review","内部复核是否出现新项目"),
+                    ):
+                        admin.execute("INSERT INTO customers(id,name,status) VALUES(%s,%s,%s)",(name,name,status))
+                        policy=TRP.normalize_task_rule(task_type=typ,policy={"on_no_reply":"pause_customer","requires_approval":False},
+                            requires_approval=False)["policy_json"]
+                        admin.execute("""INSERT INTO tasks(id,customer_id,action,kind,is_send,status,processing_state,worker_state,
+                            task_type,rule_version,policy_json,requires_approval,auto_policy,due_date,created_at,updated_at)
+                            VALUES(%s,%s,%s,'action',0,'open','idle','auto_ready',%s,'task-rule-v1',%s,0,
+                            'pause_customer',%s,%s,%s)""",(name,name,action,typ,policy,due,early,due))
+                    admin.execute("""INSERT INTO change_log(entity,entity_id,field,actor,new_value,changed_at)
+                       VALUES('customers','pause-evidence','notes','web','synthetic new evidence',%s)""",(future,))
+                    admin.execute("INSERT INTO sales_opportunities(id,customer_id,title,stage,created_at,updated_at) VALUES('pause-opp-fixture','pause-opportunity','Synthetic opportunity','researching',%s,%s)",(early,early))
+                    admin.execute("INSERT INTO tasks(id,customer_id,action,status,kind) VALUES('pause-other-work','pause-other','Synthetic separate task','open','action')")
+                    admin.execute("INSERT INTO email_outbox(id,customer_id,status,approval_status) VALUES('pause-draft-fixture','pause-draft','draft','awaiting_approval')")
+                pause=PrivatePauseWorker(repo,executor.reader)
+                for tid in ("pause-quote","pause-evidence","pause-opportunity","pause-other","pause-draft","pause-no-explicit"):
+                    assert not pause.run_one([(tid,due)],worker="pause",run="pause-run",request_id=tid)["executed"],tid;checks+=1
+                    assert admin.execute("SELECT processing_state FROM p3_task_claim.tasks WHERE id=%s",(tid,)).fetchone()[0]=="idle";checks+=1
+                result=pause.run_one([("pause-ok",due)],worker="pause",run="pause-run",request_id="pause-ok")
+                assert result["executed"] and result["customer_status_before"]=="已发邮件",result;checks+=1
+                assert admin.execute("SELECT status FROM p3_task_claim.customers WHERE id='pause-ok'").fetchone()[0]=="暂停";checks+=1
+                assert tuple(admin.execute("SELECT status,processing_state,claimed_by FROM p3_task_claim.tasks WHERE id='pause-ok'").fetchone())==("done","done",None);checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE entity_id='pause-ok' AND worker_run_id='pause-run'").fetchone()[0]==2;checks+=1
+                assert not pause.run_one([("pause-ok",due)],worker="pause",run="pause-run",request_id="pause-ok")["executed"];checks+=1
+                result=pause.run_one([("pause-rule",due)],worker="pause",run="pause-run",request_id="pause-rule")
+                assert result["executed"] and result["customer_status_before"]=="已发WhatsApp";checks+=1
+                claim=repo.claim([("pause-changed",due)],worker="pause",run="pause-run",request_id="pause-changed")
+                assert claim["state"]=="claimed"
+                with admin.transaction():
+                    admin.execute("""INSERT INTO p3_task_claim.change_log(entity,entity_id,field,actor,new_value,changed_at)
+                        VALUES('customers','pause-changed','notes','web','synthetic new evidence',%s)""",(future,))
+                assert not pause.finish_claim("pause-changed",claim["token"],worker="pause",run="pause-run",request_id="pause-changed")["executed"];checks+=1
+                assert admin.execute("SELECT status FROM p3_task_claim.customers WHERE id='pause-changed'").fetchone()[0]=="已发邮件";checks+=1
+                with admin.transaction():
+                    admin.execute("ALTER TABLE p3_task_claim.change_log ADD CONSTRAINT fixture_pause_failure CHECK(NOT (entity='customers' AND entity_id='pause-rollback'))")
+                try:queue.run_pause(pause,worker="pause",run="pause-run",request_id="pause-failure")
+                except errors.CheckViolation:checks+=1
+                else:raise AssertionError("Expected customer audit rollback")
+                with admin.transaction():
+                    admin.execute("ALTER TABLE p3_task_claim.change_log DROP CONSTRAINT fixture_pause_failure")
+                    assert admin.execute("SELECT status FROM p3_task_claim.customers WHERE id='pause-rollback'").fetchone()[0]=="已双渠道发送";checks+=1
+                    assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='pause-rollback'").fetchone())==("open","claimed");checks+=1
+                    assert not admin.execute("SELECT 1 FROM p3_task_claim.change_log WHERE entity_id='pause-rollback' AND worker_run_id='pause-run'").fetchone();checks+=1
+                    assert not admin.execute("SELECT 1 FROM p3_task_claim.task_claim_operations WHERE operation_id='pause-failure:pause'").fetchone();checks+=1
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

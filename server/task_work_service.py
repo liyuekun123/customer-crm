@@ -3575,17 +3575,11 @@ def _new_timeline_event_since_task(context: dict) -> bool:
     return False
 
 
-def _safe_pause_customer_and_close_task(
-    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
-) -> dict:
+def pause_block_reason(context,facts):
     task = context["task"]
     customer = context["customer"]
     if not _explicit_pause_requested(task):
-        return {
-            "executed": False,
-            "action": "pause_deferred",
-            "reason": "pause_not_explicit_in_task",
-        }
+        return "pause_not_explicit_in_task"
     if any((
         facts.get("reply_exists"),
         facts.get("bounce_exists"),
@@ -3596,18 +3590,22 @@ def _safe_pause_customer_and_close_task(
         facts.get("awaiting_approval"),
         _new_timeline_event_since_task(context),
     )):
-        return {
-            "executed": False,
-            "action": "pause_deferred",
-            "reason": "new_customer_evidence_exists",
-        }
+        return "new_customer_evidence_exists"
     old_status = str(customer.get("status") or "")
     if old_status not in _PAUSABLE_CUSTOMER_STATUSES:
-        return {
-            "executed": False,
-            "action": "pause_deferred",
-            "reason": f"customer_status_not_pausable:{old_status}",
-        }
+        return f"customer_status_not_pausable:{old_status}"
+    return None
+
+
+def _safe_pause_customer_and_close_task(
+    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
+) -> dict:
+    task=context["task"]
+    customer=context["customer"]
+    reason=pause_block_reason(context,facts)
+    if reason:
+        return {"executed":False,"action":"pause_deferred","reason":reason}
+    old_status=str(customer.get("status") or "")
 
     now = now_str()
     cur = conn.execute(

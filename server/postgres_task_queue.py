@@ -70,3 +70,12 @@ class PrivateTaskQueue:
         candidates=[(x["id"],x["updated_at"]) for x in snap["items"] if x["queue"]=="auto_due"
                     and x.get("task_type")=="low_frequency_review"]
         return executor.run_one(candidates,worker=worker,run=run,request_id=request_id)
+
+    def run_pause(self,executor,*,worker,run,request_id):
+        from postgres_pause_worker import PrivatePauseWorker
+        if not isinstance(executor,PrivatePauseWorker) or executor.reader is not self.reader:
+            raise ValueError("Executor must share queue context reader")
+        snap=self.snapshot()
+        candidates=[(x["id"],x["updated_at"]) for x in snap["items"] if x["queue"]=="auto_due"
+                    and x.get("task_type") in {"pause_if_no_reply","internal_review"}]
+        return executor.run_one(candidates,worker=worker,run=run,request_id=request_id)
