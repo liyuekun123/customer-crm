@@ -79,8 +79,9 @@ class PrivatePostgresCheckpoints:
         sid=f"{rid}:{index:02d}"
         with self.pool.transaction() as c:
             self._active(c,rid)
-            previous=c.execute("SELECT step_index,status FROM worker_orchestrator_steps WHERE run_id=%s ORDER BY step_index",(rid,)).fetchall()
-            if [tuple(r) for r in previous]!=[(i,"completed") for i in range(1,index)]:
+            previous=c.execute("SELECT step_index,status,error FROM worker_orchestrator_steps WHERE run_id=%s ORDER BY step_index",(rid,)).fetchall()
+            if len(previous)!=index-1 or any(r[0]!=i or not (r[1]=="completed" or
+                    (r[1]=="failed" and str(r[2] or "").startswith("partial_failure:"))) for i,r in enumerate(previous,1)):
                 raise CheckpointConflict("Missing or unresolved previous checkpoint")
             self._execute(c,START,id=sid,run=rid,idx=index,name=self.steps[index-1],stamp=stamp)
             return sid
@@ -88,6 +89,10 @@ class PrivatePostgresCheckpoints:
     def finish(self,rid,index,*,status,duration,result,error,stamp):
         if status not in ("completed","failed") or type(duration) is not int or duration<0:
             raise ValueError("Invalid terminal checkpoint")
+        if status=="failed" and str(error or "").startswith("partial_failure:"):
+            from worker_orchestrator_service import partial_failures
+            if result.get("ok") is not True or not partial_failures(result):
+                raise CheckpointConflict("Partial failure requires explicit result evidence")
         from orchestrator_log_codec import encode_step
         import json
         if type(index) is not int or not 1<=index<=len(self.steps):raise ValueError("Invalid step")
@@ -101,18 +106,24 @@ class PrivatePostgresCheckpoints:
                 SELECT count(*) FROM worker_orchestrator_steps WHERE run_id=%s AND status='completed'),updated_at=%s WHERE id=%s""",
                 (rid,stamp,rid))
 
-    def close(self,rid,*,status,reason,stamp):
+    def close(self,rid,*,status,reason,stamp,drained=False,payload=None):
         if status not in ("completed","failed"):raise ValueError("Invalid terminal run status")
         with self.pool.transaction() as c:
             self._active(c,rid)
-            rows=c.execute("SELECT step_index,status FROM worker_orchestrator_steps WHERE run_id=%s ORDER BY step_index",(rid,)).fetchall()
+            rows=c.execute("SELECT step_index,status,error,step_name FROM worker_orchestrator_steps WHERE run_id=%s ORDER BY step_index",(rid,)).fetchall()
             if any(r[1]=="running" for r in rows):raise CheckpointConflict("Unresolved external step")
-            if status=="completed" and [tuple(r) for r in rows]!=[(i,"completed") for i in range(1,len(self.steps)+1)]:
+            if status=="completed" and (any(r[1]!="completed" for r in rows) or
+                    (not drained and len(rows)!=len(self.steps))):
                 raise CheckpointConflict("Incomplete run")
-            if status=="failed":
-                if not reason:raise ValueError("Failure reason required")
+            if status=="failed" or drained:
+                if status=="failed" and not reason:raise ValueError("Failure reason required")
                 seen={r[0] for r in rows}
                 for i,name in enumerate(self.steps,1):
-                    if i not in seen:self._execute(c,SKIP,id=f"{rid}:{i:02d}",run=rid,idx=i,name=name,stamp=stamp,reason=reason)
-            c.execute("UPDATE worker_orchestrator_runs SET status=%s,finished_at=%s,error=%s,updated_at=%s WHERE id=%s",
-                      (status,stamp,reason,stamp,rid))
+                    if i not in seen:self._execute(c,SKIP,id=f"{rid}:{i:02d}",run=rid,idx=i,name=name,stamp=stamp,
+                                                  reason="release_drain" if drained else reason)
+            import json
+            c.execute("""UPDATE worker_orchestrator_runs SET status=%s,finished_at=%s,error=%s,updated_at=%s,
+                stopped_after=%s,result_json=%s WHERE id=%s""",
+                (status,stamp,reason if status=="failed" else None,stamp,
+                 rows[-1][3] if rows and (drained or (status=="failed" and len(rows)<len(self.steps))) else None,
+                 json.dumps(payload or {},ensure_ascii=False,default=str),rid))

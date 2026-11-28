@@ -21,6 +21,7 @@ from typing import Any, Callable
 from db import IdGen, get_conn, now_str
 import orchestrator_log_codec as LOG_CODEC
 import orchestrator_checkpoint_repository as CHECKPOINTS
+from orchestrator_priority_policy import prospect_priority
 import sqlite_connection_policy as SQLITE
 import orchestrator_log_lifecycle as LOG_LIFECYCLE
 import approval_budget_service as ABS
@@ -1826,8 +1827,10 @@ def _step_prospect_worker(limit: int) -> dict:
     approval_count = int(approval_budget["counts"]["total"])
     slots = int(approval_budget["remaining"]["total"])
 
-    if provider_retry > 0:
-        if slots <= 0:
+    priority_action,selected_limit,_=prospect_priority(provider_retry=provider_retry,slots=slots,
+        limit=max(1,min(int(limit or DEFAULT_LIMIT),20)))
+    if priority_action in ("provider_cap","provider_retry"):
+        if priority_action=="provider_cap":
             return {
                 "ok": True,
                 "action": "paused_provider_retry_approval_cap",
@@ -1838,11 +1841,6 @@ def _step_prospect_worker(limit: int) -> dict:
                 "approval_cap": approval_budget["caps"]["total"],
                 "approval_budget": approval_budget,
             }
-        selected_limit = min(
-            max(1, min(int(limit or DEFAULT_LIMIT), 20)),
-            provider_retry,
-            slots,
-        )
         out = _provider_isolated(
             "prospect_provider_retry",
             lambda: AWS.process_batch(selected_limit, provider_only=True),
@@ -1864,7 +1862,10 @@ def _step_prospect_worker(limit: int) -> dict:
         limit=1000,
     )
     due_gate_count = len(CONV.gate_candidates(gate))
-    if due_gate_count > 0:
+    priority_action,_,priority_lane=prospect_priority(provider_retry=0,slots=slots,
+        limit=max(1,min(int(limit or DEFAULT_LIMIT),20)),due_gate_count=due_gate_count,
+        controller_enabled=DAILY_ACQ_STATE.CONTROLLER_ENABLED,contacts=int(counts.get("contacts") or 0))
+    if priority_action=="existing_gate":
         return {
             "ok": True,
             "action": "deferred_for_existing_customer_gate",
@@ -1874,7 +1875,7 @@ def _step_prospect_worker(limit: int) -> dict:
             "reason": "existing_customer_gate_recovery_precedes_new_prospect_research",
         }
 
-    if DAILY_ACQ_STATE.CONTROLLER_ENABLED:
+    if priority_action=="daily_acquisition":
         return {
             "ok": True,
             "action": "deferred_new_prospect_to_daily_acquisition",
@@ -1898,11 +1899,7 @@ def _step_prospect_worker(limit: int) -> dict:
     )
     return {
         **out,
-        "priority_lane": (
-            "P2"
-            if int(counts.get("contacts") or 0) > 0
-            else "P3"
-        ),
+        "priority_lane": priority_lane,
         "priority_policy": PRIORITY_VERSION,
     }
 
