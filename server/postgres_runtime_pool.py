@@ -35,6 +35,43 @@ class OutcomeUnknown(RuntimeError):
     """Commit transport failed: reconcile durable evidence; never replay."""
 
 
+PROCUREMENT_WORKER_LOCK=76431006
+
+
+@contextmanager
+def _transaction_on(conn,*,read_only=False):
+    body_finished=False
+    try:
+        with conn.transaction():
+            if read_only:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            else:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
+            yield conn
+            body_finished=True
+    except BaseException as exc:
+        if body_finished and (conn.broken or error_kind(exc) in {"connection_lost","statement_outcome_unknown"}):
+            raise OutcomeUnknown("Commit outcome unknown; reconcile, do not retry") from exc
+        raise
+
+
+class _ProcurementWorkerSession:
+    """Isolated connection lease; never changes backend or retries work."""
+    def __init__(self,conn):
+        self._conn=conn
+        self._active=True
+
+    @contextmanager
+    def transaction(self,*,read_only=False):
+        from psycopg.pq import TransactionStatus
+        if not self._active or self._conn.closed or self._conn.broken:
+            raise RuntimeError("Procurement worker session unavailable")
+        if self._conn.info.transaction_status!=TransactionStatus.IDLE:
+            raise RuntimeError("Procurement worker transaction already active")
+        with _transaction_on(self._conn,read_only=read_only) as conn:
+            yield conn
+
+
 def error_kind(exc):
     from psycopg import OperationalError
     from psycopg_pool import PoolTimeout, TooManyRequests
@@ -110,17 +147,35 @@ class RuntimePool:
         # Raw cursor use only within a repository-owned transaction; callers
         # must not issue COMMIT/ROLLBACK or transaction control themselves.
         conn=self._pool.getconn()
-        body_finished=False
         try:
-            with conn.transaction():
-                if read_only:
-                    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                else:
-                    conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
-                yield conn
-                body_finished=True
-        except BaseException as exc:
-            if body_finished and (conn.broken or error_kind(exc) in {"connection_lost","statement_outcome_unknown"}):
-                raise OutcomeUnknown("Commit outcome unknown; reconcile, do not retry") from exc
-            raise
+            with _transaction_on(conn,read_only=read_only) as leased:
+                yield leased
         finally:self._pool.putconn(conn)
+
+    @contextmanager
+    def procurement_worker_session(self):
+        """Candidate cross-transaction mutex for original procurement Worker.
+
+        Isolated rehearsal only; not authorization to run business operations.
+        A busy lock yields None, as the original nonblocking file lock does.
+        No open transaction during a gap between transactions.
+        """
+        conn=self._pool.getconn()
+        session=None
+        held=False
+        try:
+            held=bool(conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0])
+            if held:session=_ProcurementWorkerSession(conn)
+            yield session
+        finally:
+            if session is not None:session._active=False
+            try:
+                if held and not conn.closed and not conn.broken:
+                    if not conn.execute("SELECT pg_catalog.pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]:
+                        raise RuntimeError("Procurement worker lock lost")
+            except BaseException:
+                # Never return a session with ambiguous ownership to the pool.
+                conn.close()
+                raise
+            finally:
+                self._pool.putconn(conn)

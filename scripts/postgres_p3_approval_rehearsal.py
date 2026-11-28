@@ -175,6 +175,64 @@ def change(s,config,mode,caps):
 def run(root,admin,s,bin_dir,*,source_path=None):
     report,passwords=setup(admin,s,source_path=source_path);authenticate(root,bin_dir)
     with RuntimePool(root,WORKER,passwords[WORKER],max_size=4,max_waiting=16) as pool, RuntimePool(root,ADMIN,passwords[ADMIN],max_size=2) as config:
+        # Exercise the connection/lock contract only using the existing
+        # internal test role. No Provider access or new grants.
+        worker_session_checks=0
+        with pool.procurement_worker_session() as lease:
+            assert lease is not None;worker_session_checks+=1
+            with lease.transaction() as p:
+                pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+                assert p.execute("SHOW transaction_isolation").fetchone()[0]=="read committed";worker_session_checks+=1
+                try:
+                    with lease.transaction():pass
+                except RuntimeError:worker_session_checks+=1
+                else:raise AssertionError("Nested worker transaction accepted")
+            assert admin.execute("SELECT state FROM pg_stat_activity WHERE pid=%s",(pid,)).fetchone()[0]=="idle";worker_session_checks+=1
+            with pool.procurement_worker_session() as other:
+                assert other is None;worker_session_checks+=1
+            with lease.transaction(read_only=True) as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;worker_session_checks+=1
+                assert p.execute("SHOW transaction_read_only").fetchone()[0]=="on";worker_session_checks+=1
+                assert p.execute("SHOW transaction_isolation").fetchone()[0]=="repeatable read";worker_session_checks+=1
+            try:
+                with lease.transaction():raise ValueError("fixture rollback")
+            except ValueError:worker_session_checks+=1
+            with pool.procurement_worker_session() as other:
+                assert other is None;worker_session_checks+=1
+        try:
+            with lease.transaction():pass
+        except RuntimeError:worker_session_checks+=1
+        else:raise AssertionError("Released worker session reused")
+        try:
+            with pool.procurement_worker_session() as other:
+                assert other is not None;worker_session_checks+=1
+                raise ValueError("fixture exit")
+        except ValueError:pass
+        with pool.procurement_worker_session() as other:
+            assert other is not None;worker_session_checks+=1
+        from postgres_runtime_pool import PROCUREMENT_WORKER_LOCK
+        assert admin.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]==0;worker_session_checks+=1
+        import psycopg
+        with pool.procurement_worker_session() as lost:
+            assert lost is not None
+            with lost.transaction() as p:
+                lost_pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+            assert admin.execute("SELECT pg_terminate_backend(%s,5000)",(lost_pid,)).fetchone()[0]
+            # Connection loss in a transaction gap must never borrow a
+            # replacement connection for this same logical Worker run.
+            try:
+                with lost.transaction():raise AssertionError("Lost session executed work")
+            except psycopg.OperationalError:worker_session_checks+=1
+            else:raise AssertionError("Lost session accepted a transaction")
+            try:
+                with lost.transaction():raise AssertionError("Lost session executed work again")
+            except RuntimeError:worker_session_checks+=1
+            else:raise AssertionError("Lost session was reused")
+        with pool.procurement_worker_session() as next_run:
+            assert next_run is not None
+            with next_run.transaction() as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]!=lost_pid
+            worker_session_checks+=1
         import lanjing_procurement_contact_research_service as RESEARCH
         import prospect_research_continuity as CONT
         procurement_config_checks=0
@@ -331,7 +389,7 @@ def run(root,admin,s,bin_dir,*,source_path=None):
         except ValueError:pass
         with config.transaction(read_only=True) as p:assert PostgresApprovalRepository(p).config()==before
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],full_response_comparisons=comparisons,
-            procurement_config_checks=procurement_config_checks,prospect_config_checks=prospect_config_checks,
+            procurement_config_checks=procurement_config_checks,prospect_config_checks=prospect_config_checks,worker_session_checks=worker_session_checks,
             draft_insert_contracts=3,hold_cas_cases=4,concurrent_attempts=24,admitted=5,cap_rejections=19,
             personal_attempts=24,personal_admitted=expected,personal_final_each=cap,draft_rollback=True,
             config_lock_serialized=True,config_history_rollback=True,permissions_denied=denials,resume_fail_closed=True,stale_transaction_lock_refused=True,production_rows=0)),flush=True)
