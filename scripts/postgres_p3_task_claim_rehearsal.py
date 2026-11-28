@@ -499,6 +499,70 @@ def run(admin,root,source):
                     assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='pause-rollback'").fetchone())==("open","claimed");checks+=1
                     assert not admin.execute("SELECT 1 FROM p3_task_claim.change_log WHERE entity_id='pause-rollback' AND worker_run_id='pause-run'").fetchone();checks+=1
                     assert not admin.execute("SELECT 1 FROM p3_task_claim.task_claim_operations WHERE operation_id='pause-failure:pause'").fetchone();checks+=1
+                from postgres_general_task_worker import PrivateGeneralTaskWorker
+                import postgres_p3_general_task_worker as GENERAL_SCHEMA
+                from postgres_orchestrator_executor import run_private_cycle
+                from orchestrator_checkpoint_repository import PrivatePostgresCheckpoints
+                from worker_orchestrator_service import STEP_ORDER
+                ledger_password=secrets.token_urlsafe(32)
+                with admin.transaction():
+                    GENERAL_SCHEMA.install(admin)
+                    for i,name,typ,kind,action,policy in (
+                        (0,"mix-unadapted","contact_research","action","核实采购联系人",{"requires_approval":False}),
+                        (1,"mix-low","low_frequency_review","waiting",TWS.LOW_FREQUENCY_ACTION,TWS.LOW_FREQUENCY_POLICY),
+                        (2,"mix-pause","internal_review","action","内部复核，无新变化则暂停",{"on_no_reply":"pause_customer","requires_approval":False}),
+                        (3,"mix-review","internal_review","action","内部复核是否出现新项目",{"requires_approval":False}),
+                        (4,"mix-next","internal_review","action","内部复核是否出现新项目",{"requires_approval":False}),
+                    ):
+                        stamp=(TWS._dt(early)-datetime.timedelta(hours=10-i)).strftime("%Y-%m-%d %H:%M:%S")
+                        admin.execute("INSERT INTO customers(id,name,status) VALUES(%s,%s,'已发邮件')",(name,name))
+                        normalized=TRP.normalize_task_rule(task_type=typ,policy=policy,requires_approval=False)["policy_json"]
+                        admin.execute("""INSERT INTO tasks(id,customer_id,action,kind,is_send,status,processing_state,worker_state,
+                            task_type,rule_version,policy_json,requires_approval,due_date,created_at,updated_at)
+                            VALUES(%s,%s,%s,%s,0,'open','idle','auto_ready',%s,'task-rule-v1',%s,0,%s,%s,%s)""",
+                            (name,name,action,kind,typ,normalized,stamp,stamp,stamp))
+                    admin.execute("CREATE SCHEMA p3_worker")
+                    for table in ("worker_orchestrator_runs","worker_orchestrator_steps"):
+                        admin.execute(sql.SQL("CREATE TABLE p3_worker.{} (LIKE p3_task_claim.{} INCLUDING ALL)").format(sql.Identifier(table),sql.Identifier(table)))
+                    admin.execute("ALTER TABLE p3_worker.worker_orchestrator_steps ADD FOREIGN KEY(run_id) REFERENCES p3_worker.worker_orchestrator_runs(id)")
+                    admin.execute(sql.SQL("CREATE ROLE p3_worker_ledger LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(ledger_password)))
+                    admin.execute("GRANT USAGE ON SCHEMA p3_worker TO p3_worker_ledger")
+                    admin.execute("GRANT SELECT,INSERT,UPDATE ON p3_worker.worker_orchestrator_runs,p3_worker.worker_orchestrator_steps TO p3_worker_ledger")
+                general=PrivateGeneralTaskWorker(queue,repo)
+                with RuntimePool(root,"p3_worker_ledger",ledger_password,max_size=2,timeout=5) as ledger_pool:
+                    ledger=PrivatePostgresCheckpoints(ledger_pool,STEP_ORDER)
+                    handlers={name:lambda cap:{"ok":True,"fixture":True} for name in STEP_ORDER if name!="general_task_worker"}
+                    cycle=run_private_cycle(ledger,handlers,limit=3,requested_by="fixture",holding=lambda:False,
+                        automation_enabled=lambda:True,general_task_worker=general)
+                    assert cycle["ok"] and cycle["completed_steps"]==len(STEP_ORDER);checks+=1
+                    rid=cycle["run_id"]
+                    result=next(x["result"] for x in cycle["steps"] if x["name"]=="general_task_worker")
+                    assert result["executed_count"]==3,result;checks+=1
+                    assert [x["task_id"] for x in result["items"]]==["mix-low","mix-pause","mix-review"],result;checks+=1
+                    assert [x["action"] for x in result["items"]]==["moved_to_low_frequency","paused_customer_and_closed_task","completed_internal_review"];checks+=1
+                    assert {"id":"mix-unadapted","reason":"handler_not_adapted"} in result["skipped"];checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE worker_run_id=%s",(rid,)).fetchone()[0]==4;checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_task_claim.task_claim_requests WHERE run_id=%s AND release_state='done'",(rid,)).fetchone()[0]==3;checks+=1
+                    assert admin.execute("SELECT status FROM p3_task_claim.tasks WHERE id='mix-next'").fetchone()[0]=="open";checks+=1
+                    assert general.run(3,run_id=rid,holding=lambda:False)=={**result,"replayed":True};checks+=1
+                    conflict(lambda:general.run(4,run_id=rid,holding=lambda:False))
+                    assert general.run(1,run_id="fixture-drain",holding=lambda:True)["release_drained"];checks+=1
+                    assert admin.execute("SELECT status FROM p3_task_claim.tasks WHERE id='mix-next'").fetchone()[0]=="open";checks+=1
+                    with admin.transaction():
+                        admin.execute("INSERT INTO p3_task_claim.local_task_batches(run_id,requested_limit,status) VALUES('fixture-unknown',1,'running')")
+                    conflict(lambda:general.run(1,run_id="fixture-unknown",holding=lambda:False))
+                    with admin.transaction():
+                        admin.execute("ALTER TABLE p3_task_claim.change_log ADD CONSTRAINT fixture_batch_failure CHECK(entity_id IS DISTINCT FROM 'mix-next')")
+                    try:
+                        run_private_cycle(ledger,handlers,limit=1,requested_by="fixture",holding=lambda:False,
+                            automation_enabled=lambda:True,general_task_worker=general)
+                    except errors.CheckViolation:checks+=1
+                    else:raise AssertionError("Expected real batch failure")
+                    unresolved=admin.execute("SELECT id FROM p3_worker.worker_orchestrator_runs WHERE status='running'").fetchone()[0]
+                    assert admin.execute("SELECT status FROM p3_task_claim.local_task_batches WHERE run_id=%s",(unresolved,)).fetchone()[0]=="running";checks+=1
+                    assert admin.execute("SELECT status FROM p3_worker.worker_orchestrator_steps WHERE run_id=%s AND step_name='general_task_worker'",(unresolved,)).fetchone()[0]=="running";checks+=1
+                    assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='mix-next'").fetchone())==("open","claimed");checks+=1
+                    conflict(lambda:general.run(1,run_id=unresolved,holding=lambda:False))
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

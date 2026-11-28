@@ -16,10 +16,15 @@ def _stamp():
     return datetime.datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def run_private_cycle(ledger,handlers,*,limit,requested_by,holding,automation_enabled,notification_recovery=None):
+def run_private_cycle(ledger,handlers,*,limit,requested_by,holding,automation_enabled,notification_recovery=None,general_task_worker=None):
     if not isinstance(ledger,PrivatePostgresCheckpoints) or ledger.steps!=STEP_ORDER:
         raise ValueError("Private PG ledger with canonical step order required")
     expected=set(STEP_ORDER)
+    if general_task_worker is not None:
+        from postgres_general_task_worker import PrivateGeneralTaskWorker
+        if not isinstance(general_task_worker,PrivateGeneralTaskWorker) or general_task_worker.claims.pool.root!=ledger.pool.root:
+            raise ValueError("General task worker must share the private PG instance")
+        expected.remove("general_task_worker")
     if notification_recovery is not None:
         from postgres_notification_recovery import PrivateNotificationRecovery
         if not isinstance(notification_recovery,PrivateNotificationRecovery) or notification_recovery.pool.root!=ledger.pool.root:
@@ -44,6 +49,8 @@ def run_private_cycle(ledger,handlers,*,limit,requested_by,holding,automation_en
             result=paused_result(source=f"orchestrator:{name}")
         elif name=="notification_cleanup" and notification_recovery is not None:
             result=notification_recovery.run(limit=500,run_id=rid)
+        elif name=="general_task_worker" and general_task_worker is not None:
+            result=general_task_worker.run(limit,run_id=rid,holding=holding)
         else:
             result=handlers[name](limit)
         if not isinstance(result,dict) or type(result.get("ok")) is not bool:
