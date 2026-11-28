@@ -1412,6 +1412,52 @@ def run(admin,root,source):
         finally:
             assert admin.execute("SELECT pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
         print(json.dumps({"procurement_worker_database_chain_checks":worker_chain_checks}),flush=True)
+        precheck_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql")
+            sqrepo=PromotionRepository(local,dialect="sqlite")
+            stamp="2026-12-17 09:00:00"
+            next_due="2026-12-18 09:00:00"
+            for cid in ("PRECHECK-NEW","PRECHECK-OLD","PRECHECK-PENDING","PRECHECK-RETRY","PRECHECK-CONTACT","PRECHECK-OUTBOX","PRECHECK-CLOSED"):
+                both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",(cid,cid,MS.ALEX_ID))
+            both("INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,created_at,updated_at) VALUES(?,?,?,?,?,?)",("PRECHECK-OLD",PCR.VERSION,"retry",4,stamp,stamp))
+            # Verify the original fixed persistence queries only, not a
+            # replacement for identity, procurement or business evidence checks.
+            for cid,attempts in (("PRECHECK-NEW",0),("PRECHECK-OLD",4)):
+                for r in (repo,sqrepo):
+                    old=r.row("research_attempt_count",cid)
+                    count=int(old["attempt_count"]) if old else 0
+                    assert count==attempts
+                    r._lookup("research_identity_hold",cid,PCR.VERSION,count,next_due,"identity_presearch:unresolved",stamp,stamp)
+                a=repo.row("procurement_row",cid)
+                assert dict(a)==dict(sqrepo.row("procurement_row",cid));precheck_checks+=1
+                assert (a["status"],a["attempt_count"],a["next_due_at"])==("identity_hold",attempts,next_due);precheck_checks+=1
+                for r in (repo,sqrepo):
+                    assert r.row("research_recovery_active",cid) is None
+                    r._lookup("research_reuse_buyer",cid,PCR.VERSION,"2027-01-16 09:00:00",stamp,stamp)
+                a=repo.row("procurement_row",cid)
+                assert dict(a)==dict(sqrepo.row("procurement_row",cid));precheck_checks+=1
+                assert a["status"]=="done" and a["attempt_count"]==attempts;precheck_checks+=1
+            both("""INSERT INTO crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?)""",("PRECHECK-OLD",MS.ALEX_ID,"FIXTURE-FAILED","failed@fixture.example",stamp,"invalid","researching",stamp,stamp))
+            assert tuple(repo.row("research_recovery_active","PRECHECK-OLD"))==tuple(sqrepo.row("research_recovery_active","PRECHECK-OLD"))==(1,);precheck_checks+=1
+            for cid,stage,outbox,expected in (
+                ("PRECHECK-PENDING","pending",None,"category_evidence_waiting"),
+                ("PRECHECK-RETRY","retry",None,"category_evidence_waiting"),
+                ("PRECHECK-CONTACT","contact_research_pending",None,"category_evidence_waiting"),
+                ("PRECHECK-OUTBOX","pending","FIXTURE-OUTBOX","pending"),
+                ("PRECHECK-CLOSED","done",None,"done"),
+            ):
+                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,outbox_id,updated_at) VALUES(?,?,?,?,?)",(cid,stage,stamp,outbox,stamp))
+                assert repo._lookup("research_intake_wait",next_due,cid).rowcount==sqrepo._lookup("research_intake_wait",next_due,cid).rowcount==int(stage!=expected);precheck_checks+=1
+                a=admin.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=%s",(cid,)).fetchone()
+                b=local.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone()
+                assert dict(a)==dict(b) and a["stage"]==expected;precheck_checks+=1
+            assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id LIKE 'PRECHECK-%'").fetchone()[0]==0;precheck_checks+=1
+            assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'PRECHECK-%'").fetchone()[0]==0;precheck_checks+=1
+        local.commit()
+        print(json.dumps({"procurement_precheck_sql_checks":precheck_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
