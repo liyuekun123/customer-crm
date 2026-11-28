@@ -83,33 +83,23 @@ def reconcile_pending(database):
         except Exception as exc:result[id]=type(exc).__name__
     return {"held":held,"cancel_results":result,"sent":False}
 
-def outcome_stats(conn):
+def outcome_stats(conn,*,repository=None):
     """Temporal proof only: unique legacy attempt or immutable per-call result.
     SMTP accepted without DSN is not proof of final delivery."""
     from collections import Counter
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     stats=Counter()
-    if not available(conn):return {}
-    for r in conn.execute("""SELECT e.id,e.to_addr,e.sent_at,e.delivery_status,e.last_bounce_at,
-        CASE WHEN p.audit_id IS NOT NULL THEN p.provider_verdict
-             WHEN (SELECT count(*) FROM crm_qev_api_audit a WHERE a.email=v.email)=1
-                  AND v.checked_at<=e.sent_at AND a.result=v.status THEN v.verdict
-             ELSE NULL END verdict
-        FROM email_outbox e JOIN crm_qev_verifications v ON lower(trim(e.to_addr))=v.email
-        JOIN crm_qev_api_audit a ON a.id=(SELECT b.id FROM crm_qev_api_audit b
-            LEFT JOIN crm_qev_api_evidence p2 ON p2.audit_id=b.id
-            WHERE b.email=v.email AND b.requested_at<=e.sent_at
-              AND (p2.completed_at IS NULL OR p2.completed_at<=e.sent_at)
-            ORDER BY b.requested_at DESC,b.id DESC LIMIT 1)
-        LEFT JOIN crm_qev_api_evidence p ON p.audit_id=a.id
-        WHERE e.sent_at IS NOT NULL"""):
+    if "crm_qev_verifications" not in {r[0] for r in repo.query("badge_tables")}:return {}
+    for r in repo.query("delivery_outcomes",*()):
         if r["verdict"] not in ("valid","invalid","unknown"):
             stats["unresolved_at_send"]+=1;continue
         prefix=r["verdict"]
         stats[prefix+"_sent"]+=1
-        from temporary_delivery_policy import category,available as temp_available
+        from temporary_delivery_policy import category
         from email_bounce_service import proven_missing_mailbox
-        temp=conn.execute("SELECT status_code FROM email_temporary_delivery_failures WHERE outbox_id=? AND recipient=lower(trim(?)) ORDER BY occurred_at DESC LIMIT 1",(r["id"],r["to_addr"])).fetchone() if temp_available(conn) else None
-        permanent=conn.execute("SELECT status_code,diagnostic,action FROM email_bounces WHERE outbox_id=? AND lower(trim(recipient))=lower(trim(?)) AND match_status='applied' ORDER BY bounced_at DESC LIMIT 1",(r["id"],r["to_addr"])).fetchone()
+        temp=repo.query("delivery_temporary",*(r["id"],r["to_addr"])).fetchone() if "email_temporary_delivery_failures" in {r[0] for r in repo.query("tables")} else None
+        permanent=repo.query("delivery_permanent",*(r["id"],r["to_addr"])).fetchone()
         if permanent:
             b=dict(permanent)
             cat="recipient_not_found" if proven_missing_mailbox(b) else category(b["status_code"],b["diagnostic"])

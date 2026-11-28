@@ -566,25 +566,23 @@ def _interpret(body, email):
 
 def status_snapshot(conn):
     ensure_schema(conn)
+    core=_verification_statistics(conn)
+    from qev_delivery_policy import outcome_stats
+    has_mail=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_outbox'").fetchone()
+    comparison=outcome_stats(conn) if has_mail else {}
+    return {**core,"delivery_comparison":comparison}
+
+
+def _verification_statistics(conn,*,repository=None):
+    """Original QEV counters, independent of delivery comparison."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     today=_now().strftime("%Y-%m-%d")
-    result={r["status"]:r["n"] for r in conn.execute(
-        "SELECT status,count(*) AS n FROM crm_qev_verifications GROUP BY status")}
-    calls=conn.execute(
-        "SELECT count(*) FROM crm_qev_api_audit WHERE requested_at>=? AND requested_at<?",
-        (today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")).fetchone()[0]
-    mx_skipped=conn.execute("""SELECT count(*) FROM crm_qev_mx_audit
-        WHERE checked_at>=? AND provider_skipped=1""",
-        (today+" 00:00:00",)).fetchone()[0]
+    result={r["status"]:r["n"] for r in repo.query("stats_counts",*())}
+    calls=repo.query("stats_calls",*(today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")).fetchone()[0]
+    mx_skipped=repo.query("stats_mx",*(today+" 00:00:00",)).fetchone()[0]
     stats={k:0 for k in ("valid","invalid","unknown","technical_failure","in_flight","legacy_unresolved","safe","valid_risk")}
-    for a in conn.execute("""SELECT a.*,e.provider_verdict,e.safe_to_send AS raw_safe,
-        e.accept_all AS raw_catchall,e.disposable AS raw_disposable,e.technical_error,
-        e.audit_id AS evidence_id,v.verdict AS cached_verdict,v.safe_to_send AS cached_safe,
-        v.accept_all AS cached_catchall,v.disposable AS cached_disposable,v.status AS cached_status,
-        (SELECT count(*) FROM crm_qev_api_audit b WHERE b.email=a.email) AS attempts
-        FROM crm_qev_api_audit a LEFT JOIN crm_qev_api_evidence e ON e.audit_id=a.id
-        LEFT JOIN crm_qev_verifications v ON v.email=a.email
-        WHERE a.requested_at>=? AND a.requested_at<?""",
-        (today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")):
+    for a in repo.query("stats_results",*(today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")):
         if a["result"]=="in_flight":stats["in_flight"]+=1;continue
         if a["result"]=="retry" or a["technical_error"]:stats["technical_failure"]+=1;continue
         verdict=a["provider_verdict"]
@@ -595,11 +593,7 @@ def status_snapshot(conn):
             stats["legacy_unresolved"]+=1;continue
         stats[verdict]+=1
         if verdict=="valid":stats["safe" if safe==1 and catchall==0 and disposable==0 else "valid_risk"]+=1
-    from qev_delivery_policy import outcome_stats
-    has_mail=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_outbox'").fetchone()
-    comparison=outcome_stats(conn) if has_mail else {}
     return {"provider":"QuickEmailVerification","version":VERSION,
-            "delivery_comparison":comparison,
             "key_configured":configured(),"daily_limit":MAX_CALLS_PER_DAY,
             "api_calls_today":calls,"mx_rejected_before_api_today":mx_skipped,
             "technical_retry_max_attempts":MAX_TECHNICAL_ATTEMPTS,"technical_retry_delay_minutes":TECHNICAL_RETRY_MINUTES,
@@ -622,11 +616,10 @@ def enrich_contact_verifications(conn, contacts, *, history_limit=8):
     domain or by a similarly named person. Address changes do not inherit
     an earlier address's 'passed' result.
     """
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
     result=[dict(contact) for contact in contacts]
-    tables={r[0] for r in conn.execute(
-        """SELECT name FROM sqlite_master WHERE type='table'
-           AND name IN ('crm_qev_verifications','crm_qev_api_audit',
-                        'crm_qev_mx_audit')""")}
+    tables={r[0] for r in repo.query("badge_tables",*())}
     if "crm_qev_verifications" not in tables:
         return result
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
@@ -637,58 +630,14 @@ def enrich_contact_verifications(conn, contacts, *, history_limit=8):
         if not addr:
             continue
         if addr not in cache:
-            row=conn.execute(
-                """SELECT status,verdict,reason,safe_to_send,accept_all,
-                          role_email,disposable,suggestion,checked_at,
-                          valid_until,next_due_at,attempts,last_error,
-                          updated_at
-                   FROM crm_qev_verifications WHERE email=?""",
-                (addr,)).fetchone()
+            row=repo.query("badge_row",addr).fetchone()
             if row is None:
                 proof=historical_reachability(conn,addr,customer_id=contact.get("customer_id"))
                 cache[addr]=({"status":"historical_reachable","verdict":None,"provider":"CRM 历史邮件证据",
                     "email":addr,"checked_at":proof["checked_at"],"reason":proof["evidence"],
                     "history":[],"is_fresh":True,"attempts":0} if proof else None)
             else:
-                snapshot=dict(row)
-                snapshot["provider"]="QuickEmailVerification"
-                snapshot["email"]=addr
-                snapshot["is_fresh"]=_fresh(row,now)
-                # Eligibility is contact-specific; do not cache the decision
-                # across contacts that happen to share an address.
-                # Only recorded API calls are called API verifications.
-                # MX and DNS failures must NEVER be labeled 'API invalid'.
-                audit=[]
-                if "crm_qev_api_audit" in tables:
-                    audit.extend({
-                        "stage":"api","provider":"QuickEmailVerification",
-                        "at":r["requested_at"],"result":r["result"],
-                        "reason":r["reason"],"status_code":r["status_code"],
-                        "api_call_reserved":bool(r["charged_candidate"]),
-                        **(dict(ev) if (ev:=_attempt_evidence(conn,r["id"])) else {})
-                    } for r in conn.execute(
-                        """SELECT id,requested_at,result,reason,status_code,
-                                  charged_candidate
-                           FROM crm_qev_api_audit
-                           WHERE email=?
-                           ORDER BY id DESC LIMIT ?""",
-                        (addr,max_history)))
-                if "crm_qev_mx_audit" in tables:
-                    audit.extend({
-                        "stage":"mx","provider":"CRM DNS MX",
-                        "at":r["checked_at"],"result":r["mx_status"],
-                        "reason":("QEV 未调用" if r["provider_skipped"]
-                                  else "MX 通过，可以进入 QEV"),
-                        "source":r["source"],
-                        "api_call_reserved":False
-                    } for r in conn.execute(
-                        """SELECT checked_at,mx_status,source,provider_skipped
-                           FROM crm_qev_mx_audit
-                           WHERE email=? ORDER BY id DESC LIMIT ?""",
-                        (addr,max_history)))
-                snapshot["history"]=sorted(
-                    audit,key=lambda a:a["at"] or "",reverse=True
-                )[:max_history]
+                snapshot=_verification_history(conn,row,addr,tables,now,max_history,repository=repo)
                 cache[addr]=snapshot
         if cache[addr] is not None:
             snapshot=dict(cache[addr])
@@ -711,6 +660,42 @@ def enrich_contact_verifications(conn, contacts, *, history_limit=8):
     return result
 
 
+def _verification_history(conn,row,addr,tables,now,max_history,*,repository=None):
+    """Original raw cache and audit projection; no eligibility decision."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    snapshot=dict(row)
+    snapshot["provider"]="QuickEmailVerification"
+    snapshot["email"]=addr
+    snapshot["is_fresh"]=_fresh(row,now)
+    # Eligibility is contact-specific; do not cache the decision
+    # across contacts that happen to share an address.
+    # Only recorded API calls are called API verifications.
+    # MX and DNS failures must NEVER be labeled 'API invalid'.
+    audit=[]
+    if "crm_qev_api_audit" in tables:
+        audit.extend({
+            "stage":"api","provider":"QuickEmailVerification",
+            "at":r["requested_at"],"result":r["result"],
+            "reason":r["reason"],"status_code":r["status_code"],
+            "api_call_reserved":bool(r["charged_candidate"]),
+            **(dict(ev) if (ev:=_attempt_evidence(conn,r["id"],repository=repo)) else {})
+        } for r in repo.query("badge_api",*(addr,max_history)))
+    if "crm_qev_mx_audit" in tables:
+        audit.extend({
+            "stage":"mx","provider":"CRM DNS MX",
+            "at":r["checked_at"],"result":r["mx_status"],
+            "reason":("QEV 未调用" if r["provider_skipped"]
+                      else "MX 通过，可以进入 QEV"),
+            "source":r["source"],
+            "api_call_reserved":False
+        } for r in repo.query("badge_mx",*(addr,max_history)))
+    snapshot["history"]=sorted(
+        audit,key=lambda a:a["at"] or "",reverse=True
+    )[:max_history]
+    return snapshot
+
+
 def seed_existing_pending(conn, *,limit=30):
     """Prime verifications for review/rewrite without generating any AI copy.
 
@@ -721,32 +706,18 @@ def seed_existing_pending(conn, *,limit=30):
     if not required():
         return 0
     ensure_schema(conn)
-    tables={r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name IN ('customers','email_outbox')")}
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
+    tables={r[0] for r in repo.query("seed_tables",*())}
     if tables!={"customers","email_outbox"}:
         return 0
-    addresses=conn.execute(
-        """SELECT DISTINCT lower(trim(e.to_addr)) AS recipient
-           FROM email_outbox e
-           JOIN customers c ON c.id=e.customer_id
-           WHERE e.status IN ('draft','awaiting_approval','approved','scheduled')
-             AND e.sent_at IS NULL
-             AND e.review_held_at IS NULL
-             AND c.excluded=0 AND c.merged_into IS NULL
-             AND e.to_addr IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM crm_qev_api_audit a WHERE a.email=lower(trim(e.to_addr)))
-             AND NOT EXISTS (SELECT 1 FROM crm_qev_verifications v WHERE v.email=lower(trim(e.to_addr)))
-           ORDER BY CASE WHEN e.status='scheduled' THEN 0 ELSE 1 END,e.send_at_beijing,e.updated_at DESC LIMIT ?""",(min(int(limit),50),)
-    ).fetchall()
+    addresses=repo.query("seed_addresses",*(min(int(limit),50),)).fetchall()
     created=0
     for row in addresses:
         address=normalize(row["recipient"])
         if not address:
             continue
-        before=conn.execute(
-            "SELECT status FROM crm_qev_verifications WHERE email=?",
-            (address,)).fetchone()
+        before=repo.query("seed_before",*(address,)).fetchone()
         gate(conn,address,lane="existing_review_preverification")
         if not before:
             created+=1

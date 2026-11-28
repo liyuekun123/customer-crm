@@ -900,6 +900,31 @@ def run(admin,root,source):
             assert repo.query("daily_used",current[:10]+" 00:00:00").fetchone()[0]==count;qev_write_checks+=1
         local.commit()
         print(json.dumps({"qev_worker_write_checks":qev_write_checks}),flush=True)
+        import qev_delivery_policy as QDEL
+        qev_read_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            for stamp_read in ("2026-11-28 11:00:00","2026-11-30 11:00:00","2026-12-01 11:00:00"):
+                with patch.object(QEV,"_now",return_value=datetime.fromisoformat(stamp_read)):
+                    assert QEV._verification_statistics(admin,repository=repo)==QEV._verification_statistics(local);qev_read_checks+=1
+            tables={r[0] for r in repo.query("badge_tables")}
+            assert tables=={r[0] for r in sqrepo.query("badge_tables")};qev_read_checks+=1
+            for addr in ("result-0@worker.example","result-1@worker.example","result-2@worker.example","result-3@worker.example","lost@qev.example","a@mx-good.example","not-present@worker.example"):
+                a=repo.query("badge_row",addr).fetchone()
+                b=sqrepo.query("badge_row",addr).fetchone()
+                assert (dict(a) if a else None)==(dict(b) if b else None);qev_read_checks+=1
+                if a:
+                    for limit in (1,8):
+                        assert QEV._verification_history(admin,a,addr,tables,current,limit,repository=repo)==QEV._verification_history(local,b,addr,tables,current,limit);qev_read_checks+=1
+            assert [tuple(r) for r in repo.query("badge_mx","a@mx-good.example",8)]==[tuple(r) for r in sqrepo.query("badge_mx","a@mx-good.example",8)];qev_read_checks+=1
+            assert QDEL.outcome_stats(admin,repository=repo)==QDEL.outcome_stats(local);qev_read_checks+=1
+            # Read-only candidate selection, not a gate bypass or an enqueue.
+            assert {r[0] for r in repo.query("seed_tables")}=={r[0] for r in sqrepo.query("seed_tables")};qev_read_checks+=1
+            assert {r[0] for r in repo.query("seed_addresses",50)}=={r[0] for r in sqrepo.query("seed_addresses",50)};qev_read_checks+=1
+            assert dict(repo.query("seed_before","result-0@worker.example").fetchone())==dict(sqrepo.query("seed_before","result-0@worker.example").fetchone());qev_read_checks+=1
+        print(json.dumps({"qev_read_projection_checks":qev_read_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
