@@ -244,3 +244,10 @@
 - [x] UI uses cached qualification and diagnostics endpoints; individual promotion/human review remains live and revalidated. No live complex report request from Today or prospect diagnostic buttons.
 - [x] Final regression: 72 backend + 7 frontend tests passed, including actual read-only builders on synthetic DB, connection context, persistence, non-overlap, scope, cadence, stale/missing data, and frontend API contracts. Production read-only sample: Today candidate result 2.86–37.15 ms; research signal scan 1298.54 ms, background only. No live customer actions, schema change, backup or network AI tests.
 - [ ] Production release and naturally scheduled snapshot generation acceptance; signed iPhone/network response and unrelated intermittent internal signature 401 remain distinct checks.
+
+## Today owner workload and candidate review restoration (2026-11-28)
+
+- [x] Restore Today candidate category-review entry by reading saved qualification IDs and stored candidate identity. Filter current rejected/promoted/linked rows; preserve real preflight and manual approval, no live scoring or promotion from Today.
+- [x] Consolidate Today task and Agent workload reads into a verified owner-scoped endpoint, using existing owner-filtered task and intake projections. Company operational health is admin-only and generated in background every 5 minutes; absence/age displayed in its own technical section. Full legacy reports retained for dedicated pages.
+- [x] Single genuine module failure notice rather than separate duplicate banners; no false zero or concealed failed business reads. Native signed assertion rejection logs distinguish known verification causes without logging identity, secrets, URL or body; underlying intermittent 401 cause not yet established.
+- [x] 33 backend and 8 frontend regression tests passed; synthetic mobile Chrome rendering and exact candidate-button dispatch passed. Read-only production check: 25 existing snapshot candidates still in active/held unlinked state; owner bundle plus review approximately 994 ms Alex and 58 ms Iris. No actual promotion, external sending, database mutation or new schema.

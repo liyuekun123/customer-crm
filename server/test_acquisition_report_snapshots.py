@@ -121,6 +121,39 @@ class SnapshotTests(unittest.TestCase):
                     self.assertIsInstance(result,dict)
 
 class SnapshotHTTPTests(unittest.TestCase):
+    def test_today_owner_bundle_and_restored_review_candidates(self):
+        fake=SHARED.SharedProspectPipelineTests("test_today_results_are_persisted_only_and_account_scoped")
+        fake.setUp()
+        self.addCleanup(fake.doCleanups)
+        ui=fake.fake
+        path=fake.db.execute("PRAGMA database_list").fetchone()[2]
+        root=S.root_for(path)
+        now=dt.datetime.now(S.TZ)
+        S._write(root,"qualification",{"version":S.VERSION,"key":"qualification",
+            "data":{"ids":["PRO-M720-READY","PRO-M720-ALEX","PRO-M720-IRIS","PRO-NOT-FOUND"]},
+            "success_epoch":now.timestamp(),"updated_at":now.isoformat(),
+            "business_date":now.date().isoformat()})
+        S._write(root,"operational-health",{"version":S.VERSION,"key":"operational-health",
+            "data":{"synthetic_admin_only":True},"success_epoch":now.timestamp(),
+            "updated_at":now.isoformat(),"business_date":now.date().isoformat()})
+        with patch("acquisition_report_snapshots._compute",side_effect=AssertionError("must not compute")):
+            for uid in ("usr_alex","usr_fake_iris"):
+                result=ui.get("/api/daily-acquisition/today-results",uid=uid)
+                self.assertEqual(result.status_code,200,result.text)
+                review=result.json()["review_candidates"]
+                self.assertEqual([r["id"] for r in review["items"]],["PRO-M720-READY"])
+                self.assertTrue(review["advisory_only"])
+                owner=ui.get("/api/today/owner-work",uid=uid)
+                self.assertEqual(owner.status_code,200,owner.text)
+                data=owner.json()
+                self.assertEqual(data["agent_work"]["scope"],"current_employee_real_intake_jobs_and_private_approvals")
+                self.assertEqual(data["task_work"]["scope"],"employee_manual_tasks_with_shared_worker_status")
+                if uid=="usr_alex":
+                    self.assertTrue(data["health"]["data"]["synthetic_admin_only"])
+                else:
+                    self.assertIsNone(data["health"])
+        self.assertEqual(ui.client.get("/api/today/owner-work").status_code,401)
+
     def test_authenticated_read_and_no_live_report(self):
         fake=SHARED.SharedProspectPipelineTests("test_today_results_are_persisted_only_and_account_scoped")
         fake.setUp()

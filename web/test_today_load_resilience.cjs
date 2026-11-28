@@ -62,8 +62,7 @@ test('normal workbench paints before slow modules resolve and remains visible on
    renderTodayContent:(el,had,y,primary,secondary,notice)=>paints.push({counts:primary[0].value.counts,agent:primary[2]?.value,notice}),
    readTodayModule:async(url)=>{
     if(url.startsWith('/api/workbench?'))return {value:{counts:{overdue:21}},error:null};
-    if(url.startsWith('/api/task-work/'))return {value:{counts:{human:3}},error:null};
-    if(url.startsWith('/api/agent-work/')){await new Promise(resolve=>setTimeout(resolve,35));return {value:null,error:failure(408,'timeout')};}
+    if(url==='/api/today/owner-work'){await new Promise(resolve=>setTimeout(resolve,35));return {value:null,error:failure(408,'timeout')};}
     return {value:{counts:{}},error:null};
    }};
  vm.createContext(local);vm.runInContext(render,local);
@@ -71,7 +70,7 @@ test('normal workbench paints before slow modules resolve and remains visible on
  await new Promise(resolve=>setTimeout(resolve,5));
  assert.ok(paints.length>0);assert.equal(paints[0].counts.overdue,21);assert.equal(paints[0].agent,undefined);
  await pending;
- assert.ok(paints.at(-1).notice.includes('Agent 工作队列'));assert.equal(paints.at(-1).counts.overdue,21);assert.equal(local.todayRenderBusy,false);
+ assert.ok(paints.at(-1).notice.includes('本人任务及 Agent 工作'));assert.equal(paints.at(-1).counts.overdue,21);assert.equal(local.todayRenderBusy,false);
  const full=source.slice(source.indexOf('function renderTodayContent',end),source.indexOf('let boardCommercialKey',end));
  assert.match(full,/knownFocus\?todayFocusTotal:"—"/);
  assert.match(full,/agentKnown&&taskKnown\?humanGateTotal:"—"/);

@@ -1246,6 +1246,17 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
             except ValueError as exc:
                 raise HTTPException(400,str(exc)) from exc
 
+    @app.get("/api/today/owner-work")
+    def original_employee_today_owner_work(request:Request):
+        import acquisition_report_snapshots as SNAP
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            conn.execute("BEGIN")
+            tasks=ORIGINAL_VIEWS.original_task_worker(conn,uid)
+            agent=ORIGINAL_VIEWS.original_agent_queue(conn,uid)
+            health=SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind="health")["reports"].get("operational-health")
+            return {"task_work":tasks,"agent_work":agent,"health":health}
+
     @app.get("/api/daily-acquisition/today-results")
     def original_employee_acquisition_today_results(request:Request):
         uid=current(request)["id"]
@@ -1253,6 +1264,7 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
             import acquisition_report_snapshots as SNAP
             result=SHARED_PIPELINE.today_results(conn,uid)
             result["worker_outcomes"]=SNAP.read_results(conn,uid,root=SNAP.root_for(business),kind="outcomes")["reports"]["outcomes"]
+            result["review_candidates"]=SNAP.today_review_candidates(conn,uid,root=SNAP.root_for(business))
             return result
 
     @app.get("/api/daily-acquisition/workbench")

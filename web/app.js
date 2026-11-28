@@ -9292,12 +9292,10 @@ async function renderToday() {
   const qs=`?wa_in_hours=${waFilter.inHours?1:0}&wa_window=${waFilter.waWindow?1:0}`;
   const core=[
     {url:"/api/workbench"+qs+"&compact=1",label:"今日工作总览"},
-    {url:"/api/task-work/overview?limit=8",label:"人工任务总览"},
-    {url:"/api/agent-work/queue?limit=12&compact=1",label:"Agent 工作队列"},
+    {url:"/api/today/owner-work",label:"本人任务及 Agent 工作"},
     {url:"/api/ai-reply/clarifications",label:"AI 待答问题"},
   ];
   const optional=[
-    {url:"/api/orchestrator/operational-health?hours=24",label:"运行健康"},
     {url:"/api/agent-daily-activity?limit=30",label:"Agent 今日活动"},
     {url:"/api/daily-acquisition/today-results",label:"潜客开发结果"},
   ];
@@ -9308,8 +9306,13 @@ async function renderToday() {
     if (!stillCurrent()) return;
     if (!primary[0]?.value?.counts) return;
     const savedScrollY=window.scrollY;
-    const partialNotice=todayLoadNotice(core,primary)+todayLoadNotice(optional,secondary);
-    renderTodayContent(body,rendered||hadContent,savedScrollY,primary,secondary,partialNotice);
+    const owner=primary[1];
+    const task={value:owner?.value?.task_work,error:owner?.error};
+    const agent={value:owner?.value?.agent_work,error:owner?.error};
+    const health=owner?.value?.health;
+    const healthResult={value:health?.data,meta:health};
+    const partialNotice=todayLoadNotice([...core,...optional],[...primary,...secondary]);
+    renderTodayContent(body,rendered||hadContent,savedScrollY,[primary[0],task,agent,primary[2]],[healthResult,...secondary],partialNotice);
     rendered=true;
   }
   try {
@@ -9324,7 +9327,7 @@ async function renderToday() {
         body.querySelector("[data-today-stale-notice]")?.remove();
         body.insertAdjacentHTML("afterbegin",`<div class="alert warn" data-today-stale-notice>今日总览刷新失败，以下为上一次已加载的数据，请重新加载确认最新状态。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
       } else {
-        body.innerHTML=todayPartialHtml(core,Array.from(primary));
+        body.innerHTML=todayPartialHtml([{label:"今日工作总览"},{label:"人工任务总览"},{label:"Agent 工作队列"},{label:"AI 待答问题"}],[primary[0],{value:primary[1]?.value?.task_work,error:primary[1]?.error},{value:primary[1]?.value?.agent_work,error:primary[1]?.error},primary[2]]);
       }
       bindTodayLoadControls(body);
       return;
@@ -9339,7 +9342,7 @@ async function renderToday() {
     });
   } catch (error) {
     if (stillCurrent()) {
-      if (!rendered) body.innerHTML=todayPartialHtml(core,Array.from(primary));
+      if (!rendered) body.innerHTML=todayPartialHtml([{label:"今日工作总览"},{label:"人工任务总览"},{label:"Agent 工作队列"},{label:"AI 待答问题"}],[primary[0],{value:primary[1]?.value?.task_work,error:primary[1]?.error},{value:primary[1]?.value?.agent_work,error:primary[1]?.error},primary[2]]);
       body.insertAdjacentHTML("afterbegin",`<div class="alert warn">今日部分数据读取失败：${esc(error.message||error)}。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
       bindTodayLoadControls(body);
     }
@@ -9507,6 +9510,14 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
             ["已排除",businessPipeline.headline.rejected],
           ].map(([label,v])=>`<div><b>${v==null?"—":esc(v)}</b><span>${esc(label)}</span></div>`).join("")}
         </div>
+        <div class="today-human-title"><b>可进入人工类别审核</b><span class="faint">后台资格结果 · 仍须实时预检及人工确认</span></div>
+        ${businessPipeline.review_candidates?.status==="missing"||!businessPipeline.review_candidates?
+          '<div class="faint">后台资格结果尚未生成。</div>':`
+          <div class="faint">可查看 ${esc(businessPipeline.review_candidates.count)} 家 · 更新 ${esc(businessPipeline.review_candidates.updated_at||"")}${businessPipeline.review_candidates.status==="stale"?" · 上次结果，须重新核验":""}</div>
+          ${(businessPipeline.review_candidates.items||[]).map(x=>`<div class="taskline">
+            <span class="act"><b>${esc(x.company_name)}</b> · ${esc(x.country||"")}</span>
+            <button class="mini primary" data-today-category-review="${esc(x.id)}">查看人工审核</button></div>`).join("")||'<div class="faint">当前已保存结果中无待审核候选。</div>'}
+        `}
         <div class="today-human-title"><b>今日自主获客成果</b><span class="faint">公司级 Controller 成果 · Worker 更新</span></div>
         ${businessPipeline.worker_outcomes?.data&&businessPipeline.worker_outcomes.data.business_date===businessPipeline.as_of?.slice(0,10)?`
           <div class="faint">更新 ${esc(businessPipeline.worker_outcomes.updated_at||"")}${businessPipeline.worker_outcomes.status==="stale"?" · 旧结果":""}</div>
@@ -9554,6 +9565,7 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
       <summary><span><b>自动化后台</b> · Orchestrator ${esc(orchestratorLabel)} · Task ${esc(taskWorkerMode === "safe_write" ? "Safe Write" : taskWorkerMode)} · 潜客自动 ${agentKnown?(ac.auto||0):"—"}</span><span class="faint">${oh ? `稳定 ${opsStableHours.toFixed(1)}h/24h · ${esc(opsLabel)} · ` : ""}AI 相关待办 ${taskKnown?aiRelatedCount:"—"} · 点击展开技术状态</span></summary>
       <div class="today-automation-body">
       ${opsQuota.paused || opsQuota.phase === "half_open" || opsQuota.recovery_ramp ? `<div class="alert warn"><b>AI 额度状态：</b>${esc(opsQuota.recovery_ramp ? "已恢复，分级限流中" : opsQuota.phase === "half_open" ? "等待单实例业务探测" : opsQuota.phase === "state_unreadable" ? "状态异常，安全暂停" : "额度耗尽，等待恢复")} ${opsQuota.probe_after ? " · 下次探测 " + esc(opsQuota.probe_after) : ""}。额度熔断不关闭收信、退信同步及人工审批。</div>` : ""}
+      ${currentSignedActorId==="usr_alex"?`<div class="faint">运行健康：${secondary[0]?.meta?.updated_at?esc(secondary[0].meta.updated_at)+(secondary[0].meta.status==="stale"?" · 上次结果":""):"后台统计尚未生成"}</div>`:""}
       ${oh ? `<div class="automation-health-strip ${esc(opsStatus)}">
         <div class="automation-health-main">
           ${opsPartialFailure ? '<div class="alert warn"><b>最近调度轮次：部分失败</b> · '+esc(opsLatestRun.error)+'</div>' : ''}
@@ -9843,6 +9855,10 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
     }catch(err){leadBox.textContent="采购人物线索读取失败："+err.message;}
   });
   scheduleTodayAdvanceCountdowns();
+  $$("[data-today-category-review]",body).forEach(b=>b.addEventListener("click",async()=>{
+    try { await openProspectForCategoryReview(b.dataset.todayCategoryReview); }
+    catch(e){toast("打开潜客审核失败："+e.message,"bad");}
+  }));
   $$("[data-business-all-prospects]",body).forEach(b=>b.addEventListener("click",()=>{
     const view=$("#prospectWorkView");
     if(view)view.value="all";

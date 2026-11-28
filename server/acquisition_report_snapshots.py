@@ -29,6 +29,7 @@ RETRY_SECONDS = 120
 # cohorts during a live qualification refresh.
 POLICIES = {
     "outcomes": ("worker", 0),
+    "operational-health": ("conversion", 300),
     "qualification": ("research", 0),
     "commercial-priority": ("research", 0),
     "development-readiness": ("research", 0),
@@ -130,6 +131,9 @@ def _compute(conn, key, now):
         metrics = R.DAS._funnel_metrics(conn, day, policy)
         return {"business_date":day,"metrics":metrics,
                 "scope":"daily_acquisition_controller_only"}
+    if key == "operational-health":
+        import automation_operational_health_service as HEALTH
+        return HEALTH.snapshot(conn=conn,hours=24,now=now.replace(tzinfo=None),runtime=R.ORC.status())
     if key == "qualification":
         import qg03_development_readiness as READY
         import prospect_conversion_priorities as NEXT
@@ -247,6 +251,8 @@ def read_results(conn, uid, *, root, kind="diagnostics", now=None):
         keys=["qualification"]
     elif kind=="outcomes":
         keys=["outcomes"]
+    elif kind=="health":
+        keys=["operational-health"] if admin else []
     elif kind=="diagnostics":
         keys=list(POLICIES) if admin else [k for k in POLICIES if k in SHARED]
     else:
@@ -260,12 +266,27 @@ def read_results(conn, uid, *, root, kind="diagnostics", now=None):
         stale=bool(old.get("last_error")) or (
             group=="daily" and old.get("business_date")!=now.date().isoformat()
         ) or (group=="worker" and old.get("business_date")!=now.date().isoformat()
-        ) or (age>max(seconds*2,1800))
+        ) or (age>max(seconds*2,600 if key=="operational-health" else 1800))
         result[key]={"data":old.get("data"),"updated_at":old.get("updated_at"),
                      "status":"missing" if "data" not in old else "stale" if stale else "ready",
                      "last_error":old.get("last_error"),"policy":group,
                      "duration_ms":old.get("duration_ms")}
     return {"ok":True,"scope":"admin" if admin else "shared_candidate_only","reports":result}
+
+def today_review_candidates(conn,uid,*,root):
+    report=read_results(conn,uid,root=root,kind="qualification")["reports"]["qualification"]
+    ids=list(dict.fromkeys(str(x) for x in (report.get("data") or {}).get("ids",[]) if x))[:25]
+    rows=[]
+    if ids:
+        stored={r["id"]:dict(r) for r in conn.execute(
+            "SELECT id,company_name,country,discovery_status FROM prospect_candidates "
+            "WHERE id IN ("+",".join("?" for _ in ids)+") "
+            "AND discovery_status IN ('discovered','qualified','on_hold') "
+            "AND COALESCE(crm_customer_id,'')=''",ids)}
+        rows=[stored[cid] for cid in ids if cid in stored]
+    return {"items":rows,"count":len(rows),"status":report["status"],
+            "updated_at":report["updated_at"],"advisory_only":True}
+
 
 def _loop(path):
     # Read-only diagnostics never enter the business Worker execution chain.

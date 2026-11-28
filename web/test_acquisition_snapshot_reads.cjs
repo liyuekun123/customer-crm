@@ -28,3 +28,13 @@ test('category advisory reads only snapshot, missing or stale fails closed',asyn
  assert.equal((await vm.runInContext('loadCategoryReviewReadyIds()',context)).size,0);
  assert.deepEqual(calls,['/api/daily-acquisition/report-snapshots?kind=qualification','/api/daily-acquisition/report-snapshots?kind=qualification']);
 });
+
+test('Today restores saved candidate review and does not call full health or agent report',()=>{
+ const today=s.slice(s.indexOf('async function renderToday()'),s.indexOf('function renderTodayContent('));
+ assert.match(today,/\/api\/today\/owner-work/);
+ assert.doesNotMatch(today,/\/api\/(?:agent-work\/queue|task-work\/overview|orchestrator\/operational-health)/);
+ const content=s.slice(s.indexOf('function renderTodayContent('),s.indexOf('let boardCommercialKey'));
+ assert.match(content,/review_candidates\.items/);
+ assert.match(content,/data-today-category-review/);
+ assert.match(content,/openProspectForCategoryReview\(b\.dataset\.todayCategoryReview\)/);
+});
