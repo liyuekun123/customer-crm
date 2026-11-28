@@ -310,8 +310,17 @@ def tick(*, conn_factory=get_conn, transport=None, max_accounts: int=8) -> list[
             if maintenance_hold_active():break
             if not enabled() or _stop.is_set():
                 break
-            results.append(run_one(owner_user_id=owner,account_id=account,
-                        stream=stream,conn_factory=conn_factory,transport=transport))
+            try:
+                results.append(run_one(owner_user_id=owner,account_id=account,
+                            stream=stream,conn_factory=conn_factory,transport=transport))
+            except MAIL.MailboxIdentityError:
+                # An owner/grant can change between selection and run_one's
+                # pre-lease checks. Do not starve the other commissioned
+                # accounts. Do not advance this account's cursor or retry.
+                # Shared SQLite/registry failures still escape the tick.
+                results.append({"ok":False,"account_id":account,"stream":stream,
+                                "status":"mailbox_identity_rejected"})
+                break
     return results
 
 

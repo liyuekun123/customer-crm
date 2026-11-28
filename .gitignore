@@ -59,7 +59,6 @@
 /scripts/set_crm_gateway_password.sh
 /server/multi_sales_formal_readonly_gateway.py
 /server/multi_sales_live_readonly_gateway.py
-/server/multi_sales_mail_hub_transport_m661.py
 /server/multi_sales_pilot_gateway.py
 /server/test_auth_gateway.py
 /server/test_customer_intake.py
