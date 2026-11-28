@@ -1112,33 +1112,8 @@ def _next_customer(conn,current):
     # only while the SAME bounded procurement-research worker is actually
     # due. Reuse its customer quota, daily research ceiling and evidence
     # checks; recovery never licenses a separate paid AI call.
-    has_recovery=bool(conn.execute(
-        """SELECT 1 FROM sqlite_master
-           WHERE type='table' AND name='crm_contact_recovery_jobs'"""
-    ).fetchone())
-    if has_recovery:
-        urgent=conn.execute(
-            """SELECT c.* FROM crm_contact_recovery_jobs j
-               JOIN customers c ON c.id=j.customer_id
-               JOIN crm_procurement_research r ON r.customer_id=c.id
-               WHERE j.state='researching'
-                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')
-                 AND coalesce(c.excluded,0)=0
-                 AND coalesce(c.merged_into,'')=''
-                 AND coalesce(c.domain,'')<>''
-                 AND r.status IN ('deferred','retry','done_no_buyer',
-                                  'identity_hold')
-                 AND (r.next_due_at IS NULL OR r.next_due_at<=?)
-                 AND r.attempt_count<
-                     coalesce(j.research_attempts_at_start,r.attempt_count)+3
-                 AND (SELECT count(*) FROM provider_call_audit pa
-                      WHERE pa.customer_id=c.id
-                        AND pa.task_name='discover_procurement_contacts_v1'
-                        AND substr(pa.started_at,1,10)=substr(?,1,10))<2
-               ORDER BY j.created_at,j.id LIMIT 1""",
-            (due,due)).fetchone()
-        if urgent:
-            return urgent
+    urgent=_urgent_recovery_customer(conn,due)
+    if urgent:return urgent
     # Both historical held-EML reviews AND new pre-AI contact reviews
     # prioritize research. The latter does not waste a first-touch writing
     # call merely to create an EML/hold. Neither may bypass daily budget.
@@ -1149,180 +1124,60 @@ def _next_customer(conn,current):
     # no-execution receipt sources are excluded when the column exists.
     audit_fields={str(r["name"]) for r in conn.execute(
         "PRAGMA table_info(provider_call_audit)")}
-    proven_reuse_clause=(
-        """ AND COALESCE(a.receipt_source,'') NOT IN
-                       ('cached','verified_prior_provider_receipt_replay',
-                        'deduplicated_no_call')"""
-        if "receipt_source" in audit_fields else "")
-    new_receipt_clause=(
-        "AND pa.receipt_source='new_codex_execution'"
-        if "receipt_source" in audit_fields else "")
     import account_limit_config as LIMIT
     eligible=[]
     if LIMIT.per_account(conn,"procurement_daily"):
         eligible=[x["id"] for x in LIMIT.accounts(conn)
                   if SCHED.reserve_budget(_provider_research_budget(conn,due,owner_user_id=x["id"]),False)["eligible"]]
-    owner_order=("CASE WHEN c.owner_user_id IN ("+",".join("?" for _ in eligible)+") THEN 0 ELSE 1 END," if eligible else "")
     import prospect_procurement_first_v3 as STAGE
-    prospect_order=("WHEN c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm') AND NOT EXISTS(SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id AND m.sent_at IS NOT NULL) THEN 1" if STAGE.enabled() else "")
     import prospect_post_promotion_v3 as POST
+    import lanjing_intake_dependency_recovery as DEP
     capacity_owners=[]
     if POST.enabled() and eligible:
         import approval_budget_service as ABS
         capacity_owners=[u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
-    conversion_order=("WHEN c.owner_user_id IN ("+",".join("?" for _ in capacity_owners)+") AND EXISTS(SELECT 1 FROM tasks vt WHERE vt.customer_id=c.id AND vt.status='open' AND vt.task_type='prospect_post_promotion_v3' AND vt.processing_state='v3_procurement_wait') THEN 0" if capacity_owners else "")
-    business_gate=("AND NOT EXISTS (SELECT 1 FROM tasks bt WHERE bt.customer_id=c.id AND bt.status='open' AND bt.task_type='prospect_post_promotion_v3' AND bt.processing_state IN ('v3_business_evidence_due','v3_business_evidence_running','v3_business_evidence_review'))" if POST.enabled() else "")
-    import lanjing_intake_dependency_recovery as DEP
-    if DEP.enabled():
+    return _automatic_customer(conn,due,eligible,capacity_owners,
+        receipt_column="receipt_source" in audit_fields,stage_enabled=STAGE.enabled(),
+        post_enabled=POST.enabled(),dependency_enabled=DEP.enabled())
+
+
+def _urgent_recovery_customer(conn,due,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    from procurement_selection_queries import URGENT_SQLITE,URGENT_POSTGRES
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.row("post_link_table","crm_contact_recovery_jobs"):return None
+    return conn.execute(URGENT_POSTGRES if repo.index else URGENT_SQLITE,(due,due)).fetchone()
+
+
+def _automatic_customer(conn,due,eligible,capacity_owners,*,receipt_column,stage_enabled,post_enabled,dependency_enabled,repository=None):
+    """Original selector. Owner budget/capacity inputs come from the scheduler."""
+    from prospect_promotion_repository import PromotionRepository
+    from procurement_selection_queries import AUTOMATIC_SQLITE,AUTOMATIC_POSTGRES
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    marker="%s" if repo.index else "?"
+    proven_reuse_clause=(
+        """ AND COALESCE(a.receipt_source,'') NOT IN
+                       ('cached','verified_prior_provider_receipt_replay',
+                        'deduplicated_no_call')""" if receipt_column else "")
+    new_receipt_clause="AND pa.receipt_source='new_codex_execution'" if receipt_column else ""
+    owner_order=("CASE WHEN c.owner_user_id IN ("+",".join(marker for _ in eligible)+") THEN 0 ELSE 1 END," if eligible else "")
+    prospect_order=("WHEN c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm') AND NOT EXISTS(SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id AND m.sent_at IS NOT NULL) THEN 1" if stage_enabled else "")
+    conversion_order=("WHEN c.owner_user_id IN ("+",".join(marker for _ in capacity_owners)+") AND EXISTS(SELECT 1 FROM tasks vt WHERE vt.customer_id=c.id AND vt.status='open' AND vt.task_type='prospect_post_promotion_v3' AND vt.processing_state='v3_procurement_wait') THEN 0" if capacity_owners else "")
+    business_gate=("AND NOT EXISTS (SELECT 1 FROM tasks bt WHERE bt.customer_id=c.id AND bt.status='open' AND bt.task_type='prospect_post_promotion_v3' AND bt.processing_state IN ('v3_business_evidence_due','v3_business_evidence_running','v3_business_evidence_review'))" if post_enabled else "")
+    if dependency_enabled:
         business_gate+=""" AND (c.excluded=0 OR (
              c.source_primary='Customer Intake' AND c.status='待背调'
              AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除'
              AND EXISTS(SELECT 1 FROM crm_intake_trial_jobs it WHERE it.customer_id=c.id
                  AND it.stage NOT IN ('category_evidence_waiting','domain_research_pending','auto_deferred_no_domain'))
              AND COALESCE(trim(c.country),'')<>'')) """
-    prospect_done_due=("OR (r.status='done' AND r.next_due_at<=? AND c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if STAGE.enabled() else "")
-    return conn.execute(
-        f"""SELECT c.* FROM customers c
-           LEFT JOIN crm_procurement_research r ON r.customer_id=c.id
-           WHERE IFNULL(c.merged_into,'')=''
-             AND COALESCE(r.status,'')<>'result_review'
-             {business_gate}
-             AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')
-             AND COALESCE(c.domain,'')<>''
-             AND (c.excluded=0 OR (
-                  c.source_primary='Customer Intake' AND c.status='待背调'))
-             AND c.status IN ('待开发','待背调','已发邮件','已发WhatsApp','已双渠道发送')
-             -- A single customer must never burn every new-AI research slot
-             -- in the same day, even if another pipeline reopens its review.
-             AND (SELECT COUNT(*) FROM provider_call_audit a
-                  WHERE a.task_name='discover_procurement_contacts_v1'
-                    AND a.customer_id=c.id
-                    AND substr(a.started_at,1,10)=substr(?,1,10)
-                    {proven_reuse_clause})<2
-             AND (
-                  r.customer_id IS NULL
-                  OR r.version<>?
-                  OR (r.status='retry' AND r.attempt_count<3
-                      AND r.next_due_at<=?)
-                  OR (r.status='deferred' AND r.next_due_at<=?)
-                  OR (r.status='identity_hold' AND r.next_due_at<=?)
-                  OR (r.status='done_no_buyer'
-                      AND r.next_due_at<=?)
-                  {prospect_done_due}
-                  -- One bounded recovery for *previously persisted* malformed
-                  -- legal-suffix queries that exhausted every source lane.
-                  -- Do not reset the audit/count or retry proper no-buyer
-                  -- records before their normal cooldown.
-                  OR (r.status='done_no_buyer' AND r.attempt_count=1
-                      AND json_valid(r.queries_json)
-                      AND EXISTS (
-                        SELECT 1 FROM json_each(r.queries_json) q
-                        WHERE instr(coalesce(
-                            json_extract(q.value,'$.query'),''),' ., .')>0
-                          AND json_extract(q.value,'$.status')=
-                              'off_topic_results_not_company_evidence'))
-                  OR (r.status='running' AND r.updated_at<?)
-                  OR EXISTS (
-                    SELECT 1 FROM lanjing_generic_prewrite_reviews pw
-                    WHERE pw.customer_id=c.id AND pw.state='research'
-                      AND pw.deadline_date>=substr(?,1,10)
-                      AND (SELECT COUNT(DISTINCT pa.id)
-                           FROM provider_call_audit pa
-                           WHERE pa.customer_id=c.id
-                             AND pa.task_name='discover_procurement_contacts_v1'
-                             AND pa.started_at>=pw.started_at
-                             AND pa.status='completed'
-                             {new_receipt_clause})<2
-                      AND (r.customer_id IS NULL
-                        OR (r.status IN ('retry','deferred','identity_hold',
-                                        'done_no_buyer')
-                            AND r.next_due_at<=?)
-                        OR (r.status IN ('deferred','done_no_buyer')
-                            AND r.updated_at<pw.started_at))
-                  )
-                  OR EXISTS (
-                    SELECT 1 FROM lanjing_generic_draft_reviews g
-                    JOIN email_outbox m ON m.id=g.email_id
-                    WHERE g.customer_id=c.id AND g.state IN
-                        ('research','waiting_qualified_contact')
-                      AND m.status='awaiting_approval'
-                      AND m.approval_status='awaiting_approval'
-                      AND m.review_held_at IS NOT NULL
-                      AND g.deadline_date>=substr(?,1,10)
-                      AND g.research_attempts<2
-                      AND (r.customer_id IS NULL
-                           OR (r.status IN
-                                ('retry','deferred','identity_hold','done_no_buyer')
-                               AND r.next_due_at<=?)
-                           OR (r.status='deferred'
-                               AND substr(r.next_due_at,1,10)<=substr(?,1,10))
-                           OR (r.status='done_no_buyer'
-                               AND r.updated_at < g.started_at
-                               AND g.research_attempts=0))
-                  )
-             )
-           ORDER BY {owner_order}
-             CASE
-               WHEN EXISTS (
-                 SELECT 1 FROM lanjing_generic_prewrite_reviews pw
-                 WHERE pw.customer_id=c.id AND pw.state='research'
-                   AND pw.deadline_date>=substr(?,1,10)
-                   AND (SELECT COUNT(DISTINCT pa.id)
-                        FROM provider_call_audit pa
-                        WHERE pa.customer_id=c.id
-                          AND pa.task_name='discover_procurement_contacts_v1'
-                          AND pa.started_at>=pw.started_at
-                          AND pa.status='completed'
-                          {new_receipt_clause})<2
-                   AND (r.customer_id IS NULL
-                     OR (r.status IN ('retry','deferred','identity_hold',
-                                     'done_no_buyer') AND r.next_due_at<=?)
-                     OR (r.status IN ('deferred','done_no_buyer')
-                         AND r.updated_at<pw.started_at))
-               ) THEN -2
-               WHEN EXISTS (
-                 SELECT 1 FROM lanjing_generic_draft_reviews g
-                 JOIN email_outbox m ON m.id=g.email_id
-                 WHERE g.customer_id=c.id AND g.state IN
-                        ('research','waiting_qualified_contact')
-                   AND m.status='awaiting_approval'
-                   AND m.approval_status='awaiting_approval'
-                   AND m.review_held_at IS NOT NULL
-                   AND g.deadline_date>=substr(?,1,10)
-                   AND g.research_attempts<2
-                   AND (r.customer_id IS NULL
-                        OR (r.status IN
-                             ('retry','deferred','identity_hold','done_no_buyer')
-                            AND r.next_due_at<=?)
-                        OR (r.status='deferred'
-                            AND substr(r.next_due_at,1,10)<=substr(?,1,10))
-                        OR (r.status='done_no_buyer'
-                            AND r.updated_at < g.started_at
-                            AND g.research_attempts=0))
-               ) THEN -1
-               -- Phone-only cards with completed first-party identity are
-               -- otherwise trapped in intake research-deferred. Prioritize
-               -- their bounded independent buyer search over generic leads;
-               -- this is research priority, not contact/send eligibility.
-               WHEN EXISTS (
-                 SELECT 1 FROM crm_intake_trial_jobs t
-                 JOIN crm_intake_research_jobs j ON j.customer_id=t.customer_id
-                 WHERE t.customer_id=c.id
-                   AND t.stage='card_phone_research_deferred'
-                   AND t.outbox_id IS NULL AND j.status='done'
-                   AND json_valid(j.result_json)
-                   AND CAST(json_extract(j.result_json,'$.official_evidence')
-                            AS INTEGER)>0
-               ) THEN 0
-               {conversion_order}
-               {prospect_order}
-               WHEN EXISTS (
-                 SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id
-                   AND m.status IN ('draft','awaiting_approval')
-               ) THEN 1 ELSE 2 END,
-             c.created_at DESC
-           LIMIT 1""",(due,VERSION,due,due,due,due,
-                         *((due,) if STAGE.enabled() else ()),
+    prospect_done_due=("OR (r.status='done' AND r.next_due_at<="+marker+" AND c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if stage_enabled else "")
+    query=(AUTOMATIC_POSTGRES if repo.index else AUTOMATIC_SQLITE).format(
+        business_gate=business_gate,proven_reuse_clause=proven_reuse_clause,
+        new_receipt_clause=new_receipt_clause,prospect_done_due=prospect_done_due,
+        owner_order=owner_order,conversion_order=conversion_order,prospect_order=prospect_order)
+    return conn.execute(query,(due,VERSION,due,due,due,due,
+                         *((due,) if stage_enabled else ()),
                          (dt.datetime.strptime(due[:19],"%Y-%m-%d %H:%M:%S")-
                           dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
                          due,due,

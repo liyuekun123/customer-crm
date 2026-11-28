@@ -743,6 +743,59 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM contacts").fetchone()[0]==before;schedule_checks+=1
         local.commit()
         print(json.dumps({"procurement_schedule_result_checks":schedule_checks}),flush=True)
+        import lanjing_generic_recipient_review as GENERIC
+        import lanjing_qev_contact_recovery as RECOVERY
+        GENERIC.ensure_schema(local)
+        RECOVERY.ensure_schema(local)
+        local.commit()
+        selection_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql")
+            # Existing rows in this disposable fixture are not candidates for
+            # the selector cases below.
+            both("UPDATE customers SET status='暂停' WHERE id IN (SELECT id FROM customers)")
+            for cid,created in (("SELECT-A","2026-11-20 10:00:00"),("SELECT-B","2026-11-21 10:00:00")):
+                both("""INSERT INTO customers(id,name,domain,status,owner_user_id,excluded,created_at)
+                    VALUES(?,?,?,?,?,?,?)""",(cid,cid+" Synthetic",cid.lower()+".example","待背调",MS.ALEX_ID,0,created))
+            def select(expected,**kw):
+                flags=dict(receipt_column=True,stage_enabled=True,post_enabled=True,dependency_enabled=True)
+                flags.update(kw)
+                a=PCR._automatic_customer(admin,stamp,[MS.ALEX_ID],[MS.ALEX_ID],repository=repo,**flags)
+                b=PCR._automatic_customer(local,stamp,[MS.ALEX_ID],[MS.ALEX_ID],**flags)
+                assert (a["id"] if a else None)==(b["id"] if b else None)==expected,(a,b,expected)
+            select("SELECT-B");selection_checks+=1
+            for c,r in ((admin,repo),(local,None)):
+                SCHED.defer(c,"SELECT-B",stamp,"future", "2026-12-01 00:00:00",repository=r)
+            select("SELECT-A");selection_checks+=1
+            both("UPDATE crm_procurement_research SET status='done_no_buyer',attempt_count=1,queries_json=? WHERE customer_id=?",
+                 ("{invalid","SELECT-B"))
+            select("SELECT-A");selection_checks+=1
+            both("UPDATE crm_procurement_research SET queries_json=? WHERE customer_id=?",
+                 (json.dumps([{"query":"Synthetic ., .","status":"off_topic_results_not_company_evidence"}]),"SELECT-B"))
+            select("SELECT-B");selection_checks+=1
+            both("UPDATE crm_procurement_research SET attempt_count=2 WHERE customer_id=?",("SELECT-B",))
+            select("SELECT-A");selection_checks+=1
+            both("""INSERT INTO lanjing_generic_prewrite_reviews(customer_id,recipient,started_at,deadline_date,state,updated_at)
+                    VALUES(?,?,?,?,?,?)""",("SELECT-B","info@select-b.example","2026-11-27 10:00:00","2026-12-01","research",stamp))
+            both("UPDATE crm_procurement_research SET status='deferred',updated_at=? WHERE customer_id=?",
+                 ("2026-11-26 10:00:00","SELECT-B"))
+            select("SELECT-B");selection_checks+=1
+            both("INSERT INTO tasks(id,customer_id,status,note) VALUES(?,?,?,?)",("SELECT-HOLD","SELECT-B","open",TEMP.PAUSE_MARKER))
+            select("SELECT-A");selection_checks+=1
+            both("UPDATE tasks SET status='closed' WHERE id=?",("SELECT-HOLD",))
+            both("UPDATE crm_procurement_research SET status='result_review' WHERE customer_id=?",("SELECT-B",))
+            select("SELECT-A");selection_checks+=1
+            both("UPDATE crm_procurement_research SET status='deferred',next_due_at=?,attempt_count=1 WHERE customer_id=?",(stamp,"SELECT-B"))
+            both("""INSERT INTO crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,research_attempts_at_start,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",("SELECT-B",MS.ALEX_ID,"SYN-CON","invalid@select-b.example",stamp,"fixture","researching",0,stamp,stamp))
+            assert PCR._urgent_recovery_customer(admin,stamp,repository=repo)["id"]==PCR._urgent_recovery_customer(local,stamp)["id"]=="SELECT-B";selection_checks+=1
+            both("UPDATE crm_procurement_research SET attempt_count=3 WHERE customer_id=?",("SELECT-B",))
+            assert PCR._urgent_recovery_customer(admin,stamp,repository=repo) is None and PCR._urgent_recovery_customer(local,stamp) is None;selection_checks+=1
+            both("UPDATE crm_procurement_research SET status='result_review' WHERE customer_id=?",("SELECT-B",))
+            select("SELECT-A",receipt_column=False,stage_enabled=False,post_enabled=False,dependency_enabled=False);selection_checks+=1
+        local.commit()
+        print(json.dumps({"procurement_selection_checks":selection_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
