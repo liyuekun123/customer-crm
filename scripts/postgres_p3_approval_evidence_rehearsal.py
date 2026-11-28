@@ -625,6 +625,44 @@ def run_writer(admin,pool,archive,tmp):
         reject(lambda:action(row,approved_by=other))
         reject(lambda:approve(pool,uid,row["id"],DRAFT.ApprovalIn(expected_content_hash="0"*64),knowledge=archive,health_reader=lambda:{}))
         assert persisted(row["id"])["status"]=="awaiting_approval";counts["permission"]+=3
+        # Exercise the actual approval entry point after authorization changes.
+        # All mutations are synthetic fixture setup, never production data.
+        row=draft("tx-revoked")
+        admin.execute("UPDATE user_channel_bindings SET active=0 WHERE account_id=%s AND user_id=%s",(account,uid))
+        reject(lambda:action(row),403)
+        admin.execute("UPDATE user_channel_bindings SET active=1 WHERE account_id=%s AND user_id=%s",(account,uid))
+        admin.execute("UPDATE crm_users SET status='suspended' WHERE id=%s",(uid,))
+        reject(lambda:action(row),403)
+        admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
+        admin.execute("UPDATE customers SET owner_user_id=%s WHERE id='ca'",(other,))
+        reject(lambda:action(row),403)
+        admin.execute("UPDATE customers SET owner_user_id=%s WHERE id='ca'",(uid,))
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        assert not persisted(row["id"])["approved_at"]
+        counts["permission"]+=3
+        row=draft("tx-existing-intent")
+        add(admin,"personal_email_immediate_intents",dict(email_id=row["id"],sales_owner_user_id=uid,
+            mailbox_account_id=account,approved_content_hash=row["content_hash"],state="needs_reconcile",
+            created_at=STAMP,changed_at=STAMP),True)
+        reject(lambda:action(row))
+        reject(lambda:change_review_hold(pool,uid,row["id"],held=True))
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        counts["permission"]+=2
+        # Internal approval SQL login has no provider, dispatch, credential,
+        # customer-ownership, or content-editor mutation privileges.
+        import psycopg
+        for statement in (
+            "UPDATE crm_qev_verifications SET safe_to_send=1",
+            "UPDATE customers SET owner_user_id='usr_fixture_b' WHERE id='ca'",
+            "UPDATE email_outbox SET body_text='fixture' WHERE id='tx-revoked'",
+            "UPDATE email_outbox SET smtp_message_id='fixture' WHERE id='tx-revoked'",
+            "UPDATE personal_email_immediate_intents SET state='settled'",
+            "SELECT credential_ref FROM mailbox_transport_profiles",
+            "DELETE FROM personal_email_attachment_receipt_history"):
+            try:
+                with pool.transaction() as c:c.execute(statement)
+            except psycopg.errors.InsufficientPrivilege:counts["permission"]+=1
+            else:raise AssertionError("Unexpected approval role privilege")
         row=draft("tx-admin",owner="usr_alex")
         assert action(row,actor="usr_alex")["ok"];counts["approval"]+=1
         row=draft("tx-release-off")
