@@ -1376,6 +1376,70 @@ class ProspectDiscoveryRunTests(unittest.TestCase):
                          "Acme Polymer Ltd")
         self.assertTrue(RUN.PDS.company_identity_quality("Our Products Filler Masterbatch","alexpolymer.com")["suspicious"])
 
+    def test_cached_navigation_repair_requires_corroboration_and_preserves_state(self):
+        c=self.conn
+        name="Materials Reprocessed Materials Contact Us SYNTHPOLY Pty Ltd"
+        c.execute("""INSERT INTO prospect_candidates(id,company_name,normalized_name,domain,
+            website,discovery_status) VALUES('PRO-SYN',?,?,'synthpoly.example',
+            'https://synthpoly.example/','on_hold')""",(name,PDS.norm_name(name)))
+        c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+            source_title,raw_text) VALUES('PEV-SYN-1','PRO-SYN','website_page',
+            'https://synthpoly.example/','homepage',?)""",(name+" is an Australian polymer business.",))
+        self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],0)
+        c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+            source_title,raw_text) VALUES('PEV-SYN-2','PRO-SYN','web_search_result',
+            'https://synthpoly.example/','Synthetic polymers',?)""",
+            (json.dumps({"description":"SYNTHPOLY Pty Ltd is an Australian polymer business."}),))
+        self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],1)
+        row=c.execute("SELECT company_name,normalized_name,discovery_status FROM prospect_candidates WHERE id='PRO-SYN'").fetchone()
+        self.assertEqual(tuple(row),("SYNTHPOLY Pty Ltd","synthpoly","on_hold"))
+        self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],0)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM change_log WHERE entity_id='PRO-SYN'").fetchone()[0],2)
+
+    def test_title_brand_repair_with_country_suffix_and_no_cached_echo(self):
+        c=self.conn
+        cases=(
+            ("PRO-SYN-A","FictChem Bangladesh | Committed Towards You ACTIVITIES",
+             "FictChem Bangladesh","fictchembd.example"," | Committed Towards You ACTIVITIES"),
+            ("PRO-SYN-B","experience in the Polymers and Chemicals stretches back ...",
+             "Fict Polymers","fictpolymersbd.example"," - experience in the Polymers and Chemicals stretches back ..."),
+        )
+        for cid,bad,name,host,suffix in cases:
+            home=name+suffix+" Our company supplies polymers."
+            research={"pages":[{"page_type":"homepage","text":home}]}
+            self.assertTrue(RUN.IDENTITY_RISK.needs_repair(bad,host))
+            self.assertEqual(RUN._company_name_from_result(name+suffix,host),name)
+            self.assertEqual(RUN._company_name_from_research(bad,host,research),name)
+            self.assertEqual(RUN._final_candidate_company_name(bad,host,research),name)
+            self.assertIsNone(RUN._final_candidate_company_name(bad,host,{"pages":[]}))
+            url="https://"+host+"/"
+            c.execute("""INSERT INTO prospect_candidates(id,company_name,normalized_name,domain,
+              website,discovery_status) VALUES(?,?,?,?,?,'discovered')""",(cid,bad,PDS.norm_name(bad),host,url))
+            c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+              source_title,raw_text) VALUES(?,?,'website_page',?,'homepage',?)""",(cid+"-H",cid,url,home))
+            c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+              source_title,raw_text) VALUES(?,?,'web_search_result',?,?,?)""",
+              (cid+"-C",cid,url,name+suffix,json.dumps({"provider":"existing_prospect_cached_scan"})))
+            self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],0)
+            c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+              source_title,raw_text) VALUES(?,?,'web_search_result',?,?,?)""",
+              (cid+"-S",cid,url,name+suffix,json.dumps({"provider":"synthetic_search"})))
+            self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],1)
+            self.assertEqual(c.execute("SELECT company_name FROM prospect_candidates WHERE id=?",(cid,)).fetchone()[0],name)
+        self.assertIsNone(RUN._observed_homepage_title_brand("Unrelated Company | Products","fictpolymersbd.example"))
+
+    def test_blaplas_embedded_menu_boundary(self):
+        polluted = "Materials Reprocessed Materials Contact Us BLAPLAS Pty Ltd"
+        text = ("Blaplas, Manufactured Polymer Compounds & Traded Polymer Distributor "
+                "Home About Us Markets " + polluted + " is an Australian Privately owned business.")
+        research = {"pages":[{"page_type":"homepage","text":text}]}
+        self.assertTrue(RUN.IDENTITY_RISK.needs_repair(polluted,"blaplas.com.au"))
+        self.assertEqual(RUN._explicit_company_name_from_text(text),"BLAPLAS Pty Ltd")
+        self.assertEqual(RUN._company_name_from_research(polluted,"blaplas.com.au",research),"BLAPLAS Pty Ltd")
+        self.assertEqual(RUN._final_candidate_company_name(polluted,"blaplas.com.au",research),"BLAPLAS Pty Ltd")
+        self.assertIsNone(RUN._final_candidate_company_name(polluted,"blaplas.com.au",{"pages":[]}))
+        self.assertFalse(RUN.IDENTITY_RISK.needs_repair("Home Polymer Industries Ltd","homepolymer.example"))
+
     def test_explicit_homepage_identity_replaces_generic_titles(self):
         kimia = RUN._company_name_from_research(
             "kimia", "kimia.ae",

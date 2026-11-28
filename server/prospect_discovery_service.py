@@ -415,6 +415,14 @@ _NAV_PREFIX = re.compile(
 )
 
 
+# Multiword navigation labels embedded inside a name are also page noise.
+# Do not treat standalone words (e.g. Home Polymer) as navigation.
+_NAV_BOUNDARY = re.compile(
+    r"(?i)\b(?:skip to (?:main )?content|contact us|about us|who we are|"
+    r"open menu|close menu|menu close)\b"
+)
+
+
 def strip_company_navigation_prefix(name: str) -> str:
     value = " ".join(str(name or "").split())
     while True:
@@ -485,8 +493,12 @@ def company_identity_quality(company_name: str | None, domain: str | None = None
         low_name.startswith("skip to main content")
         or low_name.startswith("english contact us company overview ")
         or strip_company_navigation_prefix(raw) != raw
+        or bool(_NAV_BOUNDARY.search(raw))
     )
     tagline_noise = bool(
+        re.search(r"\.{3,}|…|\|", raw)
+        or re.search(r"(?i)^experience\s+in\b|\bcommitted towards you\b|\bstretches back\b",raw)
+        or
         re.search(r"(?i)\bleading\b.{0,45}\bspecialists?\b", raw)
         or (
             not legal_signal
