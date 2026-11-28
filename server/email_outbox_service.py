@@ -383,13 +383,13 @@ def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None) -> list[str]:
 
 
 
-def task_purpose_errors(conn, row: Mapping[str, Any]) -> list[str]:
+def task_purpose_errors(conn, row: Mapping[str, Any], *, repository=None) -> list[str]:
     """No first-contact AI copy may be approved as a quotation follow-up."""
     if LBC.PUBLIC_BRAND != "lanjing" or not row.get("task_id"):
         return []
-    task=conn.execute(
-        "SELECT task_type,customer_id FROM tasks WHERE id=?",
-        (row["task_id"],)).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    task=store.purpose_task(row["task_id"])
     if not task or task["customer_id"]!=row.get("customer_id"):
         return ["邮件关联待办缺失或客户不匹配"]
     if (task["task_type"]=="opportunity_follow_quote_sample"
@@ -401,7 +401,7 @@ def task_purpose_errors(conn, row: Mapping[str, Any]) -> list[str]:
         # The generic and Lanjing engines may both have sent earlier stages.
         # This common approval/dispatch gate uses real SMTP sends, not labels.
         import lanjing_development_followup_service as LJ_CADENCE
-        return LJ_CADENCE.stage_validation_errors(conn, row)
+        return LJ_CADENCE.stage_validation_errors(conn, row,repository=store)
     return []
 
 

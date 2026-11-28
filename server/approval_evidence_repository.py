@@ -68,6 +68,9 @@ class EvidenceRepository:
     def alex_account(self,account):return self.execute(ALEX,account=account).fetchone()
     def message_ids(self,mid):return self.execute(MESSAGE_IDS,mid=mid).fetchall()
     def country(self,cid):return self.execute(COUNTRY,cid=cid).fetchone()
+    def purpose_task(self,tid):return self.execute(PURPOSE_TASK,tid=tid).fetchone()
+    def confirmed_sends(self,cid):return self.execute(CONFIRMED_SENDS,cid=cid).fetchall()
+
     def editor_origin(self,eid,stamp):return self.execute(EDITOR_ORIGIN,eid=eid,stamp=stamp).fetchone()
     def form_task(self,tid):return self.execute(FORM_TASK,tid=tid).fetchone()
     def form_event(self,eid):return self.execute(FORM_EVENT,eid=eid).fetchone()
@@ -160,3 +163,15 @@ CARD_RECEIPT=Statement("""SELECT evidence_json FROM change_log WHERE entity='con
  """SELECT evidence_json FROM change_log WHERE entity='contacts'
  AND entity_id=%(cid)s AND field='source' AND actor=%(actor)s AND reason=%(reason)s AND new_value=%(source)s
  ORDER BY id DESC LIMIT 1""",("cid","actor","reason","source"))
+
+# Real stage consumption, not a task label or queued/approved draft.
+PURPOSE_TASK=Statement("SELECT task_type,customer_id,note FROM tasks WHERE id=:tid",
+ "SELECT task_type,customer_id,note FROM tasks WHERE id=%(tid)s",("tid",))
+CONFIRMED_SENDS=Statement("""SELECT id,sent_at,smtp_message_id FROM email_outbox
+ WHERE customer_id=:cid AND status IN ('sent','sent_archive_failed')
+ AND IFNULL(sent_at,'')<>'' AND TRIM(IFNULL(smtp_message_id,''))<>''
+ ORDER BY sent_at,id""",
+ """SELECT id,sent_at,smtp_message_id FROM email_outbox
+ WHERE customer_id=%(cid)s AND status IN ('sent','sent_archive_failed')
+ AND COALESCE(sent_at,'')<>'' AND TRIM(COALESCE(smtp_message_id,''))<>''
+ ORDER BY sent_at COLLATE "C",id COLLATE "C" """,("cid",))

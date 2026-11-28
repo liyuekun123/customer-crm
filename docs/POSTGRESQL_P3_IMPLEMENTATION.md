@@ -135,3 +135,11 @@ first-touch pilot off until commissioned. Continue P3-3B-2b in the existing
 p3-approval-gates worktree, preserving its original-card evidence commit
 1010371 and merging the latest production base. No live source editing,
 production PostgreSQL migration or premature approval-write authorization.
+
+### P3-3B-2b-3 任务用途、真实发送计数及开发节奏（2026-11-28）
+- [x] 主线恢复：在独立p3-approval-gates工作区合并已测试P1首批5098a89（保留1010371名片来源进度；仅文档尾部合并冲突，两个记录均保留）。P1-2未完事项独立管理，首封隔离试点开关默认关闭。
+- [x] 真实EOS.task_purpose_errors与Lanjing cadence stage_validation_errors共享显式双库证据查询；缺任务/错客户、报价跟进误用首次开发、首封真实SMTP证明、重复Message-ID（大小写归一）、sent_archive_failed、非真实排程不计数、D7/D15/D30阶段重复/跳阶/最早工作日时间均保留原判断。SQLite入口和写入/发送权限不变；PG只读RR内部角色，任务列授权仅补note，无批准写权限。PG固定排序使用C collation对应SQLite BINARY；没有修改开发节奏。
+- [x] PG17.12真实154表合成92项旧验收+32任务用途/真实发送对账及阶段正负例=124/124，0生产数据迁入、0批准写，临时实例已清理。初次fixture默认品牌不是lanjing造成门禁不执行，修正测试显式澜晶品牌后全通过，未改实际规则。
+- [x] 生产mode=ro/query_only同快照，683封有关联任务的邮件用途判断（34阻断）、315客户真实发送记录列表，共998/998新旧完全一致。最终132/132可复现SQLite回归（21.131s）。首次扩大100项包含2个导入错误：M691/M688引用初始Git隔离名单中未追踪的test_multi_sales_original_edits_m632.py；其余98项通过。未复制未审查本地fixture或声称两组通过；后续须审查并恢复可移植测试依赖。
+- [ ] B-2b剩余：完整INITIAL历史/国家/联系人及MX门禁、EOS技术主张/落款与澄清/商业覆盖、附件安全凭证/追踪、个人release/admin alias、实际批准/恢复统一受控事务及私有投影、端到端测试。P3-3B未完成，不进入C，不授权生产PG。当前主线改动仅在独立分支，未部署生产。
+- P1生产发布：5098a89已按双排空源代码promotion于10:00:15开始、10:01:51双排空并安装源、10:02:55完成；CRM28086→40525，4193 86995→40498，维护约159秒（其中约95秒排空），非零停机。10:03:17 HTTP200、runtime_policy_current=true、自动调度恢复、两服务hold=false；四签名流健康，仍是发布前扫描（年龄237–244秒）；ORC-011526排空前结束10/12（daily_acquisition停点）。发布后新扫描及自然完整周期尚待验收。main本地/远端5098a89一致。无生产数据库迁移或人工业务触发。

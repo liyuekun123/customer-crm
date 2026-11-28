@@ -258,3 +258,6 @@
 - [x] WA local-day touch query limits historical event scan to conservative Beijing-date envelope; all original owner/transport predicates retained. Production read-only fixed-snapshot comparison across three reference dates matched every WA group and count. Workbench 0.251–0.325 s before, 0.123–0.134 s after in direct DB benchmark.
 - [x] 76 backend tests and 8 frontend tests passed. Historical native test with hardcoded past date corrected locally; that historical file is ignored/untracked and not part of Git change. New synthetic tests include foreign-mailbox/foreign-customer/unbound rejection and no write replay. No live AI, approval, send, or production-data changes.
 - [x] At 09:03 all 23 production report snapshot files contained success data, zero errors; repeated half-hour/worker updates observed, first D7/D30/D60 cohort generated. Daily rollover and second hourly cycle require actual scheduled boundary to pass; not claimed as verified.
+
+## 2026-11-28 P3主线恢复
+P1故障隔离首批179/179、已安全发布5098a89；试点默认关闭，剩余独立专项。P3-3B-2b-2名片凭证1010371保留，B-2b-3任务用途/真实SMTP去重和原D7/D15/D30规则完成双库只读适配。真PG124/124（新增32）、生产只读998/998、SQLite132/132可复现回归。两旧测试模块依赖未追踪fixture尚未复验。开发在独立p3-approval-gates分支，未上线主线新代码，生产仍SQLite。完整批准链尚未完成；详见P3实施文档。

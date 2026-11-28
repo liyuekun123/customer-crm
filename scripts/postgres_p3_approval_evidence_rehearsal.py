@@ -22,6 +22,8 @@ import lanjing_held_review_policy as HELD
 import lanjing_generic_recipient_review as GENERIC
 import customer_intake as INTAKE
 import lanjing_intake_trial_service as TRIAL
+import email_outbox_service as EOS
+import lanjing_development_followup_service as CAD
 
 ROLE="p3_evidence_reader"
 SCHEMA="p3_evidence"
@@ -57,6 +59,35 @@ def fixtures(c,pg):
             add(c,"channel_accounts",dict(id=aid,company_id="LANJING",channel="email",address_normalized=addr,verification_status="verified",enabled=1),pg)
     for cid,country,tz in (("ca","韩国","Asia/Seoul"),("cb",None,None),("us","美国","America/New_York"),("form",None,None),("replace",None,None)):
         add(c,"customers",dict(id=cid,name="Fixture "+cid,owner_user_id="usr_fixture_a",country=country,tz=tz),pg)
+    # Independent fixture customers for actual cadence stages. A historical
+    # duplicate Message-ID (different case) and a scheduled row must not
+    # count as a real send. Keep other evidence scenarios unchanged.
+    for n in (1,2,3,4):
+        cid="cad"+str(n)
+        add(c,"customers",dict(id=cid,name="Fixture cadence "+str(n),owner_user_id="usr_fixture_a",country="韩国",tz="Asia/Seoul"),pg)
+        contact="con-"+cid
+        address=cid+"@example.invalid"
+        add(c,"contacts",dict(id=contact,customer_id=cid,name="Fixture",email=address),pg)
+        for i in range(1,n+1):
+            add(c,"email_outbox",{**PARENT,"id":cid+"-sent"+str(i),
+                "customer_id":cid,"contact_id":contact,"to_addr":address,
+                "email_mcp_msgid":cid+"-job"+str(i),
+                "smtp_message_id":"<"+cid+"-"+str(i)+"@example.invalid>",
+                "sent_at":("2026-11-27 09:00:00","2026-12-04 08:00:00","2026-12-14 08:00:00","2026-12-28 08:00:00")[i-1],
+                "status":"sent_archive_failed" if i==2 else "sent"},pg)
+        if n==1:
+            add(c,"email_outbox",{**PARENT,"id":cid+"-zzduplicate","customer_id":cid,"contact_id":contact,"to_addr":address,
+                "email_mcp_msgid":cid+"-duplicate-job","smtp_message_id":"<CAD1-1@EXAMPLE.INVALID>",
+                "sent_at":"2026-11-28 09:00:00"},pg)
+            add(c,"email_outbox",{**PARENT,"id":cid+"-queued","customer_id":cid,"contact_id":contact,"to_addr":address,
+                "email_mcp_msgid":cid+"-queued-job","smtp_message_id":"<queued@example.invalid>",
+                "sent_at":None,"status":"scheduled"},pg)
+        for stage in (2,3,4):
+            add(c,"tasks",dict(id=cid+"-stage"+str(stage),customer_id=cid,action="Synthetic cadence",
+                task_type=CAD.TYPE,status="open",note="[first_touch="+cid+"-sent1;step="+str(stage)+"]"),pg)
+    for tid,kind,note in (("purpose-quote","opportunity_follow_quote_sample","Fixture"),
+        ("purpose-manual",CAD.TYPE,"Manual note"),("purpose-bad-parent",CAD.TYPE,"[first_touch=wrong;step=2]")):
+        add(c,"tasks",dict(id=tid,customer_id="cad1",action="Synthetic purpose",task_type=kind,status="open",note=note),pg)
     for name in ("good","bad","uncertain","risk","unproven","card","history","reply","later","cool","oldcool"):
         row=dict(id="con-"+name,customer_id="ca",name="Fixture "+name,email=name+"@example.invalid",verify_result="通过",email_mx=1,verified_at=AT,is_do_not_send=0)
         if name=="risk":
@@ -144,7 +175,7 @@ def setup(admin,source_path=None):
         admin.execute("GRANT SELECT ON crm_qev_verifications,email_outbox,email_inbound,contacts,email_bounces,email_temporary_delivery_failures TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id) ON crm_qev_api_audit TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,country,tz,excluded,merged_into) ON customers TO p3_evidence_reader")
-        admin.execute("GRANT SELECT(id,customer_id,task_type,trigger_type,source_event_id) ON tasks TO p3_evidence_reader")
+        admin.execute("GRANT SELECT(id,customer_id,task_type,trigger_type,source_event_id,note) ON tasks TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,customer_id,contact_id,direction,channel,source,message_id) ON events TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,entity,entity_id,field,actor,reason,old_value,new_value,changed_at,evidence_json) ON change_log TO p3_evidence_reader")
         admin.execute("GRANT SELECT(id,customer_id,source,status,created_at,notes) ON crm_customer_intake TO p3_evidence_reader")
@@ -165,9 +196,41 @@ def inbound(**kw):
         body_html=R.build_reply_html("Fixture reply",INBOUND),**kw)
 
 def run(s,pool,admin):
-    counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,negative=0)
+    counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,purpose=0,negative=0)
     with pool.transaction(read_only=True) as p:
         store=EvidenceRepository(p,dialect="postgresql")
+        # Call the exact production approval/dispatch gate, not a replica.
+        cases=[
+            ({"customer_id":"cad1"},True),
+            ({"customer_id":"cad1","task_id":"missing-task"},False),
+            ({"customer_id":"cad2","task_id":"purpose-quote"},False),
+            ({"customer_id":"cad1","task_id":"purpose-quote","ai_prompt_version":"initial-outreach-fixture"},False),
+            ({"customer_id":"cad1","task_id":"purpose-quote","ai_prompt_version":"followup-fixture"},True),
+            ({"customer_id":"cad1","task_id":"purpose-manual"},True),
+            ({"customer_id":"cad1","task_id":"purpose-bad-parent"},False),
+        ]
+        for n in (1,2,3,4):
+            cid="cad"+str(n)
+            a=CAD._confirmed_email_sends(s,cid)
+            b=CAD._confirmed_email_sends(p,cid,repository=store)
+            assert a==b and len(b)==n,(cid,a,b)
+            counts["purpose"]+=1
+            for stage in (2,3,4):
+                row={"customer_id":cid,"task_id":cid+"-stage"+str(stage),"send_at_beijing":"2030-01-01 09:00"}
+                cases.append((row,n==stage-1))
+                if n==stage-1:
+                    task={"customer_id":cid,"note":"[first_touch="+cid+"-sent1;step="+str(stage)+"]"}
+                    due=CAD._stage_expected_due(s,task,stage,a)
+                    assert due==CAD._stage_expected_due(p,task,stage,b,repository=store) and due
+                    if stage==2:assert due=="2026-12-04 08:00",due
+                    early=(dt.datetime.fromisoformat(due)-dt.timedelta(minutes=1)).isoformat(sep=" ",timespec="minutes")
+                    cases.extend([({**row,"send_at_beijing":due},True),({**row,"send_at_beijing":early},False),({**row,"send_at_beijing":None},False)])
+        with patch.object(EOS.LBC,"PUBLIC_BRAND","lanjing"):
+            for row,allowed in cases:
+                sq=EOS.task_purpose_errors(s,row)
+                pg=EOS.task_purpose_errors(p,row,repository=store)
+                assert sq==pg and (not pg)==allowed,(row,sq,pg)
+                counts["purpose"]+=1
         for name,allowed in (("good",True),("bad",False),("uncertain",False),("risk",True),
             ("unproven",False),("card",False),("history",True),("reply",True),("later",False),
             ("cool",False),("oldcool",True),("missing",False)):
