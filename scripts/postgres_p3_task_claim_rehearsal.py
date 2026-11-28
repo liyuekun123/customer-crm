@@ -42,7 +42,7 @@ def run(admin,root,source):
         admin.execute("GRANT UPDATE(state,release_state,retry_at) ON task_claim_requests TO p3_task_claim")
         admin.execute("""GRANT SELECT(id,customer_id,updated_at,status,kind,is_send,processing_state,
           worker_state,claimed_by,claimed_at,lease_until,last_run_id,last_worker_at,next_worker_at,
-          due_date,task_type) ON tasks TO p3_task_claim""")
+          due_date,task_type,requires_approval) ON tasks TO p3_task_claim""")
         admin.execute("GRANT UPDATE(claimed_by,claimed_at,lease_until,last_run_id,processing_state,last_worker_at,updated_at,next_worker_at) ON tasks TO p3_task_claim")
         admin.execute("GRANT SELECT(id,excluded,merged_into,status) ON customers TO p3_task_claim")
         admin.execute("INSERT INTO customers(id,name,status) VALUES('c','Fixture','active'),('paused','Fixture paused','暂停')")
@@ -394,6 +394,53 @@ def run(admin,root,source):
                 b_routes={x["id"]:x["queue"] for x in queue.snapshot()["items"] if x["id"].startswith("b-")}
                 assert b_routes=={"b-"+lane:("auto_due" if lane in {"email","wa","lookup"} else "needs_human") for lane in ("missing","email","wa","lookup","ambiguous","foreign","unverified")},b_routes;checks+=1
                 assert admin.execute("SELECT count(*) FROM p3_task_claim.tasks WHERE id LIKE 'b-%' AND processing_state='needs_human'").fetchone()[0]==7;checks+=1
+                import postgres_p3_low_frequency as LOW_SCHEMA
+                from postgres_low_frequency_worker import PrivateLowFrequencyWorker
+                import task_rule_policy as TRP
+                with admin.transaction():
+                    LOW_SCHEMA.install(admin)
+                    for name,state,retry,days,status in (
+                        ("lf-roll","deferred",early,60,"已发邮件"),
+                        ("lf-future","deferred",future,30,"已发邮件"),
+                        ("lf-pause","idle",None,30,"暂停"),
+                        ("lf-evidence","idle",None,30,"已发邮件"),
+                        ("lf-rollback","idle",None,30,"已发邮件"),
+                    ):
+                        created=(TWS._dt(due)-datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+                        admin.execute("INSERT INTO customers(id,name,status) VALUES(%s,%s,%s)",(name,name,status))
+                        policy=TRP.normalize_task_rule(task_type="low_frequency_review",policy=TWS.LOW_FREQUENCY_POLICY,
+                            requires_approval=False)["policy_json"]
+                        admin.execute("""INSERT INTO tasks(id,customer_id,action,kind,is_send,status,processing_state,worker_state,
+                            task_type,rule_version,policy_json,requires_approval,auto_policy,due_date,created_at,updated_at,next_worker_at)
+                            VALUES(%s,%s,%s,'waiting',0,'open',%s,'pending','low_frequency_review','task-rule-v1',%s,0,
+                            'low_frequency',%s,%s,%s,%s)""",(name,name,TWS.LOW_FREQUENCY_ACTION,state,policy,due,created,due,retry))
+                    admin.execute("""INSERT INTO change_log(entity,entity_id,field,actor,new_value,changed_at)
+                       VALUES('customers','lf-evidence','notes','web','synthetic new evidence',%s)""",(future,))
+                low=PrivateLowFrequencyWorker(repo,executor.reader)
+                for tid in ("lf-future","lf-pause","lf-evidence"):
+                    assert not low.run_one([(tid,due)],worker="low",run="low-run",request_id=tid)["executed"];checks+=1
+                result=low.run_one([("lf-roll",due)],worker="low",run="low-run",request_id="lf-roll")
+                assert result["executed"] and result["interval_days"]==60,result;checks+=1
+                assert result["next_due_date"][:10]==(TWS._now()+datetime.timedelta(days=60)).strftime("%Y-%m-%d");checks+=1
+                successor=dict(admin.execute("SELECT * FROM p3_task_claim.tasks WHERE id=%s",(result["next_task_id"],)).fetchone())
+                assert successor["source_task_id"]=="lf-roll" and successor["is_send"]==0 and successor["kind"]=="waiting";checks+=1
+                assert successor["next_worker_at"]==successor["due_date"]==successor["trigger_at"] and successor["worker_state"]=="pending";checks+=1
+                assert TWS._structured_policy(successor)==TWS._structured_policy(dict(admin.execute("SELECT * FROM p3_task_claim.tasks WHERE id='lf-roll'").fetchone()));checks+=1
+                assert admin.execute("SELECT status FROM p3_task_claim.tasks WHERE id='lf-roll'").fetchone()[0]=="done";checks+=1
+                assert admin.execute("SELECT status FROM p3_task_claim.customers WHERE id='lf-roll'").fetchone()[0]=="已发邮件";checks+=1
+                assert not low.run_one([("lf-roll",due)],worker="low",run="low-run",request_id="lf-roll")["executed"];checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_task_claim.tasks WHERE source_task_id='lf-roll'").fetchone()[0]==1;checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE entity_id='lf-roll' AND worker_run_id='low-run'").fetchone()[0]==1;checks+=1
+                with admin.transaction():
+                    admin.execute("ALTER TABLE p3_task_claim.change_log ADD CONSTRAINT fixture_low_failure CHECK(entity_id IS DISTINCT FROM 'lf-rollback')")
+                try:queue.run_low_frequency(low,worker="low",run="low-run",request_id="lf-failure")
+                except errors.CheckViolation:checks+=1
+                else:raise AssertionError("Expected low-frequency audit rollback")
+                with admin.transaction():
+                    admin.execute("ALTER TABLE p3_task_claim.change_log DROP CONSTRAINT fixture_low_failure")
+                    assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='lf-rollback'").fetchone())==("open","claimed");checks+=1
+                    assert not admin.execute("SELECT 1 FROM p3_task_claim.tasks WHERE source_task_id='lf-rollback'").fetchone();checks+=1
+                    assert not admin.execute("SELECT 1 FROM p3_task_claim.task_claim_operations WHERE operation_id='lf-failure:roll'").fetchone();checks+=1
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

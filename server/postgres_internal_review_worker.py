@@ -46,6 +46,15 @@ class PrivateInternalReviewWorker:
             OR EXISTS(SELECT 1 FROM email_outbox WHERE task_id=%s)
             OR EXISTS(SELECT 1 FROM whatsapp_outbox WHERE task_id=%s)""",(tid,tid,tid)).fetchone()[0])
 
+    def eligible(self,c,context,classification,facts,plan,now):
+        return review_eligible(context,classification,facts,plan,now)
+
+    def apply(self,c,tid,token,*,worker,run,request_id,context):
+        outcome=c.execute("SELECT apply_task_lifecycle(%s,%s,%s,%s,'complete',NULL,%s)",
+            (token,worker,run,request_id+":complete",REASON)).fetchone()[0]
+        if outcome!="done":raise TaskClaimConflict("Review completion rejected")
+        return {"executed":True,"action":"completed_internal_review","task_id":tid,"created_outbox":False}
+
     def run_one(self,candidates,*,worker,run,request_id):
         # Caller supplies ordered candidates already considered by the queue.
         # Do not claim unrelated lanes merely because a generic plan exists.
@@ -57,11 +66,10 @@ class PrivateInternalReviewWorker:
                 except (KeyError,NotImplementedError):continue
                 classification=TWS.classify_task(context["task"])
                 facts=TWS.evaluate_task_facts(context,classification)
-                snapshot={"context":context,"classification":classification,"facts":facts,
-                          "plan":TWS.plan_task_action(context,classification,facts)}
-            if snapshot["context"]["task"].get("updated_at")!=version:continue
-            if review_eligible(snapshot["context"],snapshot["classification"],snapshot["facts"],snapshot["plan"],TWS._now()):
-                eligible.append((tid,version))
+                if context["task"].get("updated_at")!=version:continue
+                plan=TWS.plan_task_action(context,classification,facts)
+                if self.eligible(c,context,classification,facts,plan,TWS._now()):
+                    eligible.append((tid,version))
         if not eligible:return {"executed":False,"reason":"no_supported_review"}
         claim=self.claims.claim(eligible,worker=worker,run=run,request_id=request_id)
         if claim["replayed"] or claim["state"]!="claimed":
@@ -84,11 +92,8 @@ class PrivateInternalReviewWorker:
             classification=TWS.classify_task(task)
             facts=TWS.evaluate_task_facts(context,classification)
             plan=TWS.plan_task_action(context,classification,facts)
-            if self.has_gate_or_link(c,tid) or not review_eligible(context,classification,facts,plan,TWS._now()):
+            if self.has_gate_or_link(c,tid) or not self.eligible(c,context,classification,facts,plan,TWS._now()):
                 # Known non-execution: leave the durable claim for reconciliation.
                 # No automatic completion, retry or synthetic business decision.
                 return {"executed":False,"reason":"review_requires_other_workflow","task_id":tid}
-            outcome=c.execute("SELECT apply_task_lifecycle(%s,%s,%s,%s,'complete',NULL,%s)",
-                (token,worker,run,request_id+":complete",REASON)).fetchone()[0]
-            if outcome!="done":raise TaskClaimConflict("Review completion rejected")
-            return {"executed":True,"action":"completed_internal_review","task_id":tid,"created_outbox":False}
+            return self.apply(c,tid,token,worker=worker,run=run,request_id=request_id,context=context)

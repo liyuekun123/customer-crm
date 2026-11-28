@@ -75,9 +75,11 @@ class PrivateTaskClaims:
             for eid,version in pairs:
                 row=c.execute("""SELECT t.id FROM tasks t JOIN customers cu ON cu.id=t.customer_id
                     WHERE t.id=%s AND t.updated_at IS NOT DISTINCT FROM %s
-                    AND t.status='open' AND t.kind='action' AND t.is_send=0
+                    AND t.status='open' AND (t.kind='action' OR
+                        (t.kind='waiting' AND t.task_type='low_frequency_review' AND t.requires_approval=0)) AND t.is_send=0
                     AND t.processing_state IN ('idle','deferred')
-                    AND (t.worker_state IS NULL OR t.worker_state='auto_ready')
+                    AND (t.worker_state IS NULL OR t.worker_state='auto_ready' OR
+                        (t.task_type='low_frequency_review' AND t.kind='waiting' AND t.worker_state='pending'))
                     AND NULLIF(t.claimed_by,'') IS NULL AND NULLIF(t.lease_until,'') IS NULL
                     AND (NULLIF(t.next_worker_at,'') IS NULL OR t.next_worker_at<=%s)
                     AND (NULLIF(t.due_date,'') IS NULL OR t.due_date<=%s)

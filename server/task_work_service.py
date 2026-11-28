@@ -3474,23 +3474,12 @@ def _existing_low_frequency_task(conn, customer_id: str, source_task_id: str):
     ).fetchone()
 
 
-def _safe_move_to_low_frequency(
-    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
-    now: datetime.datetime | None = None,
-) -> dict:
+def low_frequency_block_reason(context,facts,active_opportunity):
     task = context["task"]
     if not _explicit_low_frequency_requested(task):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "low_frequency_not_explicit_in_task",
-        }
+        return "low_frequency_not_explicit_in_task"
     if _explicit_pause_requested(task):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "explicit_pause_takes_precedence",
-        }
+        return "explicit_pause_takes_precedence"
     if any((
         facts.get("reply_exists"),
         facts.get("bounce_exists"),
@@ -3501,26 +3490,34 @@ def _safe_move_to_low_frequency(
         facts.get("awaiting_approval"),
         _new_timeline_event_since_task(context),
     )):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "new_customer_evidence_exists",
-        }
+        return "new_customer_evidence_exists"
     customer_status = str((context.get("customer") or {}).get("status") or "")
-    active_opportunity = conn.execute(
-        """SELECT 1 FROM sales_opportunities
-           WHERE customer_id=? AND closed_at IS NULL LIMIT 1""",
-        (task["customer_id"],),
-    ).fetchone()
     if (
         customer_status in {"无效联系人", "不再开发"}
         or (customer_status in {"样品/报价中", "已回复"} and active_opportunity)
     ):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "customer_status_requires_other_workflow",
-        }
+        return "customer_status_requires_other_workflow"
+    return None
+
+
+LOW_FREQUENCY_ACTION="低频复核：仅检查新回复、新采购/项目证据或新联系人；无新增价值则继续安静等待"
+LOW_FREQUENCY_POLICY={
+    "on_reply":"analyze_reply","after_max_attempts":"low_frequency",
+    "channel":"any","allow_channel_switch":False,"requires_approval":False,
+}
+
+
+def _safe_move_to_low_frequency(
+    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
+    now: datetime.datetime | None = None,
+) -> dict:
+    task=context["task"]
+    active_opportunity=conn.execute(
+        "SELECT 1 FROM sales_opportunities WHERE customer_id=? AND closed_at IS NULL LIMIT 1",
+        (task["customer_id"],)).fetchone()
+    reason=low_frequency_block_reason(context,facts,active_opportunity)
+    if reason:
+        return {"executed":False,"action":"low_frequency_deferred","reason":reason}
 
     existing = _existing_low_frequency_task(
         conn, task["customer_id"], task["id"]
@@ -3538,18 +3535,12 @@ def _safe_move_to_low_frequency(
         )
         new_task_id = C.add_structured_task(
             conn, IdGen(conn, "tasks", "TSK"), task["customer_id"],
-            action="低频复核：仅检查新回复、新采购/项目证据或新联系人；无新增价值则继续安静等待",
+            action=LOW_FREQUENCY_ACTION,
             due_date=due, kind="waiting", priority="C", note=low_note,
             is_send=0, task_type="low_frequency_review",
             trigger_type="due_at", trigger_at=due,
             requires_approval=False, auto_policy="low_frequency",
-            policy={
-                "on_reply": "analyze_reply",
-                "after_max_attempts": "low_frequency",
-                "channel": "any",
-                "allow_channel_switch": False,
-                "requires_approval": False,
-            },
+            policy=LOW_FREQUENCY_POLICY,
             source_task_id=task["id"], source_event_id=task.get("event_id"),
             next_worker_at=due,
         )

@@ -61,3 +61,12 @@ class PrivateTaskQueue:
         candidates=[(x["id"],x["updated_at"]) for x in snap["items"] if x["queue"]=="auto_due"
                     and x.get("task_type")=="internal_review"]
         return executor.run_one(candidates,worker=worker,run=run,request_id=request_id)
+
+    def run_low_frequency(self,executor,*,worker,run,request_id):
+        from postgres_low_frequency_worker import PrivateLowFrequencyWorker
+        if not isinstance(executor,PrivateLowFrequencyWorker) or executor.reader is not self.reader:
+            raise ValueError("Executor must share queue context reader")
+        snap=self.snapshot()
+        candidates=[(x["id"],x["updated_at"]) for x in snap["items"] if x["queue"]=="auto_due"
+                    and x.get("task_type")=="low_frequency_review"]
+        return executor.run_one(candidates,worker=worker,run=run,request_id=request_id)
