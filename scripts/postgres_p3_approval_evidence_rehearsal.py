@@ -11,6 +11,7 @@ from postgres_runtime_pool import RuntimePool
 from approval_evidence_repository import EvidenceRepository,TABLES
 import postgres_p3_approval_schema as APPROVAL_SCHEMA
 import postgres_p3_approval_authorization as AUTH_SCHEMA
+import postgres_p3_approval_replay as REPLAY_SCHEMA
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -703,6 +704,8 @@ def run_writer(admin,pool,authorizer,archive,tmp):
             admin.execute("UPDATE crm_users SET status='suspended' WHERE id=%s",(uid,))
             assert submit(headers).status_code==403
             admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
+            assert submit(headers).status_code==409
+            headers=AUTH.make_headers("POST",target,body,uid,fixture_secret,timestamp=int(headers[AUTH.HDR_TIME])+1)
             response=submit(headers)
             assert response.status_code==200,response.text
             assert response.json()=={"ok":True,"email_id":row["id"],
@@ -730,6 +733,8 @@ def run_writer(admin,pool,authorizer,archive,tmp):
                 assert result.json()["retry_automatically"] is False
                 call.assert_called_once()
             assert persisted(row2["id"])["status"]=="awaiting_approval"
+            assert submit(h2,b=body2,path=path2).status_code==409
+            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME])+1)
             from psycopg.errors import LockNotAvailable
             with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=LockNotAvailable("synthetic lock timeout")) as call:
                 result=submit(h2,b=body2,path=path2)
@@ -737,9 +742,13 @@ def run_writer(admin,pool,authorizer,archive,tmp):
                 assert result.json()["retry_automatically"] is False
                 call.assert_called_once()
             assert persisted(row2["id"])["status"]=="awaiting_approval"
+            assert submit(h2,b=body2,path=path2).status_code==409
+            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME])+1)
             with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):
                 assert submit(h2,b=body2,path=path2).status_code==409
             assert persisted(row2["id"])["status"]=="awaiting_approval"
+            assert submit(h2,b=body2,path=path2).status_code==409
+            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME])+1)
             assert submit(h2,b=body2,path=path2).status_code==200
         # The same factory cannot accidentally mount on ordinary connections,
         # swap the issuer/writer roles, or run with test mode disabled.
@@ -755,6 +764,39 @@ def run_writer(admin,pool,authorizer,archive,tmp):
             else:raise AssertionError("Production endpoint enabled")
         counts["signed_http_fixture"]=11
         counts["original_approval_http_contract"]=12
+        counts["signed_request_replay"]=4
+        # Competing requests use separate database connections, not a
+        # process-local cache. Only one can mint a ticket for this assertion.
+        import hashlib,time,psycopg
+        replay_row=draft("tx-replay-race")
+        fp=hashlib.sha256(b"synthetic replay race").hexdigest()
+        epoch=int(time.time())
+        barrier=threading.Barrier(2)
+        def race_issue():
+            barrier.wait()
+            with authorizer.transaction() as c:
+                return c.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
+                    (fp,epoch,uid,replay_row["id"],replay_row["content_hash"])).fetchone()[0]
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures=[ex.submit(race_issue) for _ in range(2)]
+            tickets=[f.result(timeout=10) for f in futures]
+        assert sum(t is not None for t in tickets)==1
+        assert admin.execute("SELECT count(*) FROM approval_signed_requests WHERE fingerprint=%s",(fp,)).fetchone()[0]==1
+        counts["signed_request_replay"]+=1
+        for connection in (pool,authorizer):
+            try:
+                with connection.transaction() as c:
+                    c.execute("DELETE FROM approval_signed_requests")
+            except psycopg.errors.InsufficientPrivilege:
+                counts["signed_request_replay"]+=1
+            else:raise AssertionError("Replay evidence unexpectedly mutable")
+        try:
+            with authorizer.transaction() as c:
+                c.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
+                    ("a"*64,epoch-46,uid,replay_row["id"],replay_row["content_hash"]))
+        except psycopg.errors.InsufficientPrivilege:
+            counts["signed_request_replay"]+=1
+        else:raise AssertionError("Expired database assertion unexpectedly accepted")
         import uuid
         row=draft("tx-ticket")
         sibling=draft("tx-ticket-other")
@@ -1081,6 +1123,8 @@ def main():
         with admin.transaction():
             assert AUTH_SCHEMA.install(admin)
             assert not AUTH_SCHEMA.install(admin)
+            assert REPLAY_SCHEMA.install(admin)
+            assert not REPLAY_SCHEMA.install(admin)
         authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:

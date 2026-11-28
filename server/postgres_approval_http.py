@@ -5,6 +5,8 @@ live SQLite write application or give it a production database selector.
 The caller provisions both isolated pools, a gateway test secret and isolated
 knowledge/health dependencies; this module never retrieves credentials.
 """
+import hashlib
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -43,16 +45,17 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
         response.headers["Referrer-Policy"]="no-referrer"
         return response
 
-    def perform(actor,email_id,payload):
-        WRITER._gate()
+    def perform(actor,email_id,payload,fingerprint,epoch):
         WRITER._hash(payload.expected_content_hash)
         if payload.approved_by not in (None,actor):
             raise HTTPException(409,"不能代其他员工审批")
         # The actor is obtained solely from the authenticated gateway assertion.
         # Neither the body nor the caller can supply a pre-issued ticket.
         with authorizer.transaction() as conn:
-            ticket=conn.execute("SELECT issue_human_approval(%s,%s,%s)",
-                (actor,email_id,payload.expected_content_hash)).fetchone()[0]
+            ticket=conn.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
+                (fingerprint,epoch,actor,email_id,payload.expected_content_hash)).fetchone()[0]
+        if ticket is None:
+            raise HTTPException(409,"审批请求已使用，请刷新邮件并重新确认")
         return TX.approve(writer,actor,email_id,payload,authorization=ticket,
                           knowledge=knowledge,health_reader=health_reader)
 
@@ -73,7 +76,9 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
         except ValidationError:
             raise HTTPException(422,"审批请求格式无效")
         try:
-            return await run_in_threadpool(perform,actor,email_id,payload)
+            fingerprint=hashlib.sha256(str(request.headers[AUTH.HDR_MAC]).strip().encode('ascii')).hexdigest()
+            epoch=int(request.headers[AUTH.HDR_TIME])
+            return await run_in_threadpool(perform,actor,email_id,payload,fingerprint,epoch)
         except HTTPException:
             raise
         except FILES.AttachmentReceiptError:
@@ -85,6 +90,8 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
         except Exception as exc:
             # Do not disclose SQL, paths or connection details. In particular,
             # never fallback to SQLite or automatically replay a request.
+            if getattr(exc,"sqlstate",None)=="42501":
+                raise HTTPException(403,"审批授权无效或已过期") from exc
             kind=error_kind(exc)
             if kind in ("pool_capacity","lock_timeout","transaction_conflict",
                         "statement_cancelled","connection_lost","statement_outcome_unknown"):
