@@ -149,6 +149,42 @@ class ArchivedLuokeViewerTests(unittest.TestCase):
         ]:
             self.assertEqual(self.bad.get(path).status_code,403)
 
+    def test_native_signed_admin_can_read_from_forwarded_public_ip(self):
+        from fastapi import FastAPI
+        import db
+        import multi_sales_native_asgi_m640 as NATIVE
+        import sales_auth_context as AUTH
+        import os
+        identity=Path(self.dir.name)/"identity.db"
+        with sqlite3.connect(identity) as c:
+            c.row_factory=sqlite3.Row
+            db.init_db(c)
+            c.commit()
+        legacy=FastAPI()
+        legacy.include_router(R.router)
+        secret="synthetic-native-archive-secret-0123456789"
+        with patch.dict(os.environ,{"CRM_NATIVE_EMPLOYEE_ROUTING":"1","CRM_ACTIVE_COMPANY":"LANJING","CRM_TEST_MODE":"1"}):
+            native=NATIVE.NativeEmployeeGate(legacy,FastAPI(),identity_db=identity,signing_secret=secret)
+            with TestClient(native,client=("203.0.113.42",5134)) as remote, TestClient(native,client=("127.0.0.1",5134)) as local:
+                for path in ("/api/lanjing/accounts/CUS-9001/historical-context",
+                             "/api/lanjing/accounts/CUS-9001/luoke-archive"):
+                    self.assertEqual(remote.get(path).status_code,403)
+                    self.assertEqual(local.get(path).status_code,403)
+                    self.assertEqual(remote.get(path,headers={"crm_native_signed_admin":"true","x-forwarded-for":"127.0.0.1"}).status_code,403)
+                    self.assertEqual(remote.get(path,headers=AUTH.make_headers("GET",path,b"","usr_alex",secret+"wrong")).status_code,401)
+                    good=remote.get(path,headers=AUTH.make_headers("GET",path,b"","usr_alex",secret))
+                    self.assertEqual(good.status_code,200,good.text)
+                    self.assertEqual(good.json()["legacy_customer_id"],"CUS-0123")
+                path="/api/lanjing/accounts/CUS-9001/luoke-archive?full=true"
+                with patch.object(R.LUOKE_ARCHIVE,"full_history_by_id",return_value={
+                    **self.archive("CUS-0123",events_limit=65),
+                    "full_history":{"customer":{"name":"Synthetic"},"events":[{"body":"Original text"}]}
+                }):
+                    good=remote.get(path,headers=AUTH.make_headers("GET",path,b"","usr_alex",secret))
+                    self.assertEqual(good.status_code,200,good.text)
+                    self.assertTrue(good.json()["read_only"])
+                    self.assertEqual(good.json()["full_history"]["events"][0]["body"],"Original text")
+
     def test_archive_viewer_is_static_and_readonly(self):
         r=self.good.get("/luoke-history.html?account=CUS-9001")
         self.assertEqual(r.status_code,200,r.text[:200])
