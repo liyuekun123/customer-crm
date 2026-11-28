@@ -420,6 +420,13 @@ def retained_research_backlog(conn, *,as_of=None):
               AND IFNULL(c.merged_into,'')='' AND c.excluded=0
               AND {scope}
             ORDER BY t.due_date,t.id""",RETAINED_RESEARCH_TYPES)]
+    paused=conn.execute(f"""SELECT COUNT(*),COALESCE(SUM(CASE WHEN t.due_date<=? THEN 1 ELSE 0 END),0)
+        FROM tasks t JOIN customers c ON c.id=t.customer_id
+        WHERE t.status='open' AND t.task_type IN ({types})
+          AND t.processing_state='research_paused_no_new_evidence'
+          AND IFNULL(t.worker_state,'')<>'needs_human'
+          AND IFNULL(c.merged_into,'')='' AND c.excluded=0 AND {scope}""",
+        (stamp,*RETAINED_RESEARCH_TYPES)).fetchone()
     due=sum(1 for r in rows if (r.get("due_date") or "")<=stamp)
     used=conn.execute(f"""SELECT COUNT(*) FROM tasks t JOIN customers c ON c.id=t.customer_id
         WHERE {scope} AND t.task_type IN ('lanjing_existing_contact_replacement',
@@ -452,7 +459,7 @@ def retained_research_backlog(conn, *,as_of=None):
         f"""SELECT COUNT(*) FROM email_outbox e WHERE substr(e.sent_at,1,10)=?
              AND e.status='sent' AND {_alex_mail_scope("e") if _alex_workbench_strict(conn) else "1"}""",(stamp[:10],)).fetchone()[0]
     return {
-        "total":len(rows),"due_now":due,
+        "total":len(rows),"due_now":due,"paused_evidence_watch":paused[0],"periodic_recheck_due":paused[1],
         "waiting_retry":sum(r["processing_state"]=="research_retry" for r in rows),
         "not_started":sum(not r.get("last_worker_at") for r in rows),
         "worked_today":used,"daily_budget":cap,
@@ -491,7 +498,7 @@ def workbench(conn, today: Optional[str] = None,
                'lanjing_existing_country_research',
                'lanjing_existing_entity_check',
                'lanjing_existing_product_application_research')
-            AND t.processing_state IN ('research_due','research_retry')
+            AND t.processing_state IN ('research_due','research_retry','contact_verify_cooldown','research_paused_no_new_evidence')
             AND IFNULL(t.worker_state,'')<>'needs_human')
         AND {_alex_customer_scope(conn)} AND {_alex_task_scope(conn)}
         AND NOT EXISTS (

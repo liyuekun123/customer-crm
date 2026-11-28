@@ -126,6 +126,19 @@ class ResearchTodayQueueTests(unittest.TestCase):
         self.assertFalse(any(r["id"]=="TSK-EXCLUDED" for r in Q.retained_research_backlog(
             self.conn,as_of="2026-10-27 10:30:00")["items"]))
 
+    def test_paused_and_cooldown_research_never_appear_as_human_due(self):
+        self.conn.execute("UPDATE tasks SET processing_state='research_paused_no_new_evidence' WHERE id='TSK-QUEUE-0'")
+        self.conn.execute("UPDATE tasks SET processing_state='contact_verify_cooldown' WHERE id='TSK-QUEUE-3'")
+        self.conn.commit()
+        w=Q.workbench(self.conn,today="2026-10-27")
+        for k in ('due_today','overdue','planned_today','soon','undated'):
+            self.assertFalse(any(r['id'] in ('TSK-QUEUE-0','TSK-QUEUE-3') for r in w.get(k,[])),k)
+        backlog=Q.retained_research_backlog(self.conn,as_of="2026-10-27 10:13:00")
+        self.assertEqual(backlog['paused_evidence_watch'],1)
+        self.assertEqual(backlog['periodic_recheck_due'],1)
+        self.assertIn('TSK-HUMAN',{r['id'] for r in w['due_today']})
+        self.assertEqual(self.conn.execute("SELECT status FROM tasks WHERE id='TSK-QUEUE-0'").fetchone()[0],'open')
+
     def test_internal_research_is_not_human_worklist(self):
         with patch.object(T,"queue_snapshot",wraps=T.queue_snapshot):
             result=T.task_work_overview(conn=self.conn,limit=35,

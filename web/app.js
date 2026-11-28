@@ -9800,7 +9800,8 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
             存量客户自动研究：队列 <b>${Number(w.worker_research_backlog.total || 0)}</b> 项 ·
             已可执行 <b>${Number(w.worker_research_backlog.due_now || 0)}</b> 项 ·
             待重试 ${Number(w.worker_research_backlog.waiting_retry || 0)} 项 ·
-            今日已处理 ${Number(w.worker_research_backlog.worked_today || 0)} 项 · 无固定日任务上限（按 Worker 周期持续推进）
+            证据观察 ${Number(w.worker_research_backlog.paused_evidence_watch || 0)} 项（其中 ${Number(w.worker_research_backlog.periodic_recheck_due || 0)} 项已到低频复核日期） ·
+            今日已处理 ${Number(w.worker_research_backlog.worked_today || 0)} 项 · 按 Worker 周期推进（低频复核每轮最多恢复5项）
             ${w.worker_research_backlog.budget_exhausted ? " · 研究暂缓，保留排队" : ""}
             <span class="faint">（这是 Worker 工作积压，不是客户业务逾期）</span>
             <div class="faint">
