@@ -511,10 +511,11 @@ async function initWebPush() {
 async function api(path, opts) {
   const r = await fetch(path, opts);
   if (!r.ok) {
-    let m = r.status;
-    try { const j = await r.json(); m = j.detail || JSON.stringify(j).slice(0, 200); } catch (e) {}
+    let m = r.status, code = null;
+    try { const j = await r.json(); m = j.detail || JSON.stringify(j).slice(0, 200); code = j.status; } catch (e) {}
     const error = new Error(m);
     error.status = r.status;
+    error.releaseDraining = r.status===503 && code==="release_draining";
     throw error;
   }
   return r.status === 204 ? {} : r.json();
@@ -1031,6 +1032,8 @@ async function pollUiPulse({ initial = false } = {}) {
     const transportChanged = !!(transport && oldTransport
       && transport.version !== oldTransport.version);
     uiPulseSnapshot = pulse;
+    // Recover failed Today reads only after a successful authenticated heartbeat.
+    recoverTodayOnPulse();
     // New drafts, approval decisions and SMTP results can all change the
     // visible queue. Refresh it when idle, not only on SMTP transport changes.
     const refreshed = await refreshVisibleApprovalsIfIdle({
@@ -9245,10 +9248,46 @@ async function readTodayModules(entries, read=readTodayModule, onSettled=()=>{})
   return results;
 }
 
+// Recovery is actor-scoped, not a second poll loop. A successful authenticated
+// heartbeat (or return to the foreground) wakes one failed read batch. Never
+// retry writes or permanent authorization errors, never clear a real warning
+// until the corresponding read has succeeded.
+let todayRecovery=null;
+function todayTransientError(error) {
+  return !!error && ([408,502,503,504].includes(error.status)
+    || (error.status===401 && error.message==="Invalid employee signature")
+    || error.name==="TypeError");
+}
+function rememberTodayRecovery(actor,results,now=Date.now()) {
+  if (!actor) return;
+  if (!results.some(x=>todayTransientError(x?.error))) {
+    if(todayRecovery?.actor===actor) todayRecovery=null;
+    return;
+  }
+  todayRecovery={actor,after:now+10000};
+}
+function recoverTodayOnPulse(now=Date.now()) {
+  if (!todayRecovery) return false;
+  if (todayRecovery.actor!==currentSignedActorId) {
+    todayRecovery=null;
+    return false;
+  }
+  if (currentView!=="today" || document.hidden || todayRenderBusy || now<todayRecovery.after) return false;
+  todayRecovery=null;
+  void renderToday();
+  return true;
+}
+function todayRecoveryMessage(results) {
+  const errors=results.map(x=>x?.error).filter(Boolean);
+  if(errors.some(e=>e.releaseDraining)) return "服务正在发布，恢复后将自动重新读取。";
+  if(errors.some(todayTransientError)) return "连接暂时异常，恢复后将自动重新读取。";
+  return "";
+}
+
 function todayLoadNotice(entries,results) {
   const failed=entries.filter((_,i)=>results[i]?.error).map(x=>x.label);
   if (!failed.length) return "";
-  return `<div class="alert warn" role="status">部分数据暂未加载：${esc(failed.join("、"))}。未加载的数据不计为零。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`;
+  return `<div class="alert warn" role="status">部分数据暂未加载：${esc(failed.join("、"))}。未加载的数据不计为零。${esc(todayRecoveryMessage(results))} <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`;
 }
 
 function todayPartialHtml(core,results,loading=false) {
@@ -9275,7 +9314,7 @@ function todayPartialHtml(core,results,loading=false) {
 }
 
 function bindTodayLoadControls(body) {
-  $$("[data-today-retry]",body).forEach(b=>b.addEventListener("click",()=>renderToday()));
+  $$("[data-today-retry]",body).forEach(b=>{b.onclick=()=>renderToday();});
   $$("[data-today-partial-view]",body).forEach(b=>b.addEventListener("click",()=>setView(b.dataset.todayPartialView)));
   $$("[data-today-partial-customer]",body).forEach(b=>b.addEventListener("click",()=>openCustomerFromAnywhere(b.dataset.todayPartialCustomer)));
 }
@@ -9325,7 +9364,7 @@ async function renderToday() {
     if (!primary[0]?.value?.counts) {
       if (hadContent && currentSignedActorId && todayHeaderSnapshot?.actor===currentSignedActorId) {
         body.querySelector("[data-today-stale-notice]")?.remove();
-        body.insertAdjacentHTML("afterbegin",`<div class="alert warn" data-today-stale-notice>今日总览刷新失败，以下为上一次已加载的数据，请重新加载确认最新状态。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
+        body.insertAdjacentHTML("afterbegin",`<div class="alert warn" data-today-stale-notice>今日总览刷新失败，以下为上一次已加载的数据。${esc(todayRecoveryMessage(primary)||"请重新加载确认最新状态。")} <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`);
       } else {
         body.innerHTML=todayPartialHtml([{label:"今日工作总览"},{label:"人工任务总览"},{label:"Agent 工作队列"},{label:"AI 待答问题"}],[primary[0],{value:primary[1]?.value?.task_work,error:primary[1]?.error},{value:primary[1]?.value?.agent_work,error:primary[1]?.error},primary[2]]);
       }
@@ -9347,6 +9386,7 @@ async function renderToday() {
       bindTodayLoadControls(body);
     }
   } finally {
+    if (stillCurrent()) rememberTodayRecovery(actor,[...primary,...secondary]);
     todayRenderBusy=false;
     if (todayRenderPending) { todayRenderPending=false; if (stillCurrent()) void renderToday(); }
   }

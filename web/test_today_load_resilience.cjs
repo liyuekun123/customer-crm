@@ -77,3 +77,27 @@ test('normal workbench paints before slow modules resolve and remains visible on
  assert.match(full,/modulePlaceholder\("Agent 工作队列",primary\[2\]\)/);
  assert.doesNotMatch(render,/todayPartialHtml\(core,primary,true\)/);
 });
+
+test('release rejection recovers on successful heartbeat without duplicate requests or cross-account retry',()=>{
+ const local={esc,setTimeout,clearTimeout,AbortController,currentSignedActorId:'usr_alex',currentView:'today',document:{hidden:false},todayRenderBusy:false};
+ let runs=0;local.renderToday=()=>{runs++;};
+ vm.createContext(local);vm.runInContext(source.slice(start,end),local);
+ const release=Object.assign(failure(503,'release'),{releaseDraining:true});
+ assert.match(local.todayRecoveryMessage([{error:release}]),/发布.*自动重新读取/);
+ local.rememberTodayRecovery('usr_alex',[{error:release}],1000);
+ assert.equal(local.recoverTodayOnPulse(10999),false);
+ local.todayRenderBusy=true;assert.equal(local.recoverTodayOnPulse(11000),false);
+ local.todayRenderBusy=false;local.document.hidden=true;assert.equal(local.recoverTodayOnPulse(11000),false);
+ local.document.hidden=false;local.currentView='approvals';assert.equal(local.recoverTodayOnPulse(11000),false);
+ local.currentView='today';assert.equal(local.recoverTodayOnPulse(11000),true);
+ assert.equal(local.recoverTodayOnPulse(11000),false);assert.equal(runs,1);
+ local.rememberTodayRecovery('usr_alex',[{error:release}],1000);
+ local.currentSignedActorId='usr_iris';assert.equal(local.recoverTodayOnPulse(20000),false);
+ local.currentSignedActorId='usr_alex';assert.equal(local.recoverTodayOnPulse(20000),false);
+ local.rememberTodayRecovery('usr_alex',[{error:failure(403,'forbidden')}],1000);
+ assert.equal(local.recoverTodayOnPulse(20000),false);
+ local.rememberTodayRecovery('usr_alex',[{error:release}],1000);
+ local.rememberTodayRecovery('usr_alex',[{value:{counts:{}}}],2000);
+ assert.equal(local.recoverTodayOnPulse(20000),false);assert.equal(runs,1);
+ assert.match(source,/uiPulseSnapshot = pulse;[\s\S]{0,180}recoverTodayOnPulse\(\)/);
+});
