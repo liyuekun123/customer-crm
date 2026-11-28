@@ -115,3 +115,12 @@ now running the existing SQLite production path; PostgreSQL remains
 isolated only. Further P3 development must occur in an isolated Git
 worktree; pause P3 implementation until account fault-isolation design and
 release safety gates are addressed. See docs/MAIL_HEALTH_ISOLATION_20261128.md.
+
+### Main-line resumption decision (2026-11-28)
+User directed first-batch mail isolation closeout then return to database
+upgrade. Keep future P1 isolation as separate backlog; no requirement to
+complete C-2..E before P3. Release protection is in place, with the scoped
+first-touch pilot off until commissioned. Continue P3-3B-2b in the existing
+p3-approval-gates worktree, preserving its original-card evidence commit
+1010371 and merging the latest production base. No live source editing,
+production PostgreSQL migration or premature approval-write authorization.

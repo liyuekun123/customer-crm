@@ -1276,6 +1276,9 @@ def _isolated_first_touch_after_inbound_failure(
     if (failed_name not in ("inbound_sync","bounce_sync") or failed_index>=index
             or failure_result.get("error")!="unified signed inbox worker not healthy"
             or requested_by!="orchestrator_background"
+            # Isolated first-touch is an independently commissioned pilot.
+            # The ordinary V2 drafting flag is not permission for partial mode.
+            or os.environ.get("CRM_MAILBOX_ISOLATION_FIRST_TOUCH_ENABLED")!="1"
             or DRAIN.holding("crm")
             or not RUNTIME_CONTROL.automation_enabled()
             or SCOPE.active_company()!="LANJING"

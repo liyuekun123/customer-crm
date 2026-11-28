@@ -307,7 +307,8 @@ class WorkerOrchestratorTests(unittest.TestCase):
              "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED":"1",
              "LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED":"1",
              "EMAIL_MCP_HTTP_URL":MHS.HUB_ENDPOINT,
-             "CRM_PROSPECT_AI_RESEARCH_V2_FIRST_TOUCH_DRAFTS":"1"}
+             "CRM_PROSPECT_AI_RESEARCH_V2_FIRST_TOUCH_DRAFTS":"1",
+             "CRM_MAILBOX_ISOLATION_FIRST_TOUCH_ENABLED":"1"}
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ,env))
             for obj,key,val in ((O.RUNTIME_CONTROL,"automation_enabled",True),(O.SCOPE,"active_company","LANJING"),
@@ -340,6 +341,12 @@ class WorkerOrchestratorTests(unittest.TestCase):
             output=O.run_once(limit=2,requested_by="orchestrator_background")
             self.assertFalse(output["ok"])
             draft.assert_not_called()
+            decision.return_value={"global_ready":True,"eligible":{"mail_b":"usr_iris"},
+                                   "blocked":{"mail_a":"signed_inbound_not_healthy"}}
+            with patch.dict(os.environ,{"CRM_MAILBOX_ISOLATION_FIRST_TOUCH_ENABLED":"0"}):
+                output=O.run_once(limit=2,requested_by="orchestrator_background")
+                self.assertFalse(output["ok"])
+                draft.assert_not_called()
 
     def test_manual_failed_cycle_never_triggers_intake_recovery(self):
         O._STEP_FUNCS.clear()

@@ -83,3 +83,32 @@ unseen replies/DSNs. Do not replace global false with true.
   no cross-account writes or queue claims, recovery. Then code-only release
   through controlled source promotion and natural production verification.
 P1-2 not complete until scoped downstream lanes and end-to-end tests pass.
+
+## 2026-11-28 P1 first-batch closeout
+- A/B core implemented: independent verified owner/mailbox scope with both
+  mandatory signed streams; shared hub/trust failure rejects all. Revoked
+  mailbox identity during tick no longer starves other commissioned account.
+  Existing leases, cursors and no-legacy-fallback policy remain intact.
+- Normal unified preflight now explicitly probes real loopback 4193 business
+  health even with recent scans. Global fail-closed remains in force.
+  Partial run counts/logs accurately identify completed steps.
+- C-1 isolated prospect first-touch pilot: one reviewed contact at most per
+  partial cycle, owner/account/signed health revalidated before claim, before
+  provider, and before persistence. Wrong mailbox insert rolls back; no
+  automatic approval/schedule/send, no automatic replay after revocation.
+  A dedicated CRM_MAILBOX_ISOLATION_FIRST_TOUCH_ENABLED=1 commissioning flag
+  is required; absent/0 defaults to disabled. This is intentional for the
+  first production release: synthetic tests include mocked provider and
+  constructor, not full production business end-to-end proof.
+- Added previously ignored M661 pure synthetic transport source to Git;
+  byte-for-byte same as local production copy, no credentials or actual
+  external transport. Clean worktree dependency tests now run.
+- Final 179/179 regression (29.754s) on current main merged into isolated
+  p1-mail-isolation, including the disabled-pilot negative test, signed health,
+  4193 release guard, native inbox, orchestrator and attachment intent.
+- User decision: close this first batch and resume database upgrade P3.
+  C-2 general tasks, C-3 research, C-4 gate recovery, C-5 acquisition, D
+  full per-account alerts/recovery, E end-to-end scoped write/approval tests
+  remain a separate backlog. Do not enable the pilot or declare full fault
+  isolation before E. The original global commercial fence remains for
+  unreviewed lanes. No production schema migration.
