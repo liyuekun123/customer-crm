@@ -139,3 +139,36 @@ class ProviderAuditRepository(PromotionRepository):
         sql=("SELECT SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=%s AND created_at>=%s" if self.index else
              "SELECT SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=? AND created_at>=?")
         return self.conn.execute(sql,(cid,since)).fetchone()
+
+    def prospect_budget_owners(self):
+        return self.conn.execute("SELECT p.id,c.owner_user_id FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id")
+
+    def prospect_budget_runs(self,start,end):
+        sqlite="""SELECT id,started_at,status,actor,result_json FROM agent_work_runs
+           WHERE started_at>=? AND started_at<?
+             AND (actor='daily_acquisition' OR (json_valid(result_json) AND json_extract(result_json,'$.prospect_budget_ledger')=1))
+             AND (status IN ('running','completed','completed_with_errors') OR (json_valid(result_json) AND json_extract(result_json,'$.prospect_budget_ledger')=1))
+           ORDER BY started_at,id"""
+        postgres="""SELECT id,started_at,status,actor,result_json FROM agent_work_runs
+           WHERE started_at>=%s AND started_at<%s
+             AND (actor='daily_acquisition' OR CASE WHEN pg_input_is_valid(result_json,'jsonb')
+               THEN (result_json::jsonb->'prospect_budget_ledger') IN ('1'::jsonb,'true'::jsonb) ELSE false END)
+             AND (status IN ('running','completed','completed_with_errors') OR CASE WHEN pg_input_is_valid(result_json,'jsonb')
+               THEN (result_json::jsonb->'prospect_budget_ledger') IN ('1'::jsonb,'true'::jsonb) ELSE false END)
+           ORDER BY started_at,id COLLATE "C" """
+        return self.conn.execute(postgres if self.index else sqlite,(start,end))
+
+    def prospect_budget_owner(self,cid):
+        sql=("SELECT p.crm_customer_id,c.owner_user_id FROM prospect_candidates p LEFT JOIN customers c ON c.id=p.crm_customer_id WHERE p.id=%s" if self.index else
+             "SELECT p.crm_customer_id,c.owner_user_id FROM prospect_candidates p LEFT JOIN customers c ON c.id=p.crm_customer_id WHERE p.id=?")
+        return self.conn.execute(sql,(cid,)).fetchone()
+
+    def prospect_reservation_payload(self,run_id):
+        sql=("SELECT result_json FROM agent_work_runs WHERE id=%s AND status='running' FOR UPDATE" if self.index else
+             "SELECT result_json FROM agent_work_runs WHERE id=? AND status='running'")
+        return self.conn.execute(sql,(run_id,)).fetchone()
+
+    def save_prospect_reservation(self,run_id,payload):
+        sql=("UPDATE agent_work_runs SET result_json=%s WHERE id=%s" if self.index else
+             "UPDATE agent_work_runs SET result_json=? WHERE id=?")
+        return self.conn.execute(sql,(payload,run_id))

@@ -1172,6 +1172,69 @@ def run(admin,root,source):
             assert EFF.summary(admin,since="2026-12-08",repository=repo)==EFF.summary(local,since="2026-12-08");yield_checks+=1
         local.commit()
         print(json.dumps({"provider_copy_yield_checks":yield_checks}),flush=True)
+        import prospect_research_continuity as CONT
+        continuity_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=ProviderAuditRepository(admin,dialect="postgresql")
+            day="2026-12-10"
+            def event(cid,state="contacts",status="waiting",**extra):
+                return {"item":{"source_ref":cid,"state":state,"research_budget_day":day}, "status":status,**extra}
+            def seed(rid,actor,status,payload,stamp=None):
+                both("INSERT INTO agent_work_runs(id,actor,status,started_at,requested_limit,result_json) VALUES(?,?,?,?,?,?)",
+                    (rid,actor,status,stamp or day+" 09:00:00",3,payload if isinstance(payload,str) else json.dumps(payload)))
+            seed("AWR-CONT-01","daily_acquisition","completed",{"results":[
+                event("manual-promotion",research={"action":"research_contacts","accepted_contact_ids":["synthetic"]},status="researched"),
+                event("automatic-promotion",status="error"),
+                event("CACHE",research={"action":"cached_company_contact_verified","website_requests":0,"created_outbox":False}),
+                event("SKIP",inventory_skipped=True),
+                event("TRIAGE",state="review_triage",triage={"action":"deferred","outcome":"provider_retry"}),
+                event("OTHER",state="provider_retry"),
+                event("BLOCKED",research_budget_blocked=True),
+            ]})
+            seed("AWR-CONT-02","agent","failed",{"prospect_budget_ledger":True,"results":[event("manual-promotion")]})
+            seed("AWR-CONT-03","agent","failed",{"prospect_budget_ledger":"1","results":[event("STRING-EXCLUDED")]})
+            seed("AWR-CONT-04","agent","failed","{invalid")
+            seed("AWR-CONT-05","daily_acquisition","completed","{invalid")
+            seed("AWR-CONT-06","agent","completed",{"results":[event("UNMARKED")]})
+            seed("AWR-CONT-07","daily_acquisition","running",{"results":[]})
+            def compare(day,configuration):
+                a=CONT._budget_snapshot(admin,day=day,timezone="Asia/Shanghai",hard_cap=50,repository=repo,configuration=configuration)
+                b=CONT._budget_snapshot(local,day=day,timezone="Asia/Shanghai",hard_cap=50,repository=ProviderAuditRepository(local),configuration=configuration)
+                assert a==b,(a,b)
+                return a
+            a=compare(day,(None,[]));continuity_checks+=1
+            assert a["chargeable_research_events"]==4 and a["proven_no_call_events"]==2;continuity_checks+=1
+            assert a["repeated_selection_events"]==1 and a["triage_event_spend"]==1;continuity_checks+=1
+            assert a["latest_error_candidates"]==1 and a["productive_candidates_in_event_ledger"]==1;continuity_checks+=1
+            assert compare("2026-12-11",(None,[]))["chargeable_research_events"]==0;continuity_checks+=1
+            caps={"email":25,"whatsapp":8,"procurement_daily":12,"prospect_daily":3}
+            cfg={"defaults":caps,"modes":{k:"per_account" for k in caps}}
+            configuration=(cfg,[MS.ALEX_ID,"usr_budget_fixture"])
+            a=compare(day,configuration);continuity_checks+=1
+            assert sum(a["owner_usage"].values())==4 and a["historical_owner_estimates"]==4;continuity_checks+=1
+            assert a["remaining_slots"]==2;continuity_checks+=1
+            cfg["modes"]["prospect_daily"]="company"
+            assert compare(day,configuration)["remaining_slots"]==0;continuity_checks+=1
+            cfg["modes"]["prospect_daily"]="per_account"
+            item={"source_ref":"manual-promotion","state":"contacts"}
+            assert CONT.assign_budget_owner(admin,item,a,repository=repo)==CONT.assign_budget_owner(local,item,a);continuity_checks+=1
+            # Check the original append after admission only, not a complete
+            # cross-worker budget reservation. Both databases are disposable.
+            item={**item,"research_budget_owner":MS.ALEX_ID,"research_budget_day":day}
+            for dbconn,r in ((admin,repo),(local,None)):
+                CONT._persist_reservation(dbconn,"AWR-CONT-07",item,repository=r)
+            assert compare(day,configuration)["chargeable_research_events"]==5;continuity_checks+=1
+            with admin.transaction(force_rollback=True):
+                CONT._persist_reservation(admin,"AWR-CONT-07",item,repository=repo)
+                assert CONT._budget_snapshot(admin,day=day,timezone="Asia/Shanghai",hard_cap=50,repository=repo,configuration=configuration)["chargeable_research_events"]==6;continuity_checks+=1
+            assert compare(day,configuration)["chargeable_research_events"]==5;continuity_checks+=1
+            for dbconn,r in ((admin,repo),(local,None)):
+                try:CONT._persist_reservation(dbconn,"AWR-CONT-01",item,repository=r)
+                except RuntimeError as exc:assert str(exc)=="research run is not active";continuity_checks+=1
+                else:raise AssertionError("Completed run accepted reservation")
+        local.commit()
+        print(json.dumps({"prospect_continuity_budget_checks":continuity_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

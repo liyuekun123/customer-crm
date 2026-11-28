@@ -176,10 +176,14 @@ def run(root,admin,s,bin_dir,*,source_path=None):
     report,passwords=setup(admin,s,source_path=source_path);authenticate(root,bin_dir)
     with RuntimePool(root,WORKER,passwords[WORKER],max_size=4,max_waiting=16) as pool, RuntimePool(root,ADMIN,passwords[ADMIN],max_size=2) as config:
         import lanjing_procurement_contact_research_service as RESEARCH
+        import prospect_research_continuity as CONT
         procurement_config_checks=0
+        prospect_config_checks=0
         with pool.transaction(read_only=True) as p:
             assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
             procurement_config_checks+=1
+            assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
+            prospect_config_checks+=1
         comparisons=parity(s,pool)
         with RuntimePool(root,WORKER,passwords[WORKER],max_size=1) as one:
             with one.transaction() as p:
@@ -202,11 +206,15 @@ def run(root,admin,s,bin_dir,*,source_path=None):
             with pool.transaction(read_only=True) as p:
                 assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
                 procurement_config_checks+=1
+                assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
+                prospect_config_checks+=1
         change(s,config,"company",{**CAPS,"email":0})
         comparisons+=parity(s,pool)
         with pool.transaction(read_only=True) as p:
             assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
             procurement_config_checks+=1
+            assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
+            prospect_config_checks+=1
         with pool.transaction() as p:
             r=PostgresApprovalRepository(p)
             try:RESEARCH._procurement_budget_config(p,store=r)
@@ -323,7 +331,7 @@ def run(root,admin,s,bin_dir,*,source_path=None):
         except ValueError:pass
         with config.transaction(read_only=True) as p:assert PostgresApprovalRepository(p).config()==before
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],full_response_comparisons=comparisons,
-            procurement_config_checks=procurement_config_checks,
+            procurement_config_checks=procurement_config_checks,prospect_config_checks=prospect_config_checks,
             draft_insert_contracts=3,hold_cas_cases=4,concurrent_attempts=24,admitted=5,cap_rejections=19,
             personal_attempts=24,personal_admitted=expected,personal_final_each=cap,draft_rollback=True,
             config_lock_serialized=True,config_history_rollback=True,permissions_denied=denials,resume_fail_closed=True,stale_transaction_lock_refused=True,production_rows=0)),flush=True)

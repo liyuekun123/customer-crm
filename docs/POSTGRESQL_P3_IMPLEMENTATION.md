@@ -483,3 +483,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原采购Provider额度入口显式PG分支使用同一连接的PostgresApprovalRepository，按原角色及snapshot契约读取现有approval_runtime_config，不新增配置表、不使用SQLite文件路径回退。共享原额度计算；SQLite配置读取、归属、计数和判断保持不变。配置读取函数支持既有RR快照或同一repository实例持有的RC配置锁；完整PG额度入口当前新建repository，须有RR快照。
 - [x] 新增真实PG配置专项9/9，原审批152项完整响应对照、原并发/回滚/权限测试均通过；潜客/采购/QEV/Provider专项554/554保持通过；SQLite原相关模块73/73。覆盖legacy、混合模式、公司模式、无锁RC拒绝、原配置锁读取以及现有审批角色无Provider账本权限时拒绝完整额度读取。审批演练脚本增加与其他演练一致的显式schema-source参数，修正独立worktree无默认本地DB文件的测试启动失败。154表结构映射，0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 完整额度入口仍缺正式统一运行角色、Provider账本访问契约、跨事务额度认领和配置切换锁次序；没有扩大旧审批角色权限，不能将独立配置读与账本计算两组测试当成完整链路通过。后续优先原潜客额度账本及D10统一联调，不新增业务策略，不改生产、不部署、不切换、不双写。原测试环境缺失文件及SQLite告警仍保留。
+
+#### P3-3D-09 原潜客研究额度账本（隔离验收）
+- [x] 原prospect_research_continuity.budget_snapshot/assign_budget_owner/configured_snapshot的固定数据库查询接入既有ProviderAuditRepository；PG读取使用同一连接的原PostgresApprovalRepository快照契约，未新增配置表或改变权限。PG JSON条件适配原合法JSON、数字1及布尔true，字符串1不视为账本标记，历史非法JSON不导致查询异常。保留原研究结果计数、缓存/预检排除、重复研究扣减、历史归属估计、员工/公司额度、跨日及triage限额计算。
+- [x] 原reserve的账本追加段提取共用，SQLite原BEGIN IMMEDIATE/commit/rollback及准入判断不变；PG隔离测试使用FOR UPDATE保护原运行记录追加，未接通完整reserve。真PG账本新增15/15、潜客/采购/QEV/Provider专项累计569/569；另真实审批角色配置读取新增6/6，原采购配置9/9及审批152项完整响应对照、原并发/回滚/权限测试通过；SQLite原潜客额度连续性、员工额度、成果归属及Provider效率39/39。合成账本重复计数、错误/等待、cache-only、预检、混合Agent、非法JSON、跨日、归属、预留追加/回滚和非running拒绝通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 本轮配置读取、账本计算和追加写入分别隔离验收；原eligible_items/reserve生产PG入口、DAS政策及漏斗统计、统一角色/连接/跨Worker配额认领、其他原失败恢复及D07/D08依赖仍未完成。FOR UPDATE只保护运行记录，不等于全局额度原子认领；不得将本轮测试当作完整D09或D10验收。后续按原文档推进剩余事务及综合联调，只做数据库适配，不改业务逻辑，不部署、不切换、不双写。
