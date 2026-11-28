@@ -375,8 +375,29 @@ def create_app(
     user_password_resolver: Optional[Callable[[str], str]] = None,
     email_login: bool = False,
     legacy_alex_session_migrate: bool = False,
+    isolated_pg_approval: bool = False,
 ) -> FastAPI:
     """Create the gateway app."""
+    # Explicit in-process rehearsal only. Never mount a PG write route beside
+    # the real SQLite upstream or enable this with an environment flag.
+    if isolated_pg_approval and (
+        os.environ.get("CRM_TEST_MODE") != "1" or multi_user is not True
+        or not isinstance(upstream_transport, httpx.ASGITransport)
+        or not session_secret or not users_db_path or not user_password_resolver
+        or legacy_alex_session_migrate
+    ):
+        raise RuntimeError("Isolated PG approval gateway requires synthetic dependencies")
+    if isolated_pg_approval:
+        from pathlib import Path
+        fixture = Path(users_db_path).resolve()
+        root = fixture.parent.parent
+        if (root.parent != Path("/tmp").resolve()
+                or not root.name.startswith("crm-pg-rehearsal-")
+                or not (root/"REHEARSAL_ONLY").is_file()
+                or root.stat().st_uid != os.getuid()
+                or root.stat().st_mode & 0o077
+                or fixture.name != "db.sqlite"):
+            raise RuntimeError("Isolated PG approval gateway requires private identity fixture")
     username = (username or os.environ.get("CRM_GATEWAY_USERNAME") or DEFAULT_USERNAME).strip()
     if not username or ":" in username:
         raise RuntimeError("CRM gateway username must be non-empty and cannot contain ':'")
@@ -589,6 +610,17 @@ def create_app(
 
     @app.middleware("http")
     async def admin_mailbox_session_guard(request:Request, call_next):
+        if isolated_pg_approval:
+            path=request.url.path
+            if path not in ("/_auth/login","/_auth/logout") and not (
+                request.method=="POST" and re.fullmatch(r"/api/email-outbox/[^/]+/approve",path)
+            ):
+                return Response(status_code=404,headers={"Cache-Control":"no-store"})
+            if request.headers.get("authorization"):
+                return Response(status_code=403,headers={"Cache-Control":"no-store"})
+            origin=request.headers.get("origin","")
+            if request.method=="POST" and origin and origin!=str(request.base_url).rstrip("/"):
+                return Response(status_code=403,headers={"Cache-Control":"no-store"})
         is_admin_mail=request.url.path.startswith("/api/admin/employee-mailboxes")
         is_self_mail=request.url.path.startswith("/api/my/employee-mailbox")
         is_login_pwd=request.url.path.startswith("/api/login-password")
@@ -784,6 +816,13 @@ def create_app(
         if request.url.query:
             target += "?" + request.url.query
 
+        if isolated_pg_approval:
+            if request.method != "POST" or not re.fullmatch(r"api/email-outbox/[^/]+/approve",path):
+                return Response(status_code=404,headers={"Cache-Control":"no-store"})
+            if is_external_intake or is_external_engagement or account_api_token:
+                return Response(status_code=403,headers={"Cache-Control":"no-store"})
+            headers.pop("cookie",None)
+
         try:
             is_long_ai_request = (
                 request.method == "POST"
@@ -812,13 +851,14 @@ def create_app(
             # ConnectError/ConnectTimeout happens before transmission and
             # can safely retry once across a brief backend restart.
             retry_reads = request.method in {"GET", "HEAD"}
-            attempts = 2 if retry_reads or request.method == "POST" else 1
+            attempts = 1 if isolated_pg_approval else (2 if retry_reads or request.method == "POST" else 1)
             for attempt in range(attempts):
                 try:
                     # Session validation time is not the transport signing time.
                     # Sign immediately before EVERY attempt, including a safe retry.
                     if signed_forward:
-                        headers.update(SALES_AUTH.make_headers(
+                        signer = SALES_AUTH.make_nonce_headers if isolated_pg_approval else SALES_AUTH.make_headers
+                        headers.update(signer(
                             request.method,target,payload,person["id"],session_secret))
                     upstream_response = await client.request(
                         request.method,

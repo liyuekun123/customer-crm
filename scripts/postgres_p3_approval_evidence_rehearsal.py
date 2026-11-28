@@ -775,6 +775,76 @@ def run_writer(admin,pool,authorizer,archive,tmp):
         counts["original_approval_http_contract"]=12
         counts["signed_request_replay"]=4
         counts["signed_nonce"]=6
+        # Real gateway login/session/forwarding code, no network and no live
+        # identities. The SQLite identity fixture is not a production fallback.
+        import auth_gateway as GATE
+        import httpx
+        forwarded=[]
+        class CaptureTransport(httpx.ASGITransport):
+            async def handle_async_request(self,request):
+                forwarded.append((request.method,request.url.raw_path.decode(),
+                                  await request.aread(),dict(request.headers)))
+                return await super().handle_async_request(request)
+        gateway_args=dict(username="alexli",password="fixture-password",
+            session_secret=fixture_secret,multi_user=True,
+            users_db_path=str(tmp/"db.sqlite"),user_password_resolver=lambda _: "fixture-password",
+            upstream_base_url="http://isolated.invalid",isolated_pg_approval=True)
+        gw=GATE.create_app(**gateway_args,upstream_transport=CaptureTransport(app=app))
+        gate_row=draft("tx-gateway-auth")
+        gate_path="/api/email-outbox/"+gate_row["id"]+"/approve"
+        gate_body=json.dumps({"expected_content_hash":gate_row["content_hash"]}).encode()
+        with TestClient(gw,base_url="https://fixture.invalid",follow_redirects=False) as client:
+            assert client.post(gate_path,content=gate_body).status_code==401
+            assert not forwarded
+            assert client.post("/_auth/login",data={"username":"a@example.invalid","password":"fixture-password"}).status_code==303
+            assert client.post(gate_path,content=gate_body,headers={"origin":"https://hostile.invalid"}).status_code==403
+            assert client.post(gate_path,content=gate_body,headers={"authorization":"Bearer fake"}).status_code==403
+            assert client.post(gate_path+"-and-schedule",content=gate_body).status_code==404
+            assert client.get("/api/my/crm-api-tokens").status_code==404
+            assert not forwarded
+            result=client.post(gate_path,content=gate_body,headers={
+                AUTH.HDR_USER:other,AUTH.HDR_NONCE:"0"*32,AUTH.HDR_MAC:"0"*64,
+                AUTH.HDR_TIME:"1","origin":"https://fixture.invalid"})
+            assert result.status_code==200,result.text
+            assert len(forwarded)==1
+            method,path,raw,header=forwarded[-1]
+            assert AUTH.verify_nonce_headers(method,path,raw,header,fixture_secret)==uid
+            assert header[AUTH.HDR_NONCE]!="0"*32 and "cookie" not in header
+            assert EOS.approval_valid(persisted(gate_row["id"]))
+            with TestClient(app) as backend:
+                assert backend.post(path,content=raw,headers=header).status_code==409
+            # Authenticated other employee still cannot approve this owner's draft.
+            foreign_row=draft("tx-gateway-cross")
+            foreign_path="/api/email-outbox/"+foreign_row["id"]+"/approve"
+            assert client.post("/_auth/login",data={"username":"b@example.invalid","password":"fixture-password"}).status_code==303
+            assert client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]}).status_code==404
+            assert persisted(foreign_row["id"])["status"]=="awaiting_approval"
+            assert client.post("/_auth/login",data={"username":"a@example.invalid","password":"fixture-password"}).status_code==303
+            before=len(forwarded)
+            with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=OutcomeUnknown("fixture")) as call:
+                result=client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]})
+                assert result.status_code==409 and result.json()["retry_automatically"] is False
+                call.assert_called_once()
+            assert len(forwarded)==before+1
+            # A revoked browser session cannot mint another signed request.
+            with closing(sqlite3.connect(tmp/"db.sqlite")) as identity_fixture:
+                identity_fixture.execute("UPDATE crm_users SET session_version=session_version+1 WHERE id=?",(uid,))
+                identity_fixture.commit()
+            before=len(forwarded)
+            assert client.post(foreign_path,json={"expected_content_hash":foreign_row["content_hash"]}).status_code==401
+            assert len(forwarded)==before
+        with patch.dict(os.environ,{"CRM_TEST_MODE":"0"}):
+            try:GATE.create_app(**gateway_args,upstream_transport=CaptureTransport(app=app))
+            except RuntimeError:pass
+            else:raise AssertionError("Production gateway opt-in accepted")
+        try:GATE.create_app(**gateway_args,upstream_transport=httpx.MockTransport(lambda _:httpx.Response(200)))
+        except RuntimeError:pass
+        else:raise AssertionError("Non-ASGI approval transport accepted")
+        try:GATE.create_app(**{**gateway_args,"users_db_path":str(tmp/"outside"/"db.sqlite")},
+                            upstream_transport=CaptureTransport(app=app))
+        except RuntimeError:pass
+        else:raise AssertionError("Identity fixture boundary accepted invalid path")
+        counts["gateway_pg_contract"]=12
         # Competing requests use separate database connections, not a
         # process-local cache. Only one can mint a ticket for this assertion.
         import hashlib,time,psycopg

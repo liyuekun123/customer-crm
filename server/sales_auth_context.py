@@ -24,7 +24,7 @@ HDR_USER = "x-crm-signed-user"
 HDR_TIME = "x-crm-auth-timestamp"
 HDR_MAC = "x-crm-auth-signature"
 HDR_NONCE = "x-crm-auth-nonce"
-TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC})
+TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC, HDR_NONCE})
 MAX_SKEW_SECONDS = 45
 
 
