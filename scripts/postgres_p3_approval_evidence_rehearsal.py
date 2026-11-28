@@ -671,32 +671,16 @@ def run_writer(admin,pool,authorizer,archive,tmp):
         stack.enter_context(patch.object(FILES,"ROOT",uploads))
         # No network call is permitted, even if a future gate regresses.
         stack.enter_context(patch("socket.socket.connect",side_effect=AssertionError("external connection forbidden")))
-        # Exercise the actual signed gateway assertion contract against the
-        # native transaction via an in-process synthetic HTTP endpoint. No
-        # production route, secret lookup, listening socket or mail dispatch.
-        from fastapi import FastAPI,Request
+        # Exercise the reusable isolated app at the original approval URL,
+        # with the actual signed gateway protocol and original response shape.
         from fastapi.testclient import TestClient
-        from pydantic import ValidationError
         import sales_auth_context as AUTH
-        app=FastAPI()
+        import postgres_approval_http as APPROVAL_HTTP
         fixture_secret=secrets.token_urlsafe(32)
-        @app.post("/fixture/approvals/{eid}")
-        async def signed_approval(eid:str,req:Request):
-            body=await req.body()
-            try:
-                actor=AUTH.verify_headers(req.method,AUTH.target_from_request(req),body,
-                    req.headers,fixture_secret)
-            except AUTH.IdentityAssertionError:
-                raise HTTPException(401,"Invalid signed fixture request")
-            try:
-                payload=DRAFT.ApprovalIn.model_validate_json(body)
-            except ValidationError:
-                raise HTTPException(422,"Invalid fixture payload")
-            result=approve(pool,actor,eid,payload,authorization=issue(actor,eid,payload.expected_content_hash),knowledge=archive,health_reader=lambda:{})
-            return {"ok":result["ok"],"email_id":result["email_id"],
-                    "remote_queued":result["remote_queued"],"email_sent":result["email_sent"]}
+        app=APPROVAL_HTTP.create_app(writer=pool,authorizer=authorizer,
+            auth_secret=fixture_secret,knowledge=archive,health_reader=lambda:{})
         row=draft("tx-http-auth")
-        target="/fixture/approvals/"+row["id"]
+        target="/api/email-outbox/"+row["id"]+"/approve"
         body=json.dumps({"expected_content_hash":row["content_hash"]}).encode()
         headers=AUTH.make_headers("POST",target,body,uid,fixture_secret)
         def submit(h=None,b=body,path=target):
@@ -721,10 +705,56 @@ def run_writer(admin,pool,authorizer,archive,tmp):
             admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
             response=submit(headers)
             assert response.status_code==200,response.text
-            assert response.json()=={"ok":True,"email_id":row["id"],"remote_queued":False,"email_sent":False}
+            assert response.json()=={"ok":True,"email_id":row["id"],
+                "approved_content_hash":row["content_hash"],"attachment_receipt":None,
+                "previous_attachment_receipt_archived":False,"remote_queued":False,"email_sent":False}
+            assert response.headers["Cache-Control"]=="no-store,max-age=0"
             assert EOS.approval_valid(persisted(row["id"]))
             assert submit(headers).status_code==409
+            # No co-mounted send/schedule or other mutating routes.
+            assert submit(headers,path=target+"-and-schedule").status_code==404
+            assert client.get("/docs").status_code==404
+            assert submit(headers,b=b"x"*(APPROVAL_HTTP.MAX_BODY+1)).status_code==413
+            assert len([r for r in app.routes if getattr(r,"methods",None)])==1
+            # Failure injection at the service boundary: a commit transport
+            # failure can be ambiguous. Do not replay it or imply success.
+            row2=draft("tx-http-unknown")
+            path2="/api/email-outbox/"+row2["id"]+"/approve"
+            body2=json.dumps({"expected_content_hash":row2["content_hash"]}).encode()
+            h2=AUTH.make_headers("POST",path2,body2,uid,fixture_secret)
+            from postgres_runtime_pool import OutcomeUnknown
+            with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=OutcomeUnknown("synthetic ambiguous commit")) as call:
+                result=submit(h2,b=body2,path=path2)
+                assert result.status_code==409
+                assert result.json()["code"]=="approval_outcome_unknown"
+                assert result.json()["retry_automatically"] is False
+                call.assert_called_once()
+            assert persisted(row2["id"])["status"]=="awaiting_approval"
+            from psycopg.errors import LockNotAvailable
+            with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=LockNotAvailable("synthetic lock timeout")) as call:
+                result=submit(h2,b=body2,path=path2)
+                assert result.status_code==503
+                assert result.json()["retry_automatically"] is False
+                call.assert_called_once()
+            assert persisted(row2["id"])["status"]=="awaiting_approval"
+            with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):
+                assert submit(h2,b=body2,path=path2).status_code==409
+            assert persisted(row2["id"])["status"]=="awaiting_approval"
+            assert submit(h2,b=body2,path=path2).status_code==200
+        # The same factory cannot accidentally mount on ordinary connections,
+        # swap the issuer/writer roles, or run with test mode disabled.
+        for w,a in ((object(),authorizer),(authorizer,pool),(pool,pool)):
+            try:APPROVAL_HTTP.create_app(writer=w,authorizer=a,auth_secret=fixture_secret,
+                knowledge=archive,health_reader=lambda:{})
+            except ValueError:pass
+            else:raise AssertionError("Invalid approval service boundary")
+        with patch.dict(os.environ,{"CRM_TEST_MODE":"0"}):
+            try:APPROVAL_HTTP.create_app(writer=pool,authorizer=authorizer,
+                auth_secret=fixture_secret,knowledge=archive,health_reader=lambda:{})
+            except RuntimeError:pass
+            else:raise AssertionError("Production endpoint enabled")
         counts["signed_http_fixture"]=11
+        counts["original_approval_http_contract"]=12
         import uuid
         row=draft("tx-ticket")
         sibling=draft("tx-ticket-other")
