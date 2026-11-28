@@ -25,14 +25,16 @@ class PrivateGeneralTaskWorker:
         # Durable admission, separate from business transactions. A crash
         # leaves the batch unresolved; a duplicate never executes more work.
         with self.claims.pool.transaction() as c:
-            started=c.execute("""INSERT INTO local_task_batches(run_id,requested_limit,status)
-                VALUES(%s,%s,'running') ON CONFLICT(run_id) DO NOTHING RETURNING run_id""",
-                (run_id,limit)).fetchone()
-            if not started:
-                prior=c.execute("SELECT requested_limit,status,result_json FROM local_task_batches WHERE run_id=%s",(run_id,)).fetchone()
+            c.execute("SELECT pg_advisory_xact_lock(76431003)")
+            prior=c.execute("SELECT requested_limit,status,result_json FROM local_task_batches WHERE run_id=%s",(run_id,)).fetchone()
+            if prior:
                 if prior[0]!=limit:raise TaskClaimConflict("Batch request changed")
                 if prior[1]!="completed":raise TaskClaimConflict("Unresolved local batch")
                 return {**json.loads(prior[2]),"replayed":True}
+            if c.execute("SELECT 1 FROM local_task_batches WHERE status='running'").fetchone():
+                raise TaskClaimConflict("Previous local batch requires reconciliation")
+            c.execute("INSERT INTO local_task_batches(run_id,requested_limit,status) VALUES(%s,%s,'running')",
+                (run_id,limit))
         snapshot=self.queue.snapshot()
         results=[]
         skipped=[]

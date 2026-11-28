@@ -548,9 +548,22 @@ def run(admin,root,source):
                     conflict(lambda:general.run(4,run_id=rid,holding=lambda:False))
                     assert general.run(1,run_id="fixture-drain",holding=lambda:True)["release_drained"];checks+=1
                     assert admin.execute("SELECT status FROM p3_task_claim.tasks WHERE id='mix-next'").fetchone()[0]=="open";checks+=1
-                    with admin.transaction():
-                        admin.execute("INSERT INTO p3_task_claim.local_task_batches(run_id,requested_limit,status) VALUES('fixture-unknown',1,'running')")
-                    conflict(lambda:general.run(1,run_id="fixture-unknown",holding=lambda:False))
+                    # Hold a real admitted batch open at its first drain
+                    # boundary; a different run must not start concurrently.
+                    entered=threading.Event()
+                    resume=threading.Event()
+                    def hold_batch():
+                        entered.set()
+                        if not resume.wait(5):raise RuntimeError("Fixture barrier timeout")
+                        return True
+                    with ThreadPoolExecutor(max_workers=1) as ex:
+                        job=ex.submit(general.run,1,run_id="fixture-live",holding=hold_batch)
+                        try:
+                            assert entered.wait(5);checks+=1
+                            conflict(lambda:general.run(1,run_id="fixture-concurrent",holding=lambda:False))
+                            conflict(lambda:general.run(1,run_id="fixture-live",holding=lambda:False))
+                        finally:resume.set()
+                        assert job.result()["release_drained"];checks+=1
                     with admin.transaction():
                         admin.execute("ALTER TABLE p3_task_claim.change_log ADD CONSTRAINT fixture_batch_failure CHECK(entity_id IS DISTINCT FROM 'mix-next')")
                     try:
@@ -563,6 +576,8 @@ def run(admin,root,source):
                     assert admin.execute("SELECT status FROM p3_worker.worker_orchestrator_steps WHERE run_id=%s AND step_name='general_task_worker'",(unresolved,)).fetchone()[0]=="running";checks+=1
                     assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='mix-next'").fetchone())==("open","claimed");checks+=1
                     conflict(lambda:general.run(1,run_id=unresolved,holding=lambda:False))
+                    conflict(lambda:general.run(1,run_id="fixture-new-after-failure",holding=lambda:False))
+                    assert not admin.execute("SELECT 1 FROM p3_task_claim.local_task_batches WHERE run_id='fixture-new-after-failure'").fetchone();checks+=1
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

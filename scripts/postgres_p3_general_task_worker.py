@@ -11,3 +11,4 @@ def install(c):
         result_json text, CHECK((status='running' AND result_json IS NULL)
             OR (status='completed' AND result_json IS NOT NULL)))""")
     c.execute("GRANT SELECT,INSERT,UPDATE(status,result_json) ON local_task_batches TO p3_task_claim")
+    c.execute("CREATE UNIQUE INDEX local_task_batches_single_running ON local_task_batches ((1)) WHERE status='running'")
