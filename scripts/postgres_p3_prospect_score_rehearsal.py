@@ -657,6 +657,92 @@ def run(admin,root,source):
             assert before=={table:admin.execute("SELECT count(*) FROM "+table).fetchone()[0] for table in before};procurement_checks+=1
         local.commit()
         print(json.dumps({"procurement_context_persistence_checks":procurement_checks}),flush=True)
+        import procurement_schedule_policy as SCHED
+        import provider_efficiency_guard as EFF
+        import temporary_delivery_policy as TEMP
+        import lanjing_manual_info_followup as MANUAL_INFO
+        import lanjing_manual_buyer_research as MANUAL_BUYER
+        MANUAL_INFO.ensure_schema(local)
+        MANUAL_BUYER.ensure_schema(local)
+        audit_fields={r["name"] for r in local.execute("PRAGMA table_info(provider_call_audit)")}
+        for column in ("receipt_source","receipt_id"):
+            if column not in audit_fields:
+                local.execute("ALTER TABLE provider_call_audit ADD COLUMN "+column+" TEXT")
+        local.commit()
+        schedule_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql",id_allocator=lambda t:admin.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0])
+            cid="CUS-PROC-SYN"
+            def both(sql,args=()):
+                local.execute(sql,args)
+                admin.execute(sql.replace("?","%s"),args)
+            both("INSERT INTO email_outbox(id,customer_id,to_addr,status,approval_status) VALUES(?,?,?,?,?)",
+                 ("EML-SCHED-SYN",cid,"info@example.org","sent","approved"))
+            both("""INSERT INTO lanjing_manual_info_followup_requests(email_id,customer_id,requested_by,original_recipient,requested_at,deadline_date,mode,max_contacts,state,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",("EML-SCHED-SYN",cid,MS.ALEX_ID,"info@example.org",stamp,"2026-12-31","parallel",3,"research",stamp))
+            SCHED.defer(local,cid,stamp,"queued",stamp)
+            SCHED.defer(admin,cid,stamp,"queued",stamp,repository=repo)
+            assert SCHED.manual_requests(local,stamp)==SCHED.manual_requests(admin,stamp,repository=repo);schedule_checks+=1
+            assert SCHED.next_manual(local,stamp)["id"]==SCHED.next_manual(admin,stamp,repository=repo)["id"]==cid;schedule_checks+=1
+            both("UPDATE lanjing_manual_info_followup_requests SET state='verifying' WHERE email_id=?",("EML-SCHED-SYN",))
+            assert cid in SCHED.manual_requests(admin,stamp,repository=repo);schedule_checks+=1
+            both("UPDATE crm_procurement_research SET attempt_count=8 WHERE customer_id=?",(cid,))
+            SCHED.defer(local,cid,stamp,"daily_budget_exhausted",SCHED.next_day(stamp))
+            SCHED.defer(admin,cid,stamp,"daily_budget_exhausted",SCHED.next_day(stamp),repository=repo)
+            assert tuple(repo.row("procurement_row",cid))==tuple(local.execute("SELECT * FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone());schedule_checks+=1
+            assert repo.row("procurement_row",cid)["attempt_count"]==8;schedule_checks+=1
+            assert SCHED.next_manual(admin,stamp,repository=repo) is None;schedule_checks+=1
+            SCHED.defer(local,cid,stamp,"queued",stamp)
+            SCHED.defer(admin,cid,stamp,"queued",stamp,repository=repo)
+            both("INSERT INTO tasks(id,customer_id,status,note) VALUES(?,?,?,?)",("TSK-SCHED-SYN",cid,"open",TEMP.PAUSE_MARKER))
+            assert TEMP.research_paused(admin,cid,repository=repo)==TEMP.research_paused(local,cid)==True;schedule_checks+=1
+            assert SCHED.next_manual(admin,stamp,repository=repo) is None;schedule_checks+=1
+            both("UPDATE tasks SET status='closed' WHERE id=?",("TSK-SCHED-SYN",))
+            assert SCHED.next_manual(admin,stamp,repository=repo)["id"]==cid;schedule_checks+=1
+            task="discover_procurement_contacts_v1"
+            for i,(status,receipt,error) in enumerate((("completed","cached",None),("failed","deduplicated_no_call","uncertain result"),("completed","new_codex_execution",None))):
+                both("""INSERT INTO provider_call_audit(id,customer_id,task_name,prompt_version,provider_mode,status,skill_routing_version,started_at,receipt_source,error)
+                     VALUES(?,?,?,?,?,?,?,?,?,?)""",(f"PROC-AUD-{i}",cid,task,"fixture","fixture",status,"fixture",stamp,receipt,error))
+            assert EFF.audit_rows(admin,since=stamp,task_name=task,repository=repo)==EFF.audit_rows(local,since=stamp,task_name=task);schedule_checks+=1
+            assert SCHED.manual_requests(admin,stamp,repository=repo)==SCHED.manual_requests(local,stamp);schedule_checks+=1
+            assert SCHED.next_manual(admin,stamp,repository=repo) is None;schedule_checks+=1
+            customer=dict(repo.row("post_customer",cid))
+            def finish(result,attempts,expected_status,expected_due,expected_count,manual=False):
+                both("UPDATE crm_procurement_research SET status='deferred',attempt_count=? WHERE customer_id=?",(attempts,cid))
+                assert PCR._start_research_record(local,customer,customer["name"],stamp)==PCR._start_research_record(admin,customer,customer["name"],stamp,repository=repo)==attempts
+                with patch.object(PCR,"now_str",return_value=stamp),patch("email_ai_provider.quota_wait_state",return_value={"probe_after":"2026-12-02T12:00:00+08:00"}):
+                    args=(customer,customer["name"],result,attempts,stamp,manual,{"reason":"daily_budget_exhausted"},{})
+                    expected=PCR._persist_research_result(local,*args)
+                    actual=PCR._persist_research_result(admin,*args,repository=repo)
+                assert actual==expected and actual["action"]==expected_status,(actual,expected)
+                pgr=repo.row("procurement_row",cid)
+                sqr=local.execute("SELECT * FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone()
+                assert dict(pgr)==dict(sqr),(dict(pgr),dict(sqr))
+                assert (pgr["status"],pgr["next_due_at"],pgr["attempt_count"])==(expected_status,expected_due,expected_count)
+            for result,attempts,status,due,count in (
+                ({"findings":[],"coverage":[],"ai_fallback_status":"completed"},0,"retry","2026-11-29 10:00:00",1),
+                ({"findings":[],"coverage":[],"ai_fallback_status":"completed"},2,"done_no_buyer","2026-12-28 10:00:00",3),
+                ({"findings":[],"coverage":[],"ai_fallback_status":"daily_budget_deferred"},0,"deferred","2026-11-29 00:00:00",1),
+                ({"findings":[],"coverage":[],"ai_fallback_status":"provider_quota_wait"},0,"deferred","2026-12-02 12:00:00",0),
+                ({"findings":[finding("New Buyer","newbuyer@example.org")],"coverage":[],"ai_fallback_status":"completed"},0,"done","2026-12-28 10:00:00",1),
+            ):
+                finish(result,attempts,status,due,count);schedule_checks+=4
+            prior=dict(repo.row("procurement_row",cid))
+            with admin.transaction(force_rollback=True):
+                assert PCR._start_research_record(admin,customer,customer["name"],stamp,repository=repo)==prior["attempt_count"];schedule_checks+=1
+                assert repo.row("procurement_row",cid)["status"]=="running";schedule_checks+=1
+            assert dict(repo.row("procurement_row",cid))==prior;schedule_checks+=1
+            before=admin.execute("SELECT count(*) FROM contacts").fetchone()[0]
+            both("UPDATE customers SET name=? WHERE id=?",("Renamed Synthetic Polymer Ltd",cid))
+            assert PCR._start_research_record(admin,customer,customer["name"],stamp,repository=repo) is None;schedule_checks+=1
+            with patch.object(PCR,"now_str",return_value=stamp):
+                args=(customer,customer["name"],{"findings":[finding("Uncommitted Buyer","uncommitted@example.org")]},0,stamp,False,{}, {})
+                assert PCR._persist_research_result(admin,*args,repository=repo)==PCR._persist_research_result(local,*args);schedule_checks+=1
+            assert repo.row("procurement_row",cid)["status"]=="superseded";schedule_checks+=1
+            assert admin.execute("SELECT count(*) FROM contacts").fetchone()[0]==before;schedule_checks+=1
+        local.commit()
+        print(json.dumps({"procurement_schedule_result_checks":schedule_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

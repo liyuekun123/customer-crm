@@ -2,6 +2,84 @@
 from prospect_score_repository import ProspectScoreRepository
 
 QUERIES={
+    "schedule_parallel":(
+        """SELECT r.customer_id,r.requested_at,2 AS call_limit
+          FROM lanjing_manual_info_followup_requests r JOIN customers c ON c.id=r.customer_id
+          WHERE r.mode IN ('parallel','pause') AND r.state IN ('research','verifying','drafted_partial')
+          AND r.deadline_date>=substr(?,1,10) AND c.owner_user_id=r.requested_by
+          AND coalesce(c.excluded,0)=0 AND coalesce(c.merged_into,'')='' AND coalesce(c.domain,'')<>''""",
+        """SELECT r.customer_id,r.requested_at,2 AS call_limit
+          FROM lanjing_manual_info_followup_requests r JOIN customers c ON c.id=r.customer_id
+          WHERE r.mode IN ('parallel','pause') AND r.state IN ('research','verifying','drafted_partial')
+          AND r.deadline_date>=substr(%s,1,10) AND c.owner_user_id=r.requested_by
+          AND coalesce(c.excluded,0)=0 AND coalesce(c.merged_into,'')='' AND coalesce(c.domain,'')<>''"""),
+    "schedule_manual":(
+        """SELECT m.customer_id,m.last_requested_at AS requested_at,
+          m.research_call_limit AS call_limit FROM crm_manual_buyer_research m JOIN customers c ON c.id=m.customer_id
+          JOIN crm_procurement_research r ON r.customer_id=c.id
+          WHERE m.state='research' AND c.owner_user_id=m.requested_by
+          AND coalesce(c.excluded,0)=0 AND coalesce(c.merged_into,'')='' AND coalesce(c.domain,'')<>''
+          AND NOT (r.status IN ('done','done_no_buyer','superseded') AND r.attempt_count>m.previous_research_attempts)""",
+        """SELECT m.customer_id,m.last_requested_at AS requested_at,
+          m.research_call_limit AS call_limit FROM crm_manual_buyer_research m JOIN customers c ON c.id=m.customer_id
+          JOIN crm_procurement_research r ON r.customer_id=c.id
+          WHERE m.state='research' AND c.owner_user_id=m.requested_by
+          AND coalesce(c.excluded,0)=0 AND coalesce(c.merged_into,'')='' AND coalesce(c.domain,'')<>''
+          AND NOT (r.status IN ('done','done_no_buyer','superseded') AND r.attempt_count>m.previous_research_attempts)"""),
+    "schedule_paused":("SELECT 1 FROM tasks WHERE customer_id=? AND status='open' AND note LIKE ? LIMIT 1",
+        "SELECT 1 FROM tasks WHERE customer_id=%s AND status='open' AND note LIKE %s LIMIT 1"),
+    "schedule_next_manual":(
+        """SELECT c.* FROM customers c JOIN crm_procurement_research r ON r.customer_id=c.id
+          WHERE c.id=? AND r.status IN ('deferred','retry','done_no_buyer','identity_hold','done')
+          AND (r.next_due_at IS NULL OR r.next_due_at<=?)
+          AND (SELECT count(*) FROM provider_call_audit a WHERE a.customer_id=c.id
+             AND a.task_name='discover_procurement_contacts_v1' AND substr(a.started_at,1,10)=substr(?,1,10))<2""",
+        """SELECT c.* FROM customers c JOIN crm_procurement_research r ON r.customer_id=c.id
+          WHERE c.id=%s AND r.status IN ('deferred','retry','done_no_buyer','identity_hold','done')
+          AND (r.next_due_at IS NULL OR r.next_due_at<=%s)
+          AND (SELECT count(*) FROM provider_call_audit a WHERE a.customer_id=c.id
+             AND a.task_name='discover_procurement_contacts_v1' AND substr(a.started_at,1,10)=substr(%s,1,10))<2"""),
+    "schedule_defer":(
+        """INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at)
+          VALUES(?,?,'deferred',0,?,?,?,?) ON CONFLICT(customer_id) DO UPDATE SET
+          version=excluded.version,status='deferred',next_due_at=excluded.next_due_at,last_error=excluded.last_error,updated_at=excluded.updated_at""",
+        """INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at)
+          VALUES(%s,%s,'deferred',0,%s,%s,%s,%s) ON CONFLICT(customer_id) DO UPDATE SET
+          version=excluded.version,status='deferred',next_due_at=excluded.next_due_at,last_error=excluded.last_error,updated_at=excluded.updated_at"""),
+    "provider_audit_fields":("PRAGMA table_info(provider_call_audit)",
+        """SELECT attnum,attname FROM pg_catalog.pg_attribute
+          WHERE attrelid=pg_catalog.to_regclass('provider_call_audit') AND attnum>0 AND NOT attisdropped"""),
+    "research_parallel_active":(
+        """SELECT 1 FROM lanjing_manual_info_followup_requests WHERE customer_id=? AND mode='parallel'
+          AND state IN ('research','verifying','drafted_partial') AND deadline_date>=substr(?,1,10) LIMIT 1""",
+        """SELECT 1 FROM lanjing_manual_info_followup_requests WHERE customer_id=%s AND mode='parallel'
+          AND state IN ('research','verifying','drafted_partial') AND deadline_date>=substr(%s,1,10) LIMIT 1"""),
+    "research_finish":(
+        """UPDATE crm_procurement_research SET status=?,next_due_at=?,queries_json=?,findings_json=?,
+          covered_sources_json=?,last_error=?,updated_at=?,
+          attempt_count=CASE WHEN ? THEN MAX(0,attempt_count-1) ELSE attempt_count END
+          WHERE customer_id=? AND version=? AND status='running'""",
+        """UPDATE crm_procurement_research SET status=%s,next_due_at=%s,queries_json=%s,findings_json=%s,
+          covered_sources_json=%s,last_error=%s,updated_at=%s,
+          attempt_count=CASE WHEN %s<>0 THEN GREATEST(0,attempt_count-1) ELSE attempt_count END
+          WHERE customer_id=%s AND version=%s AND status='running'"""),
+    "research_result_identity":(
+        "SELECT name,domain,merged_into,owner_user_id,excluded FROM customers WHERE id=?",
+        "SELECT name,domain,merged_into,owner_user_id,excluded FROM customers WHERE id=%s FOR UPDATE"),
+    "research_superseded":(
+        """UPDATE crm_procurement_research SET status='superseded',last_error='company_identity_changed',updated_at=? WHERE customer_id=?""",
+        """UPDATE crm_procurement_research SET status='superseded',last_error='company_identity_changed',updated_at=%s WHERE customer_id=%s"""),
+    "research_attempt_count":(
+        "SELECT attempt_count FROM crm_procurement_research WHERE customer_id=?",
+        "SELECT attempt_count FROM crm_procurement_research WHERE customer_id=%s FOR UPDATE"),
+    "research_start_existing":(
+        "UPDATE crm_procurement_research SET version=?,status='running',attempt_count=?,updated_at=? WHERE customer_id=?",
+        "UPDATE crm_procurement_research SET version=%s,status='running',attempt_count=%s,updated_at=%s WHERE customer_id=%s"),
+    "research_start_new":(
+        """INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,created_at,updated_at)
+           VALUES(?,?,'running',1,?,?)""",
+        """INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,created_at,updated_at)
+           VALUES(%s,%s,'running',1,%s,%s)"""),
     "research_duplicate_email":("SELECT id,customer_id FROM contacts WHERE lower(email)=?",
         "SELECT id,customer_id FROM contacts WHERE lower(email)=%s"),
     "research_duplicate_name":("SELECT id,customer_id FROM contacts WHERE customer_id=? AND lower(trim(name))=lower(trim(?))",
@@ -178,6 +256,23 @@ class PromotionRepository(ProspectScoreRepository):
     def _query(self,key,*args):
         if key in QUERIES:return self._lookup(key,*args)
         return super()._query(key,*args)
+
+    def provider_audit_rows(self,since,task_name=None):
+        fields={r[1] for r in self.rows("provider_audit_fields")}
+        if not fields:return []
+        # Fixed projection, supports original historical rows without receipt columns.
+        columns=("id","customer_id","task_name","status","provider_mode","model",
+                 "started_at","finished_at","error","receipt_source","receipt_id")
+        projection=",".join(c if c in fields else "NULL AS "+c for c in columns)
+        marker="%s" if self.index else "?"
+        sql="SELECT "+projection+" FROM provider_call_audit WHERE started_at>="+marker
+        args=[since]
+        if task_name:
+            sql+=" AND task_name="+marker
+            args.append(task_name)
+        sql+=(' ORDER BY started_at DESC NULLS LAST,id COLLATE "C" DESC' if self.index
+              else " ORDER BY started_at DESC,id DESC")
+        return [dict(zip(columns,r)) for r in self.conn.execute(sql,args)]
 
     def available(self,table):
         if table!="crm_customer_intake":raise ValueError("Unknown contact source table")

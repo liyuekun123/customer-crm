@@ -267,20 +267,11 @@ def audit_outcome(status,error=None,receipt_source=None):
 
 NEUTRAL_OUTCOMES=("quota_exhausted","quota_paused","provider_quota_wait","deduplicated_no_call","result_uncertain","provider_receipt_unsettled")
 
-def audit_rows(conn,*,since,task_name=None):
-    fields={r[1] for r in conn.execute("PRAGMA table_info(provider_call_audit)")}
-    if not fields:return []
-    cols=["id","customer_id","task_name","status","provider_mode","model",
-          "started_at","finished_at","error","receipt_source","receipt_id"]
-    sql="SELECT "+",".join(c if c in fields else "NULL AS "+c for c in cols)
-    sql+=" FROM provider_call_audit WHERE started_at>=?"
-    args=[since]
-    if task_name:
-        sql+=" AND task_name=?";args.append(task_name)
-    sql+=" ORDER BY started_at DESC,id DESC"
+def audit_rows(conn,*,since,task_name=None,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     rows=[]
-    for r in conn.execute(sql,args):
-        item=dict(zip(cols,r))
+    for item in repo.provider_audit_rows(since,task_name):
         item["raw_status"]=item["status"]
         item["status"]=audit_outcome(item["status"],item["error"],item["receipt_source"])
         rows.append(item)

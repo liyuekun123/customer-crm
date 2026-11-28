@@ -31,8 +31,10 @@ def cooldown(conn,address,now=None,*,repository=None):
     if store.reply_after(str(address).strip().lower(),row[1]):return None
     return {"reason":"temporary_delivery_cooldown","category":category(row[0]),"until":due.strftime("%Y-%m-%d %H:%M:%S"),"outbox_id":row[2]}
 
-def research_paused(conn,cid):
-    return bool(conn.execute("SELECT 1 FROM tasks WHERE customer_id=? AND status='open' AND note LIKE ? LIMIT 1",(cid,PAUSE_MARKER+"%")).fetchone())
+def research_paused(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return bool(repo.row("schedule_paused",cid,PAUSE_MARKER+"%"))
 
 def full_sequence(conn,cid):
     # Most recent consecutive confirmed DSN outcomes since a real reply.

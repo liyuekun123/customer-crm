@@ -1613,25 +1613,10 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
             u for u in context["existing_source_urls"] if u!=identity["url"]]
     diagnostic["phase"]="claim_before_external_research"
     DS.begin_immediate(conn)
-    live=conn.execute("SELECT name,domain,owner_user_id,excluded,merged_into FROM customers WHERE id=?",(customer["id"],)).fetchone()
-    if (not live or live["merged_into"] or live["name"]!=original_name or live["domain"]!=customer["domain"]
-        or live["owner_user_id"]!=customer.get("owner_user_id") or live["excluded"]!=customer.get("excluded")):
+    attempts=_start_research_record(conn,customer,original_name,now)
+    if attempts is None:
         conn.rollback()
         return {"action":"superseded","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False}
-    old=conn.execute("SELECT attempt_count FROM crm_procurement_research "
-                     "WHERE customer_id=?",(customer["id"],)).fetchone()
-    attempts=int(old["attempt_count"]) if old else 0
-    if old:
-        conn.execute(
-            """UPDATE crm_procurement_research
-               SET version=?,status='running',attempt_count=?,updated_at=?
-               WHERE customer_id=?""",
-            (VERSION,attempts+1,now,customer["id"]))
-    else:
-        conn.execute(
-            """INSERT INTO crm_procurement_research(
-                customer_id,version,status,attempt_count,created_at,updated_at)
-               VALUES(?,?,'running',1,?,?)""",(customer["id"],VERSION,now,now))
     conn.commit()
     # Max 12 *new* public-source AI research invocations per local day,
     # plus independently enforced Provider circuit/usage limits.
@@ -1655,20 +1640,55 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         finally:LIMIT.PROCUREMENT_OWNER.reset(token)
     diagnostic["phase"]="persist_research_result"
     DS.begin_immediate(conn)
-    fresh=conn.execute(
-        "SELECT name,domain,merged_into,owner_user_id,excluded FROM customers WHERE id=?",
-        (customer["id"],)).fetchone()
+    saved_result=_persist_research_result(conn,customer,original_name,result,attempts,now,manual,budget,context)
+    conn.commit()
+    return saved_result
+
+
+def _start_research_record(conn,customer,original_name,now,*,repository=None):
+    """Original start bookkeeping, not a worker claim or budget admission.
+
+    Caller retains the original scheduler lock and transaction boundary.
+    """
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
+    live=repo.row("research_result_identity",customer["id"])
+    if (not live or live["merged_into"] or live["name"]!=original_name or live["domain"]!=customer["domain"]
+        or live["owner_user_id"]!=customer.get("owner_user_id") or live["excluded"]!=customer.get("excluded")):
+        return None
+    old=repo.row("research_attempt_count",customer["id"])
+    attempts=int(old["attempt_count"]) if old else 0
+    if old:
+        repo._lookup("research_start_existing",VERSION,attempts+1,now,customer["id"])
+    else:
+        repo._lookup("research_start_new",customer["id"],VERSION,now,now)
+    return attempts
+
+
+def _persist_research_result(conn,customer,original_name,result,attempts,now,manual,budget,context,*,repository=None):
+    """Original result persistence; caller owns the research write transaction."""
+    import procurement_schedule_policy as SCHED
+    import prospect_procurement_first_v3 as STAGE
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
+    fresh=repo.row("research_result_identity",customer["id"])
     if not fresh or fresh["merged_into"] or (
             fresh["name"]!=original_name or fresh["domain"]!=customer["domain"]
             or fresh["owner_user_id"]!=customer.get("owner_user_id") or fresh["excluded"]!=customer.get("excluded")):
-        conn.execute(
-            """UPDATE crm_procurement_research SET status='superseded',
-                 last_error='company_identity_changed',updated_at=?
-               WHERE customer_id=?""",(now_str(),customer["id"]))
-        conn.commit()
+        repo._lookup("research_superseded",now_str(),customer["id"])
         return {"action":"superseded","customer_id":customer["id"],
                 "research_only":True,"sent":False}
-    saved=persist(conn,customer,result)
+    saved=persist(conn,customer,result,repository=repo)
     unavailable=sum(x.get("status")=="unavailable"
                     for x in result.get("coverage") or [])
     no_matching_search_evidence=not any(
@@ -1696,11 +1716,9 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
     next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
               dt.timedelta(days=1 if status in ("retry","deferred") else 30)
               ).strftime("%Y-%m-%d %H:%M:%S")
-    if manual and status in ("done","done_no_buyer","retry") and SCHED.table(conn,"lanjing_manual_info_followup_requests"):
-        active_parallel=conn.execute("""SELECT 1 FROM lanjing_manual_info_followup_requests
-            WHERE customer_id=? AND mode='parallel' AND state IN ('research','verifying','drafted_partial')
-            AND deadline_date>=substr(?,1,10) LIMIT 1""",(customer["id"],SCHED.next_day(now))).fetchone()
-        if active_parallel and customer["id"] in SCHED.manual_requests(conn,now):
+    if manual and status in ("done","done_no_buyer","retry") and SCHED.table(conn,"lanjing_manual_info_followup_requests",repository=repo):
+        active_parallel=repo.row("research_parallel_active",customer["id"],SCHED.next_day(now))
+        if active_parallel and customer["id"] in SCHED.manual_requests(conn,now,repository=repo):
             next_due=SCHED.next_day(now)
     if ai_status=="daily_budget_deferred":
         next_due=SCHED.next_day(now)
@@ -1710,26 +1728,17 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         reset=state.get("probe_after")
         if reset:
             next_due=dt.datetime.fromisoformat(reset).astimezone(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-    previous=conn.execute(
-        "SELECT queries_json FROM crm_procurement_research WHERE customer_id=?",
-        (customer["id"],)).fetchone()
+    previous=repo.row("research_audit",customer["id"])
     combined_coverage=_merge_research_lead_audit(
         previous["queries_json"] if previous else None,
         result.get("coverage") or [],result.get("findings") or [])
-    conn.execute(
-        """UPDATE crm_procurement_research
-           SET status=?,next_due_at=?,queries_json=?,findings_json=?,
-               covered_sources_json=?,last_error=?,updated_at=?,
-               attempt_count=CASE WHEN ? THEN MAX(0,attempt_count-1) ELSE attempt_count END
-           WHERE customer_id=? AND version=? AND status='running'""",
-        (status,next_due,
+    repo._lookup("research_finish",status,next_due,
          json.dumps(combined_coverage,ensure_ascii=False),
          json.dumps((result.get("findings") or [])[:16],ensure_ascii=False),
          json.dumps(result.get("sources_checked") or [],ensure_ascii=False),
          "provider_quota_wait" if quota_wait else budget.get("reason","daily_budget_exhausted") if ai_status=="daily_budget_deferred" else "public_sources_off_topic_or_unavailable" if status=="retry" else
-         "research_coverage_incomplete_low_frequency" if STAGE.enabled() and STAGE.linked(conn,customer["id"]) and status=="done_no_buyer" and (unreliable or ai_status!="completed") else None,
-         now_str(),int(quota_wait),customer["id"],VERSION))
-    conn.commit()
+         "research_coverage_incomplete_low_frequency" if STAGE.enabled() and STAGE.linked(conn,customer["id"],repository=repo) and status=="done_no_buyer" and (unreliable or ai_status!="completed") else None,
+         now_str(),int(quota_wait),customer["id"],VERSION)
     return {"action":status,"customer_id":customer["id"],"sources_checked":
             result.get("sources_checked") or [],"new_contact_candidates":len(saved["created"]),
             "provider_budget":budget,
