@@ -1253,15 +1253,49 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
     five-hour/weekly usage limits. Never infer remaining platform capacity
     from the CRM database or a user screenshot.
     """
-    day=str(current or now_str())[:10]
-    import provider_efficiency_guard as EFFICIENCY
     from provider_audit_repository import ProviderAuditRepository
     repo=repository or ProviderAuditRepository(conn)
+    if repo.conn is not conn:raise ValueError("Provider budget repository connection mismatch")
+    if repo.index:
+        from approval_repository import PostgresApprovalRepository
+        store=PostgresApprovalRepository(conn)
+        with store.snapshot():
+            return _provider_research_budget_from_config(conn,current,
+                owner_user_id=owner_user_id,usage_breakdown=usage_breakdown,repository=repo,
+                configuration=_procurement_budget_config(conn,store=store))
+    return _provider_research_budget_from_config(conn,current,
+        owner_user_id=owner_user_id,usage_breakdown=usage_breakdown,repository=repo,
+        configuration=_procurement_budget_config(conn))
+
+
+def _procurement_budget_config(conn,*,store=None):
+    """Original configuration values from the selected database's store.
+
+    The PG caller must hold the existing approval repository snapshot.
+    """
     import account_limit_config as LIMIT
-    configured=LIMIT.enabled(conn)
-    per_owner=LIMIT.per_account(conn,"procurement_daily")
-    maximum=(LIMIT.limits(conn)["procurement_daily"] if configured
-             else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY)
+    if store is None:
+        configured=LIMIT.enabled(conn)
+        per_owner=LIMIT.per_account(conn,"procurement_daily")
+        maximum=(LIMIT.limits(conn)["procurement_daily"] if configured
+                 else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY)
+    else:
+        if store.conn is not conn:raise ValueError("Budget configuration connection mismatch")
+        with store.snapshot():
+            configured=store.configured()
+            config=store.config() if configured else None
+            per_owner=bool(configured and config["modes"]["procurement_daily"]=="per_account")
+            maximum=config["defaults"]["procurement_daily"] if configured else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY
+    return configured,per_owner,maximum
+
+
+def _provider_research_budget_from_config(conn,current,*,owner_user_id,usage_breakdown,repository,configuration):
+    """Shared original usage calculation; not a reservation or Worker entry."""
+    day=str(current or now_str())[:10]
+    import provider_efficiency_guard as EFFICIENCY
+    import account_limit_config as LIMIT
+    repo=repository
+    configured,per_owner,maximum=configuration
     owners={}
     historical=0
     if per_owner or usage_breakdown:

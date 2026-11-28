@@ -478,3 +478,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原provider_efficiency_guard.can_attempt/mark/summary的数据库读写、原计数及失败恢复时间、通知审计所需员工归属查询接入既有ProviderAuditRepository；保留原拒绝、冷却、证据变化、neutral outcome及计数逻辑，SQLite原提交位置不变，PG由调用者持显式事务，使用独立事务锁76431005及行锁保护原读改写（包括首次插入），PG要求READ COMMITTED，不在运行时新增DDL。并未改变原Provider调用准入或恢复规则。
 - [x] 真PG新增20/20、专项累计554/554；SQLite原Provider效率、额度恢复、使用政策、员工额度、成果归属及邮件验证日志共60/60。覆盖原失败冷却、同证据拒绝、证据变化、计数、六类neutral outcome、回滚与原统计双库一致。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 已核对P3-3B-1现有PostgresApprovalRepository的配置行及历史、真实角色和快照/锁契约，不重复设计配置存储，也不放宽既有角色权限；采购等正式额度入口尚需接入该配置仓库及统一运行连接。当前copy yield仅隔离事务子流程验证，实际并发竞争/锁顺序、完整Worker与失败恢复、正式角色及D07/D08依赖仍待联调。既有缺失测试文件问题未处理。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-09 复用原PG额度配置仓库（隔离验收）
+- [x] 原采购Provider额度入口显式PG分支使用同一连接的PostgresApprovalRepository，按原角色及snapshot契约读取现有approval_runtime_config，不新增配置表、不使用SQLite文件路径回退。共享原额度计算；SQLite配置读取、归属、计数和判断保持不变。配置读取函数支持既有RR快照或同一repository实例持有的RC配置锁；完整PG额度入口当前新建repository，须有RR快照。
+- [x] 新增真实PG配置专项9/9，原审批152项完整响应对照、原并发/回滚/权限测试均通过；潜客/采购/QEV/Provider专项554/554保持通过；SQLite原相关模块73/73。覆盖legacy、混合模式、公司模式、无锁RC拒绝、原配置锁读取以及现有审批角色无Provider账本权限时拒绝完整额度读取。审批演练脚本增加与其他演练一致的显式schema-source参数，修正独立worktree无默认本地DB文件的测试启动失败。154表结构映射，0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 完整额度入口仍缺正式统一运行角色、Provider账本访问契约、跨事务额度认领和配置切换锁次序；没有扩大旧审批角色权限，不能将独立配置读与账本计算两组测试当成完整链路通过。后续优先原潜客额度账本及D10统一联调，不新增业务策略，不改生产、不部署、不切换、不双写。原测试环境缺失文件及SQLite告警仍保留。

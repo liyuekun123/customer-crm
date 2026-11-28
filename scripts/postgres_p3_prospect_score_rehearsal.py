@@ -1112,7 +1112,10 @@ def run(admin,root,source):
                     caps={"email":25,"whatsapp":8,"procurement_daily":2,"prospect_daily":50}
                     LIMIT.update(local,MS.ALEX_ID,"per_account",caps)
                     def compare_budget(uid,expected,eligible):
-                        a=RESEARCH._provider_research_budget(admin,day,owner_user_id=uid,repository=repo)
+                        # Isolated ledger calculation fixture. The production-shaped
+                        # entry now requires the existing role-scoped PG config store.
+                        a=RESEARCH._provider_research_budget_from_config(admin,day,owner_user_id=uid,
+                            usage_breakdown=False,repository=repo,configuration=RESEARCH._procurement_budget_config(local))
                         b=RESEARCH._provider_research_budget(local,day,owner_user_id=uid)
                         assert a==b and a["new_or_uncertain_calls"]==expected and a["eligible"]==eligible,(a,b)
                     compare_budget(owner,2,False);budget_checks+=1

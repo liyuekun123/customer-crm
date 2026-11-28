@@ -79,10 +79,10 @@ def fixtures(s):
         s.execute("UPDATE whatsapp_outbox SET sales_owner_user_id=? WHERE id=?",(owner,ident))
     s.commit()
 
-def setup(admin,s):
+def setup(admin,s,*,source_path=None):
     from psycopg import sql
     from psycopg.types.json import Jsonb
-    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True)
+    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source_path)
     passwords={r:secrets.token_urlsafe(32) for r in ROLES}
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_budget,pg_catalog")
@@ -172,9 +172,14 @@ def change(s,config,mode,caps):
         actual=PostgresApprovalRepository(p).update_config("fixture-admin",mode,caps,stamp=last)
         assert actual==expected,(actual,expected)
 
-def run(root,admin,s,bin_dir):
-    report,passwords=setup(admin,s);authenticate(root,bin_dir)
+def run(root,admin,s,bin_dir,*,source_path=None):
+    report,passwords=setup(admin,s,source_path=source_path);authenticate(root,bin_dir)
     with RuntimePool(root,WORKER,passwords[WORKER],max_size=4,max_waiting=16) as pool, RuntimePool(root,ADMIN,passwords[ADMIN],max_size=2) as config:
+        import lanjing_procurement_contact_research_service as RESEARCH
+        procurement_config_checks=0
+        with pool.transaction(read_only=True) as p:
+            assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
+            procurement_config_checks+=1
         comparisons=parity(s,pool)
         with RuntimePool(root,WORKER,passwords[WORKER],max_size=1) as one:
             with one.transaction() as p:
@@ -194,8 +199,31 @@ def run(root,admin,s,bin_dir):
             modes={"email":em,"whatsapp":wa,"procurement_daily":"per_account","prospect_daily":"company"}
             change(s,config,modes,CAPS)
             comparisons+=parity(s,pool)
+            with pool.transaction(read_only=True) as p:
+                assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
+                procurement_config_checks+=1
         change(s,config,"company",{**CAPS,"email":0})
         comparisons+=parity(s,pool)
+        with pool.transaction(read_only=True) as p:
+            assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
+            procurement_config_checks+=1
+        with pool.transaction() as p:
+            r=PostgresApprovalRepository(p)
+            try:RESEARCH._procurement_budget_config(p,store=r)
+            except RuntimeError:procurement_config_checks+=1
+            else:raise AssertionError("Unlocked configuration read")
+            r.lock()
+            assert RESEARCH._procurement_budget_config(p,store=r)==RESEARCH._procurement_budget_config(s)
+            procurement_config_checks+=1
+        # The existing approval role is deliberately not authorized to read
+        # Provider audit rows. Do not extend its grants for this rehearsal.
+        from provider_audit_repository import ProviderAuditRepository
+        import psycopg
+        try:
+            with pool.transaction(read_only=True) as p:
+                RESEARCH._provider_research_budget(p,STAMP,repository=ProviderAuditRepository(p,dialect="postgresql"))
+        except psycopg.errors.InsufficientPrivilege:procurement_config_checks+=1
+        else:raise AssertionError("Provider audit permissions unexpectedly expanded")
         change(s,config,"per_account",{**CAPS,"email":30,"whatsapp":30})
         for stmt,cid,eid,channel in ((D.FOLLOWUP,"a","fixture-followup","email"),(D.REPLY,"a","fixture-reply","email"),(D.WHATSAPP,"b","fixture-wa","whatsapp")):
             fields=row_fields(stmt,eid,cid)
@@ -295,17 +323,18 @@ def run(root,admin,s,bin_dir):
         except ValueError:pass
         with config.transaction(read_only=True) as p:assert PostgresApprovalRepository(p).config()==before
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],full_response_comparisons=comparisons,
+            procurement_config_checks=procurement_config_checks,
             draft_insert_contracts=3,hold_cas_cases=4,concurrent_attempts=24,admitted=5,cap_rejections=19,
             personal_attempts=24,personal_admitted=expected,personal_final_each=cap,draft_rollback=True,
             config_lock_serialized=True,config_history_rollback=True,permissions_denied=denials,resume_fail_closed=True,stale_transaction_lock_refused=True,production_rows=0)),flush=True)
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
         with tempfile.TemporaryDirectory(prefix="budget-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_NATIVE_EMPLOYEE_ROUTING":"0","CRM_ACTIVE_COMPANY":"FIXTURE","CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);fixtures(s)
-                run(root,admin,s,a.bin)
+                run(root,admin,s,a.bin,source_path=a.schema_source)
 
 if __name__=="__main__":main()
