@@ -47,18 +47,18 @@ def _retry_due(reason, stamp):
     return t.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def attempt_policy(conn, email, row=None):
+def attempt_policy(conn, email, row=None, *, repository=None):
     """Immutable attempts determine eligibility, not mutable cache counters.
 
     Only completed, explicitly transient failures may be retried. A lost
     in-flight response or a real mailbox verdict never becomes a new call.
     Quota rejection has its own daily wait, not a technical failure strike.
     """
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     if row is None:
-        row=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(email,)).fetchone()
-    attempts=conn.execute("""SELECT a.result,a.reason,a.requested_at,a.status_code,
-        e.provider_verdict,e.technical_error,e.completed_at FROM crm_qev_api_audit a
-        LEFT JOIN crm_qev_api_evidence e ON e.audit_id=a.id WHERE a.email=? ORDER BY a.id""",(email,)).fetchall()
+        row=repo.query("verification",*(email,)).fetchone()
+    attempts=repo.query("attempts",*(email,)).fetchall()
     if not attempts:return {"has_attempt":False,"retryable":False,"due":None,"technical_attempts":0}
     technical=sum(a['reason'] in TRANSIENT_REASONS for a in attempts)
     retryable=bool(row and row['verdict'] is None and row['status'] in ('retry','queued','mx_checking','mx_retry')
@@ -70,38 +70,32 @@ def attempt_policy(conn, email, row=None):
     return {"has_attempt":True,"retryable":retryable,"due":due,"technical_attempts":technical}
 
 
-def _provider_pause(conn, stamp):
+def _provider_pause(conn, stamp, *, repository=None):
     # A concurrent successful request cannot erase another request's explicit
     # quota/rate-limit response. Keep the longest active provider pause.
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     pauses=[]
     for reason in ('http_402','http_429'):
-        last=conn.execute("""SELECT a.requested_at,e.completed_at FROM crm_qev_api_audit a
-            LEFT JOIN crm_qev_api_evidence e ON e.audit_id=a.id
-            WHERE a.result='retry' AND a.reason=? ORDER BY a.id DESC LIMIT 1""",(reason,)).fetchone()
+        last=repo.query("pause",*(reason,)).fetchone()
         if last:
             due=_retry_due(reason,last['completed_at'] or last['requested_at'])
             if due>stamp:pauses.append(due)
     return max(pauses) if pauses else None
 
 
-def _current_retry_relevant(conn, addr):
+def _current_retry_relevant(conn, addr, *, repository=None):
     # In production, legacy retry revival must still refer to an active exact
     # recipient. Bare isolated verification fixtures have no CRM tables.
-    tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    tables={r[0] for r in repo.query("tables")}
     if not {'contacts','customers'}<=tables:return True
-    contact=conn.execute("""SELECT 1 FROM contacts co JOIN customers c ON c.id=co.customer_id
-        WHERE lower(trim(co.email))=? AND COALESCE(co.is_do_not_send,0)=0
-        AND COALESCE(co.verify_result,'') NOT IN ('\u9000\u4fe1','\u5c01\u7981','\u65e0MX','\u8bed\u6cd5\u975e\u6cd5') AND COALESCE(c.merged_into,'')=''
-        AND COALESCE(c.excluded,0)=0 LIMIT 1""",(addr,)).fetchone()
+    contact=repo.query("active_contact",*(addr,)).fetchone()
     if contact:return True
     if 'crm_intake_trial_jobs' in tables:
         from customer_intake import HOLD
-        if conn.execute("""SELECT 1 FROM crm_intake_trial_jobs j JOIN contacts co ON co.id=j.contact_id
-            JOIN customers c ON c.id=j.customer_id AND c.id=co.customer_id
-            WHERE lower(trim(co.email))=? AND COALESCE(co.is_do_not_send,0)=0
-            AND COALESCE(co.verify_result,'') NOT IN ('\u9000\u4fe1','\u5c01\u7981','\u65e0MX','\u8bed\u6cd5\u975e\u6cd5')
-            AND c.exclude_reason=? AND COALESCE(c.merged_into,'')='' AND j.outbox_id IS NULL
-            AND (j.stage IN ('qev_wait','qev_evidence_review') OR (j.stage IN ('needs_human','retry') AND j.last_error LIKE 'copy_generation:qev_%')) LIMIT 1""",(addr,HOLD)).fetchone():return True
+        if repo.query("intake_contact",*(addr,HOLD)).fetchone():return True
     return False
 
 
@@ -226,13 +220,13 @@ def _mx_lookup(email):
     return "error",0
 
 
-def _mx_before_api(conn,email,*,resolver=None):
+def _mx_before_api(conn,email,*,resolver=None,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     domain=email.rsplit("@",1)[-1]
     now=_now()
     stamp=now.strftime("%Y-%m-%d %H:%M:%S")
-    cached=conn.execute(
-        """SELECT mx_status,record_count FROM crm_qev_mx_domains
-           WHERE domain=? AND valid_until>?""",(domain,stamp)).fetchone()
+    cached=repo.query("mx_cache",*(domain,stamp)).fetchone()
     if cached:
         state,count=cached["mx_status"],int(cached["record_count"])
         source="cached"
@@ -255,19 +249,8 @@ def _mx_before_api(conn,email,*,resolver=None):
              timedelta(hours=6) if state=="none" else
              timedelta(minutes=15))
         expiry=(now+ttl).strftime("%Y-%m-%d %H:%M:%S")
-        conn.execute("""INSERT INTO crm_qev_mx_domains
-            (domain,mx_status,record_count,checked_at,valid_until)
-            VALUES(?,?,?,?,?)
-            ON CONFLICT(domain) DO UPDATE SET
-              mx_status=excluded.mx_status,
-              record_count=excluded.record_count,
-              checked_at=excluded.checked_at,
-              valid_until=excluded.valid_until""",
-            (domain,state,count,stamp,expiry))
-    conn.execute("""INSERT INTO crm_qev_mx_audit
-        (email,domain,checked_at,mx_status,source,provider_skipped)
-        VALUES(?,?,?,?,?,?)""",
-        (email,domain,stamp,state,source,int(state!="ok")))
+        repo.query("mx_save",*(domain,state,count,stamp,expiry))
+    repo.query("mx_audit",*(email,domain,stamp,state,source,int(state!="ok")))
     return state
 
 
@@ -623,11 +606,12 @@ def status_snapshot(conn):
             "today_results":stats,"today_timezone":"Asia/Shanghai","counts":result}
 
 
-def _attempt_evidence(conn,audit_id):
+def _attempt_evidence(conn,audit_id,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.index and not repo.has_table("crm_qev_api_evidence"):return None
     try:
-        return conn.execute("""SELECT provider_verdict,safe_to_send,accept_all,
-            role_email,disposable,provider_reason,technical_error,completed_at
-            FROM crm_qev_api_evidence WHERE audit_id=?""",(audit_id,)).fetchone()
+        return repo.query("attempt_evidence",*(audit_id,)).fetchone()
     except sqlite3.OperationalError:return None
 
 def enrich_contact_verifications(conn, contacts, *, history_limit=8):

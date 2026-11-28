@@ -796,6 +796,59 @@ def run(admin,root,source):
             select("SELECT-A",receipt_column=False,stage_enabled=False,post_enabled=False,dependency_enabled=False);selection_checks+=1
         local.commit()
         print(json.dumps({"procurement_selection_checks":selection_checks}),flush=True)
+        import quickemailverification_service as QEV
+        from qev_repository import QEVRepository
+        QEV.ensure_schema(local)
+        local.commit()
+        qev_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            def compare_policy(addr,expected):
+                a=QEV.attempt_policy(admin,addr,repository=repo)
+                b=QEV.attempt_policy(local,addr)
+                assert a==b and all(a[k]==v for k,v in expected.items()),(a,b,expected)
+            compare_policy("not-attempted@qev.example",{"has_attempt":False,"retryable":False});qev_checks+=1
+            for i,(name,status,result,reason,verdict) in enumerate((
+                ("timeout","retry","retry","api_timeout",None),
+                ("quota","retry","retry","http_402",None),
+                ("lost","verifying","in_flight",None,None),
+                ("invalid","blocked","blocked","rejected_email","invalid"),
+                ("valid","verified","verified","accepted_email","valid"),
+                ("limited","retry","retry","http_429",None),
+            ),start=800001):
+                addr=name+"@qev.example"
+                both("INSERT INTO crm_qev_verifications(email,status,verdict,next_due_at,updated_at) VALUES(?,?,?,?,?)",(addr,status,verdict,None,stamp))
+                both("INSERT INTO crm_qev_api_audit(id,email,requested_at,result,reason) VALUES(?,?,?,?,?)",(i,addr,stamp,result,reason))
+                if result!="in_flight":
+                    both("INSERT INTO crm_qev_api_evidence(audit_id,provider_verdict,technical_error,completed_at) VALUES(?,?,?,?)",(i,verdict,reason if result=="retry" else None,stamp))
+                    assert dict(QEV._attempt_evidence(admin,i,repository=repo))==dict(QEV._attempt_evidence(local,i));qev_checks+=1
+                compare_policy(addr,{"has_attempt":True,"retryable":result=="retry",
+                    "technical_attempts":int(reason in QEV.TRANSIENT_REASONS)});qev_checks+=1
+            assert QEV._provider_pause(admin,stamp,repository=repo)==QEV._provider_pause(local,stamp)=="2026-11-29 00:05:00";qev_checks+=1
+            assert QEV._provider_pause(admin,"2026-11-30 00:00:00",repository=repo) is None;qev_checks+=1
+            for addr in ("not-attempted@qev.example","newbuyer@example.org","held@example.org"):
+                assert QEV._current_retry_relevant(admin,addr,repository=repo)==QEV._current_retry_relevant(local,addr);qev_checks+=1
+            # DNS results supplied by deterministic fixtures, not external lookups.
+            from datetime import datetime
+            moment=datetime.fromisoformat(stamp)
+            def mx_pair(addr,answer,expected,expected_hits):
+                seen=[]
+                def resolver(email):
+                    seen.append(email)
+                    return answer
+                with patch.object(QEV,"_now",return_value=moment):
+                    assert QEV._mx_before_api(admin,addr,resolver=resolver,repository=repo)==QEV._mx_before_api(local,addr,resolver=resolver)==expected
+                assert len(seen)==expected_hits
+            mx_pair("a@mx-good.example",("ok",2),"ok",2);qev_checks+=1
+            mx_pair("b@mx-good.example",("none",0),"ok",0);qev_checks+=1
+            mx_pair("a@mx-none.example",("none",0),"none",2);qev_checks+=1
+            mx_pair("a@mx-zero.example",("ok",0),"error",2);qev_checks+=1
+            assert [tuple(r) for r in admin.execute("SELECT domain,mx_status,record_count,checked_at,valid_until FROM crm_qev_mx_domains ORDER BY domain")]==[tuple(r) for r in local.execute("SELECT domain,mx_status,record_count,checked_at,valid_until FROM crm_qev_mx_domains ORDER BY domain")];qev_checks+=1
+            assert [tuple(r) for r in admin.execute("SELECT email,domain,mx_status,source,provider_skipped FROM crm_qev_mx_audit ORDER BY id")]==[tuple(r) for r in local.execute("SELECT email,domain,mx_status,source,provider_skipped FROM crm_qev_mx_audit ORDER BY id")];qev_checks+=1
+            assert QEV._attempt_evidence(admin,999999,repository=repo) is None;qev_checks+=1
+        local.commit()
+        print(json.dumps({"qev_cache_audit_checks":qev_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
