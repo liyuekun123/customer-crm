@@ -765,24 +765,26 @@ def resume_paused_on_periodic_due(conn,*,limit=5,owner_user_id=None,now=None):
         return {"enabled":False,"resumed":0,"task_ids":[]}
     stamp=(now.strftime("%Y-%m-%d %H:%M:%S")
            if hasattr(now,"strftime") else str(now or now_str()))
-    max_daily=5
-    used=conn.execute("""SELECT COUNT(*) FROM crm_notifications
-        WHERE kind='retained_research_periodic_recheck'
-          AND substr(created_at,1,10)=?""",(stamp[:10],)).fetchone()[0]
-    quota=max(0,min(int(limit),max_daily-int(used or 0)))
+    # Bound each admission batch, not the number of accounts that may be
+    # rechecked in a calendar day. The original 30-day state/due-date gate
+    # and single remaining attempt still prevent repeated research.
+    quota=max(0,min(int(limit),5))
     if not quota:
-        return {"enabled":True,"resumed":0,"daily_limit":max_daily,"task_ids":[]}
-    owner_filter=" AND c.owner_user_id=?" if owner_user_id else ""
+        return {"enabled":True,"resumed":0,"daily_limit":None,
+                "batch_limit":quota,"task_ids":[]}
+    owner_filter=" AND c.owner_user_id=? AND (t.assigned_user_id IS NULL OR t.assigned_user_id=?)" if owner_user_id else ""
     rows=conn.execute("""SELECT t.id,t.customer_id,t.task_type,t.policy_json,
                               t.due_date,t.attempt_index
         FROM tasks t JOIN customers c ON c.id=t.customer_id
         WHERE t.status='open' AND t.task_type IN (?,?)
           AND t.processing_state='research_paused_no_new_evidence'
           AND t.attempt_index>=3 AND t.due_date<=?
+          AND IFNULL(t.worker_state,'')<>'needs_human'
+          AND IFNULL(t.claimed_by,'')=''
           AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
           AND c.status NOT IN ('暂停','停止联系','不再开发','排除','禁联')
         """+owner_filter+""" ORDER BY t.due_date,t.id LIMIT ?""",
-        (*TYPES,stamp,*((owner_user_id,) if owner_user_id else ()),quota*3)).fetchall()
+        (*TYPES,stamp,*((owner_user_id,owner_user_id) if owner_user_id else ()),quota*3)).fetchall()
     changed=[]
     for task in rows:
         try:policy=json.loads(task["policy_json"] or "{}")
@@ -803,7 +805,9 @@ def resume_paused_on_periodic_due(conn,*,limit=5,owner_user_id=None,now=None):
                 note=COALESCE(note,'')||?
             WHERE id=? AND status='open'
               AND processing_state='research_paused_no_new_evidence'
-              AND attempt_index>=3 AND due_date<=?""",
+              AND attempt_index>=3 AND due_date<=?
+              AND IFNULL(worker_state,'')<>'needs_human'
+              AND IFNULL(claimed_by,'')=''""",
             (stamp,stamp,"\n30天低频重新核验新的官网/采购/产品一手来源；"
                          "本轮最多再研究一次，无新证据继续低频等待。",
              task["id"],stamp))
@@ -821,7 +825,7 @@ def resume_paused_on_periodic_due(conn,*,limit=5,owner_user_id=None,now=None):
         changed.append(task["id"])
         if len(changed)>=quota:break
     if changed:conn.commit()
-    return {"enabled":True,"resumed":len(changed),"daily_limit":max_daily,
+    return {"enabled":True,"resumed":len(changed),"daily_limit":None,"batch_limit":quota,
             "task_ids":changed,"approved":False,"sent":False}
 
 

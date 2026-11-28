@@ -264,7 +264,7 @@ class RetainedLifecycleTests(unittest.TestCase):
         self.assertEqual(rows["TSK-FUTURE"],("research_paused_no_new_evidence",3))
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
 
-    def test_periodic_recheck_is_limited_to_five_a_day(self):
+    def test_periodic_recheck_is_bounded_per_batch_not_per_day(self):
         for n in range(6):self._paused_research(f"TSK-MONTHLY-{n}")
         flag={"CRM_LANJING_RETAINED_RESEARCH_PERIODIC_RECHECK_ENABLED":"1"}
         with mock.patch.dict(os.environ,flag):
@@ -273,9 +273,15 @@ class RetainedLifecycleTests(unittest.TestCase):
             second=R.resume_paused_on_periodic_due(self.conn,
                 now=datetime.datetime(2026,11,15,13))
         self.assertEqual(first["resumed"],5)
-        self.assertEqual(second["resumed"],0)
+        self.assertEqual(second["resumed"],1)
+        self.assertIsNone(first["daily_limit"])
+        self.assertEqual(first["batch_limit"],5)
         self.assertEqual(self.conn.execute("""SELECT COUNT(*) FROM tasks
-            WHERE processing_state='research_paused_no_new_evidence'""").fetchone()[0],1)
+            WHERE processing_state='research_paused_no_new_evidence'""").fetchone()[0],0)
+        with mock.patch.dict(os.environ,flag):
+            self.assertEqual(R.resume_paused_on_periodic_due(self.conn,
+                now=datetime.datetime(2026,11,15,14))["resumed"],0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
 
     def test_periodic_wait_never_resets_retries_for_changed_source(self):
         self._paused_research("TSK-CHANGED")

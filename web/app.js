@@ -9800,7 +9800,8 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
             存量客户自动研究：队列 <b>${Number(w.worker_research_backlog.total || 0)}</b> 项 ·
             已可执行 <b>${Number(w.worker_research_backlog.due_now || 0)}</b> 项 ·
             待重试 ${Number(w.worker_research_backlog.waiting_retry || 0)} 项 ·
-            今日已处理 ${Number(w.worker_research_backlog.worked_today || 0)} 项 · 无固定日任务上限（按 Worker 周期持续推进）
+            证据观察 ${Number(w.worker_research_backlog.paused_evidence_watch || 0)} 项（其中 ${Number(w.worker_research_backlog.periodic_recheck_due || 0)} 项已到低频复核日期） ·
+            今日已处理 ${Number(w.worker_research_backlog.worked_today || 0)} 项 · 按 Worker 周期推进（低频复核每轮最多恢复5项）
             ${w.worker_research_backlog.budget_exhausted ? " · 研究暂缓，保留排队" : ""}
             <span class="faint">（这是 Worker 工作积压，不是客户业务逾期）</span>
             <div class="faint">
@@ -13527,6 +13528,116 @@ async function loadCategoryReviewReadyIds(){
   return categoryReviewReadyCache.pending;
 }
 
+// Promotion receipt is independent of the workbench rendering lifecycle.
+const prospectPromotionReceipts=new Map();
+function prospectPromotionKey(actor,id){return JSON.stringify([actor,id]);}
+function prospectPromotionState(id,actor=currentSignedActorId){
+  const key=prospectPromotionKey(actor,id), state=prospectPromotionReceipts.get(key);
+  if(state?.phase==="success" && Date.now()-state.at>120000){
+    prospectPromotionReceipts.delete(key);return null;
+  }
+  return state;
+}
+function applyProspectPromotionReceipt(id,actor){
+  if(actor!==currentSignedActorId || currentView!=="prospects")return;
+  const state=prospectPromotionState(id,actor);
+  if(!state)return;
+  const cards=$$("[data-prospect-card]",$("#prospectsBody")).filter(c=>c.dataset.prospectCard===id);
+  for(const card of cards){
+    if(state.phase==="pending"){
+      card.querySelectorAll(".prospect-category-promote,.prospect-category-human-review,.prospect-promote").forEach(b=>{
+        if(!b.dataset.promotionOldLabel)b.dataset.promotionOldLabel=b.textContent;
+        b.disabled=true;b.textContent="正在加入 CRM…";
+      });
+      continue;
+    }
+    const zone=card.querySelector(".prospect-action-zone");
+    if(!zone)continue;
+    if(state.phase==="success"){
+      card.classList.remove(...Array.from(card.classList).filter(x=>x.startsWith("state-")));
+      card.classList.add("state-processed");
+      const badge=card.querySelector(".prospect-state");
+      if(badge){badge.className="pill prospect-state processed";badge.textContent="已加入 CRM";}
+      const next=card.querySelector(".prospect-decision-cell:nth-child(4) .value");
+      if(next)next.textContent="已加入正式 CRM，后续请到客户页面继续。";
+      zone.innerHTML='<div class="prospect-action-main"><span class="prospect-action-label">入库结果</span>'+
+        '<span class="pill ok">已加入 CRM · '+esc(state.customerId)+'</span>'+
+        '<button class="primary" data-promotion-open>打开 CRM 客户</button>'+
+        '<span class="faint">入库已成功；未发送邮件。</span></div>';
+      zone.querySelector("[data-promotion-open]").onclick=()=>openCustomerFromAnywhere(state.customerId).catch(e=>toast("打开客户失败："+e.message,"bad"));
+    }else if(state.phase==="unknown"){
+      zone.innerHTML='<div class="prospect-action-main"><span class="prospect-action-label">入库结果待核实</span>'+
+        '<span class="faint">请求结果未确认，可能已经入库。请先核对，不要重复提交。</span>'+
+        '<button class="primary" data-promotion-check>核对入库结果</button></div>';
+      zone.querySelector("[data-promotion-check]").onclick=()=>void checkProspectPromotionReceipt(id,actor);
+    }
+  }
+}
+async function checkProspectPromotionReceipt(id,actor){
+  if(actor!==currentSignedActorId)return;
+  const key=prospectPromotionKey(actor,id), state=prospectPromotionReceipts.get(key);
+  if(state?.phase!=="unknown" || state.checking)return;
+  state.checking=true;
+  try{
+    const read=await readTodayModule("/api/prospects?compact=1&limit=1&ids="+encodeURIComponent(id),api,undefined,8000);
+    if(read.error)throw read.error;
+    if(actor!==currentSignedActorId)return;
+    const row=(read.value?.items||[]).find(x=>String(x.id)===id);
+    if(row?.discovery_status==="promoted_to_crm" && row.crm_customer_id){
+      prospectPromotionReceipts.set(key,{phase:"success",customerId:row.crm_customer_id,at:Date.now()});
+      invalidateCategoryReviewReadyCache();
+      applyProspectPromotionReceipt(id,actor);
+      toast("已核实入库："+row.crm_customer_id,"ok");
+    }else if(row?.discovery_status==="promoted_to_crm"){
+      toast("潜客已入库，请刷新列表确认客户归属。","ok");
+    }else{
+      toast("暂未读取到入库成功记录，请稍后核对或刷新页面。","bad");
+    }
+  }catch(e){if(actor===currentSignedActorId)toast("暂无法核实入库结果："+e.message,"bad");}
+  finally{state.checking=false;}
+}
+async function submitProspectPromotion(b,id,path,payload){
+  const actor=currentSignedActorId,key=prospectPromotionKey(actor,id);
+  if(!actor||prospectPromotionState(id,actor))return;
+  const old=b.textContent;
+  prospectPromotionReceipts.set(key,{phase:"pending"});
+  b.dataset.promotionOldLabel=old;
+  b.disabled=true;b.textContent="正在加入 CRM…";
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),30000);
+  try{
+    const result=await api(path,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload||{}),signal:controller.signal});
+    if(!result?.customer_id)throw new Error("未返回客户编号");
+    prospectPromotionReceipts.set(key,{phase:"success",customerId:result.customer_id,at:Date.now()});
+    invalidateCategoryReviewReadyCache();
+    if(actor!==currentSignedActorId)return;
+    applyProspectPromotionReceipt(id,actor);
+    toast((result.created?"已加入 CRM：":"客户已在 CRM：")+result.customer_id+"（未发送邮件）","ok");
+    // Never await a whole prospect render or unrelated statistics after commit.
+    void loadStats().catch(()=>{});
+  }catch(e){
+    if(!e.status||e.status>=500||e.status===408){
+      prospectPromotionReceipts.set(key,{phase:"unknown"});
+      if(actor===currentSignedActorId){
+        applyProspectPromotionReceipt(id,actor);
+        toast("入库结果待核实："+e.message,"bad");
+        void checkProspectPromotionReceipt(id,actor);
+      }
+    }else{
+      prospectPromotionReceipts.delete(key);
+      if(actor===currentSignedActorId){
+        b.disabled=false;b.textContent=old;delete b.dataset.promotionOldLabel;
+        for(const card of $$("[data-prospect-card]",$("#prospectsBody")).filter(c=>c.dataset.prospectCard===id)){
+          card.querySelectorAll("[data-promotion-old-label]").forEach(x=>{
+            x.disabled=false;x.textContent=x.dataset.promotionOldLabel;delete x.dataset.promotionOldLabel;
+          });
+        }
+        toast("入库失败："+e.message,"bad");
+      }
+    }
+  }finally{clearTimeout(timer);}
+}
 let prospectRenderSerial=0;
 // Explicit, separate diagnostics action. Today never invokes these reports.
 let prospectDiagnosticsBusy=false;
@@ -14082,7 +14193,7 @@ async function renderProspectAcquisitionDiagnostics() {
 }
 
 async function renderProspects({focusId=null}={}) {
-  const serial=++prospectRenderSerial;
+  const serial=++prospectRenderSerial, actor=currentSignedActorId;
   const targetId=String(focusId||"").trim();
   const categoryReadyPromise=targetId
     ? api("/api/prospects/"+encodeURIComponent(targetId)+"/category-promotion-preflight")
@@ -14090,10 +14201,11 @@ async function renderProspects({focusId=null}={}) {
         .catch(()=>new Set())
     : loadCategoryReviewReadyIds();
   if(!targetId){
-    await loadDiscoveryProducts();
-    await ensureLatestDiscoveryRun();
+    void loadDiscoveryProducts().catch(()=>{});
+    if($("#prospectRunScope")?.value==="current"&&!latestDiscoveryRunId)await ensureLatestDiscoveryRun();
+    else void ensureLatestDiscoveryRun();
   }
-  if(serial!==prospectRenderSerial)return;
+  if(serial!==prospectRenderSerial||actor!==currentSignedActorId||currentView!=="prospects")return;
   if(!targetId)loadDiscoveryResults();
   const fitFilter = targetId?"all":($("#prospectBuyerFitFilter")?.value || "all");
   const runScope = targetId?"all":($("#prospectRunScope")?.value || "all");
@@ -14109,7 +14221,7 @@ async function renderProspects({focusId=null}={}) {
     if (q) prospectUrl += "&q=" + encodeURIComponent(q);
   }
   const summaryData = await api(prospectUrl);
-  if(serial!==prospectRenderSerial)return;
+  if(serial!==prospectRenderSerial||actor!==currentSignedActorId||currentView!=="prospects")return;
   const rawItems = summaryData.items || [], body = $("#prospectsBody");
   if(!targetId)syncProspectSourceFilter(rawItems);
   const sourceFilter = targetId?"all":($("#prospectSourceFilter")?.value || "all");
@@ -14148,7 +14260,7 @@ async function renderProspects({focusId=null}={}) {
       const ids = selected.map((p) => p.id).filter(Boolean);
       const detailUrl = "/api/prospects?compact=1&limit=" + Math.min(200, ids.length) + "&ids=" + encodeURIComponent(ids.join(","));
       const detailData = await api(detailUrl);
-      if(serial!==prospectRenderSerial)return;
+      if(serial!==prospectRenderSerial||actor!==currentSignedActorId||currentView!=="prospects")return;
       const byId = new Map((detailData.items || []).map((p) => [p.id, p]));
       items = selected.map((p) => byId.get(p.id)).filter(Boolean);
     }
@@ -14188,7 +14300,7 @@ async function renderProspects({focusId=null}={}) {
     return;
   }
   const categoryReadyIds=await categoryReadyPromise;
-  if(serial!==prospectRenderSerial)return;
+  if(serial!==prospectRenderSerial||actor!==currentSignedActorId||currentView!=="prospects")return;
   body.innerHTML = items.map((p) => {
     // The strict server-side category preflight explicitly allows one narrowly
     // defined legacy on_hold reason (SKU-only evidence gate). Do not hide a
@@ -14283,7 +14395,9 @@ async function renderProspects({focusId=null}={}) {
           : "");
     let primaryAction = "", quickAction = "", secondaryActions = "";
     if (p.discovery_status === "promoted_to_crm") {
-      primaryAction = '<button class="mini primary prospect-open-crm" data-customer="' + esc(p.crm_customer_id || "") + '">打开 CRM 客户</button> <span class="pill ok">' + esc(p.crm_customer_id || "") + '</span>';
+      primaryAction = p.crm_customer_id
+        ? '<span class="pill ok">已加入 CRM · '+esc(p.crm_customer_id)+'</span> <button class="primary prospect-open-crm" data-customer="'+esc(p.crm_customer_id)+'">打开 CRM 客户</button>'
+        : '<span class="pill ok">已加入 CRM</span><span class="faint">客户不属于当前账号</span>';
     } else if (state === "recommended") {
       primaryAction = '<button class="primary prospect-promote" data-id="' + esc(p.id) + '">加入 CRM</button>';
       secondaryActions = '<button class="ghost mini prospect-research-now" data-id="' + esc(p.id) + '">刷新联系人</button> ' +
@@ -14386,6 +14500,7 @@ async function renderProspects({focusId=null}={}) {
       '<div class="faint">推荐程度：' + esc(prospectRecommendationLabel(vs)) + ' · 联系人研究状态：' + esc(p.contact_research_status || 'not_started') +
       ' · 研究次数：' + attempts + (p.next_contact_review_at ? ' · 下次复查：' + esc(p.next_contact_review_at) : '') + '</div></div></details></div>';
   }).join("");
+  items.forEach(p=>applyProspectPromotionReceipt(String(p.id),currentSignedActorId));
   $$(".prospect-card", body).forEach((card) => card.addEventListener("click", (ev) => {
     if (ev.target.closest("button,a,input,select,textarea,summary,details")) return;
     focusProspectTarget(card.dataset.prospectCard);
@@ -14495,21 +14610,7 @@ async function renderProspects({focusId=null}={}) {
   // record. The server rechecks all conditions under BEGIN IMMEDIATE; no
   // browser prompt, second approval or engineer-triggered business action.
   async function addCategoryCandidateOnClick(b,id){
-    const old=b.textContent;
-    b.disabled=true;
-    b.textContent="正在加入 CRM…";
-    try {
-      const result=await post("/api/prospects/"+encodeURIComponent(id)+"/add-to-customer-pool",{});
-      invalidateCategoryReviewReadyCache();
-      toast((result.created?"已加入 CRM：":"客户已在 CRM：")+result.customer_id+"（未发送邮件）","ok");
-      await renderProspects();
-      await loadStats();
-    }catch(e){
-      toast("入库失败："+e.message,"bad");
-    }finally{
-      b.disabled=false;
-      b.textContent=old;
-    }
+    return submitProspectPromotion(b,id,"/api/prospects/"+encodeURIComponent(id)+"/add-to-customer-pool",{});
   }
   $$(".prospect-category-promote",body).forEach(b=>b.addEventListener("click",()=>(
     addCategoryCandidateOnClick(b,b.dataset.id)
@@ -14532,7 +14633,7 @@ async function renderProspects({focusId=null}={}) {
         if(gap) gap.textContent=reasons.join("；");
       }
     }catch(e){toast("准入核验失败："+e.message,"bad");}
-    finally{b.disabled=false;}
+    finally{if(!prospectPromotionState(b.dataset.id))b.disabled=false;}
   }));
   $$(".prospect-qualification-check", body).forEach((b) => b.addEventListener("click", async () => {
     try {
@@ -14590,8 +14691,7 @@ async function renderProspects({focusId=null}={}) {
         payload.override_reason = reason.trim();
       }
 
-      const r = await post("/api/prospects/" + b.dataset.id + "/promote", payload);
-      toast("已加入客户池：" + r.customer_id + "（未发送邮件）", "ok"); await renderProspects(); await loadStats();
+      await submitProspectPromotion(b,b.dataset.id,"/api/prospects/"+encodeURIComponent(b.dataset.id)+"/promote",payload);
     } catch (e) { toast("加入 CRM 失败：" + e.message, "bad"); }
   }));
   $$(".prospect-hq03-research", body).forEach((b) => b.addEventListener("click", async () => {
