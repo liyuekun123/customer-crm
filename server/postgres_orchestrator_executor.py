@@ -16,10 +16,16 @@ def _stamp():
     return datetime.datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def run_private_cycle(ledger,handlers,*,limit,requested_by,holding,automation_enabled):
+def run_private_cycle(ledger,handlers,*,limit,requested_by,holding,automation_enabled,notification_recovery=None):
     if not isinstance(ledger,PrivatePostgresCheckpoints) or ledger.steps!=STEP_ORDER:
         raise ValueError("Private PG ledger with canonical step order required")
-    if set(handlers)!=set(STEP_ORDER) or not all(callable(v) for v in handlers.values()):
+    expected=set(STEP_ORDER)
+    if notification_recovery is not None:
+        from postgres_notification_recovery import PrivateNotificationRecovery
+        if not isinstance(notification_recovery,PrivateNotificationRecovery) or notification_recovery.pool.root!=ledger.pool.root:
+            raise ValueError("Notification recovery must share the private PG instance")
+        expected.remove("notification_cleanup")
+    if set(handlers)!=expected or not all(callable(v) for v in handlers.values()):
         raise ValueError("Every isolated handler must be explicitly provided")
     rid=ledger.create(limit=limit,actor=requested_by,stamp=_stamp())
     results=[]
@@ -36,6 +42,8 @@ def run_private_cycle(ledger,handlers,*,limit,requested_by,holding,automation_en
         # Leave its durable start unresolved; do not replay or close the cycle.
         if requested_by=="orchestrator_background" and not automation_enabled() and name not in PAUSED_BACKGROUND_ALLOWED_STEPS:
             result=paused_result(source=f"orchestrator:{name}")
+        elif name=="notification_cleanup" and notification_recovery is not None:
+            result=notification_recovery.run(limit=500,run_id=rid)
         else:
             result=handlers[name](limit)
         if not isinstance(result,dict) or type(result.get("ok")) is not bool:
