@@ -63,6 +63,7 @@ def run(admin,root,source):
         admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_prospect_score")
         admin.execute("GRANT SELECT ON prospect_candidates,prospect_product_matches,prospect_contacts,prospect_evidence,discovery_products,prospect_scores TO p3_prospect_score")
         admin.execute("GRANT INSERT,UPDATE ON prospect_scores TO p3_prospect_score")
+        admin.execute("GRANT SELECT,INSERT,UPDATE ON prospect_quality_scores TO p3_prospect_score")
         fixtures(admin,"%s")
     checks=0
     with closing(db.get_conn(str(root/"score-fixture.sqlite"))) as local:
@@ -106,6 +107,74 @@ def run(admin,root,source):
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Score role must not promote")
                 assert admin.execute("SELECT count(*) FROM p3_prospect.customers").fetchone()[0]==0;checks+=1
+            import prospect_purchase_application_evidence as H
+            import prospect_product_readiness_v3 as P
+            from prospect_score_repository import ProspectScoreRepository
+            quality_checks=0
+            def add_quality(c,marker):
+                c.execute("UPDATE discovery_products SET application_keywords_json="+marker+" WHERE product_code='AO-1010'",('["PP","PVC"]',))
+                for cid in ("valid","unverified","wrong-buyer","hs-only","peer","mismatch","empty","unauthorized"):
+                    c.execute("UPDATE prospect_candidates SET website="+marker+" WHERE id="+marker,("https://"+cid+".example/",cid))
+                for i,(url,text,prov) in enumerate((
+                    ("https://valid.example/","We manufacture PP woven bags and PVC compounds. AO-1010 antioxidant.",None),
+                    ("https://valid.example/news","AO-1010 antioxidant",None),
+                    ("https://foreign.example/","AO-1010 antioxidant",None),
+                    ("https://valid.example/old","AO-1010 antioxidant","cross_domain_identity_quarantined"),
+                )):
+                    c.execute("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,source_title,raw_text,provenance,created_at) VALUES("+",".join([marker]*8)+")",
+                        ("quality-page-"+str(i),"valid","website_page",url,"homepage",text,prov,"2026-10-01"))
+                c.execute("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,metadata_json,provenance,created_at) VALUES("+",".join([marker]*8)+")",
+                    ("quality-verdict","valid","provider_triage","https://valid.example/",
+                    json.dumps({"decision":"relevant_buyer","auto_relevant":True,"evidence_refs":[{"source_url":"https://valid.example/","excerpt":"We manufacture PP woven bags"}]}),
+                    json.dumps({"provider_audit_id":"fixture"}),"agent_provider_triage_v1","2026-10-01"))
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                add_quality(admin,"%s")
+            add_quality(local,"?");local.commit()
+            for cid in ("valid","unverified","wrong-buyer","hs-only","peer","mismatch","empty","unauthorized"):
+                lc=dict(local.execute("SELECT * FROM prospect_candidates WHERE id=?",(cid,)).fetchone())
+                lp=H._official_pages(local,lc)
+                la=H._app_profile(local,lc,lp)
+                lt=H._purchase_profile(local,lc,la,[])
+                profile={"application":la,"purchase":lt}
+                expected=H.calculate_v3(local,cid,profile)
+                H.persist_v3(local,expected)
+                H.persist_profile(local,lc,la,lt)
+                # Exercise the original profile persistence functions on the
+                # isolated schema; no expansion of the score-only role grants.
+                from postgres_prospect_discovery import _allocate
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+                    admin.execute("SELECT pg_advisory_xact_lock(76431004)")
+                    ar=ProspectScoreRepository(admin,dialect="postgresql")
+                    ac=dict(ar.candidate(cid))
+                    original_count=admin.execute("SELECT count(*) FROM prospect_evidence WHERE candidate_id=%s AND evidence_type IN ('website_page','manual_trade_public')",(cid,)).fetchone()[0]
+                    H.persist_profile(admin,ac,la,lt,repository=ar,next_id=lambda:_allocate(admin,"PEV"))
+                    H.persist_profile(admin,ac,la,lt,repository=ar,next_id=lambda:_allocate(admin,"PEV"))
+                    assert admin.execute("SELECT count(*) FROM prospect_evidence WHERE candidate_id=%s AND provenance IN ('hq03:application:v1','hq03:purchase:v1')",(cid,)).fetchone()[0]==2;quality_checks+=1
+                    old_app=admin.execute("SELECT id FROM prospect_evidence WHERE candidate_id=%s AND provenance='hq03:application:v1'",(cid,)).fetchone()[0]
+                    H.persist_purchase_only(admin,ac,la,lt,repository=ar,next_id=lambda:_allocate(admin,"PEV"))
+                    assert admin.execute("SELECT id FROM prospect_evidence WHERE candidate_id=%s AND provenance='hq03:application:v1'",(cid,)).fetchone()[0]==old_app;quality_checks+=1
+                    assert admin.execute("SELECT count(*) FROM prospect_evidence WHERE candidate_id=%s AND evidence_type IN ('website_page','manual_trade_public')",(cid,)).fetchone()[0]==original_count;quality_checks+=1
+                with pool.transaction() as c:
+                    repo=ProspectScoreRepository(c,dialect="postgresql")
+                    pc=dict(repo.candidate(cid))
+                    pp=H._official_pages(c,pc,repository=repo)
+                    pa=H._app_profile(c,pc,pp,repository=repo)
+                    pt=H._purchase_profile(c,pc,pa,[],repository=repo)
+                    assert pp==lp;quality_checks+=1
+                    assert pa==la;quality_checks+=1
+                    assert pt==lt;quality_checks+=1
+                    actual=H.calculate_v3(c,cid,{"application":pa,"purchase":pt},repository=repo)
+                    assert comparable(actual)==comparable(expected);quality_checks+=1
+                    H.persist_v3(c,actual,repository=repo)
+                    assert comparable(H.get_v3(c,cid,repository=repo))==comparable(expected);quality_checks+=1
+                    assert P.grade_profile(c,pc,repository=repo)==P.grade_profile(local,lc);quality_checks+=1
+                    assert P.semantic_verdict(c,pc,repository=repo)==P.semantic_verdict(local,lc);quality_checks+=1
+                    assert H.read_profile(c,cid,repository=repo)==H.read_profile(local,cid);quality_checks+=1
+                    assert comparable(H.calculate_v3(c,cid,repository=repo))==comparable(expected);quality_checks+=1
+                assert tuple(admin.execute("SELECT discovery_status,total_score,crm_customer_id FROM p3_prospect.prospect_candidates WHERE id=%s",(cid,)).fetchone())==tuple(local.execute("SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?",(cid,)).fetchone());quality_checks+=1
+            print(json.dumps({"prospect_quality_checks":quality_checks}),flush=True)
         from postgres_prospect_discovery import PrivateProspectDiscovery
         from prospect_discovery_repository import DiscoveryRepository,INSERT_FIELDS
         import prospect_discovery_service as D

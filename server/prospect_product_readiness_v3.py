@@ -4,6 +4,7 @@ import json
 from urllib.parse import urlparse
 import prospect_discovery_service as DISCOVERY
 import prospect_exact_grade_evidence as EXACT
+from prospect_score_repository import ProspectScoreRepository
 
 VERSION="prospect-product-readiness-v3"
 EXCLUDED_SECTIONS={"career","careers","jobs","login","newsletter","news"}
@@ -20,13 +21,12 @@ def obj(raw):
         return x if isinstance(x,dict) else {}
     except (TypeError,ValueError):return {}
 
-def original_pages(conn,candidate):
+def original_pages(conn,candidate,*,repository=None):
     domain=host(candidate.get("domain") or candidate.get("website"))
     if not domain:return []
     rows=[];seen=set()
-    for raw in conn.execute("""SELECT id,source_url,evidence_type,source_title,raw_text,confidence,provenance,created_at FROM prospect_evidence
-        WHERE candidate_id=? AND evidence_type IN ('website_page','official_product','company_homepage','company_product_page')
-        ORDER BY created_at DESC,id DESC""",(candidate["id"],)):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for raw in repo.rows("original_pages",candidate["id"]):
         row=dict(raw);url=str(row["source_url"] or "");text=" ".join(str(row["raw_text"] or "").split())
         if not url.startswith(("https://","http://")) or host(url)!=domain:continue
         if set(urlparse(url).path.lower().split("/")) & EXCLUDED_SECTIONS:continue
@@ -36,14 +36,15 @@ def original_pages(conn,candidate):
         seen.add(url);row["text"]=text;rows.append(row)
     return rows
 
-def grade_profile(conn,candidate,*,pages=None):
-    pages=original_pages(conn,candidate) if pages is None else pages
-    matches=[dict(x) for x in conn.execute("SELECT product_code,match_type,match_score FROM prospect_product_matches WHERE candidate_id=?",(candidate["id"],))]
+def grade_profile(conn,candidate,*,pages=None,repository=None):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    pages=original_pages(conn,candidate,repository=repo) if pages is None else pages
+    matches=repo.matches(candidate["id"])
     listings=[]
     for m in matches:
         if m["match_type"] not in {"strong","medium"}:continue
         code=str(m["product_code"] or "").upper()
-        product=conn.execute("SELECT * FROM discovery_products WHERE upper(product_code)=? AND is_active=1",(code,)).fetchone()
+        product=repo.row("active_code",code)
         if not product:continue
         product=dict(product)
         for page in pages:
@@ -60,12 +61,11 @@ def grade_profile(conn,candidate,*,pages=None):
             "explicit_grade_verified":bool(listings),"category_only_match_count":len(matches)-len(listings),
             "official_grade_evidence":listings,"current_purchase_proven":False}
 
-def semantic_verdict(conn,candidate,pages=None):
+def semantic_verdict(conn,candidate,pages=None,*,repository=None):
     """Latest independently source-bound existing AI verdict, no provider calls."""
-    pages=original_pages(conn,candidate) if pages is None else pages
-    row=conn.execute("""SELECT id,raw_text,metadata_json FROM prospect_evidence WHERE candidate_id=?
-       AND evidence_type='provider_triage' AND provenance='agent_provider_triage_v1'
-       ORDER BY created_at DESC,id DESC LIMIT 1""",(candidate["id"],)).fetchone()
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    pages=original_pages(conn,candidate,repository=repo) if pages is None else pages
+    row=repo.row("semantic_verdict",candidate["id"])
     if not row:return None
     verdict=obj(row["raw_text"])
     decision=verdict.get("decision")
@@ -85,9 +85,9 @@ def semantic_verdict(conn,candidate,pages=None):
                 break
     return {"decision":decision,"refs":out[:4],"verdict_id":row["id"]} if out else None
 
-def semantic_category_evidence(conn,candidate,pages=None):
+def semantic_category_evidence(conn,candidate,pages=None,*,repository=None):
     if candidate.get("buyer_fit") not in {"target_buyer","distributor_buyer"}:return []
-    verdict=semantic_verdict(conn,candidate,pages)
+    verdict=semantic_verdict(conn,candidate,pages,repository=repository)
     return verdict["refs"] if verdict and verdict["decision"]=="relevant_buyer" else []
 
 def is_category_only_hold(candidate):

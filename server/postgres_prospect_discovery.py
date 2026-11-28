@@ -68,19 +68,10 @@ class PrivateProspectDiscovery:
             identity=D.dedup_from_repository(repo,company_name=company,website=website)
             if identity["status"]=="existing_crm_customer" or repo.customer_domain(domain):
                 return {"status":"existing_crm_customer","candidate_id":None}
-            matches=[]
-            for product in c.execute('SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code COLLATE "C"'):
-                hits=[]
-                for page in pages:
-                    hit=D.match_product(dict(product),page["text"])
-                    if hit and hit.match_type=="negative":
-                        hits=[];break
-                    if hit and R._is_specific_product_match({"match_type":hit.match_type,"match_score":hit.match_score}):
-                        hits.append((hit,page))
-                if hits:
-                    best=max((h for h,p in hits),key=lambda h:(h.match_type=="strong",h.match_score))
-                    matches.append({"product_code":best.product_code,"match_type":best.match_type,
-                        "match_score":best.match_score,"reason":best.reason,"evidence_count":len({p["url"] for h,p in hits}),"hits":hits})
+            from prospect_website_research import aggregate_product_matches
+            products=[dict(p) for p in c.execute('SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code COLLATE "C"')]
+            raw_matches,_,_=aggregate_product_matches(products,pages,research["combined_text"])
+            matches=R._specific_product_matches(raw_matches)
             if not matches:return {"status":"no_specific_match","candidate_id":None}
             ctype=D.classify_company_type(research["combined_text"])
             fit=D.classify_buyer_fit(research["combined_text"],ctype,matches)
@@ -116,11 +107,11 @@ class PrivateProspectDiscovery:
                     raw_text=page["text"][:8000],confidence=.80,provenance="private_cached_discovery")
             for match in matches:
                 matches_changed+=repo.upsert_match(lambda:_allocate(c,"PMT"),cid,match)
-                for hit,page in match["hits"]:
+                for hit in match["evidence"]:
                     evidence_added+=repo.evidence_once(lambda:_allocate(c,"PEV"),candidate_id=cid,product_code=match["product_code"],
-                        evidence_type="website_product_match",source_url=page["url"],source_title=page.get("page_type"),
-                        raw_text=json.dumps({"reason":hit.reason,"matched_terms":hit.matched_terms,"match_type":hit.match_type},ensure_ascii=False),
-                        confidence=.90 if hit.match_type=="strong" else .75,provenance="private_cached_discovery")
+                        evidence_type="website_product_match",source_url=hit["source_url"],source_title=hit.get("page_type"),
+                        raw_text=json.dumps({"reason":hit.get("reason"),"matched_terms":hit.get("matched_terms"),"match_type":hit.get("match_type")},ensure_ascii=False),
+                        confidence=.90 if match["match_type"]=="strong" else .75,provenance="private_cached_discovery")
             score=S.recalculate_from_repository(ProspectScoreRepository(c,dialect="postgresql"),cid)
             return {"status":"created" if created else "existing","candidate_id":cid,
                 "evidence_added":evidence_added,"matches_changed":matches_changed,"v2_score":score["total_score"]}
