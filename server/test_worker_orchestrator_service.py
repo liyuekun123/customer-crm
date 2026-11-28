@@ -293,6 +293,54 @@ class WorkerOrchestratorTests(unittest.TestCase):
         self.assertFalse(output["sent"])
         self.assertFalse(output["approved"])
 
+    def test_account_failure_runs_only_healthy_reviewed_first_touch(self):
+        from contextlib import ExitStack
+        import mailbox_health_scope as MHS
+        import multi_sales_inbound_worker as INBOUND
+        import multi_sales_email_policy as PERSONAL
+        import release_drain as DRAIN
+        calls=[]
+        O._STEP_FUNCS.clear()
+        O._STEP_FUNCS.update({name:(lambda _limit,n=name: calls.append(n) or {"ok":True}) for name in O.STEP_ORDER})
+        O._STEP_FUNCS["inbound_sync"]=lambda _ : {"ok":False,"error":"unified signed inbox worker not healthy"}
+        env={"CRM_LANJING_PROACTIVE_WORKERS_READY":"1",
+             "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED":"1",
+             "LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED":"1",
+             "EMAIL_MCP_HTTP_URL":MHS.HUB_ENDPOINT,
+             "CRM_PROSPECT_AI_RESEARCH_V2_FIRST_TOUCH_DRAFTS":"1"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ,env))
+            for obj,key,val in ((O.RUNTIME_CONTROL,"automation_enabled",True),(O.SCOPE,"active_company","LANJING"),
+                (DRAIN,"holding",False),(INBOUND,"enabled",True),(INBOUND,"selected_streams",("replies","bounces")),
+                (INBOUND,"native_account_allowlist",frozenset(("mail_a","mail_b"))),
+                (PERSONAL,"native_employee_drafts_enabled",True),(PERSONAL,"legacy_alex_retired",True),
+                (O.PROSPECT_RESEARCH_V2,"_enabled",True),(O.LANJING_INTAKE_RESEARCH,"run_batch",{"ok":True}),
+                (MHS,"live_hub_health",{})):
+                stack.enter_context(patch.object(obj,key,return_value=val))
+            decision=stack.enter_context(patch.object(MHS,"plan",return_value={"global_ready":True,
+                "eligible":{"mail_b":"usr_iris"},"blocked":{"mail_a":"signed_inbound_not_healthy"}}))
+            preview=stack.enter_context(patch.object(O.PROSPECT_DRAFT_V2,"preview",return_value={"eligible":1}))
+            draft=stack.enter_context(patch.object(O.PROSPECT_DRAFT_V2,"run_batch",return_value={"processed":1,"approved":False,"sent":False}))
+            output=O.run_once(limit=2,requested_by="orchestrator_background")
+            self.assertFalse(output["ok"])
+            self.assertEqual(output["stopped_after"],"inbound_sync")
+            self.assertEqual(calls,[])
+            preview.assert_called_once()
+            self.assertEqual(preview.call_args.kwargs,{"owner_user_id":"usr_iris","limit":1})
+            self.assertEqual(draft.call_args.kwargs["owner_user_id"],"usr_iris")
+            self.assertEqual(draft.call_args.kwargs["mailbox_scope"].account,"mail_b")
+            statuses={r["step_name"]:r["status"] for r in self.conn.execute(
+                "SELECT step_name,status FROM worker_orchestrator_steps WHERE run_id=?",(output["run_id"],))}
+            self.assertEqual(statuses["inbound_sync"],"failed")
+            self.assertEqual(statuses["prospect_worker"],"completed")
+            self.assertEqual(statuses["general_task_worker"],"skipped")
+            self.assertEqual(statuses["daily_acquisition"],"skipped")
+            self.assertFalse(output["approved"]);self.assertFalse(output["sent"])
+            draft.reset_mock();decision.return_value={"global_ready":False,"eligible":{},"blocked":{}}
+            output=O.run_once(limit=2,requested_by="orchestrator_background")
+            self.assertFalse(output["ok"])
+            draft.assert_not_called()
+
     def test_manual_failed_cycle_never_triggers_intake_recovery(self):
         O._STEP_FUNCS.clear()
         O._STEP_FUNCS.update({name:(lambda _limit:{"ok":True})

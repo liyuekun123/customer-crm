@@ -48,6 +48,11 @@ class ScopeTests(unittest.TestCase):
             ("scheduler_paused_for_policy_reload",True)):
             self.assertEqual(self.plan(hub_health={**self.hub,flag:value})["eligible"],{})
         self.assertFalse(self.plan(commissioned={"mail_c"})["global_ready"])
+        import json
+        policy=json.loads(self.f.pin.read_text())
+        policy["required_accounts"].remove("mail_b")
+        self.f.pin.write_text(json.dumps(policy))
+        self.assertFalse(self.plan()["global_ready"])
         self.f.pin.unlink()
         self.assertFalse(self.plan()["global_ready"])
 
@@ -62,6 +67,33 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("mail_b",self.plan()["eligible"])
         self.c.execute("UPDATE user_channel_bindings SET active=0 WHERE account_id='mail_b'")
         self.assertNotIn("mail_b",self.plan()["eligible"])
+
+    def test_real_sender_guard_revalidates_health_identity_and_transfer(self):
+        import time
+        import crm_runtime_control as CONTROL
+        import release_drain as DRAIN
+        self.c.execute("UPDATE crm_users SET username='c@lanjingchemical.com' WHERE id='usr_c'")
+        self.c.execute("INSERT INTO email_account_signatures(account_id,signature_text,signature_html) VALUES('mail_c','Fixture','<p>Fixture</p>')")
+        self.c.execute("UPDATE email_account_sync_leases SET last_error='fixture' WHERE account_id='mail_b'")
+        options=dict(accounts={"Alex":"mail_b","Iris":"mail_c"},commissioned={"mail_b","mail_c"},
+            key_file=self.f.pin,activation_marker=self.f.marker,alex_account_id="mail_b",now=self.f.now)
+        env={"CRM_ACTIVE_COMPANY":"LANJING","CRM_MULTI_USER_AUTH":"0",
+            "CRM_NATIVE_EMPLOYEE_ROUTING":"1","CRM_4192_RETIRED":"1",
+            "CRM_MULTI_INBOUND_APPLY_ENABLED":"1","CRM_MULTI_INBOUND_WORKER_ENABLED":"1",
+            "CRM_MULTI_INBOUND_ACCOUNT_IDS":"mail_b,mail_c","CRM_MULTI_INBOUND_STREAMS":"replies,bounces",
+            "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED":"1",
+            "LANJING_4193_STEP4_INBOUND_TRANSPORT_ENABLED":"1","EMAIL_MCP_HTTP_URL":S.HUB_ENDPOINT}
+        with patch.dict(os.environ,env),patch.object(CONTROL,"automation_enabled",return_value=True),patch.object(DRAIN,"holding",return_value=False):
+            scope=S.ScopedDraft(owner="usr_c",account="mail_c",options=options,probe=lambda:self.hub)
+            self.assertEqual(scope.require(self.c,"C-c",scope.observe())["mailbox_account_id"],"mail_c")
+            with self.assertRaises(S.ScopeRevoked):scope.require(self.c,"C-b",scope.observe())
+            with self.assertRaises(S.ScopeRevoked):scope.require(self.c,"C-c",(time.monotonic()-11,self.hub))
+            self.c.execute("UPDATE email_account_sync_leases SET last_error='fixture' WHERE account_id='mail_c' AND stream='bounces'")
+            with self.assertRaises(S.ScopeRevoked):scope.require(self.c,"C-c",scope.observe())
+            self.c.execute("UPDATE email_account_sync_leases SET last_error=NULL WHERE account_id='mail_c'")
+            self.assertEqual(scope.require(self.c,"C-c",scope.observe())["user_id"],"usr_c")
+            self.c.execute("UPDATE customers SET owner_user_id='usr_b' WHERE id='C-c'")
+            with self.assertRaises(S.ScopeRevoked):scope.require(self.c,"C-c",scope.observe())
 
 
 class InboundIsolationTests(unittest.TestCase):
