@@ -493,3 +493,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原daily_acquisition_service.get_policy、_funnel_metrics、_system_activity_metrics及prospect_discovery_settings.get_core接入固定双方言DailyAcquisitionRepository，复用既有仓库。14条原统计SQL仅适配参数、COALESCE及JSON查询，原阈值、自动/人工归属、研究成功和去重条件、日期窗口及返回结构不变。保留原非法JSON失败行为，不静默统计为成功。
 - [x] 真PG新增11/11、潜客/采购/QEV/Provider专项累计580/580；SQLite原每日获客服务/控制器/容量、潜客额度连续性及员工额度68/68。合成政策、自动发现与人工隔离、重复成果、等待与错误、资格阈值、跨日和非法JSON错误双库一致。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 本轮PG测试未覆盖所有非零下游指标及所有非标准历史JSON结构，完整预留/控制器/Worker入口、跨Worker配额认领、正式配置/角色/连接、procurement_schedule_policy.recover_interrupted的原全局Worker锁及恢复事务仍未接通。后续优先完成中断恢复及D10联调，不改变业务规则或扩大权限，不部署、不切换、不双写。原测试环境缺失文件问题仍保留。
+
+#### P3-3D-09 原采购背调中断恢复数据库操作（隔离验收）
+- [x] 原recover_interrupted的运行记录查询、回执复核状态写入、defer与变更审计复用既有PromotionRepository；原判断提取共用，保留原全局Worker锁前提、原SQLite入口/事务、已完成回执不重复购买、未确认调用次日等待、额度不足次日恢复、未付费可重排。PG运行记录查询使用FOR UPDATE OF r，仅用于隔离事务验证，不新建独立恢复执行入口。
+- [x] 真PG新增34/34、潜客/采购/QEV/Provider专项累计614/614；SQLite原采购调度/联系人研究/V4质量/员工额度/Provider效率73/73。五种合成中断场景的原审计分类、恢复结果、状态、尝试次数8不变、审计及无新邮件/Provider记录一致；154张映射表、0生产业务行、0真实外部调用，临时集群清理。首次测试夹具局部命名遮蔽原fixtures函数，已修正后全量专项通过；已有SQLite告警保留。
+- [ ] 完整PG recover_interrupted/run_batch入口未接通，当前仅原决策与数据库写入子流程验收，测试额度为合成输入；PG全局Worker锁必须跨原事务及网络阶段保持互斥，不能以行锁替代。正式统一角色、连接、额度认领及其余D07-D09运行依赖进入D10联调清单，不将本轮标记为完整D09生产验收。后续按原文档推进，不改业务逻辑，不部署、不切换、不双写。

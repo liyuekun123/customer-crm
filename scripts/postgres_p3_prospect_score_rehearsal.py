@@ -1294,6 +1294,53 @@ def run(admin,root,source):
             else:raise AssertionError("PG malformed JSON did not fail")
         local.commit()
         print(json.dumps({"daily_acquisition_database_checks":daily_checks}),flush=True)
+        interrupted_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql")
+            sqlite_repo=PromotionRepository(local,dialect="sqlite")
+            start="2026-12-14 09:00:00"
+            now="2026-12-14 10:00:00"
+            task="discover_procurement_contacts_v1"
+            interrupted_fixtures=(
+                ("INTERRUPT-COMPLETE","completed","new_codex_execution","receipt-fixture",True,"completed_receipt_requires_review",None),
+                ("INTERRUPT-UNCERTAIN","result_uncertain",None,None,True,"interrupted_provider_outcome_wait","2026-12-15 00:00:00"),
+                ("INTERRUPT-QUOTA","quota_exhausted",None,None,False,"daily_budget_exhausted","2026-12-15 00:00:00"),
+                ("INTERRUPT-UNPAID",None,None,None,True,"interrupted_requeued",now),
+                ("INTERRUPT-CACHE","completed","cached",None,True,"interrupted_requeued",now),
+            )
+            for cid,status,source,receipt,eligible,reason,due in interrupted_fixtures:
+                both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",(cid,cid,MS.ALEX_ID))
+                both("INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,created_at,updated_at) VALUES(?,?,?,?,?,?)",(cid,PCR.VERSION,"running",8,start,start))
+                if status:
+                    both("""INSERT INTO provider_call_audit(id,customer_id,task_name,prompt_version,provider_mode,status,skill_routing_version,started_at,receipt_source,receipt_id)
+                         VALUES(?,?,?,?,?,?,?,?,?,?)""",("PCA-"+cid,cid,task,"fixture","fixture",status,"fixture",start,source,receipt))
+            ids={x[0] for x in interrupted_fixtures}
+            pg_rows={r["customer_id"]:r for r in repo.rows("schedule_interrupted") if r["customer_id"] in ids}
+            sq_rows={r["customer_id"]:r for r in sqlite_repo.rows("schedule_interrupted") if r["customer_id"] in ids}
+            assert set(pg_rows)==set(sq_rows)==ids;interrupted_checks+=1
+            before=admin.execute("SELECT count(*) FROM provider_call_audit").fetchone()[0]
+            for cid,status,source,receipt,eligible,reason,due in interrupted_fixtures:
+                calls=EFF.audit_rows(admin,since=start,task_name=task,repository=repo)
+                assert calls==EFF.audit_rows(local,since=start,task_name=task);interrupted_checks+=1
+                def budget():
+                    if receipt:raise AssertionError("Completed receipt must not request budget")
+                    return {"eligible":eligible}
+                a=SCHED._interrupted_decision(pg_rows[cid],calls,now,budget=budget)
+                b=SCHED._interrupted_decision(sq_rows[cid],calls,now,budget=budget)
+                assert a==b==(reason,due,receipt);interrupted_checks+=1
+                with patch("db.now_str",return_value=now):
+                    assert SCHED._persist_interrupted(admin,pg_rows[cid],a,now,repository=repo)==SCHED._persist_interrupted(local,sq_rows[cid],b,now,repository=sqlite_repo);interrupted_checks+=1
+                row=repo.row("procurement_row",cid)
+                assert dict(row)==dict(sqlite_repo.row("procurement_row",cid));interrupted_checks+=1
+                assert row["attempt_count"]==8 and row["next_due_at"]==due and row["status"]==("result_review" if receipt else "deferred");interrupted_checks+=1
+                audit_sql="SELECT field,old_value,new_value,actor,reason,changed_at FROM change_log WHERE entity_id="
+                assert tuple(admin.execute(audit_sql+"%s",(cid,)).fetchone())==tuple(local.execute(audit_sql+"?",(cid,)).fetchone());interrupted_checks+=1
+            assert not any(r["customer_id"] in ids for r in repo.rows("schedule_interrupted"));interrupted_checks+=1
+            assert admin.execute("SELECT count(*) FROM provider_call_audit").fetchone()[0]==before;interrupted_checks+=1
+            assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'INTERRUPT-%'").fetchone()[0]==0;interrupted_checks+=1
+        local.commit()
+        print(json.dumps({"procurement_interrupted_database_checks":interrupted_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

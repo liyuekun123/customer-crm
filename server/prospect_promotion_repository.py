@@ -49,6 +49,14 @@ QUERIES={
     "provider_audit_fields":("PRAGMA table_info(provider_call_audit)",
         """SELECT attnum,attname FROM pg_catalog.pg_attribute
           WHERE attrelid=pg_catalog.to_regclass('provider_call_audit') AND attnum>0 AND NOT attisdropped"""),
+    "schedule_interrupted":(
+        "SELECT r.*,c.owner_user_id FROM crm_procurement_research r JOIN customers c ON c.id=r.customer_id WHERE r.status='running'",
+        "SELECT r.*,c.owner_user_id FROM crm_procurement_research r JOIN customers c ON c.id=r.customer_id WHERE r.status='running' FOR UPDATE OF r"),
+    "schedule_review_receipt":(
+        """UPDATE crm_procurement_research SET status='result_review',next_due_at=NULL,
+            last_error=?,updated_at=? WHERE customer_id=? AND status='running'""",
+        """UPDATE crm_procurement_research SET status='result_review',next_due_at=NULL,
+            last_error=%s,updated_at=%s WHERE customer_id=%s AND status='running'"""),
     "research_parallel_active":(
         """SELECT 1 FROM lanjing_manual_info_followup_requests WHERE customer_id=? AND mode='parallel'
           AND state IN ('research','verifying','drafted_partial') AND deadline_date>=substr(?,1,10) LIMIT 1""",
