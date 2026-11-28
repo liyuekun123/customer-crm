@@ -24,7 +24,8 @@ HDR_USER = "x-crm-signed-user"
 HDR_TIME = "x-crm-auth-timestamp"
 HDR_MAC = "x-crm-auth-signature"
 HDR_NONCE = "x-crm-auth-nonce"
-TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC, HDR_NONCE})
+HDR_SESSION_VERSION = "x-crm-auth-session-version"
+TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC, HDR_NONCE, HDR_SESSION_VERSION})
 MAX_SKEW_SECONDS = 45
 
 
@@ -101,7 +102,7 @@ def verify_headers(method: str, target: str, body: bytes, headers,
 
 def make_nonce_headers(method: str, target: str, body: bytes, user_id: str,
                        secret: str, *, timestamp: int | None = None,
-                       nonce: str | None = None) -> dict[str, str]:
+                       nonce: str | None = None, session_version: int | None = None) -> dict[str, str]:
     """Versioned assertion for isolated PG approval only; legacy stays unchanged."""
     nonce = secrets.token_hex(16) if nonce is None else nonce
     if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
@@ -109,13 +110,18 @@ def make_nonce_headers(method: str, target: str, body: bytes, user_id: str,
     headers = make_headers(method, target, body, user_id, secret, timestamp=timestamp)
     msg = b"crm-approval-v2\n" + _canonical(
         method, target, user_id, int(headers[HDR_TIME]), body) + b"\n" + nonce.encode("ascii")
+    if session_version is not None:
+        if type(session_version) is not int or not 0<=session_version<=9223372036854775807:
+            raise IdentityAssertionError("Invalid session version")
+        headers[HDR_SESSION_VERSION]=str(session_version)
+        msg=b"crm-approval-session-v3\n"+msg+b"\n"+str(session_version).encode("ascii")
     headers[HDR_NONCE] = nonce
     headers[HDR_MAC] = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return headers
 
 
 def verify_nonce_headers(method: str, target: str, body: bytes, headers,
-                         secret: str, *, now: int | None = None) -> str:
+                         secret: str, *, now: int | None = None, require_session: bool = False) -> str:
     user_id = str(headers.get(HDR_USER, "")).strip()
     signature = str(headers.get(HDR_MAC, "")).strip()
     nonce = headers.get(HDR_NONCE, "")
@@ -127,8 +133,13 @@ def verify_nonce_headers(method: str, target: str, body: bytes, headers,
         raise IdentityAssertionError("Invalid identity timestamp") from exc
     if abs(int(time.time() if now is None else now) - ts) > MAX_SKEW_SECONDS:
         raise IdentityAssertionError("Stale identity assertion")
+    version=headers.get(HDR_SESSION_VERSION)
+    if version is not None and not re.fullmatch(r"0|[1-9][0-9]{0,18}",str(version)):
+        raise IdentityAssertionError("Invalid session version")
+    if require_session and version is None:
+        raise IdentityAssertionError("Missing session version")
     expected = make_nonce_headers(method, target, body, user_id, secret,
-                                  timestamp=ts, nonce=nonce)[HDR_MAC]
+                                  timestamp=ts, nonce=nonce,session_version=int(version) if version is not None else None)[HDR_MAC]
     if not hmac.compare_digest(expected, signature):
         raise IdentityAssertionError("Identity assertion does not match request")
     return user_id

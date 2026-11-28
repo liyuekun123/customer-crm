@@ -872,7 +872,8 @@ def create_app(
                     if signed_forward:
                         signer = SALES_AUTH.make_nonce_headers if isolated_pg_approval else SALES_AUTH.make_headers
                         headers.update(signer(
-                            request.method,target,payload,person["id"],session_secret))
+                            request.method,target,payload,person["id"],session_secret,
+                            **({"session_version":person["session_version"]} if isolated_pg_approval else {})))
                     upstream_response = await client.request(
                         request.method,
                         target,

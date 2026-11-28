@@ -26,7 +26,7 @@ MAX_BODY=16384
 def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
     if not all(isinstance(p,RuntimePool) for p in (writer,authorizer)):
         raise ValueError("Private PostgreSQL pools required")
-    if (writer.role,authorizer.role)!=("p3_approval_writer","p3_approval_authorizer") or writer.root!=authorizer.root:
+    if (writer.role,authorizer.role)!=("p3_approval_writer","p3_session_authorizer") or writer.root!=authorizer.root:
         raise ValueError("Distinct approval roles on the same private instance required")
     # Revalidate isolated endpoint (including CRM_TEST_MODE and directory)
     # before exposing any route. This does not initiate a connection.
@@ -46,15 +46,15 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
         response.headers["Referrer-Policy"]="no-referrer"
         return response
 
-    def perform(actor,email_id,payload,fingerprint,epoch):
+    def perform(actor,email_id,payload,fingerprint,epoch,version):
         WRITER._hash(payload.expected_content_hash)
         if payload.approved_by not in (None,actor):
             raise HTTPException(409,"不能代其他员工审批")
         # The actor is obtained solely from the authenticated gateway assertion.
         # Neither the body nor the caller can supply a pre-issued ticket.
         with authorizer.transaction() as conn:
-            ticket=conn.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
-                (fingerprint,epoch,actor,email_id,payload.expected_content_hash)).fetchone()[0]
+            ticket=conn.execute("SELECT issue_session_human_approval(%s,%s,%s,%s,%s,%s)",
+                (fingerprint,epoch,actor,email_id,payload.expected_content_hash,version)).fetchone()[0]
         if ticket is None:
             raise HTTPException(409,"审批请求已使用，请刷新邮件并重新确认")
         return TX.approve(writer,actor,email_id,payload,authorization=ticket,
@@ -69,7 +69,7 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
             body.extend(chunk)
         try:
             actor=AUTH.verify_nonce_headers(request.method,AUTH.target_from_request(request),
-                                      bytes(body),request.headers,auth_secret)
+                                      bytes(body),request.headers,auth_secret,require_session=True)
         except AUTH.IdentityAssertionError:
             raise HTTPException(401,"Signed employee session required")
         try:
@@ -79,7 +79,8 @@ def create_app(*,writer,authorizer,auth_secret,knowledge,health_reader):
         try:
             fingerprint=hashlib.sha256(str(request.headers[AUTH.HDR_MAC]).strip().encode('ascii')).hexdigest()
             epoch=int(request.headers[AUTH.HDR_TIME])
-            return await run_in_threadpool(perform,actor,email_id,payload,fingerprint,epoch)
+            version=int(request.headers[AUTH.HDR_SESSION_VERSION])
+            return await run_in_threadpool(perform,actor,email_id,payload,fingerprint,epoch,version)
         except HTTPException:
             raise
         except FILES.AttachmentReceiptError:

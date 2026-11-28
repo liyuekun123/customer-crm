@@ -15,6 +15,7 @@ import postgres_p3_approval_replay as REPLAY_SCHEMA
 import postgres_p3_approval_lifecycle as LIFECYCLE
 import postgres_p3_approval_write_scope as WRITE_SCOPE
 import postgres_p3_approval_receipt_scope as RECEIPT_SCOPE
+import postgres_p3_approval_session_scope as SESSION_SCOPE
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -239,6 +240,7 @@ def setup(admin,source_path=None):
         admin.execute(sql.SQL("CREATE ROLE p3_evidence_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(pw)))
         admin.execute(sql.SQL("CREATE ROLE p3_approval_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(writer_pw)))
         admin.execute(sql.SQL("CREATE ROLE p3_approval_authorizer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(authorizer_pw)))
+        admin.execute(sql.SQL("CREATE ROLE p3_session_authorizer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(authorizer_pw)))
         admin.execute(sql.SQL("CREATE ROLE p3_identity_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(identity_pw)))
         admin.execute("GRANT USAGE ON SCHEMA p3_evidence TO p3_identity_reader")
         admin.execute("GRANT SELECT(id,username,display_name,role,status,session_version) ON crm_users TO p3_identity_reader")
@@ -658,8 +660,11 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
         return row
     def request(row,**kw):return DRAFT.ApprovalIn(expected_content_hash=row["content_hash"],**kw)
     def issue(actor,eid,digest):
+        import time
+        version=admin.execute("SELECT session_version FROM crm_users WHERE id=%s",(actor,)).fetchone()[0]
         with authorizer.transaction() as conn:
-            return conn.execute("SELECT issue_human_approval(%s,%s,%s)",(actor,eid,digest)).fetchone()[0]
+            return conn.execute("SELECT issue_session_human_approval(%s,%s,%s,%s,%s,%s)",
+                (secrets.token_hex(32),int(time.time()),actor,eid,digest,version)).fetchone()[0]
     def action(row,actor=uid,**kw):
         payload=request(row,**kw)
         ticket=issue(actor,row["id"],payload.expected_content_hash)
@@ -687,12 +692,15 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
         import sales_auth_context as AUTH
         import postgres_approval_http as APPROVAL_HTTP
         fixture_secret=secrets.token_urlsafe(32)
+        def signed(method,path,body,actor,secret,**kw):
+            version=admin.execute("SELECT session_version FROM crm_users WHERE id=%s",(actor,)).fetchone()[0]
+            return AUTH.make_nonce_headers(method,path,body,actor,secret,session_version=version,**kw)
         app=APPROVAL_HTTP.create_app(writer=pool,authorizer=authorizer,
             auth_secret=fixture_secret,knowledge=archive,health_reader=lambda:{})
         row=draft("tx-http-auth")
         target="/api/email-outbox/"+row["id"]+"/approve"
         body=json.dumps({"expected_content_hash":row["content_hash"]}).encode()
-        headers=AUTH.make_nonce_headers("POST",target,body,uid,fixture_secret)
+        headers=signed("POST",target,body,uid,fixture_secret)
         def submit(h=None,b=body,path=target):
             return client.post(path,content=b,headers=h or {})
         with TestClient(app) as client:
@@ -705,21 +713,21 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
             assert submit({**headers,AUTH.HDR_USER:other}).status_code==401
             assert submit(headers,b=body+b" ").status_code==401
             assert submit(headers,path=target+"?extra=1").status_code==401
-            expired=AUTH.make_nonce_headers("POST",target,body,uid,fixture_secret,
+            expired=signed("POST",target,body,uid,fixture_secret,
                 timestamp=int(__import__("time").time())-AUTH.MAX_SKEW_SECONDS-1)
             assert submit(expired).status_code==401
-            other_headers=AUTH.make_nonce_headers("POST",target,body,other,fixture_secret)
+            other_headers=signed("POST",target,body,other,fixture_secret)
             assert submit(other_headers).status_code==404
             malformed=b"{}"
-            assert submit(AUTH.make_nonce_headers("POST",target,malformed,uid,fixture_secret),b=malformed).status_code==422
+            assert submit(signed("POST",target,malformed,uid,fixture_secret),b=malformed).status_code==422
             forged_body=json.dumps({"expected_content_hash":row["content_hash"],"approved_by":other}).encode()
-            assert submit(AUTH.make_nonce_headers("POST",target,forged_body,uid,fixture_secret),b=forged_body).status_code==409
+            assert submit(signed("POST",target,forged_body,uid,fixture_secret),b=forged_body).status_code==409
             assert persisted(row["id"])["status"]=="awaiting_approval"
             admin.execute("UPDATE crm_users SET status='suspended' WHERE id=%s",(uid,))
             assert submit(headers).status_code==403
             admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
             assert submit(headers).status_code==409
-            fresh=AUTH.make_nonce_headers("POST",target,body,uid,fixture_secret,timestamp=int(headers[AUTH.HDR_TIME]))
+            fresh=signed("POST",target,body,uid,fixture_secret,timestamp=int(headers[AUTH.HDR_TIME]))
             assert fresh[AUTH.HDR_MAC]!=headers[AUTH.HDR_MAC]
             assert fresh[AUTH.HDR_NONCE]!=headers[AUTH.HDR_NONCE]
             headers=fresh
@@ -741,7 +749,7 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
             row2=draft("tx-http-unknown")
             path2="/api/email-outbox/"+row2["id"]+"/approve"
             body2=json.dumps({"expected_content_hash":row2["content_hash"]}).encode()
-            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret)
+            h2=signed("POST",path2,body2,uid,fixture_secret)
             from postgres_runtime_pool import OutcomeUnknown
             with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=OutcomeUnknown("synthetic ambiguous commit")) as call:
                 result=submit(h2,b=body2,path=path2)
@@ -751,7 +759,7 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
                 call.assert_called_once()
             assert persisted(row2["id"])["status"]=="awaiting_approval"
             assert submit(h2,b=body2,path=path2).status_code==409
-            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
+            h2=signed("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
             from psycopg.errors import LockNotAvailable
             with patch.object(APPROVAL_HTTP.TX,"approve",side_effect=LockNotAvailable("synthetic lock timeout")) as call:
                 result=submit(h2,b=body2,path=path2)
@@ -760,12 +768,12 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
                 call.assert_called_once()
             assert persisted(row2["id"])["status"]=="awaiting_approval"
             assert submit(h2,b=body2,path=path2).status_code==409
-            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
+            h2=signed("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
             with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):
                 assert submit(h2,b=body2,path=path2).status_code==409
             assert persisted(row2["id"])["status"]=="awaiting_approval"
             assert submit(h2,b=body2,path=path2).status_code==409
-            h2=AUTH.make_nonce_headers("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
+            h2=signed("POST",path2,body2,uid,fixture_secret,timestamp=int(h2[AUTH.HDR_TIME]))
             assert submit(h2,b=body2,path=path2).status_code==200
         # The same factory cannot accidentally mount on ordinary connections,
         # swap the issuer/writer roles, or run with test mode disabled.
@@ -902,12 +910,13 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
         replay_row=draft("tx-replay-race")
         fp=hashlib.sha256(b"synthetic replay race").hexdigest()
         epoch=int(time.time())
+        version=admin.execute("SELECT session_version FROM crm_users WHERE id=%s",(uid,)).fetchone()[0]
         barrier=threading.Barrier(2)
         def race_issue():
             barrier.wait()
             with authorizer.transaction() as c:
-                return c.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
-                    (fp,epoch,uid,replay_row["id"],replay_row["content_hash"])).fetchone()[0]
+                return c.execute("SELECT issue_session_human_approval(%s,%s,%s,%s,%s,%s)",
+                    (fp,epoch,uid,replay_row["id"],replay_row["content_hash"],version)).fetchone()[0]
         with ThreadPoolExecutor(max_workers=2) as ex:
             futures=[ex.submit(race_issue) for _ in range(2)]
             tickets=[f.result(timeout=10) for f in futures]
@@ -923,8 +932,8 @@ def run_writer(admin,pool,authorizer,archive,tmp,identity):
             else:raise AssertionError("Replay evidence unexpectedly mutable")
         try:
             with authorizer.transaction() as c:
-                c.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
-                    ("a"*64,epoch-46,uid,replay_row["id"],replay_row["content_hash"]))
+                c.execute("SELECT issue_session_human_approval(%s,%s,%s,%s,%s,%s)",
+                    ("a"*64,epoch-46,uid,replay_row["id"],replay_row["content_hash"],version))
         except psycopg.errors.InsufficientPrivilege:
             counts["signed_request_replay"]+=1
         else:raise AssertionError("Expired database assertion unexpectedly accepted")
@@ -1449,8 +1458,8 @@ def lifecycle_checks(admin,writer,authorizer,reader):
     checks+=1
     assert admin.execute("SELECT 1 FROM approval_signed_requests WHERE fingerprint=%s",(fp,)).fetchone()
     with authorizer.transaction() as c:
-        assert c.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
-                         (fp,int(time.time()),"fixture","old","a"*64)).fetchone()[0] is None
+        assert c.execute("SELECT issue_session_human_approval(%s,%s,%s,%s,%s,%s)",
+                         (fp,int(time.time()),"fixture","old","a"*64,1)).fetchone()[0] is None
     checks+=1
     for pool in (writer,authorizer,reader):
         try:
@@ -1477,6 +1486,8 @@ def main():
             assert not WRITE_SCOPE.install(admin)
             assert RECEIPT_SCOPE.install(admin)
             assert not RECEIPT_SCOPE.install(admin)
+            assert SESSION_SCOPE.install(admin)
+            assert not SESSION_SCOPE.install(admin)
         class UndoScope(Exception):pass
         scope_checks=0
         for mutation in (
@@ -1519,7 +1530,7 @@ def main():
                 with patch.object(T,"now_str",lambda:STAMP),patch.object(Q,"_now",lambda:dt.datetime.fromisoformat(STAMP)),RuntimePool(root,ROLE,pw,max_size=1) as pool:
                     archive=make_archive(Path(tmp)/"knowledge.sqlite")
                     run(s,pool,admin,archive)
-                    with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer, RuntimePool(root,"p3_approval_authorizer",authorizer_pw,max_size=3,timeout=5) as authorizer:
+                    with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer, RuntimePool(root,"p3_session_authorizer",authorizer_pw,max_size=3,timeout=5) as authorizer:
                         from postgres_gateway_identity import IdentityRepository
                         with RuntimePool(root,"p3_identity_reader",identity_pw,max_size=2,timeout=5) as identity_pool:
                             run_writer(admin,writer,authorizer,archive,Path(tmp),IdentityRepository(identity_pool))
