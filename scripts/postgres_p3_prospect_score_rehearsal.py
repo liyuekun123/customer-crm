@@ -849,6 +849,57 @@ def run(admin,root,source):
             assert QEV._attempt_evidence(admin,999999,repository=repo) is None;qev_checks+=1
         local.commit()
         print(json.dumps({"qev_cache_audit_checks":qev_checks}),flush=True)
+        qev_write_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            current="2026-11-30 10:00:00"
+            stale="2026-11-30 09:45:00"
+            for name,status,updated,due in (
+                ("fresh","queued",stale,current),
+                ("dns-crash","mx_checking","2026-11-30 09:30:00",None),
+                ("dns-live","mx_checking",current,None),
+                ("future","retry",stale,"2026-12-01 00:00:00"),
+                ("uncertain-call","verifying",stale,None),
+            ):
+                addr=name+"@worker.example"
+                both("INSERT INTO crm_qev_verifications(email,status,updated_at,next_due_at) VALUES(?,?,?,?)",(addr,status,updated,due))
+                a=QEV._select_due(admin,current,stale,addr,repository=repo)
+                b=QEV._select_due(local,current,stale,addr)
+                assert (dict(a) if a else None)==(dict(b) if b else None);qev_write_checks+=1
+                assert bool(a)==(name in {"fresh","dns-crash"});qev_write_checks+=1
+            for n,verdict in enumerate(("valid","invalid","unknown","timeout")):
+                addr=f"result-{n}@worker.example"
+                both("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(?,?,?)",(addr,"queued",stale))
+                for r in (repo,sqrepo):r.query("mx_claim",current,addr)
+                pg_id=QEV._persist_api_reservation(admin,addr,current,repository=repo)
+                sq_id=QEV._persist_api_reservation(local,addr,current)
+                assert repo.query("verification",addr).fetchone()["status"]=="verifying";qev_write_checks+=1
+                assert repo.query("verification",addr).fetchone()["attempts"]==1;qev_write_checks+=1
+                assert QEV._select_due(admin,current,stale,addr,repository=repo) is None;qev_write_checks+=1
+                if verdict=="timeout":
+                    status,reason,evidence="retry","api_timeout",None
+                else:
+                    status,reason,evidence=QEV._interpret({"success":True,"email":addr,"result":verdict,"safe_to_send":True,"accept_all":False,"disposable":False,"role":False,"reason":"fixture"},addr)
+                with patch.object(QEV,"_now",return_value=datetime.fromisoformat(current)):
+                    QEV._persist_api_result(admin,addr,pg_id,status,reason,evidence,200 if evidence else None,{"technical_attempts":0},repository=repo)
+                    QEV._persist_api_result(local,addr,sq_id,status,reason,evidence,200 if evidence else None,{"technical_attempts":0})
+                assert dict(repo.query("verification",addr).fetchone())==dict(sqrepo.query("verification",addr).fetchone());qev_write_checks+=1
+                assert dict(QEV._attempt_evidence(admin,pg_id,repository=repo))==dict(QEV._attempt_evidence(local,sq_id));qev_write_checks+=1
+                assert QEV.attempt_policy(admin,addr,repository=repo)==QEV.attempt_policy(local,addr);qev_write_checks+=1
+                assert tuple(admin.execute("SELECT email,result,reason,status_code FROM crm_qev_api_audit WHERE id=%s",(pg_id,)).fetchone())==tuple(local.execute("SELECT email,result,reason,status_code FROM crm_qev_api_audit WHERE id=?",(sq_id,)).fetchone());qev_write_checks+=1
+            addr="fresh@worker.example"
+            before=dict(repo.query("verification",addr).fetchone())
+            count=repo.query("daily_used",current[:10]+" 00:00:00").fetchone()[0]
+            with admin.transaction(force_rollback=True):
+                repo.query("mx_claim",current,addr)
+                QEV._persist_api_reservation(admin,addr,current,repository=repo)
+                assert repo.query("daily_used",current[:10]+" 00:00:00").fetchone()[0]==count+1;qev_write_checks+=1
+            assert dict(repo.query("verification",addr).fetchone())==before;qev_write_checks+=1
+            assert repo.query("daily_used",current[:10]+" 00:00:00").fetchone()[0]==count;qev_write_checks+=1
+        local.commit()
+        print(json.dumps({"qev_worker_write_checks":qev_write_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

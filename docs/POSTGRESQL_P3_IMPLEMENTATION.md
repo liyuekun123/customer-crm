@@ -442,3 +442,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原attempt_policy、_provider_pause、_current_retry_relevant、_mx_before_api、_attempt_evidence的数据库操作迁入固定双方言QEVRepository。原重试、额度暂停、有效联系人、域名MX缓存及审计业务表达式保持不变；PG显式事务，表存在性按search_path，缓存地址查询适配原NOCASE语义。保留原EvidenceRepository的角色限制，不修改证据、联系人优先级、禁联或发送规则。
 - [x] 真PG新增24/24，潜客/采购/QEV累计391/391；SQLite原QEV、恢复、可见性、投递、历史证据及首封依赖模块97/97。未尝试、技术失败、额度、未确认请求、明确有效/无效、暂停期限、当前联系人、MX缓存复用/无MX/零记录及独立审计双库对照通过；154张映射表、0生产业务行、0真实外部调用，临时集群清理。已有框架弃用告警保留。
 - [ ] 当前仅QEV原缓存与审计子流程适配，PG完整run_background、gate及回滚独立intent路径、额度/认领/结果事务、恢复任务和正式运行角色仍需接通；采购assessment仍需正式证据仓库依赖，不移除现有保护或扩大角色权限以通过测试。下一步继续原QEV剩余数据库操作和统一依赖，最终回归全链路。用户明确仅数据库适配，不改业务逻辑；不部署、不切换、不双写。
+
+#### P3-3D-07 原Worker选择/审计预留/结果写入SQL（隔离验收）
+- [x] 原run_background的固定SQL接入QEVRepository；原选择循环、预留审计写入及结果写入段提取为共用函数，SQLite继续在原调用位置提交/回滚。PG审计编号采用INSERT RETURNING替代last_insert_rowid，保留原状态条件、额度统计、DNS重试、技术重试次数及TTL。仅数据库适配，不改变业务策略或新增Worker。
+- [x] 真PG新增41/41、潜客/采购/QEV累计432/432；SQLite原QEV、恢复、可见性、投递、历史证据及首封依赖97/97。合成待核验、过期DNS认领、未到期、未确认API请求选择，以及有效/无效/未知/超时结果与逐次审计双库对照；事务回滚后缓存和额度审计记录恢复。154张映射表、0生产业务行、0真实外部调用，临时集群清理。原框架弃用告警保留。
+- [ ] 本轮仅原SQL和写入子事务在隔离环境验收。正式PG Worker锁/跨事务认领及额度竞争、gate/独立intent、已有联系人的批量入队、历史证据角色、恢复任务、统一连接工厂和生产入口仍未接通；不得把私有事务测试当作生产Worker或完整D07通过。下一步继续剩余数据库依赖与原P3-3D-08/09衔接；不调整QEV判定/额度/禁联/发送规则，不部署、不切换、不双写。
