@@ -154,14 +154,11 @@ def _has_touch(conn, customer_id,*,repository=None):
     return (repository or EvidenceRepository(conn)).has_touch(customer_id)
 
 
-def _has_customer_inbound(conn, customer_id):
-    return bool(conn.execute(
-        "SELECT 1 FROM email_inbound WHERE customer_id=? AND match_status='applied' AND kind='reply' LIMIT 1",
-        (customer_id,),
-    ).fetchone() or conn.execute(
-        "SELECT 1 FROM events WHERE customer_id=? AND direction='in' AND event_type='客户回复' LIMIT 1",
-        (customer_id,),
-    ).fetchone())
+def _has_customer_inbound(conn, customer_id,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    return bool(repo.query("recovery_inbound_reply",customer_id).fetchone()
+        or repo.query("recovery_inbound_event",customer_id).fetchone())
 
 
 def _active_draft(conn, customer_id):

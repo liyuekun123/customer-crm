@@ -95,6 +95,35 @@ QUERIES.update({
 })
 
 
+QUERIES.update({
+    "recovery_queue_baseline":(
+        "UPDATE crm_contact_recovery_jobs SET research_attempts_at_start=? WHERE id=?",
+        "UPDATE crm_contact_recovery_jobs SET research_attempts_at_start=%s WHERE id=%s"),
+    "recovery_queue_customer":(
+        "SELECT domain,excluded,merged_into FROM customers WHERE id=?",
+        "SELECT domain,excluded,merged_into FROM customers WHERE id=%s"),
+    "recovery_queue_new":(
+        """INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,created_at,updated_at)
+           VALUES(?,?,'deferred',0,?,?,?)""",
+        """INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,created_at,updated_at)
+           VALUES(%s,%s,'deferred',0,%s,%s,%s)"""),
+    "recovery_queue_existing":(
+        """UPDATE crm_procurement_research SET version=?,status='deferred',next_due_at=?,updated_at=? WHERE customer_id=?""",
+        """UPDATE crm_procurement_research SET version=%s,status='deferred',next_due_at=%s,updated_at=%s WHERE customer_id=%s"""),
+    "recovery_recent_mails":(
+        """SELECT id,status,approval_status,approved_at,scheduled_at,sent_at,review_held_at,email_mcp_msgid,smtp_message_id,
+                  content_hash,contact_id,to_addr FROM email_outbox WHERE customer_id=? ORDER BY created_at DESC LIMIT 15""",
+        """SELECT id,status,approval_status,approved_at,scheduled_at,sent_at,review_held_at,email_mcp_msgid,smtp_message_id,
+                  content_hash,contact_id,to_addr FROM email_outbox WHERE customer_id=%s ORDER BY created_at DESC NULLS LAST LIMIT 15"""),
+    "recovery_inbound_reply":(
+        "SELECT 1 FROM email_inbound WHERE customer_id=? AND match_status='applied' AND kind='reply' LIMIT 1",
+        "SELECT 1 FROM email_inbound WHERE customer_id=%s AND match_status='applied' AND kind='reply' LIMIT 1"),
+    "recovery_inbound_event":(
+        "SELECT 1 FROM events WHERE customer_id=? AND direction='in' AND event_type='客户回复' LIMIT 1",
+        "SELECT 1 FROM events WHERE customer_id=%s AND direction='in' AND event_type='客户回复' LIMIT 1"),
+})
+
+
 class QEVRepository:
     def __init__(self,conn,*,dialect="sqlite"):
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")

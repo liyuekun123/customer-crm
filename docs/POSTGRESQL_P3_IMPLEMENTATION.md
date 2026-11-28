@@ -518,3 +518,9 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原lanjing_qev_contact_recovery._candidate_rows共用QEVRepository的三组固定SQL，复用原硬退信查询及EvidenceRepository的临时投递冷却、原始名片证据。PG入口仅限既有p3_evidence_reader真实登录及RR只读快照；不增加授权、不增加独立Worker、不接通实际恢复写入。原SQLite入口、候选排序/上限、DNC、sales用途、旧邮件线程、无来源及invalid限制均保持不变。
 - [x] 原真实PG审批/证据演练新增9/9备用候选只读对照（合计407项，原398项全部通过），包括精确失败地址排除、候选顺序/范围、原禁止候选、替换排除及无客户；14个合成审批记录为原演练夹具，0生产数据及0生产审批写入。SQLite原QEV恢复/可见性/投递政策/历史可达性/首封依赖70/70。154张映射表，临时集群清理，无真实Provider或外发。D01-D10潜客/采购专项653项为上轮基线，本轮未重跑该套。
 - [ ] 现有证据只读角色不能承担完整QEV历史展示、采购Worker写入及统一跨模块事务，不扩大旧角色权限。原prospect_procurement_first_v3.assessment的PG已验证联系人保护、原恢复advance_one/reconcile/写信入口与正式连接仍未接通；本轮仅只读候选证据子流程完成，不能作为自动开发准入或完整D10验收。仅数据库适配，不改业务逻辑，不部署、不切换、不双写。
+
+#### P3-3D-10 原QEV研究排队与历史邮件保护查询（部分验收）
+- [x] 同步主分支5a591b0、942e228、1468846三项既有修复，合并eef2882，无冲突；原晋升回执前端5/5、保留研究/周期复核20/20。未修改生产主分支。
+- [x] 原_queue_research的研究基线、客户状态、采购研究插入/更新及恢复状态审计复用QEVRepository；保留原有限尝试次数、原冷却、运行中研究、域名和客户状态判断。原_existing_outbox_protection及FIRST._has_customer_inbound固定SQL适配，原邮件状态与真实回复判断不变；不修改任何邮件记录。
+- [x] 真PG新增38/38，潜客/采购/QEV/Provider专项累计691/691；SQLite原恢复、可见性、投递政策、历史可达性、首封依赖70/70。七种合成排队场景双库一致，保留研究基线/冷却/原限制，无新增Provider或外发记录；154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] PG使用隔离管理员及合成任务，排队账本子事务不等于完整并发认领或实际恢复入口；原全局锁、证据读写角色、advance_one/reconcile、原gate及完整运行连接仍未接通。PG历史邮件保护本轮只测无邮件场景，非空历史仍需PG对照（原SQLite回归已覆盖）。不修改旧邮件替换/审批保护，不新增业务执行器、不部署、不切换、不双写。既有测试依赖问题及告警保留。

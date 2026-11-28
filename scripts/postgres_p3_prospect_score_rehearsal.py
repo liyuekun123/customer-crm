@@ -1458,6 +1458,44 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'PRECHECK-%'").fetchone()[0]==0;precheck_checks+=1
         local.commit()
         print(json.dumps({"procurement_precheck_sql_checks":precheck_checks}),flush=True)
+        queue_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            stamp="2026-12-18 09:00:00"
+            future="2026-12-19 09:00:00"
+            queue_fixtures=(
+                ("QCHAIN-NEW","fixture.example",0,None,0,None,"research_required",None,"researching","queued_existing_bounded_procurement_worker"),
+                ("QCHAIN-RUN","fixture.example",0,"running",2,None,"research_required",None,"researching","existing_research_currently_running"),
+                ("QCHAIN-COOL","fixture.example",0,"done_no_buyer",2,future,"researching",1,"researching","waiting_original_research_cooldown"),
+                ("QCHAIN-LIMIT","fixture.example",0,"done_no_buyer",4,future,"researching",1,"needs_human","bounded_procurement_research_exhausted"),
+                ("QCHAIN-DOMAIN",None,0,None,0,None,"research_required",None,"needs_human","company_official_domain_not_yet_verified"),
+                ("QCHAIN-INACTIVE","fixture.example",1,None,0,None,"research_required",None,"needs_human","customer_inactive_or_merged"),
+                ("QCHAIN-OLD","fixture.example",0,"retry",2,future,"research_required",None,"researching","queued_existing_bounded_procurement_worker"),
+            )
+            with patch.object(REC,"nowstr",return_value=stamp),patch.object(REC,"later",return_value="2026-12-18 09:20:00"),patch.object(NOTICE,"now_str",return_value=stamp):
+                for cid,domain,excluded,status,attempts,due,state,baseline,expected,reason in queue_fixtures:
+                    both("INSERT INTO customers(id,name,owner_user_id,domain,excluded) VALUES(?,?,?,?,?)",(cid,cid,MS.ALEX_ID,domain,excluded))
+                    if status:
+                        both("INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",(cid,PCR.VERSION,status,attempts,due,stamp,stamp))
+                    both("""INSERT INTO crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,research_attempts_at_start,created_at,updated_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)""",(cid,MS.ALEX_ID,"FIXTURE-CON",cid.lower()+"@fixture.example",stamp,"invalid",state,baseline,stamp,stamp))
+                    def read_job(dbconn,marker):
+                        return dict(dbconn.execute("SELECT * FROM crm_contact_recovery_jobs WHERE customer_id="+marker,(cid,)).fetchone())
+                    a=REC._queue_research_record(admin,read_job(admin,"%s"),repository=repo)
+                    b=REC._queue_research_record(local,read_job(local,"?"),repository=sqrepo)
+                    assert {k:v for k,v in a.items() if k!="id"}=={k:v for k,v in b.items() if k!="id"};queue_checks+=1
+                    assert a["state"]==expected and a["last_reason"]==reason;queue_checks+=1
+                    assert REC._research_state(admin,cid,repository=repo)==REC._research_state(local,cid);queue_checks+=1
+                    assert a["research_attempts_at_start"]==(attempts if baseline is None else baseline);queue_checks+=1
+                    if cid=="QCHAIN-COOL":
+                        assert a["next_worker_at"]==future;queue_checks+=1
+                    assert REC._existing_outbox_protection(admin,a,repository=repo)==REC._existing_outbox_protection(local,b)==None;queue_checks+=1
+                assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'QCHAIN-%'").fetchone()[0]==0;queue_checks+=1
+                assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id LIKE 'QCHAIN-%'").fetchone()[0]==0;queue_checks+=1
+        local.commit()
+        print(json.dumps({"qev_recovery_queue_database_checks":queue_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

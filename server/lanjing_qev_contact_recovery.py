@@ -210,29 +210,33 @@ def _research_state(conn,customer_id,*,repository=None):
 def _queue_research(conn,job):
     import lanjing_procurement_contact_research_service as RESEARCH
     RESEARCH.ensure_schema(conn)
-    state=_research_state(conn,job["customer_id"])
+    from qev_repository import QEVRepository
+    return _queue_research_record(conn,job,repository=QEVRepository(conn))
+
+
+def _queue_research_record(conn,job,*,repository):
+    """Original queue bookkeeping; caller owns admitted recovery and write transaction."""
+    import lanjing_procurement_contact_research_service as RESEARCH
+    if repository.conn is not conn:raise ValueError("Recovery repository connection mismatch")
+    state=_research_state(conn,job["customer_id"],repository=repository)
     baseline=(job["research_attempts_at_start"] if
               job["research_attempts_at_start"] is not None else
               int((state or {}).get("attempt_count") or 0))
     if job["research_attempts_at_start"] is None:
-        conn.execute("""UPDATE crm_contact_recovery_jobs
-            SET research_attempts_at_start=? WHERE id=?""",
-            (baseline,job["id"]))
+        repository.query("recovery_queue_baseline",baseline,job["id"])
         job={**job,"research_attempts_at_start":baseline}
     delta=max(0,int((state or {}).get("attempt_count") or 0)-baseline)
     if delta>=MAX_RESEARCH_DELTA:
         return _transition(conn,job,"needs_human",
                            "bounded_procurement_research_exhausted",
-                           research_calls=delta)
-    cust=conn.execute(
-        "SELECT domain,excluded,merged_into FROM customers WHERE id=?",
-        (job["customer_id"],)).fetchone()
+                           research_calls=delta,repository=repository)
+    cust=repository.query("recovery_queue_customer",job["customer_id"]).fetchone()
     if not cust or cust["excluded"] or cust["merged_into"]:
         return _transition(conn,job,"needs_human",
-                           "customer_inactive_or_merged")
+                           "customer_inactive_or_merged",repository=repository)
     if not cust["domain"]:
         return _transition(conn,job,"needs_human",
-                           "company_official_domain_not_yet_verified")
+                           "company_official_domain_not_yet_verified",repository=repository)
     stamp=nowstr()
     # Never reset a real research worker's cooldown or a previous no-buyer
     # result on every 20-minute recovery reconciliation. Only the FIRST
@@ -240,39 +244,27 @@ def _queue_research(conn,job):
     if state and state["status"]=="running":
         return _transition(conn,job,"researching",
                            "existing_research_currently_running",
-                           next_due=later(20),research_calls=delta)
+                           next_due=later(20),research_calls=delta,repository=repository)
     if (state and job["state"]=="researching"
             and state.get("next_due_at") and state["next_due_at"]>stamp):
         return _transition(conn,job,"researching",
                            "waiting_original_research_cooldown",
                            next_due=state["next_due_at"],
-                           research_calls=delta)
+                           research_calls=delta,repository=repository)
     if state is None:
-        conn.execute(
-            """INSERT INTO crm_procurement_research(
-               customer_id,version,status,attempt_count,next_due_at,
-               created_at,updated_at)
-               VALUES(?,?,'deferred',0,?,?,?)""",
-            (job["customer_id"],RESEARCH.VERSION,stamp,stamp,stamp))
+        repository.query("recovery_queue_new",job["customer_id"],RESEARCH.VERSION,stamp,stamp,stamp)
     elif state["status"] not in ("running",):
-        conn.execute(
-            """UPDATE crm_procurement_research
-               SET version=?,status='deferred',next_due_at=?,updated_at=?
-               WHERE customer_id=?""",
-            (RESEARCH.VERSION,stamp,stamp,job["customer_id"]))
+        repository.query("recovery_queue_existing",RESEARCH.VERSION,stamp,stamp,job["customer_id"])
     return _transition(conn,job,"researching",
                        "queued_existing_bounded_procurement_worker",
-                       next_due=later(20),research_calls=delta)
+                       next_due=later(20),research_calls=delta,repository=repository)
 
 
-def _existing_outbox_protection(conn,job):
+def _existing_outbox_protection(conn,job,*,repository=None):
     """No mutation of old EML; return reason if automatic draft unsafe."""
-    mails=[dict(row) for row in conn.execute(
-        """SELECT id,status,approval_status,approved_at,scheduled_at,
-                  sent_at,review_held_at,email_mcp_msgid,smtp_message_id,
-                  content_hash,contact_id,to_addr
-           FROM email_outbox WHERE customer_id=?
-           ORDER BY created_at DESC LIMIT 15""",(job["customer_id"],))]
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    mails=[dict(row) for row in repo.query("recovery_recent_mails",job["customer_id"])]
     # A new approved or sent message does not license rewriting the old
     # thread. A non-failed draft cannot safely be replaced without a signed
     # 4193 receipt; the current worker deliberately cannot modify it.
@@ -285,7 +277,7 @@ def _existing_outbox_protection(conn,job):
     # but not if there is an actual inbound reply to handle instead.
     if any(m["status"] in ("sent","sent_archive_failed") for m in mails):
         import lanjing_initial_outreach_service as FIRST
-        if FIRST._has_customer_inbound(conn,job["customer_id"]):
+        if FIRST._has_customer_inbound(conn,job["customer_id"],repository=repo):
             return "existing_customer_reply_requires_thread_review"
     return None
 
