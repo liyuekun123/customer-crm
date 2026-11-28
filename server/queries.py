@@ -1299,15 +1299,25 @@ def wa_due(conn, in_hours: bool = True, wa_window: bool = True,
         if e["need_followup"]:
             cands.append(e)
 
-    # 一次性取回这些客户的 outbound 时间，用于判断「当地今天是否已触达」
+    # Every local "today" falls within this conservative Beijing-date
+    # envelope (all IANA offsets, including date-line/DST transitions).
+    # Avoid scanning unrelated old outbound history on each Today read.
+    from zoneinfo import ZoneInfo
+    bj_zone=ZoneInfo("Asia/Shanghai")
+    instant=ref or datetime.datetime.now(bj_zone)
+    if instant.tzinfo is None:
+        instant=instant.replace(tzinfo=bj_zone)
+    bj_date=instant.astimezone(bj_zone).date()
+    lower=(bj_date-datetime.timedelta(days=2)).isoformat()
+    upper=(bj_date+datetime.timedelta(days=3)).isoformat()
     outs: Dict[str, List[str]] = {}
     ids = [e["id"] for e in cands]
     if ids:
         qs = ",".join("?" * len(ids))
         for row in conn.execute(
                 f"SELECT e.customer_id, e.occurred_at_bj FROM events e "
-                f"WHERE e.direction='out' AND IFNULL(e.occurred_at_bj,'')<>'' "
-                f"AND e.customer_id IN ({qs}) AND {_alex_event_scope('e') if _alex_workbench_strict(conn) else '1'}", ids):
+                f"WHERE e.direction='out' AND e.occurred_at_bj>=? AND e.occurred_at_bj<? "
+                f"AND e.customer_id IN ({qs}) AND {_alex_event_scope('e') if _alex_workbench_strict(conn) else '1'}", [lower,upper,*ids]):
             outs.setdefault(row["customer_id"], []).append(row["occurred_at_bj"])
 
     items, no_tz, touched, closed = [], [], [], []

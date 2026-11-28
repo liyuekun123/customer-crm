@@ -43,8 +43,10 @@ def _admin_personal_route(identity_db:str,person:dict,scope:dict)->str:
     # personal mailbox cutover. Route it to the explicit owner-only handler;
     # the legacy API has no cross-employee audit authorization.
     if scope.get("method","").upper()=="GET" and (
-            path in ("/api/agent-execution-log","/api/daily-acquisition/report-snapshots","/api/daily-acquisition/today-results","/api/today/owner-work")
+            path in ("/api/agent-execution-log","/api/daily-acquisition/report-snapshots","/api/daily-acquisition/today-results","/api/today/owner-work","/api/ai-reply/clarifications")
             or re.fullmatch(r"/api/agent-execution-log/[^/]+/[^/]+",path)):
+        return "scoped"
+    if scope.get("method","").upper()=="POST" and re.fullmatch(r"/api/ai-reply/clarifications/[^/]+/answer",path):
         return "scoped"
     cutover_ready=(os.environ.get("LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED")=="1"
         and os.environ.get("LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED")=="1")
