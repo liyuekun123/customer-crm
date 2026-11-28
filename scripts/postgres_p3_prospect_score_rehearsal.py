@@ -1127,6 +1127,48 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE id LIKE 'PCA-BUDGET-%'").fetchone()[0]==6;budget_checks+=1
         local.commit()
         print(json.dumps({"provider_owner_budget_checks":budget_checks}),flush=True)
+        import ai_mail_validation_log as VALIDATION
+        yield_checks=0
+        EFF.ensure_tables(local)
+        local.commit()
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=ProviderAuditRepository(admin,dialect="postgresql")
+            cid="REC-A"
+            task="generate_initial_outreach_v1"
+            def compare_attempt(digest,at,expected):
+                assert EFF.can_attempt(admin,cid,digest,now=at,repository=repo)==EFF.can_attempt(local,cid,digest,now=at)==expected
+            def mark_pair(digest,outcome,at,reason=None):
+                with patch.object(VALIDATION,"production_enabled",return_value=False):
+                    EFF.mark(admin,cid,digest,outcome,now=at,reason=reason,repository=repo)
+                    EFF.mark(local,cid,digest,outcome,now=at,reason=reason)
+                a=admin.execute("SELECT * FROM provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid,task)).fetchone()
+                b=local.execute("SELECT * FROM provider_copy_yield WHERE customer_id=? AND task_name=?",(cid,task)).fetchone()
+                assert dict(a)==dict(b)
+                return dict(a)
+            compare_attempt("fixture-hash-a","2026-12-08 09:00:00",True);yield_checks+=1
+            a=mark_pair("fixture-hash-a","provider_error","2026-12-08 09:00:00");yield_checks+=1
+            assert a["attempt_count"]==1 and a["next_retry_at"]=="2026-12-08 09:30:00";yield_checks+=1
+            compare_attempt("fixture-hash-a","2026-12-08 09:29:59",False);yield_checks+=1
+            compare_attempt("fixture-hash-a","2026-12-08 09:30:00",True);yield_checks+=1
+            a=mark_pair("fixture-hash-a","provider_copy_rejected","2026-12-08 10:00:00","fixture rejection");yield_checks+=1
+            assert a["rejected_count"]==1 and a["attempt_count"]==2;yield_checks+=1
+            compare_attempt("fixture-hash-a","2026-12-09 10:00:00",False);yield_checks+=1
+            compare_attempt("fixture-hash-b","2026-12-08 10:01:00",True);yield_checks+=1
+            a=mark_pair("fixture-hash-b","draft_created","2026-12-08 10:01:00");yield_checks+=1
+            assert a["attempt_count"]==3 and a["rejected_count"]==0 and a["accepted_count"]==1 and a["drafted_count"]==1;yield_checks+=1
+            before=a
+            for outcome in EFF.NEUTRAL_OUTCOMES:
+                assert mark_pair("fixture-hash-b",outcome,"2026-12-08 10:02:00")==before;yield_checks+=1
+            with admin.transaction(force_rollback=True):
+                EFF.mark(admin,cid,"fixture-hash-b","provider_unavailable",now="2026-12-08 10:03:00",repository=repo)
+                assert repo.copy_counters(cid,task)["attempt_count"]==4;yield_checks+=1
+            assert dict(admin.execute("SELECT * FROM provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid,task)).fetchone())==before;yield_checks+=1
+            both("""INSERT INTO provider_call_audit(id,task_name,prompt_version,provider_mode,status,customer_id,skill_routing_version,started_at)
+                     VALUES(?,?,?,?,?,?,?,?)""",("PCA-YIELD-SYN",task,"fixture","fixture","completed",cid,"fixture","2026-12-08 10:00:00"))
+            assert EFF.summary(admin,since="2026-12-08",repository=repo)==EFF.summary(local,since="2026-12-08");yield_checks+=1
+        local.commit()
+        print(json.dumps({"provider_copy_yield_checks":yield_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

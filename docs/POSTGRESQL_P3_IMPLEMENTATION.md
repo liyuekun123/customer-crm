@@ -473,3 +473,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原provider_research_usage、_provider_research_budget和account_limit_config的accounts/active_owner/owner_for_customer查询接入既有ProviderAuditRepository。仅SQL及仓库传递适配，保留原员工/公司额度、已记录归属与历史归属估算、缓存和无调用排除、未知结果保守计数及原判断条件，不调整额度配置或业务策略。
 - [x] 真PG新增19/19、专项累计534/534；SQLite原员工额度、采购研究、V4质量、采购调度及Provider效率共73/73。合成历史归属、显式归属、未分配、缓存、无调用去重、未知结果、员工与公司模式切换后的原额度判断一致；154张映射表、0生产业务行、0真实外部调用，临时集群清理。SQLite既有ResourceWarning/DeprecationWarning保留。
 - [ ] 原account_limit_config的物理路径仍依赖SQLite，测试仅在独立临时目录对双方注入同一合成配置路径，使用原配置读取与原判断；尚未实现正式PG配置来源、全局连接工厂及跨进程额度锁，不可将当前查询适配作为生产额度入口启用。provider_copy_yield、其他额度、失败恢复及D07/D08正式角色与Worker事务仍需继续按原文档适配。上轮缺失测试依赖文件的既有问题保留。只做数据库适配，不改业务逻辑，不部署、不切换、不双写。
+
+#### P3-3D-09 原Provider失败恢复账本（隔离验收）
+- [x] 原provider_efficiency_guard.can_attempt/mark/summary的数据库读写、原计数及失败恢复时间、通知审计所需员工归属查询接入既有ProviderAuditRepository；保留原拒绝、冷却、证据变化、neutral outcome及计数逻辑，SQLite原提交位置不变，PG由调用者持显式事务，使用独立事务锁76431005及行锁保护原读改写（包括首次插入），PG要求READ COMMITTED，不在运行时新增DDL。并未改变原Provider调用准入或恢复规则。
+- [x] 真PG新增20/20、专项累计554/554；SQLite原Provider效率、额度恢复、使用政策、员工额度、成果归属及邮件验证日志共60/60。覆盖原失败冷却、同证据拒绝、证据变化、计数、六类neutral outcome、回滚与原统计双库一致。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 已核对P3-3B-1现有PostgresApprovalRepository的配置行及历史、真实角色和快照/锁契约，不重复设计配置存储，也不放宽既有角色权限；采购等正式额度入口尚需接入该配置仓库及统一运行连接。当前copy yield仅隔离事务子流程验证，实际并发竞争/锁顺序、完整Worker与失败恢复、正式角色及D07/D08依赖仍待联调。既有缺失测试文件问题未处理。仅数据库适配，不部署、不切换、不双写。

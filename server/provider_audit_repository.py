@@ -103,3 +103,39 @@ class ProviderAuditRepository(PromotionRepository):
         sql=("SELECT owner_user_id FROM customers WHERE id=%s" if self.index else
              "SELECT owner_user_id FROM customers WHERE id=?")
         return self.conn.execute(sql,(cid,)).fetchone()
+
+    def copy_yield_exists(self):
+        return self.row("post_link_table","provider_copy_yield") is not None
+
+    def copy_attempt(self,cid,task):
+        sql=("SELECT evidence_hash,last_outcome,reason,rejected_count,last_attempt_at,next_retry_at FROM provider_copy_yield WHERE customer_id=%s AND task_name=%s" if self.index else
+             "SELECT evidence_hash,last_outcome,reason,rejected_count,last_attempt_at,next_retry_at FROM provider_copy_yield WHERE customer_id=? AND task_name=?")
+        return self.conn.execute(sql,(cid,task)).fetchone()
+
+    def copy_counters(self,cid,task):
+        if self.index:
+            # Serialize the read/modify/write even when the original row
+            # does not yet exist. Caller owns a READ COMMITTED transaction.
+            if self.conn.execute("SHOW transaction_isolation").fetchone()[0]!="read committed":
+                raise RuntimeError("Provider yield writes require READ COMMITTED")
+            self.conn.execute("SELECT pg_advisory_xact_lock(76431005)")
+        sql=("SELECT evidence_hash,rejected_count,attempt_count,accepted_count,drafted_count FROM provider_copy_yield WHERE customer_id=%s AND task_name=%s FOR UPDATE" if self.index else
+             "SELECT evidence_hash,rejected_count,attempt_count,accepted_count,drafted_count FROM provider_copy_yield WHERE customer_id=? AND task_name=?")
+        return self.conn.execute(sql,(cid,task)).fetchone()
+
+    def save_copy_yield(self,*values):
+        columns=("customer_id","task_name","evidence_hash","guard_version","last_outcome","reason",
+                 "rejected_count","attempt_count","accepted_count","drafted_count","last_attempt_at","next_retry_at")
+        marker="%s" if self.index else "?"
+        sql="INSERT INTO provider_copy_yield("+",".join(columns)+") VALUES("+",".join(marker for _ in columns)+") ON CONFLICT(customer_id,task_name) DO UPDATE SET "+",".join(c+"=excluded."+c for c in columns[2:])
+        self.conn.execute(sql,values)
+
+    def recent_copy_yield(self,limit):
+        sql=("SELECT * FROM provider_copy_yield ORDER BY last_attempt_at DESC NULLS LAST LIMIT %s" if self.index else
+             "SELECT * FROM provider_copy_yield ORDER BY last_attempt_at DESC LIMIT ?")
+        return self.conn.execute(sql,(limit,))
+
+    def copy_draft_counts(self,cid,since):
+        sql=("SELECT SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=%s AND created_at>=%s" if self.index else
+             "SELECT SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=? AND created_at>=?")
+        return self.conn.execute(sql,(cid,since)).fetchone()

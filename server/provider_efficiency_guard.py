@@ -290,7 +290,11 @@ def audit_counts(rows):
             "new_http_requests":sum(x.get("receipt_source")=="new_http_execution" for x in rows),
             "unknown_execution_provenance":sum(not x.get("receipt_source") for x in rows)}
 
-def ensure_tables(conn):
+def ensure_tables(conn,*,repository=None):
+    if repository is not None and repository.index:
+        if not repository.copy_yield_exists():
+            raise RuntimeError("Provider copy yield schema migration required")
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS provider_copy_yield(
         customer_id TEXT NOT NULL,
         task_name TEXT NOT NULL,
@@ -356,29 +360,28 @@ def attempt_allowed_for_row(row,digest,*,now=None):
 
 
 def can_attempt(conn,cid,digest,*,now=None,
-                task_name="generate_initial_outreach_v1"):
-    ensure_tables(conn)
-    row=conn.execute(
-        "SELECT evidence_hash,last_outcome,reason,rejected_count,last_attempt_at,next_retry_at FROM provider_copy_yield "
-        "WHERE customer_id=? AND task_name=?",
-        (cid,task_name)).fetchone()
+                task_name="generate_initial_outreach_v1",repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    ensure_tables(conn,repository=repo)
+    row=repo.copy_attempt(cid,task_name)
     return attempt_allowed_for_row(row,digest,now=now)
 
 
 def mark(conn,cid,digest,outcome,*,reason=None,now=None,
-         task_name="generate_initial_outreach_v1"):
+         task_name="generate_initial_outreach_v1",repository=None):
     if outcome in NEUTRAL_OUTCOMES:return
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    if repo.conn is not conn:raise ValueError("Provider yield repository connection mismatch")
     if outcome in BLOCKED_STATES:
         import ai_mail_validation_log as VALIDATION
         VALIDATION.record(conn,lane=task_name,
             stage="draft_persist" if outcome=="approval_policy" else "post_provider",
-            reasons=[outcome,reason],customer_id=cid,calls=VALIDATION.CALLS.get())
-    ensure_tables(conn)
+            reasons=[outcome,reason],customer_id=cid,calls=VALIDATION.CALLS.get(),repository=repo)
+    ensure_tables(conn,repository=repo)
     stamp=now or dt.datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
-    old=conn.execute(
-        "SELECT evidence_hash,rejected_count,attempt_count,accepted_count,drafted_count "
-        "FROM provider_copy_yield WHERE customer_id=? AND task_name=?",
-        (cid,task_name)).fetchone()
+    old=repo.copy_counters(cid,task_name)
     same=bool(old and old["evidence_hash"]==digest)
     rejected=(old["rejected_count"] if same else 0)+(outcome in BLOCKED_STATES)
     attempts=(old["attempt_count"] if old else 0)+1
@@ -388,30 +391,19 @@ def mark(conn,cid,digest,outcome,*,reason=None,now=None,
     delay=dt.timedelta(minutes=30 if outcome in ("provider_error","provider_unavailable") else 0)
     retry=(dt.datetime.strptime(stamp,"%Y-%m-%d %H:%M:%S")+delay).strftime(
         "%Y-%m-%d %H:%M:%S") if delay else None
-    conn.execute("""INSERT INTO provider_copy_yield(
-      customer_id,task_name,evidence_hash,guard_version,last_outcome,reason,
-      rejected_count,attempt_count,accepted_count,drafted_count,last_attempt_at,next_retry_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(customer_id,task_name) DO UPDATE SET
-        evidence_hash=excluded.evidence_hash,guard_version=excluded.guard_version,
-        last_outcome=excluded.last_outcome,reason=excluded.reason,
-        rejected_count=excluded.rejected_count,attempt_count=excluded.attempt_count,
-        accepted_count=excluded.accepted_count,drafted_count=excluded.drafted_count,
-        last_attempt_at=excluded.last_attempt_at,next_retry_at=excluded.next_retry_at""",
-        (cid,task_name,digest,COPY_VERSION,outcome,str(reason or "")[:350],
-         rejected,attempts,accepted,drafted,stamp,retry))
-    conn.commit()
+    repo.save_copy_yield(cid,task_name,digest,COPY_VERSION,outcome,str(reason or "")[:350],
+         rejected,attempts,accepted,drafted,stamp,retry)
+    if not repo.index:conn.commit()
 
 
-def summary(conn,*,since=None,limit=25):
+def summary(conn,*,since=None,limit=25,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
     since=since or (dt.datetime.now(SHANGHAI)-dt.timedelta(days=7)).strftime(
         "%Y-%m-%d %H:%M:%S")
-    calls=audit_rows(conn,since=since)
-    exists=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                        "AND name='provider_copy_yield'").fetchone()
-    recent=([dict(x) for x in conn.execute(
-        "SELECT * FROM provider_copy_yield ORDER BY last_attempt_at DESC LIMIT ?",
-        (max(1,min(int(limit),150)),))] if exists else [])
+    calls=audit_rows(conn,since=since,repository=repo)
+    exists=repo.copy_yield_exists()
+    recent=([dict(x) for x in repo.recent_copy_yield(max(1,min(int(limit),150)))] if exists else [])
     by_task={}
     by_customer_rows={}
     for row in calls:
@@ -422,10 +414,7 @@ def summary(conn,*,since=None,limit=25):
     by_customer=[]
     for (cid,task),records in sorted(by_customer_rows.items(),key=lambda x:-len(x[1]))[:max(1,min(int(limit),150))]:
         counts=audit_counts(records)
-        ai_drafts,awaiting=conn.execute("""SELECT
-            SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),
-            SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END)
-            FROM email_outbox WHERE customer_id=? AND created_at>=?""",(cid,since)).fetchone()
+        ai_drafts,awaiting=repo.copy_draft_counts(cid,since)
         by_customer.append({"customer_id":cid,"task_name":task,"calls":len(records),
             **counts,"ai_drafts_created":ai_drafts or 0,"currently_awaiting_approval":awaiting or 0})
     return {"since":since,"by_task":by_task,"customer_copy_outcomes":recent,
