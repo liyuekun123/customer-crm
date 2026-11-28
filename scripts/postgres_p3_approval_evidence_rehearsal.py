@@ -9,7 +9,7 @@ from postgres_catalog_shape import verify_shape
 from postgres_p3_approval_rehearsal import authenticate
 from postgres_runtime_pool import RuntimePool
 from approval_evidence_repository import EvidenceRepository,TABLES
-from postgres_p3_permissions import definer
+import postgres_p3_approval_schema as APPROVAL_SCHEMA
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -233,10 +233,7 @@ def setup(admin,source_path=None):
         admin.execute(sql.SQL("CREATE ROLE p3_approval_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(writer_pw)))
         admin.execute("CREATE ROLE p3_approval_guard NOLOGIN NOSUPERUSER NOBYPASSRLS")
         fixtures(admin,True)
-        # The existing immediate route lazily creates this table. Materialize
-        # its exact checked-in DDL before opening the synthetic writer.
-        from multi_sales_personal_immediate_m700 import SCHEMA as IMMEDIATE_SCHEMA
-        admin.execute(IMMEDIATE_SCHEMA)
+        assert APPROVAL_SCHEMA.install(admin)
         admin.execute("GRANT USAGE ON SCHEMA p3_evidence TO p3_evidence_reader,p3_approval_writer,p3_approval_guard")
         # Trusted internal-only cross-mailbox read scope. No account credentials,
         # audit history mutation, outbox mutation or sending privileges.
@@ -274,17 +271,74 @@ def setup(admin,source_path=None):
         admin.execute("GRANT SELECT(signature_text,signature_html,show_logo,company_id) ON email_signature_settings TO p3_approval_writer")
         admin.execute("GRANT INSERT(account_id,signature_text,signature_html,show_logo,version,updated_by_user_id,updated_at) ON email_account_signatures TO p3_approval_writer")
         admin.execute("GRANT UPDATE(rendered_hash) ON email_engagement_manifests TO p3_approval_writer")
-        # Stable singleton lock shared by every fixture evidence mutation,
-        # not just approvals. No worker or user login receives approval grants.
-        admin.execute("CREATE TABLE approval_runtime(id integer PRIMARY KEY CHECK(id=1))")
-        admin.execute("INSERT INTO approval_runtime VALUES(1)")
-        admin.execute("GRANT SELECT,UPDATE ON approval_runtime TO p3_approval_guard")
-        definer(admin,SCHEMA,"lock_approval_evidence","","void","BEGIN PERFORM id FROM approval_runtime WHERE id=1 FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'missing approval fence'; END IF; END","p3_approval_guard",("p3_approval_writer",))
-        definer(admin,SCHEMA,"serialize_approval_evidence","","trigger","BEGIN PERFORM lock_approval_evidence(); RETURN NULL; END","p3_approval_guard",())
-        guarded=TABLES|{"email_signature_settings","crm_users","user_channel_bindings","crm_user_preferences","mailbox_transport_profiles","email_account_signatures","personal_email_handoff_intents","personal_email_immediate_intents","personal_email_attachment_receipts","personal_email_attachment_receipt_history"}
-        for table in sorted(guarded):
-            admin.execute(sql.SQL("CREATE TRIGGER approval_evidence_fence BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON {} FOR EACH STATEMENT EXECUTE FUNCTION serialize_approval_evidence()").format(sql.Identifier(table)))
+        assert not APPROVAL_SCHEMA.install(admin)
     return report,pw,writer_pw
+
+def schema_checks(admin):
+    from psycopg import sql
+    from unittest.mock import patch
+    class Undo(Exception):pass
+    checks=0
+    with admin.transaction():
+        assert not APPROVAL_SCHEMA.install(admin)
+    checks+=1
+    for statement in (
+        "UPDATE approval_schema_versions SET source_sha256='tampered'",
+        "ALTER TABLE personal_email_immediate_intents ADD COLUMN unreviewed text",
+        "ALTER TABLE email_outbox DISABLE TRIGGER approval_evidence_fence",
+        "DROP TRIGGER approval_evidence_fence ON contacts",
+        "DELETE FROM approval_runtime",
+        "GRANT EXECUTE ON FUNCTION lock_approval_evidence() TO PUBLIC",
+        "ALTER FUNCTION serialize_approval_evidence() SECURITY INVOKER",
+        "GRANT SELECT(remote_msgid) ON personal_email_immediate_intents TO PUBLIC"):
+        try:
+            with admin.transaction():
+                APPROVAL_SCHEMA.require_private_admin(admin)
+                admin.execute(statement)
+                try:APPROVAL_SCHEMA.install(admin)
+                except RuntimeError:pass
+                else:raise AssertionError("Unreviewed schema accepted")
+                raise Undo()
+        except Undo:checks+=1
+        with admin.transaction():
+            assert not APPROVAL_SCHEMA.install(admin)
+    with admin.transaction():
+        with patch.object(APPROVAL_SCHEMA,"PIN","invalid"):
+            try:APPROVAL_SCHEMA.install(admin)
+            except RuntimeError:checks+=1
+            else:raise AssertionError("Changed source accepted")
+    # A rolled-back fresh installation on a private synthetic schema cannot
+    # leave a ledger or a partially created fence. Drop only our own new
+    # migration objects inside a transaction and use a savepoint for rehearsal.
+    try:
+        with admin.transaction():
+            APPROVAL_SCHEMA.require_private_admin(admin)
+            for table in APPROVAL_SCHEMA.GUARDED:
+                admin.execute(sql.SQL("DROP TRIGGER approval_evidence_fence ON {}").format(sql.Identifier(table)))
+            admin.execute("DROP FUNCTION serialize_approval_evidence()")
+            admin.execute("DROP FUNCTION lock_approval_evidence()")
+            admin.execute("DROP TABLE approval_schema_versions,approval_runtime,personal_email_immediate_intents")
+            real=APPROVAL_SCHEMA.definer
+            def fault(*args,**kwargs):
+                real(*args,**kwargs)
+                raise RuntimeError("Synthetic migration failure")
+            try:
+                with admin.transaction():
+                    with patch.object(APPROVAL_SCHEMA,"definer",side_effect=fault):
+                        APPROVAL_SCHEMA.install(admin)
+            except RuntimeError as exc:
+                assert str(exc)=="Synthetic migration failure"
+            else:raise AssertionError("Migration failure not injected")
+            assert not any(APPROVAL_SCHEMA.exists(admin,x) for x in (
+                "approval_schema_versions","approval_runtime","personal_email_immediate_intents"))
+            assert APPROVAL_SCHEMA.install(admin)
+            assert not APPROVAL_SCHEMA.install(admin)
+            raise Undo()
+    except Undo:checks+=2
+    with admin.transaction():
+        assert not APPROVAL_SCHEMA.install(admin)
+    print(json.dumps({"approval_schema_checks":checks}),flush=True)
+
 
 def outbound(mid=MID,**kw):
     return {**BASE,"id":"draft-fixture","in_reply_to":mid,"references_json":json.dumps([mid]),
@@ -608,6 +662,60 @@ def run_writer(admin,pool,archive,tmp):
         stack.enter_context(patch.object(FILES,"ROOT",uploads))
         # No network call is permitted, even if a future gate regresses.
         stack.enter_context(patch("socket.socket.connect",side_effect=AssertionError("external connection forbidden")))
+        # Exercise the actual signed gateway assertion contract against the
+        # native transaction via an in-process synthetic HTTP endpoint. No
+        # production route, secret lookup, listening socket or mail dispatch.
+        from fastapi import FastAPI,Request
+        from fastapi.testclient import TestClient
+        from pydantic import ValidationError
+        import sales_auth_context as AUTH
+        app=FastAPI()
+        fixture_secret=secrets.token_urlsafe(32)
+        @app.post("/fixture/approvals/{eid}")
+        async def signed_approval(eid:str,req:Request):
+            body=await req.body()
+            try:
+                actor=AUTH.verify_headers(req.method,AUTH.target_from_request(req),body,
+                    req.headers,fixture_secret)
+            except AUTH.IdentityAssertionError:
+                raise HTTPException(401,"Invalid signed fixture request")
+            try:
+                payload=DRAFT.ApprovalIn.model_validate_json(body)
+            except ValidationError:
+                raise HTTPException(422,"Invalid fixture payload")
+            result=approve(pool,actor,eid,payload,knowledge=archive,health_reader=lambda:{})
+            return {"ok":result["ok"],"email_id":result["email_id"],
+                    "remote_queued":result["remote_queued"],"email_sent":result["email_sent"]}
+        row=draft("tx-http-auth")
+        target="/fixture/approvals/"+row["id"]
+        body=json.dumps({"expected_content_hash":row["content_hash"]}).encode()
+        headers=AUTH.make_headers("POST",target,body,uid,fixture_secret)
+        def submit(h=None,b=body,path=target):
+            return client.post(path,content=b,headers=h or {})
+        with TestClient(app) as client:
+            assert submit().status_code==401
+            assert submit({**headers,AUTH.HDR_USER:other}).status_code==401
+            assert submit(headers,b=body+b" ").status_code==401
+            assert submit(headers,path=target+"?extra=1").status_code==401
+            expired=AUTH.make_headers("POST",target,body,uid,fixture_secret,
+                timestamp=int(__import__("time").time())-AUTH.MAX_SKEW_SECONDS-1)
+            assert submit(expired).status_code==401
+            other_headers=AUTH.make_headers("POST",target,body,other,fixture_secret)
+            assert submit(other_headers).status_code==404
+            malformed=b"{}"
+            assert submit(AUTH.make_headers("POST",target,malformed,uid,fixture_secret),b=malformed).status_code==422
+            forged_body=json.dumps({"expected_content_hash":row["content_hash"],"approved_by":other}).encode()
+            assert submit(AUTH.make_headers("POST",target,forged_body,uid,fixture_secret),b=forged_body).status_code==409
+            assert persisted(row["id"])["status"]=="awaiting_approval"
+            admin.execute("UPDATE crm_users SET status='suspended' WHERE id=%s",(uid,))
+            assert submit(headers).status_code==403
+            admin.execute("UPDATE crm_users SET status='active' WHERE id=%s",(uid,))
+            response=submit(headers)
+            assert response.status_code==200,response.text
+            assert response.json()=={"ok":True,"email_id":row["id"],"remote_queued":False,"email_sent":False}
+            assert EOS.approval_valid(persisted(row["id"]))
+            assert submit(headers).status_code==409
+        counts["signed_http_fixture"]=11
         good=draft("tx-good")
         result=action(good);assert result["ok"] and not result["remote_queued"] and not result["email_sent"]
         assert EOS.approval_valid(persisted(good["id"]));counts["approval"]+=1
@@ -874,7 +982,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
-        report,pw,writer_pw=setup(admin,a.schema_source);authenticate(root,a.bin)
+        report,pw,writer_pw=setup(admin,a.schema_source);schema_checks(admin);authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);Q.ensure_schema(s);INTAKE.ensure_schema(s);GENERIC.ensure_schema(s)
