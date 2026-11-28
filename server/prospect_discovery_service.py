@@ -496,6 +496,9 @@ def company_identity_quality(company_name: str | None, domain: str | None = None
         or bool(_NAV_BOUNDARY.search(raw))
     )
     tagline_noise = bool(
+        re.search(r"\.{3,}|…|\|", raw)
+        or re.search(r"(?i)^experience\s+in\b|\bcommitted towards you\b|\bstretches back\b",raw)
+        or
         re.search(r"(?i)\bleading\b.{0,45}\bspecialists?\b", raw)
         or (
             not legal_signal

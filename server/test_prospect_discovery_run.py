@@ -1396,6 +1396,38 @@ class ProspectDiscoveryRunTests(unittest.TestCase):
         self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],0)
         self.assertEqual(c.execute("SELECT COUNT(*) FROM change_log WHERE entity_id='PRO-SYN'").fetchone()[0],2)
 
+    def test_title_brand_repair_with_country_suffix_and_no_cached_echo(self):
+        c=self.conn
+        cases=(
+            ("PRO-SYN-A","FictChem Bangladesh | Committed Towards You ACTIVITIES",
+             "FictChem Bangladesh","fictchembd.example"," | Committed Towards You ACTIVITIES"),
+            ("PRO-SYN-B","experience in the Polymers and Chemicals stretches back ...",
+             "Fict Polymers","fictpolymersbd.example"," - experience in the Polymers and Chemicals stretches back ..."),
+        )
+        for cid,bad,name,host,suffix in cases:
+            home=name+suffix+" Our company supplies polymers."
+            research={"pages":[{"page_type":"homepage","text":home}]}
+            self.assertTrue(RUN.IDENTITY_RISK.needs_repair(bad,host))
+            self.assertEqual(RUN._company_name_from_result(name+suffix,host),name)
+            self.assertEqual(RUN._company_name_from_research(bad,host,research),name)
+            self.assertEqual(RUN._final_candidate_company_name(bad,host,research),name)
+            self.assertIsNone(RUN._final_candidate_company_name(bad,host,{"pages":[]}))
+            url="https://"+host+"/"
+            c.execute("""INSERT INTO prospect_candidates(id,company_name,normalized_name,domain,
+              website,discovery_status) VALUES(?,?,?,?,?,'discovered')""",(cid,bad,PDS.norm_name(bad),host,url))
+            c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+              source_title,raw_text) VALUES(?,?,'website_page',?,'homepage',?)""",(cid+"-H",cid,url,home))
+            c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+              source_title,raw_text) VALUES(?,?,'web_search_result',?,?,?)""",
+              (cid+"-C",cid,url,name+suffix,json.dumps({"provider":"existing_prospect_cached_scan"})))
+            self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],0)
+            c.execute("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,
+              source_title,raw_text) VALUES(?,?,'web_search_result',?,?,?)""",
+              (cid+"-S",cid,url,name+suffix,json.dumps({"provider":"synthetic_search"})))
+            self.assertEqual(RUN.repair_cached_navigation_names(c)["count"],1)
+            self.assertEqual(c.execute("SELECT company_name FROM prospect_candidates WHERE id=?",(cid,)).fetchone()[0],name)
+        self.assertIsNone(RUN._observed_homepage_title_brand("Unrelated Company | Products","fictpolymersbd.example"))
+
     def test_blaplas_embedded_menu_boundary(self):
         polluted = "Materials Reprocessed Materials Contact Us BLAPLAS Pty Ltd"
         text = ("Blaplas, Manufactured Polymer Compounds & Traded Polymer Distributor "
