@@ -910,6 +910,67 @@ def run_writer(admin,pool,authorizer,archive,tmp):
             else:raise AssertionError("Unexpected approval role privilege")
         row=draft("tx-admin",owner="usr_alex")
         assert action(row,actor="usr_alex")["ok"];counts["approval"]+=1
+        # Dedicated synthetic owner self-test. The real fixed destination
+        # is never used in the private database or any outbound operation.
+        import lanjing_internal_delivery_selftest as SELFTEST
+        sid,cid,addr="selftest-fixture","selftest-contact","internal-test@example.invalid"
+        add(admin,"customers",dict(id=sid,name="Synthetic internal test",owner_user_id="usr_alex",country="中国",tz="Asia/Shanghai"),True)
+        add(admin,"contacts",dict(id=cid,customer_id=sid,name="Fixture",email=addr,source="fixture",email_mx=1,verified_at=AT,verify_result="通过",is_do_not_send=0),True)
+        def selfdraft(label,**changes):
+            fields=dict(owner="usr_alex",customer_id=sid,contact_id=cid,to_addr=addr,
+                subject="CRM 4193 End-to-End Test # synthetic",
+                ai_metadata_json=json.dumps({"manual_recipient_authorization":{
+                    "source":"crm_user_editor","addresses":[addr]}}))
+            fields.update(changes)
+            return draft("tx-selftest-"+label,**fields)
+        counts["owner_selftest"]=0
+        with patch.object(SELFTEST,"_SCOPE",(sid,cid,addr)):
+            row=selfdraft("ok")
+            assert SELFTEST.is_selftest(row)
+            assert action(row,actor="usr_alex")["ok"]
+            assert EOS.approval_valid(persisted(row["id"]))
+            counts["owner_selftest"]+=1
+            for label,changes in (
+                ("ordinary",dict(subject="Ordinary prospect email")),
+                ("no-auth",dict(ai_metadata_json="{}")),
+                ("cc",dict(cc="bad@example.invalid")),
+                ("no-identity",dict(sender_identity_hash=None)),
+                ("wrong-contact",dict(contact_id="admin-contact")),
+                ("past",dict(send_at_beijing="2020-01-01 09:00")),
+                ("offset",dict(send_at_beijing="2030-01-07T09:00:00+08:00"))):
+                row=selfdraft(label,**changes)
+                reject(lambda:action(row,actor="usr_alex"))
+                assert persisted(row["id"])["status"]=="awaiting_approval"
+                counts["owner_selftest"]+=1
+            # The dedicated test exemption is not an exemption from explicit
+            # contact suppression, known-invalid QEV or temporary cooldown.
+            row=selfdraft("dnc")
+            admin.execute("UPDATE contacts SET is_do_not_send=1 WHERE id=%s",(cid,))
+            reject(lambda:action(row,actor="usr_alex"))
+            admin.execute("UPDATE contacts SET is_do_not_send=0 WHERE id=%s",(cid,))
+            counts["owner_selftest"]+=1
+            row=selfdraft("invalid")
+            add(admin,"crm_qev_verifications",dict(email=addr,status="failed",verdict="invalid",safe_to_send=0,
+                accept_all=0,role_email=0,disposable=0,checked_at=AT,updated_at=AT),True)
+            reject(lambda:action(row,actor="usr_alex"))
+            admin.execute("DELETE FROM crm_qev_verifications WHERE email=%s",(addr,))
+            counts["owner_selftest"]+=1
+            row=selfdraft("cooldown")
+            add(admin,"email_temporary_delivery_failures",dict(id="selftest-cooldown",recipient=addr,status_code="4.2.2",
+                occurred_at=STAMP,imap_folder="INBOX",imap_uid="999991",created_at=STAMP),True)
+            reject(lambda:action(row,actor="usr_alex"))
+            admin.execute("DELETE FROM email_temporary_delivery_failures WHERE id='selftest-cooldown'")
+            counts["owner_selftest"]+=1
+            row=selfdraft("time")
+            with pool.transaction() as p:
+                store=Store(p)
+                # The timing exception must still disallow send-now and
+                # reject a plan exactly two minutes from the reference.
+                ref=dt.datetime(2030,1,7,8,58,tzinfo=HOURS.BJ)
+                assert HOURS.plan_errors(p,row,"send_now",ref=ref,repository=store)
+                assert HOURS.plan_errors(p,row,"approve",ref=ref,repository=store)
+                assert not HOURS.plan_errors(p,row,"approve",ref=ref-dt.timedelta(seconds=1),repository=store)
+            counts["owner_selftest"]+=3
         row=draft("tx-release-off")
         with patch.dict(os.environ,{"CRM_PERSONAL_APPROVAL_RELEASE_ENABLED":"0"}):reject(lambda:action(row))
         counts["permission"]+=1

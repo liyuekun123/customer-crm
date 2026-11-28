@@ -57,7 +57,8 @@ def plan_errors(conn,row,action,ref=None,*,repository=None):
         return []
     import lanjing_internal_delivery_selftest as SELFTEST
     if SELFTEST.is_selftest(row):
-        if store.dialect=="postgresql":return ["PG owner-test evidence not ported"]
+        evidence=SELFTEST.evidence_errors(row,store)
+        if evidence:return evidence
         # Only a future scheduled test is allowed.  No send-now shortcut.
         if action in ('send_now','send_now_expired'):
             return ['内部投递测试必须人工批准并定时发送']

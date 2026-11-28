@@ -16,10 +16,12 @@ def errors(conn,row,*,require_missing=False,repository=None):
     if not store.available("crm_qev_verifications"):
         return ["QEV 核验数据不可用"] if require_missing or Q.required() else []
     from sales_recipient_policy import actual_reply
-    from lanjing_internal_delivery_selftest import is_selftest
-    if is_selftest(row):
-        if store.dialect=="postgresql":return ["PG owner-test evidence not ported"]
-        return []
+    import lanjing_internal_delivery_selftest as SELFTEST
+    owner_test=SELFTEST.is_selftest(row)
+    if owner_test:
+        if store.dialect=="sqlite":return []
+        evidence=SELFTEST.evidence_errors(row,store)
+        if evidence:return evidence
     # Once QEV is commissioned (at least one paid audit), missing cached
     # proof is not an exception for the separate 4193 process, which does
     # not carry the QEV API key or CRM's AI-writing environment switch.
@@ -33,7 +35,7 @@ def errors(conn,row,*,require_missing=False,repository=None):
         wait=cooldown(conn,addr,repository=store)
         if wait:
             issues.append("临时投递失败，复核前暂停触达："+addr+"；最早 "+wait["until"]);continue
-        if not raw and not require_missing:continue
+        if not raw and (not require_missing or owner_test):continue
         a=Q.assess_cached(conn,raw,addr,customer_id=row.get("customer_id"),contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None,repository=store)
         if not a["allowed"]:issues.append("QEV 收件人待复核："+addr+" ("+str(a["reason"])+")")
     return issues

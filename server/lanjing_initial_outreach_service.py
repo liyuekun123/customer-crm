@@ -648,8 +648,8 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
         # explicit suppressions, mailbox checks and human approval remain.
         import lanjing_internal_delivery_selftest as SELFTEST
         owner_selftest=SELFTEST.is_selftest(row)
-        if store.dialect=="postgresql" and owner_selftest:
-            return ["PG owner-test evidence not ported"]
+        if owner_selftest:
+            errors.extend(SELFTEST.evidence_errors(row,store))
         import sales_recipient_policy as SALES_ROUTE
         errors.extend(SALES_ROUTE.errors(conn,row,repository=store))
         import qev_delivery_policy as QEV_DELIVERY
