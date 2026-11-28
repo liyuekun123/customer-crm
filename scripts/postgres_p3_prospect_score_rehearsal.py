@@ -925,6 +925,54 @@ def run(admin,root,source):
             assert {r[0] for r in repo.query("seed_addresses",50)}=={r[0] for r in sqrepo.query("seed_addresses",50)};qev_read_checks+=1
             assert dict(repo.query("seed_before","result-0@worker.example").fetchone())==dict(sqrepo.query("seed_before","result-0@worker.example").fetchone());qev_read_checks+=1
         print(json.dumps({"qev_read_projection_checks":qev_read_checks}),flush=True)
+        import lanjing_qev_contact_recovery as REC
+        import notification_service as NOTICE
+        REC.ensure_schema(local)
+        local.commit()
+        recovery_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            for cid,excluded in (("REC-A",0),("REC-B",1)):
+                both("INSERT INTO customers(id,name,domain,status,owner_user_id,excluded) VALUES(?,?,?,?,?,?)",(cid,cid+" Synthetic","recovery.example","待背调",MS.ALEX_ID,excluded))
+                both("INSERT INTO contacts(id,customer_id,email,name,is_do_not_send) VALUES(?,?,?,?,?)",("CON-"+cid,cid,"result-1@worker.example","Synthetic Buyer",0))
+            with patch.object(REC,"nowstr",return_value=current),patch.object(NOTICE,"now_str",return_value=current):
+                assert REC.backfill_invalid(admin,repository=repo)==REC.backfill_invalid(local)=={"created":2,"matched":2,"sent":False,"approved":False,"provider_called":False};recovery_checks+=1
+                assert REC.backfill_invalid(admin,repository=repo)==REC.backfill_invalid(local)=={"created":0,"matched":2,"sent":False,"approved":False,"provider_called":False};recovery_checks+=1
+                def compare_snapshot(cid):
+                    a=REC.customer_snapshot(admin,cid,repository=repo)
+                    b=REC.customer_snapshot(local,cid)
+                    # Surrogate IDs differ after isolated prior inserts.
+                    assert [{k:v for k,v in x.items() if k!="id"} for x in a]==[{k:v for k,v in x.items() if k!="id"} for x in b]
+                    return a[0],b[0]
+                a,b=compare_snapshot("REC-A");recovery_checks+=1
+                assert a["state"]=="pending" and len(a["history"])==1;recovery_checks+=1
+                c,d=compare_snapshot("REC-B");recovery_checks+=1
+                assert c["state"]=="needs_human" and c["next_worker_at"] is None;recovery_checks+=1
+                assert admin.execute("SELECT is_do_not_send FROM contacts WHERE id='CON-REC-A'").fetchone()[0]==0;recovery_checks+=1
+                assert admin.execute("SELECT count(*) FROM crm_notifications WHERE dedupe_key=%s",(f"qev-contact-recovery:{c['id']}",)).fetchone()[0]==1;recovery_checks+=1
+                for r,job,dbconn in ((repo,a,admin),(None,b,local)):
+                    REC._transition(dbconn,job,"checking_alternatives","checking_current_contact_candidates",repository=r)
+                a,b=compare_snapshot("REC-A");recovery_checks+=1
+                assert a["state"]=="checking_alternatives" and len(a["history"])==2;recovery_checks+=1
+                for r,job,dbconn in ((repo,a,admin),(None,b,local)):
+                    REC._transition(dbconn,job,"needs_human","fixture_review",repository=r)
+                a,b=compare_snapshot("REC-A");recovery_checks+=1
+                assert len(a["history"])==3;recovery_checks+=1
+                for r,job,dbconn in ((repo,a,admin),(None,b,local)):
+                    REC._transition(dbconn,job,"completed","fixture_review_completed",repository=r)
+                a,b=compare_snapshot("REC-A");recovery_checks+=1
+                assert a["state"]=="completed" and len(a["history"])==4;recovery_checks+=1
+                assert admin.execute("SELECT is_resolved FROM crm_notifications WHERE dedupe_key=%s",(f"qev-contact-recovery:{a['id']}",)).fetchone()[0]==1;recovery_checks+=1
+                try:REC._transition(admin,{**a,"state":"pending"},"checking_alternatives","stale_fixture",repository=repo)
+                except RuntimeError as exc:assert str(exc)=="recovery_claim_changed";recovery_checks+=1
+                else:raise AssertionError("Stale recovery state must fail")
+                assert REC.customer_snapshot(admin,"REC-A",repository=repo)==[a];recovery_checks+=1
+                assert REC._hard_bounced(admin,"unseen@recovery.example",repository=repo)==REC._hard_bounced(local,"unseen@recovery.example");recovery_checks+=1
+                assert REC._research_state(admin,"SELECT-B",repository=repo)==REC._research_state(local,"SELECT-B");recovery_checks+=1
+                assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id IN ('REC-A','REC-B')").fetchone()[0]==0;recovery_checks+=1
+        local.commit()
+        print(json.dumps({"qev_recovery_database_checks":recovery_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

@@ -70,17 +70,16 @@ def ensure_schema(conn):
                   ON crm_contact_recovery_events(recovery_id,id)""")
 
 
-def _event(conn,job_id,old,new,reason,*,contact=None,email_id=None):
-    conn.execute(
-        """INSERT INTO crm_contact_recovery_events
-           (recovery_id,happened_at,old_state,new_state,reason,
-            selected_contact_id,new_email_id,actor)
-           VALUES(?,?,?,?,?,?,?,'qev_contact_recovery_worker')""",
-        (job_id,nowstr(),old,new,str(reason)[:500],contact,email_id))
+def _event(conn,job_id,old,new,reason,*,contact=None,email_id=None,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    repo.query("recovery_event",*(job_id,nowstr(),old,new,str(reason)[:500],contact,email_id))
 
 
 def _transition(conn,job,state,reason,*,contact=None,email_id=None,
-                next_due=None,checked=None,research_calls=None):
+                next_due=None,checked=None,research_calls=None,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     old=job["state"]
     updates={"state":state,"last_reason":str(reason)[:500],
              "next_worker_at":next_due,"updated_at":nowstr()}
@@ -89,13 +88,11 @@ def _transition(conn,job,state,reason,*,contact=None,email_id=None,
     if checked is not None:updates["candidates_checked"]=json.dumps(
         checked,ensure_ascii=False)
     if research_calls is not None:updates["research_calls"]=research_calls
-    sql="UPDATE crm_contact_recovery_jobs SET "+", ".join(
-        f"{key}=?" for key in updates)+" WHERE id=? AND state=?"
-    cursor=conn.execute(sql,(*updates.values(),job["id"],old))
+    cursor=repo.recovery_transition(updates,job["id"],old)
     if cursor.rowcount!=1:raise RuntimeError("recovery_claim_changed")
     if (state!=old or email_id is not None or
             state in ("needs_human","research_required")):
-        _event(conn,job["id"],old,state,reason,contact=contact,email_id=email_id)
+        _event(conn,job["id"],old,state,reason,contact=contact,email_id=email_id,repository=repo)
     if state=="needs_human" and old!=state:
         import notification_service as NOTICE
         NOTICE.upsert_notification(
@@ -105,59 +102,43 @@ def _transition(conn,job,state,reason,*,contact=None,email_id=None,
             body=("客户 "+job["customer_id"]+"；原联系人 "+
                   job["failed_contact_id"]+"；原因："+str(reason)[:220]+
                   "。不自动撤销已批准／已排程邮件，不自动发送。"),
-            customer_id=job["customer_id"])
+            customer_id=job["customer_id"],repository=repo)
     elif state not in ("needs_human","retry_wait") and old=="needs_human":
         import notification_service as NOTICE
         NOTICE.resolve_notification(
-            conn,f"qev-contact-recovery:{job['id']}")
+            conn,f"qev-contact-recovery:{job['id']}",repository=repo)
     return {**job,**updates}
 
 
-def backfill_invalid(conn,*,limit=100):
+def backfill_invalid(conn,*,limit=100,repository=None):
     """P0-1: same source QEV event never creates duplicate recoveries.
 
     Contacts must match their CURRENT exact email; old-address audit does
     not newly block corrected recipients. Excluded customers remain visible
     in the audit but are held for HUMAN review (never researched or emailed).
     """
-    ensure_schema(conn)
-    QEV.ensure_schema(conn)
-    rows=conn.execute(
-        """SELECT v.email,v.checked_at,v.reason,c.id contact_id,
-                  c.customer_id,cu.owner_user_id,cu.excluded,
-                  cu.merged_into
-           FROM crm_qev_verifications v
-           JOIN contacts c ON lower(trim(c.email))=v.email
-           JOIN customers cu ON cu.id=c.customer_id
-           WHERE v.status='blocked' AND v.verdict='invalid'
-             AND cu.owner_user_id IS NOT NULL
-           ORDER BY v.checked_at DESC,c.id LIMIT ?""",(min(500,int(limit)),)
-    ).fetchall()
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if not repo.index:
+        ensure_schema(conn)
+        QEV.ensure_schema(conn)
+    rows=repo.query("recovery_matches",*(min(500,int(limit)),)).fetchall()
     created=0
     for row in rows:
-        existing=conn.execute(
-            """SELECT id FROM crm_contact_recovery_jobs
-               WHERE customer_id=? AND failed_email=?""",
-            (row["customer_id"],row["email"])).fetchone()
+        existing=repo.query("recovery_existing",*(row["customer_id"],row["email"])).fetchone()
         if existing:continue
         stamp=nowstr()
         halted=bool(row["excluded"] or row["merged_into"])
         state="needs_human" if halted else "pending"
         reason=("customer_excluded_or_merged_no_automatic_contact"
                 if halted else "qev_invalid_contact_detected")
-        cursor=conn.execute(
-            """INSERT OR IGNORE INTO crm_contact_recovery_jobs(
-                customer_id,owner_user_id,failed_contact_id,failed_email,
-                verification_at,verification_reason,state,last_reason,
-                next_worker_at,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-            (row["customer_id"],row["owner_user_id"],row["contact_id"],
+        cursor=repo.query("recovery_insert",*(row["customer_id"],row["owner_user_id"],row["contact_id"],
              row["email"],row["checked_at"] or stamp,
              row["reason"] or "qev_invalid",state,
              reason,None if halted else stamp,stamp,stamp))
         if cursor.rowcount:
-            job_id=conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            _event(conn,job_id,None,state,reason)
+            job_id=(cursor if repo.index else repo.query("recovery_last_id")).fetchone()[0]
+            _event(conn,job_id,None,state,reason,repository=repo)
             if halted:
                 import notification_service as NOTICE
                 NOTICE.upsert_notification(
@@ -168,20 +149,16 @@ def backfill_invalid(conn,*,limit=100):
                     body=("客户 "+row["customer_id"]+
                           " 原联系邮箱验证无效，但客户现有禁发／合并限制"
                           "优先；不会自动解除限制或开发，需人工核查。"),
-                    customer_id=row["customer_id"])
+                    customer_id=row["customer_id"],repository=repo)
             created+=1
     return {"created":created,"matched":len(rows),"sent":False,
             "approved":False,"provider_called":False}
 
 
-def _hard_bounced(conn,address):
-    return bool(conn.execute(
-        """SELECT 1 FROM email_bounces
-           WHERE lower(trim(recipient))=? AND
-              (status_code='5.1.1' OR
-               lower(coalesce(diagnostic,'')) LIKE '%user unknown%' OR
-               lower(coalesce(diagnostic,'')) LIKE '%does not exist%')
-           LIMIT 1""",(address,)).fetchone())
+def _hard_bounced(conn,address,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    return bool(repo.query("recovery_hard_bounce",*(address,)).fetchone())
 
 
 def _candidate_rows(conn,job):
@@ -226,11 +203,10 @@ def _candidate_rows(conn,job):
     return [entry[-1] for entry in contacts][:MAX_ALTERNATIVES]
 
 
-def _research_state(conn,customer_id):
-    row=conn.execute(
-        """SELECT status,attempt_count,next_due_at,updated_at
-           FROM crm_procurement_research WHERE customer_id=?""",
-        (customer_id,)).fetchone()
+def _research_state(conn,customer_id,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    row=repo.query("recovery_research_state",*(customer_id,)).fetchone()
     return dict(row) if row else None
 
 
@@ -453,28 +429,16 @@ def reconcile(conn,*,limit=20,seed=True,customer_ids=None):
             "ai_called":False,"qev_called":False}
 
 
-def customer_snapshot(conn,customer_id,*,event_limit=15):
-    if not conn.execute("""SELECT 1 FROM sqlite_master
-             WHERE type='table' AND name='crm_contact_recovery_jobs'"""
-             ).fetchone():return []
+def customer_snapshot(conn,customer_id,*,event_limit=15,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if not repo.query("recovery_table",*()).fetchone():return []
     jobs=[]
-    for row in conn.execute(
-            """SELECT id,customer_id,owner_user_id,failed_contact_id,
-                      failed_email,verification_at,verification_reason,state,
-                      selected_contact_id,new_email_id,research_calls,
-                      candidates_checked,draft_attempts,last_draft_date,
-                      next_worker_at,last_reason,
-                      created_at,updated_at
-               FROM crm_contact_recovery_jobs WHERE customer_id=?
-               ORDER BY id DESC LIMIT 10""",(customer_id,)):
+    for row in repo.query("recovery_snapshot",*(customer_id,)):
         job=dict(row)
         try:job["candidates_checked"]=json.loads(job["candidates_checked"] or "[]")
         except (ValueError,TypeError):job["candidates_checked"]=[]
-        job["history"]=[dict(r) for r in conn.execute(
-            """SELECT happened_at,old_state,new_state,reason,
-                      selected_contact_id,new_email_id,actor
-               FROM crm_contact_recovery_events WHERE recovery_id=?
-               ORDER BY id DESC LIMIT ?""",(job["id"],min(30,event_limit)))]
+        job["history"]=[dict(r) for r in repo.query("recovery_history",*(job["id"],min(30,event_limit)))]
         jobs.append(job)
     return jobs
 
