@@ -513,3 +513,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原_run_one剩余5条直接SQL归入既有PromotionRepository（研究中恢复查询、已验证采购路径记录、Intake类别等待、尝试次数读取、身份待核实记录），复用research_attempt_count，新增4组固定双方言SQL。原身份、采购路径、Intake证据条件及SQLite事务位置均不变；未启用PG业务入口或新增业务执行器。
 - [x] 真PG新增21/21、潜客/采购/QEV/Provider专项累计653/653；SQLite原采购研究/V4质量/Intake依赖恢复/采购调度64/64。合成记录验证新旧身份等待、原尝试次数不变、原已验证路径记录SQL、恢复状态查询、三种可等待stage、已有outbox关联及终态保护；无新增Provider/外发记录。154张映射表、0生产业务行、0真实外部调用，临时集群清理。既有SQLite告警保留。
 - [ ] PG测试仅验证原固定SQL，不视为真实身份或采购证据判断通过；原_run_one的直接SQL已收敛，但其依赖的schema、选择、assessment、Intake证据、配置/额度、账户锁、Provider回执及完整连接与权限仍需联调，不绕过原证据或审批保护。仅数据库适配，不改业务逻辑，不部署、不切换、不双写。
+
+#### P3-3D-10 原QEV备用联系人证据读取（既有只读角色验收）
+- [x] 原lanjing_qev_contact_recovery._candidate_rows共用QEVRepository的三组固定SQL，复用原硬退信查询及EvidenceRepository的临时投递冷却、原始名片证据。PG入口仅限既有p3_evidence_reader真实登录及RR只读快照；不增加授权、不增加独立Worker、不接通实际恢复写入。原SQLite入口、候选排序/上限、DNC、sales用途、旧邮件线程、无来源及invalid限制均保持不变。
+- [x] 原真实PG审批/证据演练新增9/9备用候选只读对照（合计407项，原398项全部通过），包括精确失败地址排除、候选顺序/范围、原禁止候选、替换排除及无客户；14个合成审批记录为原演练夹具，0生产数据及0生产审批写入。SQLite原QEV恢复/可见性/投递政策/历史可达性/首封依赖70/70。154张映射表，临时集群清理，无真实Provider或外发。D01-D10潜客/采购专项653项为上轮基线，本轮未重跑该套。
+- [ ] 现有证据只读角色不能承担完整QEV历史展示、采购Worker写入及统一跨模块事务，不扩大旧角色权限。原prospect_procurement_first_v3.assessment的PG已验证联系人保护、原恢复advance_one/reconcile/写信入口与正式连接仍未接通；本轮仅只读候选证据子流程完成，不能作为自动开发准入或完整D10验收。仅数据库适配，不改业务逻辑，不部署、不切换、不双写。

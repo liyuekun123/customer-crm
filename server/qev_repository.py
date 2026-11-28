@@ -68,6 +68,33 @@ QUERIES.update({
 })
 
 
+QUERIES.update({
+    "recovery_candidates":(
+        """SELECT * FROM contacts WHERE customer_id=? AND
+               coalesce(is_do_not_send,0)=0 AND email IS NOT NULL
+               AND trim(email)<>''""",
+        """SELECT * FROM contacts WHERE customer_id=%s AND
+               coalesce(is_do_not_send,0)=0 AND email IS NOT NULL
+               AND trim(email)<>''"""),
+    "recovery_existing_thread":(
+        """SELECT 1 FROM email_outbox
+               WHERE customer_id=? AND lower(trim(to_addr))=?
+                 AND status IN ('draft','awaiting_approval','approved',
+                                'scheduled','sending','sent',
+                                'sent_archive_failed','delivery_unconfirmed')
+               LIMIT 1""",
+        """SELECT 1 FROM email_outbox
+               WHERE customer_id=%s AND lower(trim(to_addr))=%s
+                 AND status IN ('draft','awaiting_approval','approved',
+                                'scheduled','sending','sent',
+                                'sent_archive_failed','delivery_unconfirmed')
+               LIMIT 1"""),
+    "recovery_candidate_verdict":(
+        "SELECT status,verdict FROM crm_qev_verifications WHERE email=?",
+        "SELECT status,verdict FROM crm_qev_verifications WHERE translate(email,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=%s"),
+})
+
+
 class QEVRepository:
     def __init__(self,conn,*,dialect="sqlite"):
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")

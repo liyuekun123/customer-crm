@@ -161,33 +161,30 @@ def _hard_bounced(conn,address,*,repository=None):
     return bool(repo.query("recovery_hard_bounce",*(address,)).fetchone())
 
 
-def _candidate_rows(conn,job):
+def _candidate_rows(conn,job,*,repository=None):
+    """Read-only original candidate projection; not a recovery or send entry."""
+    from qev_repository import QEVRepository
+    from approval_evidence_repository import EvidenceRepository
+    repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("Candidate repository connection mismatch")
+    # Preserve the existing trusted evidence-reader role and snapshot
+    # requirement; no permission change and no independently authorized write.
+    evidence=EvidenceRepository(conn,dialect="postgresql") if repo.index else None
     contacts=[]
-    for row in conn.execute(
-            """SELECT * FROM contacts WHERE customer_id=? AND
-               coalesce(is_do_not_send,0)=0 AND email IS NOT NULL
-               AND trim(email)<>''""",(job["customer_id"],)):
+    for row in repo.query("recovery_candidates",job["customer_id"]):
         c=dict(row)
         addr=QEV.normalize(c["email"])
         if not addr or addr==job["failed_email"]:continue
         from temporary_delivery_policy import cooldown
-        if cooldown(conn,addr):continue
+        if cooldown(conn,addr,repository=evidence):continue
         if not PRIORITY.cold_referral_eligible(c):continue
-        if _hard_bounced(conn,addr):continue
+        if _hard_bounced(conn,addr,repository=repo):continue
         # A verified fallback must have its OWN new-thread opportunity.
         # Never start another cold email to a person already on the
         # company's sent/approved/scheduled/pending email history.
-        if conn.execute(
-            """SELECT 1 FROM email_outbox
-               WHERE customer_id=? AND lower(trim(to_addr))=?
-                 AND status IN ('draft','awaiting_approval','approved',
-                                'scheduled','sending','sent',
-                                'sent_archive_failed','delivery_unconfirmed')
-               LIMIT 1""",(job["customer_id"],addr)).fetchone():
+        if repo.query("recovery_existing_thread",job["customer_id"],addr).fetchone():
             continue
-        qev=conn.execute(
-            "SELECT status,verdict FROM crm_qev_verifications WHERE email=?",
-            (addr,)).fetchone()
+        qev=repo.query("recovery_candidate_verdict",addr).fetchone()
         if qev and qev["status"]=="blocked" and qev["verdict"]=="invalid":
             continue
         # Require a real source and a believable recipient role. Do not
@@ -195,7 +192,7 @@ def _candidate_rows(conn,job):
         if not str(c.get("source") or "").strip():continue
         try:
             is_card=PRIORITY.original_card_route(
-                conn,job["customer_id"],c)
+                conn,job["customer_id"],c,repository=evidence)
         except (sqlite3.Error,ValueError,KeyError):
             is_card=False
         contacts.append((0 if is_card else 1,PRIORITY.priority(c),c["id"],c))

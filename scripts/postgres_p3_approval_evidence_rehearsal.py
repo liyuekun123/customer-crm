@@ -529,6 +529,32 @@ def run(s,pool,admin,archive):
             for at in (STAMP,"2026-12-10 06:00:00"):
                 assert T.cooldown(s,name+"@example.invalid",at)==T.cooldown(p,name+"@example.invalid",at,repository=store)
                 counts["qev"]+=1
+        import lanjing_qev_contact_recovery as RECOVERY
+        from qev_repository import QEVRepository
+        candidate_repo=QEVRepository(p,dialect="postgresql")
+        candidate_checks=0
+        job={"customer_id":"ca","failed_email":"bad@example.invalid"}
+        expected=RECOVERY._candidate_rows(s,job)
+        actual=RECOVERY._candidate_rows(p,job,repository=candidate_repo)
+        assert [x["id"] for x in actual]==[x["id"] for x in expected] and actual
+        candidate_checks+=1
+        assert len(actual)<=RECOVERY.MAX_ALTERNATIVES
+        candidate_checks+=1
+        assert not {x["id"] for x in actual}&{"con-bad","con-cool","con-sales","con-ledgerblocked","con-ledgerinvalid"}
+        candidate_checks+=1
+        for candidate in actual:
+            assert candidate["customer_id"]=="ca" and not candidate["is_do_not_send"]
+            candidate_checks+=1
+        job={**job,"failed_email":actual[0]["email"]}
+        expected=RECOVERY._candidate_rows(s,job)
+        selected=RECOVERY._candidate_rows(p,job,repository=candidate_repo)
+        assert [x["id"] for x in selected]==[x["id"] for x in expected]
+        candidate_checks+=1
+        assert all(x["email"]!=job["failed_email"] for x in selected)
+        candidate_checks+=1
+        assert RECOVERY._candidate_rows(p,{"customer_id":"fixture-absent","failed_email":"bad@example.invalid"},repository=candidate_repo)==[]
+        candidate_checks+=1
+        counts["qev_candidate_projection"]=candidate_checks
         leg=outbound(LEGACY_MID,sales_owner_user_id="usr_alex",mailbox_account_id="mail_alex_lanjing")
         incoming=inbound()
         scenarios=[(outbound(),True),(leg,True),(incoming,True),
