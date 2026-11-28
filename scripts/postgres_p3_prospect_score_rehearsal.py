@@ -1012,6 +1012,62 @@ def run(admin,root,source):
             assert not admin.execute("SELECT 1 FROM provider_prompt_context_audit WHERE audit_id='PCA-ROLLBACK-FIXTURE'").fetchone();provider_checks+=1
         local.commit()
         print(json.dumps({"provider_audit_database_checks":provider_checks}),flush=True)
+        import acquisition_provider_outcome as OUTCOME
+        import acquisition_provider_monitor as HEALTH
+        import provider_quota_history_audit as HISTORY
+        import qg07_ai_review as QG07
+        local.execute(QG07.DDL)
+        local.commit()
+        provider_report_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=ProviderAuditRepository(admin,dialect="postgresql")
+            def audit_fixture(rid,started,status,candidate,source=None,customer=None,task=None,error=None):
+                args=(rid,OUTCOME.TASK,"fixture","fixture",status,candidate,customer,task,
+                      "fixture",started,started,started,source,error)
+                both("""INSERT INTO provider_call_audit(id,task_name,prompt_version,provider_mode,status,
+                    prospect_candidate_id,customer_id,crm_task_id,skill_routing_version,started_at,finished_at,created_at,receipt_source,error)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",args)
+            def triage_fixture(rid,started,candidate="manual-promotion",grounded=True,attributed=True):
+                both("""INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,metadata_json,created_at)
+                    VALUES(?,?,?,?,?,?,?)""",("REPORT-"+rid,candidate,"provider_triage","https://manual-promotion.example/products",
+                        json.dumps({"decision":"relevant_buyer","evidence_refs":[{"source_url":"https://manual-promotion.example/products","excerpt":"Synthetic polymer products"}] if grounded else []}),
+                        json.dumps({"provider_audit_id":rid} if attributed else {}),started))
+            def compare(at):
+                when=datetime.fromisoformat(at)
+                actual=OUTCOME.report(admin,as_of=when,repository=repo)
+                assert actual==OUTCOME.report(local,as_of=when)
+                assert HEALTH.report(admin,as_of=when,repository=repo)==HEALTH.report(local,as_of=when)
+                assert HISTORY.report(admin,at[:10],repository=repo)==HISTORY.report(local,at[:10])
+                return actual
+            at="2026-12-04 10:00:00"
+            for i in range(8):
+                audit_fixture(f"PCA-REPORT-LOW-{i}",at,"failed","manual-promotion")
+            a=compare(at);provider_report_checks+=3
+            assert a["classification_calls_today"]==8 and a["quality_circuit_tripped"];provider_report_checks+=1
+            at="2026-12-05 10:00:00"
+            for i in range(8):
+                rid=f"PCA-REPORT-GOOD-{i}"
+                audit_fixture(rid,at,"completed","manual-promotion","new_codex_execution")
+                triage_fixture(rid,at)
+            audit_fixture("PCA-REPORT-RETAINED",at,"completed",None,customer="REC-A")
+            audit_fixture("PCA-REPORT-TASK",at,"completed",None,task="TSK-FIXTURE")
+            audit_fixture("PCA-REPORT-LEGACY",at,"completed",None)
+            audit_fixture("PCA-REPORT-MISMATCH",at,"completed","manual-promotion")
+            triage_fixture("PCA-REPORT-MISMATCH",at,candidate="automatic-promotion")
+            triage_fixture("LEGACY",at,attributed=False)
+            audit_fixture("PCA-REPORT-CACHED",at,"completed","manual-promotion","cached")
+            audit_fixture("PCA-REPORT-QUOTA",at,"failed","manual-promotion",error="quota exhausted")
+            a=compare(at);provider_report_checks+=3
+            assert a["linked_grounded_today"]==8 and not a["quality_circuit_tripped"];provider_report_checks+=1
+            assert a["retained_customer_classification_calls_today"]==1 and a["other_task_classification_calls_today"]==1;provider_report_checks+=1
+            assert a["historical_unlinked_calls_today"]==2 and a["attributed_calls_missing_result_today"]==1;provider_report_checks+=1
+            assert a["cost_usd"] is None and a["token_usage"] is None;provider_report_checks+=1
+            before=admin.execute("SELECT count(*) FROM provider_call_audit").fetchone()[0]
+            compare("2026-12-06 10:00:00");provider_report_checks+=3
+            assert admin.execute("SELECT count(*) FROM provider_call_audit").fetchone()[0]==before;provider_report_checks+=1
+        local.commit()
+        print(json.dumps({"provider_reporting_database_checks":provider_report_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

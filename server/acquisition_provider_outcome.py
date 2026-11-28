@@ -27,15 +27,13 @@ def _parse(raw):
         return {}
 
 
-def report(conn,*,as_of=None):
+def report(conn,*,as_of=None,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
     now=as_of or dt.datetime.now(TZ)
     today=now.strftime("%Y-%m-%d")
     week=(now-dt.timedelta(days=7)).strftime("%Y-%m-%d")
-    tables={
-        row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('provider_call_audit','prospect_evidence','qg07_ai_reviews')"
-        )
-    }
+    tables=repo.outcome_tables()
     if "provider_call_audit" not in tables:
         return {
             "version":VERSION,"audit_available":False,"linked_calls_today":0,
@@ -43,24 +41,12 @@ def report(conn,*,as_of=None):
             "quality_circuit_tripped":False,"cost_usd":None,"token_usage":None,
             "cost_data_available":False,
         }
-    fields={r[1] for r in conn.execute("PRAGMA table_info(provider_call_audit)")}
-    has_candidate="prospect_candidate_id" in fields
-    rows=[dict(r) for r in conn.execute(
-        """SELECT id,status,started_at,task_name,customer_id,crm_task_id{extra} FROM provider_call_audit
-           WHERE started_at>=? AND task_name=?
-           ORDER BY started_at DESC,id DESC LIMIT 2000""".format(
-               extra=(",prospect_candidate_id" if has_candidate else "")+(",error" if "error" in fields else "")+(",receipt_source" if "receipt_source" in fields else "")
-           ),(week,TASK),
-    )]
+    rows=[dict(r) for r in repo.classification_rows(week,TASK)]
     rows=[r for r in rows if QUOTA.audit_outcome(r["status"],r.get("error"),r.get("receipt_source")) in ("completed","failed") and r.get("receipt_source") not in ("cached","recovered")]
     evidence={}
     legacy_evidence=0
     if "prospect_evidence" in tables:
-        for e in conn.execute(
-            """SELECT candidate_id,metadata_json,raw_text,created_at
-               FROM prospect_evidence
-               WHERE evidence_type='provider_triage' AND created_at>=?""",(week,),
-        ):
+        for e in repo.triage_rows(week):
             meta=_parse(e["metadata_json"])
             audit_id=str(meta.get("provider_audit_id") or "")
             if audit_id:
@@ -121,12 +107,7 @@ def report(conn,*,as_of=None):
     )
     advisory_count=None
     if "qg07_ai_reviews" in tables:
-        advisory_count=int(conn.execute(
-            """SELECT COUNT(*) FROM qg07_ai_reviews
-               WHERE started_at>=? AND status='completed'
-                 AND decision='category_worth_researching'""",
-            (today,),
-        ).fetchone()[0])
+        advisory_count=int(repo.advisory_count(today))
     return {
         "version":VERSION,"audit_available":True,
         "scope":"CRM-acquisition prospect classification only",

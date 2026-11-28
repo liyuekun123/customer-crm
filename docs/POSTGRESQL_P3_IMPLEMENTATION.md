@@ -463,3 +463,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原_persist_provider_call_audit的字段构建与写入提取共用，ProviderAuditRepository适配SQLite REPLACE及PG按原ID冲突更新、原JSON字段、回执来源及归属、上下文指标写入、最近调用记录及原aggregate。SQLite原事务提交及best-effort异常处理不变；PG调用方显式事务，schema由迁移创建，不在运行时补DDL。不修改原调用、计费、结果、权限或本地回执文件机制。
 - [x] 真PG新增22/22、专项累计500/500；合成新CLI/HTTP调用、缓存、无调用去重审计与上下文、原读取和计费分类、同ID更新、事务回滚一致。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] SQLite广泛回归66项中65项通过、1项错误（独立worktree缺少git忽略的server/provider_product_identity.json，原开发激活测试依赖；此前D03亦记录同一缺失）。不复制生产数据、不修改原业务逻辑以绕过。原ResourceWarning保留。PG正式连接工厂、完整审计入口及正式角色权限、其他Provider统计/额度、孤儿回执与恢复联调仍未完成；仅为隔离账本事务子流程验收。继续按原D08/09/10推进，不部署、不切换、不双写。
+
+#### P3-3D-08 原Provider成果归属、健康与历史额度统计（隔离验收）
+- [x] 原acquisition_provider_outcome.report、acquisition_provider_monitor.report、provider_quota_history_audit.report接入现有ProviderAuditRepository；适配表/列存在性、原可选历史字段、分类调用查询、原证据关联与建议统计SQL及原排序。共享原分类、时间范围、成果归属、质量暂停及费用未知逻辑，不修改业务判断或账本记录。
+- [x] 真PG新增15/15、专项累计515/515；原SQLite成果归属、效率、额度恢复、使用政策及ContextMonitorTests共47/47。合成8次失败的原质量暂停、8次有据成果的原恢复条件、存量客户与其他任务归属、错误证据归属、历史未归属、缓存、额度失败及历史分类报告双库对照通过；154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 本轮只读统计已验收，未接通正式PG调用入口、角色和完整运行链路；原provider_copy_yield及账户额度、恢复事务继续D09适配。历史CLI入口仍为原SQLite只读模式。上轮独立环境缺失provider_product_identity.json导致的1项开发激活回归错误仍未解决，本轮47项为相关模块范围，不宣称全量回归通过。仅数据库适配，不改业务逻辑，不部署、不切换、不双写。

@@ -61,3 +61,25 @@ class ProviderAuditRepository(PromotionRepository):
         sql=("SELECT p.id,p.task_name,p.started_at,p.status,m.input_bytes,m.skill_bytes,m.context_bytes,m.context_metrics_json FROM provider_call_audit p JOIN provider_prompt_context_audit m ON m.audit_id=p.id WHERE p.started_at>=%s ORDER BY p.started_at DESC NULLS LAST LIMIT 1200" if self.index else
              "SELECT p.id,p.task_name,p.started_at,p.status,m.input_bytes,m.skill_bytes,m.context_bytes,m.context_metrics_json FROM provider_call_audit p JOIN provider_prompt_context_audit m ON m.audit_id=p.id WHERE p.started_at>=? ORDER BY p.started_at DESC LIMIT 1200")
         return self.conn.execute(sql,(since,))
+
+    def outcome_tables(self):
+        names=("provider_call_audit","prospect_evidence","qg07_ai_reviews")
+        return {name for name in names if self.row("post_link_table",name)}
+
+    def classification_rows(self,since,task):
+        fields={r[1] for r in self.rows("provider_audit_fields")}
+        extra="".join(","+c for c in ("prospect_candidate_id","error","receipt_source") if c in fields)
+        marker="%s" if self.index else "?"
+        order='started_at DESC NULLS LAST,id COLLATE "C" DESC' if self.index else "started_at DESC,id DESC"
+        sql="SELECT id,status,started_at,task_name,customer_id,crm_task_id"+extra+" FROM provider_call_audit WHERE started_at>="+marker+" AND task_name="+marker+" ORDER BY "+order+" LIMIT 2000"
+        return self.conn.execute(sql,(since,task))
+
+    def triage_rows(self,since):
+        sql=("SELECT candidate_id,metadata_json,raw_text,created_at FROM prospect_evidence WHERE evidence_type='provider_triage' AND created_at>=%s" if self.index else
+             "SELECT candidate_id,metadata_json,raw_text,created_at FROM prospect_evidence WHERE evidence_type='provider_triage' AND created_at>=?")
+        return self.conn.execute(sql,(since,))
+
+    def advisory_count(self,today):
+        sql=("SELECT COUNT(*) FROM qg07_ai_reviews WHERE started_at>=%s AND status='completed' AND decision='category_worth_researching'" if self.index else
+             "SELECT COUNT(*) FROM qg07_ai_reviews WHERE started_at>=? AND status='completed' AND decision='category_worth_researching'")
+        return self.conn.execute(sql,(today,)).fetchone()[0]
