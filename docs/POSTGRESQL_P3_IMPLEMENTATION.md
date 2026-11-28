@@ -362,3 +362,19 @@ production PostgreSQL migration or premature approval-write authorization.
 #### 阶段放行决定
 - [ ] P3-3C总项保持未完成。生产multi-user模式现有commercial_mutations_blocked及owner-scoped研究边界必须保留，私有三种handler不能替换正式general_task_worker。审批容量/退信恢复写入与业务Provider依赖在相应业务适配后联调；通用旧任务、运行控制/排空、自动续期、未决对账入口、日志归档、细粒度证据锁、生产角色权限、1000条扫描边界/全量性能仍是切换阻塞。P3-3B及通知专项阻塞不关闭。
 - [ ] 按原主线开始P3-3D：先对齐main的潜客身份修复并建立潜客发现、证据、客户晋升、采购联系人研究、Provider调用与费用/额度/重试的业务入口和写表清单；优先迁移真实证据及晋升仓库与现有状态机，不继续无限扩展独立Worker演练框架。D/E/F完成后按该矩阵统一复核缺口，P3-4/5/6/7必须全部通过才可请求手动切换。不部署、不切换、不启动双写。
+
+### P3-3D-01 潜客业务基线对齐及V2.1实际评分（隔离验收）
+- [x] 独立迁移分支合并main 519e4f5（含d86eea1），merge b2a0e82，无冲突；潜客官网导航/SEO标题及域名佐证修复纳入本轮回归。未修改生产main。
+- [x] 从原prospect_score_service提取固定双方言仓库，原SQLite和私有PG共用V2.1计算与持久化字段，以及原prospect_multisource_v3贸易记录验证、在售产品匹配、原采购证据和评分上限规则。读取候选、产品匹配、贸易证据、接受/验证联系人及有效产品目录，保存prospect_scores；不改prospect_candidates.total_score、discovery_status或CRM。PG一致性快照，无隐式重试或SQLite回退。贸易理由/信号顺序明确按证据ID，属于双方言共同的稳定排序调整，非评分权重变更。
+- [x] 真实PG专项46/46：8个合成候选逐项对照SQLite计算/保存/读取结果（时间戳除外），验证贸易日期及中国装货、未核验联系人、主体冲突、仅HS编码、未授权记录、无证据、supplier_peer/country mismatch上限、缺失候选、重新计算upsert、约束失败回滚及评分角色无晋升写权限。154张业务表结构，0生产业务行、0外部调用，临时集群清理。SQLite评分、多来源、贸易证据、潜客发现及发现运行完整模块回归113/113。
+
+#### P3-3D首批入口及数据归口
+| 业务入口 | 主要数据库依赖（首批静态核对，非完整写者审计） | 状态 |
+| --- | --- | --- |
+| prospect_score_service / prospect_multisource_v3.validated_trade | prospect_candidates, prospect_product_matches, prospect_evidence, prospect_contacts, discovery_products, prospect_scores | V2.1隔离通过 |
+| prospect_discovery_run_service / prospect_discovery_service | discovery_runs, discovery_settings, discovery_products, discovery_providers, discovery_source_registry, prospect_candidates, prospect_evidence, prospect_product_matches, prospect_cached_rescan_memo | 待适配发现运行、身份去重、证据与匹配写入 |
+| prospect_promotion_service | 候选、匹配、证据、评分、联系人、customers、contacts、crm_prospect_research_snapshots、tasks及审计 | 待完整晋升门禁和原子业务事务 |
+| lanjing_procurement_contact_research_service / crm_contact_research_service / prospect_contact_service | 候选与CRM联系人、采购研究、任务及证据 | 待适配身份/来源/邮箱核验和恢复 |
+| provider_usage_policy / provider_result_receipt / acquisition_provider_outcome | provider_call_audit等调用、归因、费用及重试账本；需继续逐项核对 | 待适配 |
+
+- [ ] 评分角色目前为私有全局内部角色，可直接写评分表；生产owner范围、证据更新后刷新/失效协议、全量并发及规模测试未完成。尚未迁移Quality V3影子评分、潜客发现写入、完整证据生命周期、晋升、联系人研究、Provider额度及调用账本。P3-3D-02优先实际潜客发现证据/产品匹配持久化和身份去重，随后接通真实晋升状态机。P3-3B/C遗留保持，不部署、不切换、不启动双写。

@@ -86,11 +86,15 @@ def validate_record(meta, *, candidate=None, source_url=None, raw_text=None, tod
             "current_purchase_proven":False,"verification":"operator_attested_record_not_independent_research"}
 
 def product_specificity(conn, description):
+    return product_specificity_from_rows(description,lambda:conn.execute(
+        "SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code"))
+
+def product_specificity_from_rows(description,load_products):
     # HS-only and generic resin/fabric/finished goods never imply additive purchase.
     text=norm(description)
     if not text or re.fullmatch(r"[\d\s.\-]+",text):return "none",None,None
     exact=[];category=[]
-    for row in conn.execute("SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code"):
+    for row in load_products():
         p=dict(row);hit=D.match_product(p,text)
         if hit and hit.match_type=="negative":continue
         code=str(p["product_code"])
@@ -106,9 +110,13 @@ def product_specificity(conn, description):
     return "other_product",None,None
 
 def validated_trade(conn,candidate,ev,*,today=None):
+    return validated_trade_from_products(candidate,ev,lambda:conn.execute(
+        "SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code"),today=today)
+
+def validated_trade_from_products(candidate,ev,load_products,*,today=None):
     m=ev.get("metadata") or obj(ev.get("metadata_json"))
     check=validate_record(m,candidate=candidate,source_url=ev.get("source_url"),raw_text=ev.get("raw_text"),today=today)
-    specificity,code,category=product_specificity(conn,m.get("product_description"))
+    specificity,code,category=product_specificity_from_rows(m.get("product_description"),load_products)
     relevant=specificity in {"exact","category","generic_additives"}
     return {**check,"relevant_product":relevant,"specificity":specificity,"product_code":code,"category":category,
             "purchase_evidence_eligible":check["record_eligible"] and relevant}
