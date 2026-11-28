@@ -17,6 +17,7 @@ ROLES={
     "p3_evidence_reader":"p3_evidence",
     "p3_approval_writer":"p3_evidence",
     "p3_approval_authorizer":"p3_evidence",
+    "p3_cdc_replica":"p3_cdc",
     "p3_budget_worker":"p3_budget","p3_budget_config":"p3_budget",
     "p3_config":"p3_security","p3_queue_a":"p3_qa","p3_queue_b":"p3_qb",
 }
