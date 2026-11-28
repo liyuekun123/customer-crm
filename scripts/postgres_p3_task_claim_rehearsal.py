@@ -213,7 +213,7 @@ def run(admin,root,source):
             admin.execute(sql.SQL("CREATE ROLE p3_task_context_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(reader_password)))
             admin.execute("GRANT USAGE ON SCHEMA p3_task_claim TO p3_task_context_reader")
             admin.execute(sql.SQL("GRANT SELECT ON {} TO p3_task_context_reader").format(sql.SQL(",").join(map(sql.Identifier,CONTEXT_TABLES))))
-            admin.execute("GRANT SELECT(task_id,status) ON task_gates TO p3_task_context_reader")
+            admin.execute("GRANT SELECT ON task_gates TO p3_task_context_reader")
             for name,action,approval in (
                 ("review_ok","内部复核是否出现新项目",False),
                 ("review_mail","内部复核历史邮件",False),
@@ -255,6 +255,75 @@ def run(admin,root,source):
                     else:raise AssertionError("Concurrent evidence write fence not enforced")
                 assert tuple(admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='review_lock'").fetchone())==("open","claimed");checks+=1
                 assert executor.finish_claim("review_lock",claim["token"],worker="local",run="review-run",request_id="review-lock")["executed"];checks+=1
+                from postgres_task_queue import PrivateTaskQueue
+                from contextlib import closing
+                import db
+                future=(TWS._now()+datetime.timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+                stale=(TWS._now()-datetime.timedelta(days=TWS.STALE_DAYS+2)).strftime("%Y-%m-%d %H:%M:%S")
+                early=(TWS._now()-datetime.timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+                def populate(c,marker):
+                    def add(table,**fields):
+                        c.execute("INSERT INTO "+table+"("+",".join(fields)+") VALUES("+",".join([marker]*len(fields))+")",tuple(fields.values()))
+                    for name,state,when,priority,action,typ,customer_status,retry in (
+                        ("q00-early","idle",early,"B","内部复核是否出现新项目","internal_review","active",None),
+                        ("q01-first","idle",due,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q02-second","idle",due,"B","内部复核是否出现新项目","internal_review","active",None),
+                        ("q03-future","idle",future,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q04-paused","idle",due,"A","内部复核是否出现新项目","internal_review","暂停",None),
+                        ("q05-missing","deferred",due,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q06-retry","deferred",due,"A","内部复核是否出现新项目","internal_review","active",future),
+                        ("q07-stale","idle",stale,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q08-capacity","awaiting_capacity",due,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q09-manual","needs_human",due,"A","电话确认采购负责人",None,"active",None),
+                        ("q10-dedicated","idle",due,"A","潜客专用","prospect_post_promotion_v3","active",None),
+                        ("q11-approval","idle",due,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q12-expired","claimed",due,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q13-gate","idle",due,"A","内部复核是否出现新项目","internal_review","active",None),
+                        ("q14-unknown","idle",due,"A","整理一下这个事项",None,"active",None),
+                    ):
+                        add("customers",id=name,name=name,status=customer_status)
+                        fields=dict(id=name,customer_id=name,action=action,kind="action",is_send=0,status="open",
+                            processing_state=state,worker_state="auto_ready",task_type=typ,due_date=when,
+                            priority=priority,created_at=due,updated_at=due,next_worker_at=retry)
+                        if typ:fields.update(rule_version="task-rule-v1",policy_json=json.dumps({"requires_approval":False}),requires_approval=0)
+                        if state=="claimed":fields.update(claimed_by="old",lease_until=early)
+                        add("tasks",**fields)
+                    add("email_outbox",id="q-approval-fixture",customer_id="q11-approval",task_id="q11-approval",status="awaiting_approval",approval_status="awaiting_approval")
+                    add("task_gates",id="q-gate-fixture",task_id="q13-gate",customer_id="q13-gate",gate_type="no_contact",gate_source="agent_initial_fixture",entered_at=due,last_checked_at=due,created_at=due,updated_at=due)
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO p3_task_claim,pg_catalog")
+                    populate(admin,"%s")
+                queue=PrivateTaskQueue(executor.reader)
+                snap=queue.snapshot()
+                pgitems=[x for x in snap["items"] if x["id"].startswith("q")]
+                actual={x["id"]:x["queue"] for x in pgitems}
+                expected={"q00-early":"auto_due","q01-first":"auto_due","q02-second":"auto_due",
+                    "q03-future":"auto_future","q04-paused":"paused","q05-missing":"blocked",
+                    "q06-retry":"auto_future","q07-stale":"stale","q08-capacity":"unadapted_dependency",
+                    "q09-manual":"needs_human","q11-approval":"awaiting_approval","q12-expired":"blocked",
+                    "q13-gate":"auto_future","q14-unknown":"unsupported"}
+                assert actual==expected,(actual,expected);checks+=1
+                assert [x["id"] for x in pgitems if x["queue"]=="auto_due"]==["q00-early","q01-first","q02-second"];checks+=1
+                with closing(db.get_conn(str(root/"queue-fixture.sqlite"))) as local:
+                    db.init_db(local);populate(local,"?");local.commit()
+                    # Capacity lookup is deliberately unresolved in PG. Compare
+                    # the actual legacy queue results for all other rows.
+                    with patch.object(TWS.ABS,"check",return_value={"allowed":False}):
+                        old=TWS.queue_snapshot(conn=local)
+                    olditems=[x for x in old["items"] if x["id"] not in {"q08-capacity","q12-expired"}]
+                    assert [(x["id"],x["queue"]) for x in olditems]==[
+                        (x["id"],x["queue"]) for x in pgitems
+                            if x["id"] not in {"q08-capacity","q12-expired"}];checks+=1
+                    old_expired=next(x for x in old["items"] if x["id"]=="q12-expired")
+                    pg_expired=next(x for x in pgitems if x["id"]=="q12-expired")
+                    assert old_expired["queue"]==pg_expired["legacy_queue"]=="auto_due";checks+=1
+                assert queue.snapshot(limit=1)["truncated"];checks+=1
+                result=queue.run_local_review(executor,worker="queue",run="queue-run",request_id="queue-1")
+                assert result["executed"] and result["task_id"]=="q00-early";checks+=1
+                result=queue.run_local_review(executor,worker="queue",run="queue-run",request_id="queue-2")
+                assert result["executed"] and result["task_id"]=="q01-first";checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE worker_run_id='queue-run'").fetchone()[0]==2;checks+=1
+                assert admin.execute("SELECT processing_state FROM p3_task_claim.tasks WHERE id='q12-expired'").fetchone()[0]=="claimed";checks+=1
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

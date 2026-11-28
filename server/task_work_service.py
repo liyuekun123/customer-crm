@@ -609,10 +609,22 @@ def _retire_superseded_cadence_task(
 
 
 def _queue_bucket(conn, task: dict, classification: dict, now: datetime.datetime) -> str:
-    if _has_pending_approval(conn, task["id"]):
+    return queue_bucket_from_evidence(
+        task,classification,now,
+        pending_approval=lambda:_has_pending_approval(conn,task["id"]),
+        current_gate=lambda:TGS.current_gate(conn,task["id"]),
+        capacity_allowed=lambda channel:ABS.check(conn,channel,customer_id=task["customer_id"]).get("allowed"),
+        bounce_ready=lambda:_bounce_recovery_resume_evidence(conn,task).get("ready"),
+    )
+
+
+def queue_bucket_from_evidence(task,classification,now,*,pending_approval,current_gate,
+                               capacity_allowed,bounce_ready):
+    """Shared queue policy; dependencies remain lazy and backend-specific."""
+    if pending_approval():
         return "awaiting_approval"
 
-    recovery_gate = TGS.current_gate(conn, task["id"])
+    recovery_gate = current_gate()
     recovery_state = str(((recovery_gate or {}).get("recovery") or {}).get("state") or "")
     dedicated_gate_recovery = bool(
         recovery_gate
@@ -651,7 +663,7 @@ def _queue_bucket(conn, task: dict, classification: dict, now: datetime.datetime
         channel = str(policy.get("channel") or "email").lower()
         if channel not in {"email", "whatsapp"}:
             channel = "email"
-        if not ABS.check(conn, channel,customer_id=task["customer_id"]).get("allowed"):
+        if not capacity_allowed(channel):
             return "auto_future"
     if state == "deferred":
         release_at = _dt(task.get("next_worker_at"))
@@ -662,8 +674,7 @@ def _queue_bucket(conn, task: dict, classification: dict, now: datetime.datetime
     if state == "needs_human":
         task_type = str(classification.get("inferred_task_type") or "")
         if task_type == "bounce_recovery":
-            resume = _bounce_recovery_resume_evidence(conn, task)
-            if not resume.get("ready"):
+            if not bounce_ready():
                 return "needs_human"
         elif not (
             task_type == "linkedin_manual"
@@ -719,27 +730,8 @@ def _would_action(task_type: str) -> str:
 
 
 def _load_open_tasks(conn) -> list[dict]:
-    rows = conn.execute(
-        """SELECT t.*,c.name AS customer_name,c.status AS customer_status,
-                  c.domain AS customer_domain,c.profile_md AS customer_profile_md,
-                  c.notes AS customer_notes,c.last_touch_at,c.first_touch_at,
-                  c.updated_at AS customer_updated_at
-           FROM tasks t
-           JOIN customers c ON c.id=t.customer_id
-           WHERE t.status='open'
-             AND IFNULL(t.task_type,'')<>'lanjing_pool_research'
-             AND IFNULL(t.task_type,'')<>'prospect_post_promotion_v3'
-             AND IFNULL(t.task_type,'')<>'lanjing_development_activate'
-             AND IFNULL(t.task_type,'')<>'lanjing_development_followup'
-             AND NOT (t.task_type='first_touch'
-                 AND IFNULL(t.note,'') LIKE '洛可历史有效回复/转介优先开发%'
-                 AND EXISTS (
-                 SELECT 1 FROM email_outbox eo WHERE eo.task_id=t.id
-                   AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending')
-                 ))
-           ORDER BY CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
-                    t.due_date,t.priority,t.id"""
-    ).fetchall()
+    from task_queue_queries import OPEN_TASKS_SQLITE
+    rows = conn.execute(OPEN_TASKS_SQLITE).fetchall()
     out = []
     for row in rows:
         task = dict(row)
