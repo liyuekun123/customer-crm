@@ -228,15 +228,23 @@ def recover_known_domain_country(conn,c,*,resolver=None):
 def release_old_reservations(conn,now=None):
     """Only exact obsolete reserve delays, while owner has real capacity."""
     import lanjing_procurement_contact_research_service as P
+    from prospect_promotion_repository import PromotionRepository
+    repo=PromotionRepository(conn,dialect="sqlite")
+    now=now or now_str()
+    return _release_old_reservations(conn,now,repository=repo,
+        budget_for_owner=lambda owner:P._provider_research_budget(conn,now,owner_user_id=owner))
+
+
+def _release_old_reservations(conn,now,*,repository,budget_for_owner):
+    """Shared database subtransaction under the original Worker lock."""
     import procurement_schedule_policy as S
-    now=now or now_str();changed=0;budgets={}
-    for r in conn.execute("""SELECT r.customer_id,c.owner_user_id FROM crm_procurement_research r JOIN customers c ON c.id=r.customer_id
-        WHERE r.status='deferred' AND r.last_error='manual_budget_reserved' AND r.next_due_at>? AND substr(r.updated_at,1,10)=substr(?,1,10)""",(now,now)).fetchall():
+    if repository.conn is not conn:raise ValueError("Reservation repository connection mismatch")
+    changed=0;budgets={}
+    for r in repository.rows("schedule_old_reservations",now,now):
         owner=r["owner_user_id"]
-        if owner not in budgets:budgets[owner]=S.reserve_budget(P._provider_research_budget(conn,now,owner_user_id=owner),False)["eligible"]
+        if owner not in budgets:budgets[owner]=S.reserve_budget(budget_for_owner(owner),False)["eligible"]
         if not budgets[owner]:continue
-        n=conn.execute("""UPDATE crm_procurement_research SET next_due_at=?,last_error='manual_reservation_removed',updated_at=?
-            WHERE customer_id=? AND status='deferred' AND last_error='manual_budget_reserved'""",(now,now,r["customer_id"])).rowcount
-        if n:SV.log_change(conn,"customers",r["customer_id"],"procurement_budget_wait","manual_budget_reserved","manual_reservation_removed",reason="configured cap now shared without hidden reservation",actor=ACTOR)
+        n=repository._lookup("schedule_release_old_reservation",now,now,r["customer_id"]).rowcount
+        if n:SV.log_change(conn,"customers",r["customer_id"],"procurement_budget_wait","manual_budget_reserved","manual_reservation_removed",reason="configured cap now shared without hidden reservation",actor=ACTOR,write_row=repository.audit_row)
         changed+=n
     return changed

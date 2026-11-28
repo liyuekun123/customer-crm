@@ -1341,6 +1341,77 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'INTERRUPT-%'").fetchone()[0]==0;interrupted_checks+=1
         local.commit()
         print(json.dumps({"procurement_interrupted_database_checks":interrupted_checks}),flush=True)
+        import lanjing_intake_dependency_recovery as DEP
+        from postgres_runtime_pool import PROCUREMENT_WORKER_LOCK
+        worker_chain_checks=0
+        day="2026-12-16"
+        start=day+" 09:00:00"
+        now=day+" 10:00:00"
+        tomorrow=SCHED.next_day(now)
+        cid="CHAIN-READY"
+        # Disposable admin fixture only, not an authenticated runtime entry.
+        # Preserve the same session across transaction boundaries.
+        assert admin.execute("SELECT pg_try_advisory_lock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
+        try:
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=ProviderAuditRepository(admin,dialect="postgresql")
+                sqrepo=ProviderAuditRepository(local)
+                for k,owner,reason,due,updated in (
+                    (cid,MS.ALEX_ID,"manual_budget_reserved",tomorrow,start),
+                    ("CHAIN-FULL","usr_budget_fixture","manual_budget_reserved",tomorrow,start),
+                    ("CHAIN-OTHER",MS.ALEX_ID,"daily_budget_exhausted",tomorrow,start),
+                    ("CHAIN-OLD",MS.ALEX_ID,"manual_budget_reserved",tomorrow,"2026-12-15 09:00:00"),
+                    ("CHAIN-DUE",MS.ALEX_ID,"manual_budget_reserved",start,start),
+                ):
+                    both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",(k,k,owner))
+                    both("""INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at)
+                           VALUES(?,?,?,?,?,?,?,?)""",(k,PCR.VERSION,"deferred",1,due,reason,updated,updated))
+                both("""INSERT INTO provider_call_audit(id,customer_id,task_name,prompt_version,provider_mode,status,skill_routing_version,started_at,receipt_source)
+                         VALUES(?,?,?,?,?,?,?,?,?)""",("PCA-CHAIN-FULL","CHAIN-FULL","discover_procurement_contacts_v1","fixture","fixture","completed","fixture",start,"new_http_execution"))
+                def get_budget(dbconn,r,owner):
+                    return PCR._provider_research_budget_from_config(dbconn,now,owner_user_id=owner,
+                        usage_breakdown=False,repository=r,configuration=(True,True,1))
+                for k,expected in ((MS.ALEX_ID,True),("usr_budget_fixture",False)):
+                    a=get_budget(admin,repo,k)
+                    assert a==get_budget(local,sqrepo,k) and a["eligible"]==expected;worker_chain_checks+=1
+                with patch("db.now_str",return_value=now):
+                    assert DEP._release_old_reservations(admin,now,repository=repo,budget_for_owner=lambda o:get_budget(admin,repo,o))==DEP._release_old_reservations(local,now,repository=sqrepo,budget_for_owner=lambda o:get_budget(local,sqrepo,o))==1;worker_chain_checks+=1
+                for k,expected in ((cid,"manual_reservation_removed"),("CHAIN-FULL","manual_budget_reserved"),("CHAIN-OTHER","daily_budget_exhausted"),("CHAIN-OLD","manual_budget_reserved"),("CHAIN-DUE","manual_budget_reserved")):
+                    a=repo.row("procurement_row",k)
+                    assert dict(a)==dict(sqrepo.row("procurement_row",k)) and a["last_error"]==expected;worker_chain_checks+=1
+                assert DEP._release_old_reservations(admin,now,repository=repo,budget_for_owner=lambda o:get_budget(admin,repo,o))==0;worker_chain_checks+=1
+                assert admin.execute("SELECT count(*) FROM change_log WHERE entity_id=%s AND field='procurement_budget_wait'",(cid,)).fetchone()[0]==1;worker_chain_checks+=1
+            local.commit()
+            # Commit original start bookkeeping separately from result persistence.
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=PromotionRepository(admin,dialect="postgresql")
+                customer=dict(repo.row("post_customer",cid))
+                sqcustomer=dict(sqrepo.row("post_customer",cid))
+                attempts=PCR._start_research_record(admin,customer,customer["name"],now,repository=repo)
+                assert attempts==PCR._start_research_record(local,sqcustomer,sqcustomer["name"],now)==1;worker_chain_checks+=1
+                assert repo.row("procurement_row",cid)["status"]=="running";worker_chain_checks+=1
+            local.commit()
+            # Simulate interruption after durable claim, before any paid call.
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=ProviderAuditRepository(admin,dialect="postgresql")
+                pgrow=next(r for r in repo.rows("schedule_interrupted") if r["customer_id"]==cid)
+                sqrow=next(r for r in sqrepo.rows("schedule_interrupted") if r["customer_id"]==cid)
+                calls=EFF.audit_rows(admin,since=now,task_name="discover_procurement_contacts_v1",repository=repo)
+                decision=SCHED._interrupted_decision(pgrow,calls,now,budget=lambda:get_budget(admin,repo,MS.ALEX_ID))
+                assert decision==SCHED._interrupted_decision(sqrow,EFF.audit_rows(local,since=now,task_name="discover_procurement_contacts_v1"),now,budget=lambda:get_budget(local,sqrepo,MS.ALEX_ID))==("interrupted_requeued",now,None);worker_chain_checks+=1
+                with patch("db.now_str",return_value=now):
+                    assert SCHED._persist_interrupted(admin,pgrow,decision,now,repository=repo)==SCHED._persist_interrupted(local,sqrow,decision,now,repository=sqrepo);worker_chain_checks+=1
+                assert dict(repo.row("procurement_row",cid))==dict(sqrepo.row("procurement_row",cid));worker_chain_checks+=1
+                assert repo.row("procurement_row",cid)["attempt_count"]==2;worker_chain_checks+=1
+                assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;worker_chain_checks+=1
+                assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;worker_chain_checks+=1
+            local.commit()
+        finally:
+            assert admin.execute("SELECT pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
+        print(json.dumps({"procurement_worker_database_chain_checks":worker_chain_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

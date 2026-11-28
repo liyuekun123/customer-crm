@@ -57,6 +57,16 @@ QUERIES={
             last_error=?,updated_at=? WHERE customer_id=? AND status='running'""",
         """UPDATE crm_procurement_research SET status='result_review',next_due_at=NULL,
             last_error=%s,updated_at=%s WHERE customer_id=%s AND status='running'"""),
+    "schedule_old_reservations":(
+        """SELECT r.customer_id,c.owner_user_id FROM crm_procurement_research r JOIN customers c ON c.id=r.customer_id
+        WHERE r.status='deferred' AND r.last_error='manual_budget_reserved' AND r.next_due_at>? AND substr(r.updated_at,1,10)=substr(?,1,10)""",
+        """SELECT r.customer_id,c.owner_user_id FROM crm_procurement_research r JOIN customers c ON c.id=r.customer_id
+        WHERE r.status='deferred' AND r.last_error='manual_budget_reserved' AND r.next_due_at>%s AND substr(r.updated_at,1,10)=substr(%s,1,10) FOR UPDATE OF r"""),
+    "schedule_release_old_reservation":(
+        """UPDATE crm_procurement_research SET next_due_at=?,last_error='manual_reservation_removed',updated_at=?
+            WHERE customer_id=? AND status='deferred' AND last_error='manual_budget_reserved'""",
+        """UPDATE crm_procurement_research SET next_due_at=%s,last_error='manual_reservation_removed',updated_at=%s
+            WHERE customer_id=%s AND status='deferred' AND last_error='manual_budget_reserved'"""),
     "research_parallel_active":(
         """SELECT 1 FROM lanjing_manual_info_followup_requests WHERE customer_id=? AND mode='parallel'
           AND state IN ('research','verifying','drafted_partial') AND deadline_date>=substr(?,1,10) LIMIT 1""",
