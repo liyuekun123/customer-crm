@@ -10,6 +10,7 @@ from postgres_p3_approval_rehearsal import authenticate
 from postgres_runtime_pool import RuntimePool
 from approval_evidence_repository import EvidenceRepository,TABLES
 import postgres_p3_approval_schema as APPROVAL_SCHEMA
+import postgres_p3_approval_authorization as AUTH_SCHEMA
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -224,6 +225,7 @@ def setup(admin,source_path=None):
     report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source_path)
     pw=secrets.token_urlsafe(32)
     writer_pw=secrets.token_urlsafe(32)
+    authorizer_pw=secrets.token_urlsafe(32)
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_evidence,pg_catalog")
         admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
@@ -231,6 +233,7 @@ def setup(admin,source_path=None):
         admin.execute("SET LOCAL password_encryption='scram-sha-256'")
         admin.execute(sql.SQL("CREATE ROLE p3_evidence_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(pw)))
         admin.execute(sql.SQL("CREATE ROLE p3_approval_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(writer_pw)))
+        admin.execute(sql.SQL("CREATE ROLE p3_approval_authorizer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Literal(authorizer_pw)))
         admin.execute("CREATE ROLE p3_approval_guard NOLOGIN NOSUPERUSER NOBYPASSRLS")
         fixtures(admin,True)
         assert APPROVAL_SCHEMA.install(admin)
@@ -272,7 +275,7 @@ def setup(admin,source_path=None):
         admin.execute("GRANT INSERT(account_id,signature_text,signature_html,show_logo,version,updated_by_user_id,updated_at) ON email_account_signatures TO p3_approval_writer")
         admin.execute("GRANT UPDATE(rendered_hash) ON email_engagement_manifests TO p3_approval_writer")
         assert not APPROVAL_SCHEMA.install(admin)
-    return report,pw,writer_pw
+    return report,pw,writer_pw,authorizer_pw
 
 def schema_checks(admin):
     from psycopg import sql
@@ -597,7 +600,7 @@ def run(s,pool,admin,archive):
     admin.execute("ALTER TABLE p3_evidence.missing_temp_fixture RENAME TO email_temporary_delivery_failures")
     print(json.dumps(counts),flush=True)
 
-def run_writer(admin,pool,archive,tmp):
+def run_writer(admin,pool,authorizer,archive,tmp):
     from contextlib import ExitStack
     from unittest.mock import Mock
     uid="usr_fixture_a"
@@ -644,7 +647,13 @@ def run_writer(admin,pool,archive,tmp):
         add(admin,"email_outbox",row,True)
         return row
     def request(row,**kw):return DRAFT.ApprovalIn(expected_content_hash=row["content_hash"],**kw)
-    def action(row,actor=uid,**kw):return approve(pool,actor,row["id"],request(row,**kw),knowledge=archive,health_reader=lambda:{})
+    def issue(actor,eid,digest):
+        with authorizer.transaction() as conn:
+            return conn.execute("SELECT issue_human_approval(%s,%s,%s)",(actor,eid,digest)).fetchone()[0]
+    def action(row,actor=uid,**kw):
+        payload=request(row,**kw)
+        ticket=issue(actor,row["id"],payload.expected_content_hash)
+        return approve(pool,actor,row["id"],payload,authorization=ticket,knowledge=archive,health_reader=lambda:{})
     def persisted(eid):
         return dict(admin.execute("SELECT * FROM email_outbox WHERE id=%s",(eid,)).fetchone())
     def reject(fn,code=409):
@@ -683,7 +692,7 @@ def run_writer(admin,pool,archive,tmp):
                 payload=DRAFT.ApprovalIn.model_validate_json(body)
             except ValidationError:
                 raise HTTPException(422,"Invalid fixture payload")
-            result=approve(pool,actor,eid,payload,knowledge=archive,health_reader=lambda:{})
+            result=approve(pool,actor,eid,payload,authorization=issue(actor,eid,payload.expected_content_hash),knowledge=archive,health_reader=lambda:{})
             return {"ok":result["ok"],"email_id":result["email_id"],
                     "remote_queued":result["remote_queued"],"email_sent":result["email_sent"]}
         row=draft("tx-http-auth")
@@ -716,6 +725,62 @@ def run_writer(admin,pool,archive,tmp):
             assert EOS.approval_valid(persisted(row["id"]))
             assert submit(headers).status_code==409
         counts["signed_http_fixture"]=11
+        import uuid
+        row=draft("tx-ticket")
+        sibling=draft("tx-ticket-other")
+        def call_ticket(ticket):
+            return approve(pool,uid,row["id"],request(row),authorization=ticket,knowledge=archive,health_reader=lambda:{})
+        for ticket in (None,uuid.uuid4(),issue(other,row["id"],row["content_hash"]),
+                       issue(uid,sibling["id"],row["content_hash"]),issue(uid,row["id"],"0"*64)):
+            reject(lambda:call_ticket(ticket),403)
+        expired=issue(uid,row["id"],row["content_hash"])
+        admin.execute("UPDATE approval_request_authorizations SET expires_at=clock_timestamp()-interval '1 second' WHERE token=%s",(expired,))
+        reject(lambda:call_ticket(expired),403)
+        stranded=issue(uid,row["id"],row["content_hash"])
+        with pool.transaction() as c:
+            assert c.execute("SELECT bind_human_approval(%s,%s,%s,%s)",(stranded,uid,row["id"],row["content_hash"])).fetchone()[0]
+        reject(lambda:call_ticket(stranded),403)
+        assert persisted(row["id"])["status"]=="awaiting_approval"
+        ticket=issue(uid,row["id"],row["content_hash"])
+        with pool.transaction() as c:
+            # A ticket cannot be applied before binding, used for another
+            # digest, or rebind a normal employee's nonlegacy draft.
+            def apply(digest):
+                return c.execute("SELECT apply_human_approval(%s,%s,%s,%s,%s,%s)",
+                    (ticket,uid,row["id"],account,digest,STAMP)).fetchone()[0]
+            assert not apply(row["content_hash"])
+            assert c.execute("SELECT bind_human_approval(%s,%s,%s,%s)",(ticket,uid,row["id"],row["content_hash"])).fetchone()[0]
+            assert not apply("0"*64)
+            assert not c.execute("SELECT rebind_human_approval(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (ticket,uid,row["id"],account,row["content_hash"],"1"*64,"2"*64,"3"*64,STAMP)).fetchone()[0]
+        # Fresh explicit approval consumes exactly one ticket.
+        ticket=issue(uid,row["id"],row["content_hash"])
+        assert call_ticket(ticket)["ok"]
+        assert admin.execute("SELECT consumed_at IS NOT NULL FROM approval_request_authorizations WHERE token=%s",(ticket,)).fetchone()[0]
+        with pool.transaction() as c:
+            assert not c.execute("SELECT bind_human_approval(%s,%s,%s,%s)",(ticket,uid,row["id"],row["content_hash"])).fetchone()[0]
+        counts["one_time_authorization"]=12
+        import psycopg
+        for sql_text in (
+            "UPDATE email_outbox SET status='approved' WHERE id='tx-ticket-other'",
+            "UPDATE email_outbox SET approved_by_user_id='usr_fixture_a' WHERE id='tx-ticket-other'",
+            "UPDATE email_outbox SET content_hash='changed' WHERE id='tx-ticket-other'",
+            "UPDATE email_outbox SET signature_snapshot_hash='changed' WHERE id='tx-ticket-other'",
+            "SELECT token FROM approval_request_authorizations",
+            "UPDATE approval_request_authorizations SET consumed_at=NULL",
+            "SELECT issue_human_approval('usr_fixture_a','tx-ticket-other',repeat('0',64))"):
+            try:
+                with pool.transaction() as c:c.execute(sql_text)
+            except psycopg.errors.InsufficientPrivilege:counts["one_time_authorization"]+=1
+            else:raise AssertionError("Writer bypassed approval authorization")
+        for sql_text in (
+            "SELECT id FROM email_outbox",
+            "SELECT token FROM approval_request_authorizations",
+            "SELECT apply_human_approval(NULL,'x','x','x','x','x')"):
+            try:
+                with authorizer.transaction() as c:c.execute(sql_text)
+            except psycopg.errors.InsufficientPrivilege:counts["one_time_authorization"]+=1
+            else:raise AssertionError("Issuer unexpectedly accessed approval data")
         good=draft("tx-good")
         result=action(good);assert result["ok"] and not result["remote_queued"] and not result["email_sent"]
         assert EOS.approval_valid(persisted(good["id"]));counts["approval"]+=1
@@ -731,7 +796,7 @@ def run_writer(admin,pool,archive,tmp):
         row=draft("tx-other")
         reject(lambda:action(row,actor=other),404)
         reject(lambda:action(row,approved_by=other))
-        reject(lambda:approve(pool,uid,row["id"],DRAFT.ApprovalIn(expected_content_hash="0"*64),knowledge=archive,health_reader=lambda:{}))
+        reject(lambda:approve(pool,uid,row["id"],DRAFT.ApprovalIn(expected_content_hash="0"*64),authorization=issue(uid,row["id"],"0"*64),knowledge=archive,health_reader=lambda:{}))
         assert persisted(row["id"])["status"]=="awaiting_approval";counts["permission"]+=3
         # Exercise the actual approval entry point after authorization changes.
         # All mutations are synthetic fixture setup, never production data.
@@ -982,7 +1047,11 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
-        report,pw,writer_pw=setup(admin,a.schema_source);schema_checks(admin);authenticate(root,a.bin)
+        report,pw,writer_pw,authorizer_pw=setup(admin,a.schema_source);schema_checks(admin)
+        with admin.transaction():
+            assert AUTH_SCHEMA.install(admin)
+            assert not AUTH_SCHEMA.install(admin)
+        authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="evidence-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);Q.ensure_schema(s);INTAKE.ensure_schema(s);GENERIC.ensure_schema(s)
@@ -990,7 +1059,7 @@ def main():
                 with patch.object(T,"now_str",lambda:STAMP),patch.object(Q,"_now",lambda:dt.datetime.fromisoformat(STAMP)),RuntimePool(root,ROLE,pw,max_size=1) as pool:
                     archive=make_archive(Path(tmp)/"knowledge.sqlite")
                     run(s,pool,admin,archive)
-                    with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer:
-                        run_writer(admin,writer,archive,Path(tmp))
+                    with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer, RuntimePool(root,"p3_approval_authorizer",authorizer_pw,max_size=3,timeout=5) as authorizer:
+                        run_writer(admin,writer,authorizer,archive,Path(tmp))
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],production_rows=0,production_approval_writes=0)),flush=True)
 if __name__=="__main__":main()

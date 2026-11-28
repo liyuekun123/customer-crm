@@ -16,6 +16,7 @@ ROLES={
     "usr_p3_manual_a":"p3_manual","usr_p3_manual_b":"p3_manual",
     "p3_evidence_reader":"p3_evidence",
     "p3_approval_writer":"p3_evidence",
+    "p3_approval_authorizer":"p3_evidence",
     "p3_budget_worker":"p3_budget","p3_budget_config":"p3_budget",
     "p3_config":"p3_security","p3_queue_a":"p3_qa","p3_queue_b":"p3_qb",
 }

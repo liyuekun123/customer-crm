@@ -9,7 +9,7 @@ human approval transaction and rollback boundary.
 from fastapi import HTTPException
 from approval_evidence_repository import EvidenceRepository
 from mailbox_identity_repository import IdentityRepository
-from approval_draft_persistence import APPROVE,HOLD
+from approval_draft_persistence import HOLD
 import email_outbox_service as EOS
 import multi_sales_mailbox as MAIL
 import multi_sales_original_approval_m634 as REVIEW
@@ -70,14 +70,10 @@ class Store(EvidenceRepository):
             VALUES(%s,%s,%s,%s,1,%s,%s) ON CONFLICT(account_id) DO NOTHING""",
             (account,payload["text"],payload["html"],payload["show_logo"],uid,stamp)).rowcount
     def bind_legacy_signature(self,row,uid,old,after,digest,stamp):
-        return self.conn.execute("""UPDATE email_outbox SET sender_identity_hash=%s,signature_snapshot_hash=%s,
-          content_hash=%s,updated_at=%s WHERE id=%s AND mailbox_account_id=%s AND sales_owner_user_id=%s
-          AND content_hash=%s AND approval_status!='approved'
-          AND sender_identity_hash IS NULL AND signature_snapshot_hash IS NULL
-          AND approved_content_hash IS NULL AND approved_at IS NULL AND scheduled_at IS NULL
-          AND email_mcp_msgid IS NULL AND smtp_message_id IS NULL AND sent_at IS NULL""",
-          (after["sender_identity_hash"],after["signature_snapshot_hash"],digest,stamp,row["id"],
-           row["mailbox_account_id"],uid,old)).rowcount
+        return int(self.conn.execute("SELECT rebind_human_approval(%s::uuid,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (self.authorization,uid,row["id"],row["mailbox_account_id"],old,
+             after["sender_identity_hash"],after["signature_snapshot_hash"],digest,stamp)).fetchone()[0])
+
     def rebind_tracking(self,row,old,new,uid):
         if self.conn.execute("""UPDATE email_engagement_manifests SET rendered_hash=%s
           WHERE email_id=%s AND rendered_hash=%s AND enabled=1 AND revoked_at_utc IS NULL
@@ -91,7 +87,7 @@ class Store(EvidenceRepository):
           VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",(entity,eid,field,old,new,uid,reason,stamp))
 
 
-def approve(pool,uid,eid,payload,*,knowledge,health_reader):
+def approve(pool,uid,eid,payload,*,authorization,knowledge,health_reader):
     """Trusted authenticated actor, not a client-supplied approved_by field."""
     WRITER._gate()
     WRITER._hash(payload.expected_content_hash)
@@ -106,6 +102,11 @@ def approve(pool,uid,eid,payload,*,knowledge,health_reader):
         digest=EOS.compute_content_hash(row)
         if row.get("content_hash")!=digest or payload.expected_content_hash!=digest:
             raise HTTPException(409,"邮件已变化，请刷新预览")
+        if not authorization or not conn.execute(
+            "SELECT bind_human_approval(%s::uuid,%s,%s,%s)",
+            (authorization,uid,eid,digest)).fetchone()[0]:
+            raise HTTPException(403,"缺少有效的本人审批授权")
+        store.authorization=authorization
         try:
             rebound=LEGACY.bind_in_approval(conn,uid,row,digest,repository=store,health_reader=health_reader)
         except ValueError as exc:
@@ -118,8 +119,8 @@ def approve(pool,uid,eid,payload,*,knowledge,health_reader):
         if not checks["business_checks_passed"] or checks["blocking_reasons"] or not checks["approval_enabled"]:
             raise HTTPException(409,"；".join(checks["blocking_reasons"][:8]) or "本人审批尚未开放")
         stamp=now_str()
-        sql,args=APPROVE.bind(dict(stamp=stamp,uid=uid,digest=digest,eid=eid,account=row["mailbox_account_id"]),dialect="postgresql")
-        if conn.execute(sql,args).rowcount!=1:
+        if not conn.execute("SELECT apply_human_approval(%s::uuid,%s,%s,%s,%s,%s)",
+            (authorization,uid,eid,row["mailbox_account_id"],digest,stamp)).fetchone()[0]:
             raise HTTPException(409,"邮件审批状态已被并发修改")
         current=store.mine(uid,eid)
         archived=FILES.archive_superseded_receipt(conn,current,uid,repository=store)
