@@ -12,6 +12,7 @@ from approval_evidence_repository import EvidenceRepository,TABLES
 import postgres_p3_approval_schema as APPROVAL_SCHEMA
 import postgres_p3_approval_authorization as AUTH_SCHEMA
 import postgres_p3_approval_replay as REPLAY_SCHEMA
+import postgres_p3_approval_lifecycle as LIFECYCLE
 from postgres_approval_transaction import approve,change_review_hold,Store
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_mailbox as MAIL
@@ -1185,6 +1186,81 @@ def run_writer(admin,pool,authorizer,archive,tmp):
     assert admin.execute("SELECT count(*) FROM personal_email_handoff_intents").fetchone()[0]==0
     print(json.dumps({"native_approval_transaction":counts,"fixture_approved":admin.execute("SELECT count(*) FROM email_outbox WHERE id LIKE 'tx-%' AND status='approved'").fetchone()[0]}),flush=True)
 
+def lifecycle_checks(admin,writer,authorizer,reader):
+    import hashlib,uuid,time,psycopg
+    old,consumed,live,recent=(uuid.uuid4() for _ in range(4))
+    fp=hashlib.sha256(b"retained replay fixture").hexdigest()
+    with admin.transaction():
+        assert LIFECYCLE.install(admin)
+        assert not LIFECYCLE.install(admin)
+        admin.execute("""INSERT INTO approval_request_authorizations
+          (token,actor,email_id,expected_digest,expires_at,consumed_at)
+          VALUES(%s,'fixture','old',%s,now()-interval '10 days',NULL),
+          (%s,'fixture','consumed',%s,now()-interval '9 days',now()-interval '8 days'),
+          (%s,'fixture','live',%s,now()+interval '1 hour',NULL),
+          (%s,'fixture','recent',%s,now()-interval '1 day',NULL)""",
+          (old,"a"*64,consumed,"b"*64,live,"c"*64,recent,"d"*64))
+        admin.execute("INSERT INTO approval_signed_requests VALUES(%s,%s,now()-interval '10 days')",
+                      (fp,int(time.time())-864000))
+    checks=1
+    for limit in (0,1001,True):
+        with admin.transaction():
+            try:LIFECYCLE.archive_expired(admin,limit=limit)
+            except ValueError:checks+=1
+            else:raise AssertionError("Invalid batch limit accepted")
+    class Undo(Exception):pass
+    for mutation in (
+        "ALTER TABLE approval_ticket_archive ADD COLUMN unexpected text",
+        "GRANT SELECT(token_hash) ON approval_ticket_archive TO p3_approval_writer",
+        "DELETE FROM approval_schema_versions WHERE version=4",
+    ):
+        try:
+            with admin.transaction():
+                admin.execute(mutation)
+                try:LIFECYCLE.archive_expired(admin)
+                except RuntimeError:checks+=1
+                else:raise AssertionError("Archive drift accepted")
+                raise Undo()
+        except Undo:pass
+    try:
+        with admin.transaction():
+            assert LIFECYCLE.archive_expired(admin,limit=1)==1
+            raise Undo()
+    except Undo:pass
+    assert admin.execute("SELECT count(*) FROM approval_ticket_archive").fetchone()[0]==0
+    assert admin.execute("SELECT count(*) FROM approval_request_authorizations WHERE token=%s",(old,)).fetchone()[0]==1
+    checks+=1
+    with admin.transaction():
+        assert LIFECYCLE.archive_expired(admin,limit=1)==1
+    assert admin.execute("SELECT count(*) FROM approval_ticket_archive").fetchone()[0]==1
+    checks+=1
+    with admin.transaction():
+        assert LIFECYCLE.archive_expired(admin,limit=1)==1
+        assert LIFECYCLE.archive_expired(admin,limit=1)==0
+    assert admin.execute("SELECT count(*) FROM approval_ticket_archive").fetchone()[0]==2
+    checks+=1
+    for token,was_consumed in ((old,False),(consumed,True)):
+        archived=admin.execute("SELECT actor,consumed_at FROM approval_ticket_archive WHERE token_hash=%s",
+                              (hashlib.sha256(str(token).encode()).hexdigest(),)).fetchone()
+        assert archived[0]=="fixture" and bool(archived[1])==was_consumed
+        assert not admin.execute("SELECT 1 FROM approval_request_authorizations WHERE token=%s",(token,)).fetchone()
+        checks+=1
+    assert admin.execute("SELECT count(*) FROM approval_request_authorizations WHERE token IN (%s,%s)",(live,recent)).fetchone()[0]==2
+    checks+=1
+    assert admin.execute("SELECT 1 FROM approval_signed_requests WHERE fingerprint=%s",(fp,)).fetchone()
+    with authorizer.transaction() as c:
+        assert c.execute("SELECT issue_signed_human_approval(%s,%s,%s,%s,%s)",
+                         (fp,int(time.time()),"fixture","old","a"*64)).fetchone()[0] is None
+    checks+=1
+    for pool in (writer,authorizer,reader):
+        try:
+            with pool.transaction() as c:
+                c.execute("SELECT * FROM approval_ticket_archive")
+        except psycopg.errors.InsufficientPrivilege:checks+=1
+        else:raise AssertionError("Archive exposed")
+    print(json.dumps({"approval_lifecycle_checks":checks}),flush=True)
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
@@ -1205,5 +1281,6 @@ def main():
                     run(s,pool,admin,archive)
                     with RuntimePool(root,"p3_approval_writer",writer_pw,max_size=3,timeout=5) as writer, RuntimePool(root,"p3_approval_authorizer",authorizer_pw,max_size=3,timeout=5) as authorizer:
                         run_writer(admin,writer,authorizer,archive,Path(tmp))
+                        lifecycle_checks(admin,writer,authorizer,pool)
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],production_rows=0,production_approval_writes=0)),flush=True)
 if __name__=="__main__":main()
