@@ -214,6 +214,15 @@ def run(admin,root,source):
             admin.execute("GRANT USAGE ON SCHEMA p3_task_claim TO p3_task_context_reader")
             admin.execute(sql.SQL("GRANT SELECT ON {} TO p3_task_context_reader").format(sql.SQL(",").join(map(sql.Identifier,CONTEXT_TABLES))))
             admin.execute("GRANT SELECT ON task_gates TO p3_task_context_reader")
+            from psycopg.types.json import Jsonb
+            import account_limit_config as LIMITS
+            capacity_config={"version":5,"mode":"mixed","modes":{"email":"per_account","whatsapp":"company","procurement_daily":"per_account","prospect_daily":"company"},
+                             "defaults":{"email":1,"whatsapp":2,"procurement_daily":12,"prospect_daily":50},"history":[]}
+            admin.execute("CREATE TABLE approval_runtime_config(id integer PRIMARY KEY CHECK(id=1),configured boolean NOT NULL,payload jsonb NOT NULL)")
+            admin.execute("INSERT INTO approval_runtime_config VALUES(1,true,%s)",(Jsonb(capacity_config),))
+            admin.execute("GRANT SELECT ON approval_runtime_config TO p3_task_context_reader")
+            admin.execute("GRANT SELECT(id,display_name,role,status) ON crm_users TO p3_task_context_reader")
+            admin.execute("GRANT SELECT(id,candidate_id,whatsapp,wa_lookup_status,wa_checked_at,wa_lookup_source) ON prospect_contacts TO p3_task_context_reader")
             for name,action,approval in (
                 ("review_ok","内部复核是否出现新项目",False),
                 ("review_mail","内部复核历史邮件",False),
@@ -288,6 +297,10 @@ def run(admin,root,source):
                         if typ:fields.update(rule_version="task-rule-v1",policy_json=json.dumps({"requires_approval":False}),requires_approval=0)
                         if state=="claimed":fields.update(claimed_by="old",lease_until=early)
                         add("tasks",**fields)
+                    for uid in ("q-owner-a","q-owner-b"):
+                        add("crm_users",id=uid,username=uid+"@example.invalid",display_name=uid,role="sales",status="active")
+                    for cid,uid in (("q08-capacity","q-owner-a"),("q11-approval","q-owner-a")):
+                        c.execute("UPDATE customers SET owner_user_id="+marker+" WHERE id="+marker,(uid,cid))
                     add("email_outbox",id="q-approval-fixture",customer_id="q11-approval",task_id="q11-approval",status="awaiting_approval",approval_status="awaiting_approval")
                     add("task_gates",id="q-gate-fixture",task_id="q13-gate",customer_id="q13-gate",gate_type="no_contact",gate_source="agent_initial_fixture",entered_at=due,last_checked_at=due,created_at=due,updated_at=due)
                 with admin.transaction():
@@ -299,21 +312,21 @@ def run(admin,root,source):
                 actual={x["id"]:x["queue"] for x in pgitems}
                 expected={"q00-early":"auto_due","q01-first":"auto_due","q02-second":"auto_due",
                     "q03-future":"auto_future","q04-paused":"paused","q05-missing":"blocked",
-                    "q06-retry":"auto_future","q07-stale":"stale","q08-capacity":"unadapted_dependency",
+                    "q06-retry":"auto_future","q07-stale":"stale","q08-capacity":"auto_future",
                     "q09-manual":"needs_human","q11-approval":"awaiting_approval","q12-expired":"blocked",
                     "q13-gate":"auto_future","q14-unknown":"unsupported"}
                 assert actual==expected,(actual,expected);checks+=1
                 assert [x["id"] for x in pgitems if x["queue"]=="auto_due"]==["q00-early","q01-first","q02-second"];checks+=1
                 with closing(db.get_conn(str(root/"queue-fixture.sqlite"))) as local:
                     db.init_db(local);populate(local,"?");local.commit()
-                    # Capacity lookup is deliberately unresolved in PG. Compare
-                    # the actual legacy queue results for all other rows.
-                    with patch.object(TWS.ABS,"check",return_value={"allowed":False}):
-                        old=TWS.queue_snapshot(conn=local)
-                    olditems=[x for x in old["items"] if x["id"] not in {"q08-capacity","q12-expired"}]
+                    # Private fixture configuration; never read or update the
+                    # actual application's file-based settings.
+                    LIMITS.path(local).write_text(json.dumps(capacity_config),encoding="utf-8")
+                    old=TWS.queue_snapshot(conn=local)
+                    olditems=[x for x in old["items"] if x["id"]!="q12-expired"]
                     assert [(x["id"],x["queue"]) for x in olditems]==[
                         (x["id"],x["queue"]) for x in pgitems
-                            if x["id"] not in {"q08-capacity","q12-expired"}];checks+=1
+                            if x["id"]!="q12-expired"];checks+=1
                     old_expired=next(x for x in old["items"] if x["id"]=="q12-expired")
                     pg_expired=next(x for x in pgitems if x["id"]=="q12-expired")
                     assert old_expired["queue"]==pg_expired["legacy_queue"]=="auto_due";checks+=1
@@ -324,6 +337,63 @@ def run(admin,root,source):
                 assert result["executed"] and result["task_id"]=="q01-first";checks+=1
                 assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE worker_run_id='queue-run'").fetchone()[0]==2;checks+=1
                 assert admin.execute("SELECT processing_state FROM p3_task_claim.tasks WHERE id='q12-expired'").fetchone()[0]=="claimed";checks+=1
+                from approval_repository import PostgresApprovalRepository
+                with reader_pool.transaction(read_only=True) as c:
+                    budget=PostgresApprovalRepository(c)
+                    a=TWS.ABS.check(c,"email",customer_id="q08-capacity",repository=budget)
+                    assert not a["allowed"] and a["remaining"]["email"]==0 and a["block_reason"]=="email_pending_approval_cap";checks+=1
+                    assert TWS.ABS.check(c,"whatsapp",customer_id="q08-capacity",repository=budget)["allowed"];checks+=1
+                    assert not TWS.ABS.check(c,"email",customer_id="q00-early",repository=budget)["allowed"];checks+=1
+                    assert TWS.ABS.check(c,"email",owner_user_id="q-owner-b",repository=budget)["allowed"];checks+=1
+                    try:budget.lock()
+                    except PermissionError:checks+=1
+                    else:raise AssertionError("Read-only capacity attempted reservation")
+                with admin.transaction():
+                    admin.execute("UPDATE p3_task_claim.email_outbox SET review_held_at=%s WHERE id='q-approval-fixture'",(due,))
+                assert next(x for x in queue.snapshot()["items"] if x["id"]=="q08-capacity")["queue"]=="auto_due";checks+=1
+                # Queue routing alone does not grant permission to run a draft
+                # or reclaim a state the claim repository does not support.
+                assert admin.execute("SELECT processing_state FROM p3_task_claim.tasks WHERE id='q08-capacity'").fetchone()[0]=="awaiting_capacity";checks+=1
+                from postgres_bounce_readiness import resume_evidence
+                def populate_bounce(c,marker):
+                    def add(table,**fields):
+                        c.execute("INSERT INTO "+table+"("+",".join(fields)+") VALUES("+",".join([marker]*len(fields))+")",tuple(fields.values()))
+                    for lane in ("missing","email","wa","lookup","ambiguous","foreign","unverified"):
+                        cid="b-"+lane
+                        add("customers",id=cid,name=cid,status="active")
+                        add("tasks",id=cid,customer_id=cid,action="检查退信并寻找替代联系人",kind="action",is_send=0,
+                            status="open",processing_state="needs_human",due_date=due,created_at=due,updated_at=due)
+                        if lane=="missing":continue
+                        add("email_bounces",id="bounce-"+lane,customer_id=cid,recipient="old@example.invalid",imap_folder="fixture",
+                            imap_uidvalidity="1",imap_uid=lane,match_status="applied",bounced_at=due,created_at=due)
+                        add("contacts",id="contact-"+lane,customer_id=cid,name="Synthetic",email="alt@example.invalid",
+                            verify_result="通过" if lane=="email" else "待核验",
+                            whatsapp="+15550100000" if lane in {"wa","lookup","ambiguous","foreign","unverified"} else None)
+                    add("events",id="b-history",customer_id="b-email",channel="email",direction="inbound",bounce_addr="blocked@example.invalid")
+                    add("contacts",id="b-blocked",customer_id="b-email",email="blocked@example.invalid",verify_result="通过",is_fallback=1)
+                    add("whatsapp_inbound",id="b-in",customer_id="b-wa",contact_id="contact-wa",phone_e164="+15550100000",message_key="b-in",match_status="imported")
+                    add("whatsapp_inbound",id="b-cross",customer_id="b-wa",contact_id="contact-foreign",phone_e164="+15550100000",message_key="b-cross",match_status="imported")
+                    for lane in ("lookup","ambiguous"):
+                        add("prospect_candidates",id="pc-"+lane,company_name="Synthetic",crm_customer_id="b-"+lane)
+                        for n in range(1 if lane=="lookup" else 2):
+                            add("prospect_contacts",id="pcontact-"+lane+str(n),candidate_id="pc-"+lane,whatsapp="+15550100000",wa_lookup_status="registered")
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO p3_task_claim,pg_catalog")
+                    populate_bounce(admin,"%s")
+                with closing(db.get_conn(str(root/"queue-fixture.sqlite"))) as local:
+                    populate_bounce(local,"?");local.commit()
+                    with reader_pool.transaction(read_only=True) as c:
+                        for lane in ("missing","email","wa","lookup","ambiguous","foreign","unverified"):
+                            tid="b-"+lane
+                            task=dict(c.execute("SELECT * FROM tasks WHERE id=%s",(tid,)).fetchone())
+                            actual=resume_evidence(c,task)
+                            expected=TWS._bounce_recovery_resume_evidence(local,task)
+                            assert actual==expected,(lane,actual,expected);checks+=1
+                            assert actual["ready"]==(lane in {"email","wa","lookup"});checks+=1
+                            if lane=="email":assert actual["contact_id"]=="contact-email";checks+=1
+                b_routes={x["id"]:x["queue"] for x in queue.snapshot()["items"] if x["id"].startswith("b-")}
+                assert b_routes=={"b-"+lane:("auto_due" if lane in {"email","wa","lookup"} else "needs_human") for lane in ("missing","email","wa","lookup","ambiguous","foreign","unverified")},b_routes;checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_task_claim.tasks WHERE id LIKE 'b-%' AND processing_state='needs_human'").fetchone()[0]==7;checks+=1
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():

@@ -5068,15 +5068,17 @@ def _bounce_recovery_evidence_fingerprint(
 
 
 def _bounce_recovery_resume_evidence(conn, task: dict) -> dict:
-    bounce = _task_bounce(conn, task)
+    return bounce_resume_from_evidence(
+        _task_bounce(conn,task),
+        lambda bounce:EBS.select_accepted_fallback_email(conn,str(task.get("customer_id") or ""),
+            str(bounce.get("recipient") or ""),preferred_contact_id=str(bounce.get("fallback_contact_id") or "") or None),
+        lambda:EBS.select_accepted_whatsapp_candidate(conn,str(task.get("customer_id") or "")))
+
+
+def bounce_resume_from_evidence(bounce,email_for,whatsapp_for):
     if not bounce:
         return {"ready": False, "reason": "missing_bounce_record"}
-    email = EBS.select_accepted_fallback_email(
-        conn,
-        str(task.get("customer_id") or ""),
-        str(bounce.get("recipient") or ""),
-        preferred_contact_id=str(bounce.get("fallback_contact_id") or "") or None,
-    )
+    email = email_for(bounce)
     if email.get("contact"):
         return {
             "ready": True,
@@ -5084,9 +5086,7 @@ def _bounce_recovery_resume_evidence(conn, task: dict) -> dict:
             "contact_id": email["contact"].get("id"),
             "rule": email.get("rule"),
         }
-    wa = EBS.select_accepted_whatsapp_candidate(
-        conn, str(task.get("customer_id") or "")
-    )
+    wa = whatsapp_for()
     if wa.get("contact"):
         return {
             "ready": True,

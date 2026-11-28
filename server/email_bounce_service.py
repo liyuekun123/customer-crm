@@ -387,18 +387,38 @@ def _accepted_whatsapp_evidence(
     customer_id: str,
     contact: dict[str, Any],
 ) -> dict[str, Any] | None:
+    def load(kind):
+        if kind=="inbound":
+            return conn.execute(
+                """SELECT id,phone_e164,event_id FROM whatsapp_inbound
+                   WHERE customer_id=? AND contact_id=? AND match_status='imported'
+                   ORDER BY updated_at DESC,id DESC""",
+                (customer_id,contact.get("id"))).fetchall()
+        if kind=="sent":
+            return conn.execute(
+                """SELECT id,phone_e164,sent_event_id FROM whatsapp_outbox
+                   WHERE customer_id=? AND contact_id=? AND status='sent'
+                   ORDER BY COALESCE(executed_at,updated_at,created_at) DESC,id DESC""",
+                (customer_id,contact.get("id"))).fetchall()
+        if kind=="lookup":
+            return conn.execute(
+                """SELECT pc.id,pc.candidate_id,pc.whatsapp,pc.wa_lookup_status,
+                          pc.wa_checked_at,pc.wa_lookup_source
+                   FROM prospect_contacts pc JOIN prospect_candidates p ON p.id=pc.candidate_id
+                   WHERE p.crm_customer_id=? AND pc.wa_lookup_status='registered'""",
+                (customer_id,)).fetchall()
+        raise ValueError("Unknown WhatsApp evidence")
+    return accepted_whatsapp_evidence_from_rows(contact,load)
+
+
+def accepted_whatsapp_evidence_from_rows(contact,load):
     digits = _phone_digits(contact.get("whatsapp"))
     if not 7 <= len(digits) <= 15:
         return None
 
     # Strongest evidence: a real imported inbound message bound to this exact
     # CRM contact and the exact stored WhatsApp number.
-    for row in conn.execute(
-        """SELECT id,phone_e164,event_id FROM whatsapp_inbound
-           WHERE customer_id=? AND contact_id=? AND match_status='imported'
-           ORDER BY updated_at DESC,id DESC""",
-        (customer_id, contact.get("id")),
-    ).fetchall():
+    for row in load("inbound"):
         if _phone_digits(row["phone_e164"]) == digits:
             return {
                 "kind": "imported_inbound",
@@ -408,12 +428,7 @@ def _accepted_whatsapp_evidence(
 
     # A confirmed sent record is also real channel evidence; draft/approved/
     # scheduled/failed states do not count.
-    for row in conn.execute(
-        """SELECT id,phone_e164,sent_event_id FROM whatsapp_outbox
-           WHERE customer_id=? AND contact_id=? AND status='sent'
-           ORDER BY COALESCE(executed_at,updated_at,created_at) DESC,id DESC""",
-        (customer_id, contact.get("id")),
-    ).fetchall():
+    for row in load("sent"):
         if _phone_digits(row["phone_e164"]) == digits:
             return {
                 "kind": "confirmed_sent",
@@ -426,14 +441,7 @@ def _accepted_whatsapp_evidence(
     # provenance marker when present; otherwise require an exact number match.
     notes = str(contact.get("notes") or "")
     marker = re.search(r"Prospect\s+(\S+)\s+/\s+contact\s+(\S+)", notes)
-    rows = conn.execute(
-        """SELECT pc.id,pc.candidate_id,pc.whatsapp,pc.wa_lookup_status,
-                  pc.wa_checked_at,pc.wa_lookup_source
-           FROM prospect_contacts pc
-           JOIN prospect_candidates p ON p.id=pc.candidate_id
-           WHERE p.crm_customer_id=? AND pc.wa_lookup_status='registered'""",
-        (customer_id,),
-    ).fetchall()
+    rows = load("lookup")
     matches = []
     for row in rows:
         if _phone_digits(row["whatsapp"]) != digits:
@@ -463,21 +471,23 @@ def select_accepted_whatsapp_candidate(
     This function never performs a number lookup and never converts phone ->
     WhatsApp. It consumes existing evidence only.
     """
-    role_rank = {"采购": 0, "R&D": 1, "老板": 2}
-    candidates: list[dict[str, Any]] = []
-    for raw in conn.execute(
+    rows=conn.execute(
         """SELECT * FROM contacts
            WHERE customer_id=? AND TRIM(IFNULL(whatsapp,''))<>''""",
         (customer_id,),
-    ).fetchall():
+    ).fetchall()
+    return select_accepted_whatsapp_from_contacts(rows,lambda contact:_accepted_whatsapp_evidence(
+        conn,customer_id=customer_id,contact=contact))
+
+
+def select_accepted_whatsapp_from_contacts(contacts,evidence_for):
+    role_rank = {"采购": 0, "R&D": 1, "老板": 2}
+    candidates: list[dict[str, Any]] = []
+    for raw in contacts:
         contact = dict(raw)
         if bool(contact.get("is_do_not_send")):
             continue
-        evidence = _accepted_whatsapp_evidence(
-            conn,
-            customer_id=customer_id,
-            contact=contact,
-        )
+        evidence = evidence_for(contact)
         if not evidence:
             continue
         contact["_wa_evidence"] = evidence

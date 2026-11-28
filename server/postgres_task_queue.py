@@ -3,6 +3,8 @@ from postgres_task_context import PrivateTaskContext
 from task_queue_queries import OPEN_TASKS_POSTGRES,PENDING_APPROVAL_POSTGRES,CURRENT_GATE_POSTGRES
 import task_work_service as TWS
 import task_gate_service as TGS
+from approval_repository import PostgresApprovalRepository
+from postgres_bounce_readiness import resume_evidence
 
 
 class UnadaptedQueueDependency(RuntimeError):
@@ -10,7 +12,7 @@ class UnadaptedQueueDependency(RuntimeError):
 
 
 def _unadapted(*args):
-    raise UnadaptedQueueDependency("Live capacity or bounce recovery evidence not adapted")
+    raise UnadaptedQueueDependency("Live bounce recovery evidence not adapted")
 
 
 class PrivateTaskQueue:
@@ -23,6 +25,7 @@ class PrivateTaskQueue:
         current=TWS._now(now)
         buckets={name:[] for name in (*TWS.QUEUE_BUCKETS,"unadapted_dependency")}
         with self.reader.pool.transaction(read_only=True) as c:
+            budget=PostgresApprovalRepository(c)
             for raw in c.execute(OPEN_TASKS_POSTGRES).fetchall():
                 task=dict(raw)
                 cls=TWS.classify_task(task)
@@ -31,7 +34,8 @@ class PrivateTaskQueue:
                     bucket=TWS.queue_bucket_from_evidence(task,cls,current,
                         pending_approval=lambda:bool(c.execute(PENDING_APPROVAL_POSTGRES,(tid,tid)).fetchone()[0]),
                         current_gate=lambda:TGS._decode(c.execute(CURRENT_GATE_POSTGRES,(tid,)).fetchone()),
-                        capacity_allowed=_unadapted,bounce_ready=_unadapted)
+                        capacity_allowed=lambda channel:TWS.ABS.check(c,channel,customer_id=task["customer_id"],repository=budget)["allowed"],
+                        bounce_ready=lambda:resume_evidence(c,task)["ready"])
                 except UnadaptedQueueDependency:
                     bucket="unadapted_dependency"
                 # An expired claim is not proof that a previous action was
