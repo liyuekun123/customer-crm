@@ -128,3 +128,29 @@ class PrivateTaskClaims:
             c.execute("""UPDATE task_claim_requests SET state='released',release_state=%s,retry_at=%s
                 WHERE token=%s""",(state,next_worker_at,token))
             return True
+
+    def _lifecycle(self,token,*,worker,run,request_id,operation,seconds=None,reason=None):
+        from psycopg.errors import CheckViolation
+        try:
+            with self.pool.transaction() as c:
+                result=c.execute("SELECT apply_task_lifecycle(%s,%s,%s,%s,%s,%s,%s)",
+                    (token,worker,run,request_id,operation,seconds,reason)).fetchone()[0]
+                if result is None:raise TaskClaimConflict("Task lease or state changed; reconcile first")
+                return result
+        except CheckViolation as exc:
+            raise TaskClaimConflict("Lifecycle operation rejected") from exc
+
+    def renew(self,token,*,worker,run,request_id,lease_seconds=300):
+        if type(lease_seconds) is not int or not 60<=lease_seconds<=3600:
+            raise ValueError("Invalid renewal duration")
+        return self._lifecycle(token,worker=worker,run=run,request_id=request_id,
+                               operation="renew",seconds=lease_seconds)
+
+    def complete_internal_review(self,token,*,worker,run,request_id,reason):
+        return self._lifecycle(token,worker=worker,run=run,request_id=request_id,
+                               operation="complete",reason=reason)
+
+    def quarantine_expired(self,token,*,worker,run,request_id,reason):
+        """Explicit reconciliation hold; never marks unknown effects successful."""
+        return self._lifecycle(token,worker=worker,run=run,request_id=request_id,
+                               operation="quarantine",reason=reason)

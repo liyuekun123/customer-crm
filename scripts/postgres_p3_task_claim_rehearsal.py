@@ -11,6 +11,7 @@ from postgres_isolated_rehearsal import cluster,PG
 from postgres_catalog_shape import verify_shape
 from postgres_runtime_pool import RuntimePool
 from task_claim_repository import PrivateTaskClaims,TaskClaimConflict
+import postgres_p3_task_lifecycle as LIFECYCLE
 
 ROLE="p3_task_claim"
 STAMP="2020-01-01 00:00:00"
@@ -59,10 +60,18 @@ def run(admin,root,source):
             ("locked","idle",None,STAMP,"c","internal_review",None,None),
             ("rollback","idle",None,STAMP,"c","internal_review",None,None),
             ("stale","idle",None,STAMP,"c","internal_review",None,None),
+            ("renew","idle",None,STAMP,"c","internal_review",None,None),
+            ("complete","idle",None,STAMP,"c","internal_review",None,None),
+            ("linked","idle",None,STAMP,"c","internal_review",None,None),
+            ("other_type","idle",None,STAMP,"c","contact_research",None,None),
+            ("audit_rollback","idle",None,STAMP,"c","internal_review",None,None),
+            ("terminal_race","idle",None,STAMP,"c","internal_review",None,None),
         ):
             admin.execute("""INSERT INTO tasks(id,customer_id,processing_state,next_worker_at,due_date,
                task_type,claimed_by,lease_until,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                (name,customer,state,retry,due,typ,worker,lease,STAMP))
+        LIFECYCLE.install(admin)
+        admin.execute("INSERT INTO email_outbox(id,customer_id,task_id,status) VALUES('fixture-linked','c','linked','cancelled')")
     checks=0
     def conflict(fn):
         nonlocal checks
@@ -134,6 +143,60 @@ def run(admin,root,source):
             else:raise AssertionError("Invalid defer time accepted")
         assert repo.release(retried["token"],worker="w",run="r",state="needs_human")
         assert claim(["rollback"],"after-human")["state"]=="empty";checks+=1
+        renewing=claim(["renew"],"renew-claim")["token"]
+        with pool.transaction(read_only=True) as c:
+            before=c.execute("SELECT lease_until FROM tasks WHERE id='renew'").fetchone()[0]
+        expiry=repo.renew(renewing,worker="w",run="r",request_id="renew-1",lease_seconds=600)
+        assert expiry>before;checks+=1
+        assert repo.renew(renewing,worker="w",run="r",request_id="renew-1",lease_seconds=600)==expiry;checks+=1
+        conflict(lambda:repo.renew(renewing,worker="w",run="r",request_id="renew-1",lease_seconds=601))
+        conflict(lambda:repo.renew(renewing,worker="w",run="old",request_id="renew-2"))
+        conflict(lambda:repo.quarantine_expired(renewing,worker="w",run="r",request_id="early",reason="still live"))
+        assert repo.release(renewing,worker="w",run="r")
+        conflict(lambda:repo.renew(renewing,worker="w",run="r",request_id="renew-3"))
+        conflict(lambda:repo.renew(token,worker="w",run="r",request_id="expired-renew"))
+        assert repo.quarantine_expired(token,worker="w",run="r",request_id="quarantine",reason="unknown execution outcome")=="needs_human";checks+=1
+        assert repo.quarantine_expired(token,worker="w",run="r",request_id="quarantine",reason="unknown execution outcome")=="needs_human";checks+=1
+        conflict(lambda:repo.release(token,worker="w",run="r"))
+        assert claim(["ready"],"quarantine-reclaim")["state"]=="empty";checks+=1
+        finished=claim(["complete"],"complete-claim")["token"]
+        assert repo.complete_internal_review(finished,worker="w",run="r",request_id="complete",reason="synthetic review verified")=="done";checks+=1
+        assert repo.complete_internal_review(finished,worker="w",run="r",request_id="complete",reason="synthetic review verified")=="done";checks+=1
+        conflict(lambda:repo.complete_internal_review(finished,worker="w",run="r",request_id="complete",reason="changed reason"))
+        conflict(lambda:repo.complete_internal_review(finished,worker="w",run="r",request_id="complete-again",reason="duplicate"))
+        for name in ("linked","other_type"):
+            t=claim([name],name+"-claim")["token"]
+            conflict(lambda:repo.complete_internal_review(t,worker="w",run="r",request_id=name+"-done",reason="not eligible"))
+        pending=claim(["audit_rollback"],"audit-claim")["token"]
+        # Force an actual database audit insertion failure, then prove
+        # task, request and operation ledger all retain their prior state.
+        with admin.transaction():
+            admin.execute("ALTER TABLE p3_task_claim.change_log ADD CONSTRAINT fixture_audit_failure CHECK(reason IS DISTINCT FROM 'fixture forced failure')")
+        conflict(lambda:repo.complete_internal_review(pending,worker="w",run="r",request_id="audit-failed",reason="fixture forced failure"))
+        with admin.transaction():
+            admin.execute("ALTER TABLE p3_task_claim.change_log DROP CONSTRAINT fixture_audit_failure")
+            assert admin.execute("SELECT status,processing_state FROM p3_task_claim.tasks WHERE id='audit_rollback'").fetchone()[0:2]==("open","claimed")
+            assert admin.execute("SELECT state FROM p3_task_claim.task_claim_requests WHERE token=%s",(pending,)).fetchone()[0]=="claimed"
+            assert not admin.execute("SELECT 1 FROM p3_task_claim.task_claim_operations WHERE operation_id='audit-failed'").fetchone()
+            checks+=1
+            assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE entity_id IN ('renew','ready','complete')").fetchone()[0]==3;checks+=1
+        for statement in ("INSERT INTO change_log(entity) VALUES('forbidden')",
+                          "DELETE FROM task_claim_operations","UPDATE task_claim_operations SET outcome='done'"):
+            try:
+                with pool.transaction() as c:c.execute(statement)
+            except errors.InsufficientPrivilege:checks+=1
+            else:raise AssertionError("Lifecycle audit is directly mutable")
+        racing=claim(["terminal_race"],"terminal-claim")["token"]
+        barrier=threading.Barrier(2)
+        def terminal_race(i):
+            barrier.wait()
+            try:
+                return repo.complete_internal_review(racing,worker="w",run="r",request_id="terminal-"+str(i),reason="fixture review")
+            except TaskClaimConflict:return None
+        with ThreadPoolExecutor(max_workers=2) as ex:results=list(ex.map(terminal_race,range(2)))
+        assert results.count("done")==1 and results.count(None)==1;checks+=1
+        assert admin.execute("SELECT count(*) FROM p3_task_claim.change_log WHERE entity_id='terminal_race'").fetchone()[0]==1;checks+=1
+        conflict(lambda:repo.renew(racing,worker="w",run="r",request_id="late-renewal"))
     print(json.dumps({"task_claim_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 def main():
