@@ -8,7 +8,7 @@ from unittest.mock import Mock,patch
 
 import agent_real_evaluation as E
 from agent_contracts import digest,canonical
-from agent_provider_adapter import bind_route,FUNCTION,STRUCTURED_SCHEMA,TransportFailure
+from agent_provider_adapter import bind_route,FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_DIRECT,TransportFailure
 from agent_eval_fixtures import cases
 from email_ai_provider import _codex_schema
 from test_agent_research_entrypoints import example
@@ -96,6 +96,26 @@ class RealEvaluationTests(unittest.TestCase):
         plan["knowledge_version"]="changed"
         with self.assertRaises(E.EvalError):
             E.Evaluation(self.root,plan,e.approval,authorize=self.auth,load_profile=lambda _:self.profile)
+
+    def test_direct_b_decoy_original_does_not_satisfy_fixture_evidence(self):
+        from dataclasses import replace
+        from test_agent_provider_adapter import emit_final,emit_calls
+        from test_agent_research_loop import call
+        c=replace(self.http,protocol=STRUCTURED_DIRECT)
+        for label,page,expected in (("original",0,"completed"),("decoy",1,"result_uncertain")):
+            e=self.eval(tracks=("B",),cohort=[c,self.native],run_id="direct-"+label)
+            url=self.case["pages"][page]["url"]
+            replies=[emit_calls(STRUCTURED_DIRECT,[call("open-1","open_webpage",url=url)]),
+                     emit_final(STRUCTURED_DIRECT,example(_codex_schema(self.case["task"])))]
+            with patch.object(E,"_post",side_effect=replies) as transport:
+                r=e.run(c.id,self.case["id"],"B")
+                self.assertEqual(r["state"],expected,r)
+                self.assertEqual(r["required_originals_present"],page==0)
+                self.assertEqual(r["fixture_reads"],1)
+                self.assertEqual(transport.call_count,2)
+                if page==1:
+                    self.assertEqual(r["reason"],"required_original_missing")
+                    self.assertIsNone(r["output"])
 
     def test_provider_rate_limit_holds_later_cells_but_not_other_models(self):
         ids=[c["id"] for c in cases()[:2]]

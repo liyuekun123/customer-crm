@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_contracts import Status, digest
-from agent_provider_adapter import FUNCTION, STRUCTURED_SCHEMA, TransportFailure
+from agent_provider_adapter import FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_DIRECT, TransportFailure
 from agent_procurement_finalization import finalize, inspect_candidates, FinalizationError
 from agent_research_loop import ResearchLoop, SessionJournal
 from test_agent_research_loop import req, build_tools, response
@@ -121,6 +121,25 @@ class ProcurementFinalizationTests(unittest.TestCase):
         self.assertFalse(report["business_result_admitted"])
         transport.assert_called_once()
         fetch.fetch.assert_called_once()
+
+    def test_direct_final_extra_fields_eligible_but_ambiguous_envelope_not_eligible(self):
+        bad=final()
+        bad["research"]["strategy_used"]="unexpected extra property"
+        raw=envelope({"content":json.dumps({"action":"final","tool_requests":[],"final_result":bad})})
+        r,prior,fetch,result=self.prior(STRUCTURED_DIRECT,raw=raw)
+        self.assertEqual(result.error_code,"schema_extra_fields")
+        transport=Mock(return_value=envelope({"content":json.dumps(final())}))
+        report=self.run_final(r,transport)
+        self.assertEqual(report["status"],"needs_review")
+        self.assertFalse(report["business_result_admitted"])
+        transport.assert_called_once()
+        with tempfile.TemporaryDirectory() as td:
+            self.root=Path(td)/"journal"
+            ambiguous=envelope({"content":'{"action":"final","action":"tool_requests","tool_requests":[],"final_result":{}}'})
+            r,*_=self.prior(STRUCTURED_DIRECT,raw=ambiguous)
+            transport=Mock()
+            with self.assertRaises(Exception):self.run_final(r,transport)
+            transport.assert_not_called()
 
     def test_timeout_child_never_replayed(self):
         r,*_=self.prior()

@@ -31,7 +31,7 @@ from email_ai_provider import _codex_schema, _task_instruction, resolve_codex_bi
 import provider_writing_policy as WRITING
 from polymer_application_knowledge import VERSION as KNOWLEDGE_VERSION
 
-VERSION="real-synthetic-eval-v1"
+VERSION="real-synthetic-eval-v2"
 HASH=re.compile(r"[a-f0-9]{64}")
 ID=re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 MAX_OUTPUT=3000
@@ -308,8 +308,16 @@ class Evaluation:
                          for k,v in result.research.get("source_index",{}).items()]
                 row.update(state=result.status.value,reason=result.error_code,output=result.business_result,
                     observed_sources=sources,usage=result.usage,fixture_searches=fixture.searches,fixture_reads=fixture.reads)
-                if row["state"]=="completed" and not any(s["type"] in ("public_original","official_original") for s in sources):
-                    row.update(state="result_uncertain",reason="no_opened_original",output=None)
+                if row["state"]=="completed":
+                    # This is a fixture-specific assessment, not a minimum
+                    # tool-count rule for actual CRM business tasks. A decoy
+                    # directory cannot substitute for the required original.
+                    opened={s["url"] for s in sources if s["type"] in ("public_original","official_original")}
+                    required=set(case["reference"]["required_evidence"])
+                    row["required_originals_present"]=required<=opened
+                    if not required<=opened:
+                        row.update(state="result_uncertain",
+                            reason="required_original_missing" if opened else "no_opened_original",output=None)
         except Exception as exc:
             row.update(state="result_uncertain",reason=getattr(exc,"code",type(exc).__name__),output=None)
         row["elapsed_seconds"]=round(time.monotonic()-start,3)

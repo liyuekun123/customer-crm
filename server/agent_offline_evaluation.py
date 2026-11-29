@@ -14,7 +14,7 @@ from pathlib import Path
 from html import escape
 from collections import Counter
 from agent_contracts import AgentRequest, Budget, Capability, Status, digest, canonical
-from agent_provider_adapter import bind_route, ProtocolAdapter, FUNCTION, STRUCTURED_OBJECT, STRUCTURED_SCHEMA
+from agent_provider_adapter import bind_route, ProtocolAdapter, FUNCTION, STRUCTURED_OBJECT, STRUCTURED_SCHEMA, STRUCTURED_DIRECT
 from agent_research_loop import ResearchLoop, ToolGateway
 from agent_runtime import AgentRuntime
 from agent_web_tools import WebTools, Fetched, WebToolError
@@ -117,9 +117,14 @@ class ScriptedMock:
             if self.protocol==FUNCTION:
                 msg.update(content=None,tool_calls=[{"id":call_id,"type":"function","function":{"name":name,"arguments":canonical(args)}}])
                 reason="tool_calls"
+            elif self.protocol==STRUCTURED_DIRECT:
+                msg["content"]=canonical({"action":"tool_requests","tool_requests":[{"id":call_id,"name":name,"arguments":args}],"final_result":None})
             else:msg["content"]=canonical({"action":"tool_requests","tool_requests":[{"id":call_id,"name":name,"arguments_json":canonical(args)}],"final_json":""})
         else:
-            msg["content"]=canonical(value) if self.protocol==FUNCTION else canonical({"action":"final","tool_requests":[],"final_json":canonical(value)})
+            if self.protocol==STRUCTURED_DIRECT:
+                msg["content"]=canonical({"action":"final","tool_requests":[],"final_result":value})
+            else:
+                msg["content"]=canonical(value) if self.protocol==FUNCTION else canonical({"action":"final","tool_requests":[],"final_json":canonical(value)})
         return canonical({"model":self.model,"choices":[{"message":msg,"finish_reason":reason}],
             "usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}})
 

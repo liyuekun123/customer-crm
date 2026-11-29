@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from agent_contracts import AgentRequest, Mode, canonical, digest
-from agent_provider_adapter import ProtocolError, strict_json, validate_value, received_usage
+from agent_provider_adapter import ProtocolError, strict_json, validate_value, received_usage, STRUCTURED_DIRECT
 from agent_research_loop import SessionJournal, _bounded_call
 from agent_session_receipt import SessionReceipts
 from agent_security import private_spool_guard, scan
@@ -105,6 +105,19 @@ def _received_invalid_final(raw,request,reason):
     if c.get("finish_reason")!="stop" or msg.get("role")!="assistant" or msg.get("tool_calls") or msg.get("refusal"):
         raise FinalizationError("prior_not_final")
     inner=msg.get("content")
+    if request.provider_route.protocol_version==STRUCTURED_DIRECT:
+        # Duplicate keys in a direct envelope cannot safely establish the
+        # action branch. Only an unambiguous, received final object with a
+        # business-schema extra field may enter this independent child.
+        obj=strict_json(inner)
+        if (not isinstance(obj,dict) or set(obj)!={"action","tool_requests","final_result"}
+            or obj["action"]!="final" or obj["tool_requests"]!=[]
+            or not isinstance(obj["final_result"],dict)):
+            raise FinalizationError("prior_not_final")
+        try:validate_value(obj["final_result"],request.business_schema)
+        except ProtocolError as exc:
+            if exc.code==reason=="schema_extra_fields":return
+        raise FinalizationError("prior_not_eligible_rejected_final")
     if request.provider_route.mode==Mode.STRUCTURED:
         obj=strict_json(inner)
         if not isinstance(obj,dict) or obj.get("action")!="final" or obj.get("tool_requests")!=[]:

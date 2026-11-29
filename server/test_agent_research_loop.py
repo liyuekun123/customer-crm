@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from agent_contracts import Budget, Capability, Status, canonical
-from agent_provider_adapter import FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_OBJECT, TransportFailure
+from agent_provider_adapter import FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_OBJECT, STRUCTURED_DIRECT, TransportFailure
 from agent_research_loop import ResearchLoop, ToolGateway, SessionJournal, LoopError
 from agent_runtime import AgentRuntime
 from agent_web_tools import WebTools
@@ -69,7 +69,7 @@ class ResearchLoopTests(unittest.TestCase):
                             isolated_test_enabled=True).run(r)
 
     def test_autonomous_research_and_final_all_protocols(self):
-        for proto in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT):
+        for proto in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT):
             with self.subTest(proto=proto):
                 r=req(proto,task_id="TASK-"+proto)
                 tools,backend,fetch=build_tools(r)

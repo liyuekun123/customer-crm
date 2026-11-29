@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock,patch
 import agent_model_admission as A
 from agent_contracts import Capability,digest
-from agent_provider_adapter import bind_route,FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT
+from agent_provider_adapter import bind_route,FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT
 from test_agent_contracts import request
 from email_ai_provider import _codex_schema
 
@@ -43,8 +43,8 @@ class ModelAdmissionTests(unittest.TestCase):
     def evaluate(self,record=None,r=None,lane=LANE,thresholds=T,now=NOW):
         return A.evaluate(r or self.r,lane,record or globals()["record"](r or self.r,lane),
                           thresholds=thresholds,verify=self.v,now=now)
-    def test_three_models_same_rules_and_no_automatic_production(self):
-        for i,proto in enumerate((FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT)):
+    def test_four_models_same_rules_and_no_automatic_production(self):
+        for i,proto in enumerate((FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT)):
             r=req("mock-provider-"+str(i),proto)
             self.reg.put(r,LANE,record(r))
             result=self.reg.check(r,LANE,thresholds=T,now=NOW)
