@@ -54,8 +54,9 @@ def park(conn,tid,customer,contact,reason):
     if not t or not addr or not customer.get('owner_user_id') or not FT.MARKER.search(t['note'] or '') or t['status']!='open' or t['processing_state']!='prospect_draft_running':return False
     return _record(conn,t,{'contact_id':contact['id'],'email':addr,'owner':customer.get('owner_user_id'),'addresses':[addr]},'waiting' if reason in WAIT else 'review',reason)
 
-def _safe(conn,t,c):
-    return bool(c and t['status']=='open' and t['task_type']=='first_touch' and not t['is_send'] and t['processing_state'] in ('needs_human','deferred','idle') and not c['excluded'] and not c['merged_into'] and len(FT.tasks(conn,c['id']))==1 and not FT.outboxes(conn,c['id']) and not FT.communication(conn,c['id']) and not G.current_gate(conn,t['id']) and (not t['lease_until'] or t['lease_until']<=now_str()) and FT.CLS.automatic_outreach_guard(conn,c['id'])['allowed'])
+def _safe(conn,t,c,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError('First touch connection mismatch')
+    return bool(c and t['status']=='open' and t['task_type']=='first_touch' and not t['is_send'] and t['processing_state'] in ('needs_human','deferred','idle') and not c['excluded'] and not c['merged_into'] and len(FT.tasks(conn,c['id'],repository=repository.procurement if repository else None))==1 and not FT.outboxes(conn,c['id'],repository=repository.procurement if repository else None) and not FT.communication(conn,c['id'],repository=repository.procurement if repository else None) and not (repository.open_task_gate(t['id']) if repository else G.current_gate(conn,t['id'])) and (not t['lease_until'] or t['lease_until']<=now_str()) and FT.CLS.automatic_outreach_guard(conn,c['id'],repository=repository.lifecycle if repository else None)['allowed'])
 
 def _legacy(conn,t,c):
     # Exact old automatic preflight failure only. No manual hold or uncertain writer receipt.

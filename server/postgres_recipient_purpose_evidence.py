@@ -3,7 +3,7 @@
 No new recovery seeding, contact MX write, draft replacement or remote receipt.
 Reuse original source/eligible/current decisions and canonical content hash.
 """
-from postgres_qev_gate import RecoveryEvidence, PurposeRecoveryEvidence, PurposeSeedEvidence, RecoveryDraftEvidence
+from postgres_qev_gate import RecoveryEvidence, PurposeRecoveryEvidence, PurposeSeedEvidence, RecoveryDraftEvidence, GenericPrewriteEvidence
 from qev_repository import QEVRepository
 import approval_evidence_repository as E
 from database_access import Statement
@@ -31,7 +31,7 @@ class PurposeEvidence:
     def __init__(self,conn,*,identity=None):
         self.conn=conn
         self.identity=identity if identity is not None else RecoveryEvidence(conn)
-        if type(self.identity) not in (RecoveryEvidence,PurposeRecoveryEvidence,PurposeSeedEvidence,RecoveryDraftEvidence) or self.identity.conn is not conn:
+        if type(self.identity) not in (RecoveryEvidence,PurposeRecoveryEvidence,PurposeSeedEvidence,RecoveryDraftEvidence,GenericPrewriteEvidence) or self.identity.conn is not conn:
             raise PermissionError("Purpose source identity mismatch")
         self.qev_repo=QEVRepository(conn,dialect="postgresql")
         for table in READS:self._relation(table)

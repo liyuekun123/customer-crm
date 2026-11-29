@@ -746,3 +746,10 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原默认邮箱、员工激活、邮箱归属/验证、签名快照哈希及用途恢复冻结账户比对，缺签名/缺默认邮箱拒绝；签名、容量配置、联系人和邮件只读，禁止读取凭证及潜客电话。原4193签名请求mock仍保留。输出admission_snapshot_passed仅代表已接入分支的只读检查，ai_authorized=false，不占位、不生成、不审批、不发送。
 - [x] 恢复专项235/235（新增33），原PG专项987、QEV账本30、gate53、Worker27，合计1332/1332；SQLite扩展核心253/253。扩展SQLite首次发现独立worktree缺未跟踪的provider_product_identity.json，原测试仅验证历史上下文，补充临时空技术注册表夹具并复测通过，不复制生产资料、不修改运行时缺文件行为。PG 154张映射业务表及隔离辅助表，0生产业务行、0真实外部调用，集群清理。原Step3/4物理投递8个既有失败本轮未重验或宣称修复。
 - [ ] 无旧稿且存在原first_touch依赖时明确拒绝，待迁移QDEP._safe/生命周期/任务门禁/原任务复用CAS；通用邮箱研究账本创建/更新、写稿占位和跨worker共享容量锁、原AI Writer及生成后重验、新旧稿/Intake/任务/审计原子事务仍未接通。下一阶段先完成这两条依赖分支及原子写入基础，不能以只读通过替代写稿授权。主分支754ed98待同步；不部署、不切换、不双写。
+
+#### P3-3D-10 原通用邮箱研究账本与首封任务复用资格（隔离阶段）
+- [x] 原GENERIC.before_new_cold_draft共用原期限、次数、联系人选择及fallback判定。独立p3_qev_prewrite角色仅能写lanjing_generic_prewrite_reviews的原创建列和state/updated_at；原用途恢复任务、客户归属、当前旧稿证据、选中联系人/QEV及暂停/每日尝试限制先核验。固定SQL使用原主键ON CONFLICT，复用QEV事务锁；原始Provider完成回执去重计数，不将调度尝试、失败或legacy回执计入。只读角色可复核已持久化账本，遇缺行或待更新状态仍明确拒绝；不调用AI、不写稿、不占审批位。
+- [x] 隔离PG与SQLite完整准入结果/账本字段对照，重复创建、独立完成回执上限、期限到期、具名采购出现、回滚、缺权限及禁止更改起始日期/删除账本/写邮件/联系人/任务/Provider审计均验证。测试初次发现本地夹具缺原receipt_source/receipt_id列，补齐测试表结构；未改变生产数据或表结构。
+- [x] 原PFT.tasks/outboxes/communication、QDEP.active/_safe、PROC.admission及CLS.automatic_outreach_guard共用；新增固定生命周期查询映射（显式投影、NULL顺序及文本ID C排序），不重写生命周期规则。原任务ID及note快照返回给后续事务，不提前写任务。验证单一可恢复原任务、原地址不符、人工后续备注、租约、发送标志、重复首封、客户暂停、低频复核、开放Gate、真实回复；PG/SQLite安全判断和生命周期结果对照。
+- [x] 恢复专项272/272（新增37）；原PG专项987、QEV账本30、gate53、Worker27，合计1369/1369；SQLite扩展核心280/280。0生产业务行、0真实外部调用；私有集群清理。夹具曾触发真实Gate CHECK及事件归属外键，改用合法Gate类型并保留合成事件至集群清理，未绕过约束。既有8项Step3/4物理投递失败本轮未重验。
+- [ ] 账本真实调度消费/其他写者一致性、生产RLS与角色认证尚未验收。首封任务实际CAS更新必须与新EML写入同事务，不单独提交；后续原写稿占位/共享审批容量锁、原AI Writer、生成后再核验、旧稿撤回/新稿/原任务/Intake/审计原子提交及故障恢复仍未完成。主分支6ba8fb0待同步，不部署、不切换、不双写。下一阶段按原方案进入原子写入基础和生成授权，不能将本轮只读快照当作写稿许可。

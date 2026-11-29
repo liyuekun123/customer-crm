@@ -30,6 +30,7 @@ ROLES={
     "p3_qev_purpose":"p3_prospect",
     "p3_qev_purpose_seed":"p3_prospect",
     "p3_qev_draft_reader":"p3_prospect",
+    "p3_qev_prewrite":"p3_prospect",
     "p3_identity_reader":"p3_evidence",
     "p3_cdc_replica":"p3_cdc",
     "p3_budget_worker":"p3_budget","p3_budget_config":"p3_budget",

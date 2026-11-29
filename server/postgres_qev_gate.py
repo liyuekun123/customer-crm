@@ -110,6 +110,10 @@ class RecoveryDraftEvidence(RecoveryEvidence):
     role = "p3_qev_draft_reader"
 
 
+class GenericPrewriteEvidence(RecoveryDraftEvidence):
+    role = "p3_qev_prewrite"
+
+
 def replay_intents(pool, *, configured_path, limit=200):
     """Replay the original gate only after current exact identity validation.
 

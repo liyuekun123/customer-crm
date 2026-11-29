@@ -5,7 +5,7 @@ The later write transaction must revalidate; snapshots do not reserve work.
 """
 import os
 import httpx
-from postgres_qev_gate import RecoveryDraftEvidence
+from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence
 from postgres_recipient_purpose_evidence import PurposeEvidence, READS, MAIL
 from postgres_qev_recovery import GRANTS as RECOVERY_GRANTS
 from mailbox_identity_repository import IdentityRepository
@@ -18,6 +18,10 @@ from approval_repository import PostgresApprovalRepository
 import approval_budget_service as BUDGET
 import multi_sales_email_policy as SENDER
 import lanjing_generic_recipient_review as GENERIC
+import prospect_first_touch_v3 as PFT
+import prospect_first_touch_qev as QDEP
+import prospect_procurement_first_v3 as PROC
+from postgres_recovery_lifecycle import LifecycleReadPort
 
 MAIL_FIELDS=MAIL+",created_at,updated_at"
 GRANTS={t:ops["SELECT"] for t,ops in RECOVERY_GRANTS.items() if "SELECT" in ops}
@@ -25,10 +29,14 @@ for t,cols in READS.items():
     if t not in GRANTS:GRANTS[t]=cols
     elif GRANTS[t] is not None:GRANTS[t]=",".join(dict.fromkeys((GRANTS[t]+","+cols).split(",")))
 GRANTS["email_outbox"]=",".join(dict.fromkeys((GRANTS["email_outbox"]+","+MAIL_FIELDS).split(",")))
-GRANTS["customers"]+=",country,source_ref"
+GRANTS["customers"]+=",country,source_ref,exclude_reason,stop_reason,stop_note,notes,last_touch_at"
 GRANTS["contacts"]+=",email_status"
-GRANTS["tasks"]+=",processing_state,next_worker_at,note,created_at,inferred_task_type"
-GRANTS["whatsapp_outbox"]+=",approval_status"
+GRANTS["tasks"]+=",processing_state,next_worker_at,note,created_at,inferred_task_type,trigger_at,updated_at,due_date"
+GRANTS["whatsapp_outbox"]+=",id,approval_status,updated_at"
+GRANTS["events"]+=",id,occurred_at_bj,channel"
+GRANTS["change_log"]+=",changed_at,new_value"
+GRANTS["sales_opportunities"]="id,customer_id,stage,updated_at"
+GRANTS["task_gates"]="task_id,status"
 GRANTS["approval_runtime_config"]="id,configured,payload"
 GRANTS["crm_user_preferences"]="user_id,default_email_account_id"
 GRANTS["email_account_signatures"]="account_id,signature_text,signature_html,version,show_logo"
@@ -37,11 +45,14 @@ GRANTS["prospect_contacts"]="id,candidate_id,email,name,job_title,department,sou
 GRANTS["prospect_evidence"]="id,candidate_id,evidence_type,source_url,created_at,raw_text"
 GRANTS["crm_procurement_research"]="customer_id,status,attempt_count,next_due_at,last_error,queries_json"
 GRANTS["crm_users"]="id,username,role,status,display_name"
+GRANTS["lanjing_generic_prewrite_reviews"]="customer_id,recipient,started_at,deadline_date,base_research_attempts,state,updated_at"
+GRANTS["provider_call_audit"]="customer_id,task_name,started_at,status,receipt_source,receipt_id"
+PREWRITE_WRITES={"INSERT":GRANTS["lanjing_generic_prewrite_reviews"],"UPDATE":"state,updated_at"}
 GRANTS["channel_accounts"]="id,company_id,channel,address_normalized,enabled,verification_status"
 GRANTS["user_channel_bindings"]="user_id,account_id,permission,active"
 GRANTS["mailbox_transport_profiles"]="mailbox_account_id,transport_key,status"
-# Not needed for the local preflight: no procurement/notification/event writes,
-# provider secrets, signatures or full account credentials.
+# Not needed for the local preflight: no notification/event writes,
+# provider secrets or full account credentials.
 for t in ("crm_notifications","crm_contact_recovery_events","crm_qev_api_evidence","crm_qev_api_audit"):
     GRANTS.pop(t,None)
 GRANTS={t:(",".join(dict.fromkeys(cols.split(","))) if cols else cols) for t,cols in GRANTS.items()}
@@ -77,9 +88,9 @@ class ProcurementReadPort(PromotionRepository):
     def _lookup(self,key,*args):
         self.port.identity._check()
         projections={"procurement_row":"crm_procurement_research","procurement_contacts":"contacts",
-                     "official_accepted_contact":"prospect_contacts"}
+                     "official_accepted_contact":"prospect_contacts","post_existing_tasks":"tasks","post_email_outbox":"email_outbox","post_whatsapp_outbox":"whatsapp_outbox"}
         allowed={"post_link_table","post_link","procurement_customer_source","procurement_held_tasks",
-                 "procurement_post","procurement_business_block","official_named_pages",*projections}
+                 "procurement_post","procurement_business_block","official_named_pages","post_inbound","post_inbound_events","post_communication",*projections}
         if key not in allowed:raise PermissionError("Procurement read-only query required")
         if key=="post_link_table":
             if args[0] not in ("prospect_candidates","crm_procurement_research","crm_qev_verifications"):
@@ -92,9 +103,11 @@ class ProcurementReadPort(PromotionRepository):
 
 
 class RecoveryDraftPort(PurposeEvidence):
+    evidence_type=RecoveryDraftEvidence
+    read_only="on"
     def __init__(self,conn):
-        super().__init__(conn,identity=RecoveryDraftEvidence(conn))
-        if conn.execute("SHOW transaction_read_only").fetchone()[0]!="on":
+        super().__init__(conn,identity=self.evidence_type(conn))
+        if conn.execute("SHOW transaction_read_only").fetchone()[0]!=self.read_only:
             raise PermissionError("Read-only recovery draft snapshot required")
         for table in GRANTS:self._relation(table)
         # The mapped schema has no legacy message_id column. If a future
@@ -105,7 +118,22 @@ class RecoveryDraftPort(PurposeEvidence):
             raise RuntimeError("Recovery draft projection requires message_id migration")
         self.identity_store=ReceiptIdentityStore(self)
         self.procurement=ProcurementReadPort(self)
+        self.lifecycle=LifecycleReadPort(self)
 
+    def _prewrite_row(self,cid,addr):
+        return self._read("SELECT "+GRANTS["lanjing_generic_prewrite_reviews"]+" FROM lanjing_generic_prewrite_reviews WHERE customer_id=%s AND recipient=%s",cid,addr).fetchone()
+    def prewrite_review(self,cid,addr,start,deadline,stamp):
+        row=self._prewrite_row(cid,addr)
+        if row is None:raise NotImplementedError("generic_prewrite_ledger_write_not_integrated")
+        return row
+    def completed_research(self,cid,start):
+        row=self._read("""SELECT COUNT(DISTINCT receipt_id) FROM provider_call_audit
+            WHERE customer_id=%s AND task_name='discover_procurement_contacts_v1'
+              AND started_at>=%s AND status='completed' AND receipt_source='new_codex_execution'
+              AND COALESCE(receipt_id,'')<>''""",cid,str(start or "")[:10]).fetchone()
+        return min(GENERIC.RESEARCH_ATTEMPT_LIMIT,max(0,int(row[0] or 0)))
+    def prewrite_ready(self,cid,addr,stamp):
+        raise NotImplementedError("generic_prewrite_ledger_write_not_integrated")
     def recipient(self,cid,email):
         return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE customer_id=%s AND lower(trim(email))=%s ORDER BY id COLLATE \"C\" LIMIT 1",cid,str(email or "").strip().lower()).fetchone()
     def eligible_contacts(self,cid):
@@ -113,12 +141,21 @@ class RecoveryDraftPort(PurposeEvidence):
     def recipient_used(self,cid,email):
         return self._read("""SELECT 1 FROM email_outbox WHERE customer_id=%s AND lower(trim(to_addr))=%s
           AND status IN ('draft','awaiting_approval','approved','scheduled','sending','sent','sent_archive_failed') LIMIT 1""",cid,str(email).strip().lower()).fetchone()
-    def has_first_touch_dependency(self,cid):
-        # Original PFT.tasks/outboxes scope, without fetching unrelated text.
-        if self._read("SELECT 1 FROM email_outbox WHERE customer_id=%s UNION ALL SELECT 1 FROM whatsapp_outbox WHERE customer_id=%s LIMIT 1",cid,cid).fetchone():
-            return False
-        return bool(self._read("""SELECT 1 FROM tasks WHERE customer_id=%s AND
-          (COALESCE(task_type,inferred_task_type)='first_touch' OR note LIKE 'agent_source=prospect:%%:initial' || chr(10) || '%%') LIMIT 1""",cid).fetchone())
+    def open_task_gate(self,tid):
+        return bool(self._read("SELECT 1 FROM task_gates WHERE task_id=%s AND status='open' LIMIT 1",tid).fetchone())
+    def first_touch_dependency(self,job,customer,person):
+        cid=job["customer_id"]
+        if PFT.outboxes(self.conn,cid,repository=self.procurement):return None
+        previous=PFT.tasks(self.conn,cid,repository=self.procurement)
+        if not previous:return None
+        if len(previous)!=1 or not QDEP.active(previous[0]) or not QDEP._safe(self.conn,previous[0],customer,repository=self):
+            raise RuntimeError("original_first_touch_dependency_not_ready")
+        dep=QDEP.active(previous[0])
+        if dep["email"]!=job["failed_email"] or dep["owner"]!=job["owner_user_id"]:
+            raise RuntimeError("original_first_touch_dependency_mismatch")
+        if not PROC.admission(self.conn,cid,person,repository=self.procurement,evidence=self.identity)["allowed"]:
+            raise RuntimeError("alternative_procurement_route_not_ready")
+        return previous[0]
     def job(self,jid):return self._read("SELECT * FROM crm_contact_recovery_jobs WHERE id=%s",jid).fetchone()
     def writing_contact(self,job):
         return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE id=%s AND customer_id=%s",job["selected_contact_id"],job["customer_id"]).fetchone()
@@ -146,6 +183,48 @@ class RecoveryDraftPort(PurposeEvidence):
           LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=c.id
           WHERE e.id=%s AND e.sales_owner_user_id=%s AND e.mailbox_account_id=%s
           AND b.permission='owner' AND b.active=1 LIMIT 2""",eid,uid,account).fetchall()
+
+
+class GenericPrewritePort(RecoveryDraftPort):
+    """Only the original durable generic-recipient ledger is writable."""
+    evidence_type=GenericPrewriteEvidence
+    read_only="off"
+    def prewrite_review(self,cid,addr,start,deadline,stamp):
+        row=self._read("SELECT attempt_count FROM crm_procurement_research WHERE customer_id=%s",cid).fetchone()
+        self._read("""INSERT INTO lanjing_generic_prewrite_reviews
+            (customer_id,recipient,started_at,deadline_date,base_research_attempts,state,updated_at)
+            VALUES(%s,%s,%s,%s,%s,'research',%s) ON CONFLICT(customer_id,recipient) DO NOTHING""",
+            cid,addr,start,deadline,max(0,int(row[0] or 0)) if row else 0,stamp)
+        return self._prewrite_row(cid,addr)
+    def prewrite_ready(self,cid,addr,stamp):
+        self._read("""UPDATE lanjing_generic_prewrite_reviews SET state='fallback_ready',updated_at=%s
+            WHERE customer_id=%s AND recipient=%s AND state='research'""",stamp,cid,addr)
+
+
+def prepare_generic_isolated(pool,job_id,*,today=None):
+    """Commit the original prewrite ledger only; no draft or external call."""
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated generic prewrite only")
+    with pool.transaction(read_only=True) as c:
+        GenericPrewriteEvidence(c)
+        if missing_prerequisites(c,"qev_prewrite"):raise PermissionError("Missing generic prewrite privileges")
+    with pool.transaction() as c:
+        port=GenericPrewritePort(c)
+        port.qev_repo.admission_lock()
+        row=port.job(job_id)
+        if not row or row["verification_reason"]!=P.REASON or row["state"] not in ("ready_for_draft","existing_email_protected") or row["new_email_id"]:
+            raise RuntimeError("recovery_not_ready")
+        job=dict(row)
+        customer=port.customer(job["customer_id"])
+        if not customer or customer["owner_user_id"]!=job["owner_user_id"] or customer["excluded"] or customer["merged_into"] or not P.current(c,job,repository=port):
+            raise RuntimeError("recipient_purpose_source_or_customer_changed")
+        from temporary_delivery_policy import PAUSE_MARKER
+        if port.qev_repo.query("recovery_pause",job["customer_id"],PAUSE_MARKER+"%").fetchone():
+            raise RuntimeError("mailbox_full_research_review_required")
+        if job["last_draft_date"]==R.nowstr()[:10] and int(job["draft_attempts"] or 0)>=1:
+            raise RuntimeError("one_generation_attempt_per_day")
+        person=R._revalidated_writing_contact(c,job,repository=port)
+        gate=GENERIC.before_new_cold_draft(c,job["customer_id"],person["email"],today=today,repository=port)
+        return {**gate,"ai_authorized":False,"created":False,"sent":False}
 
 
 def inspect_isolated(pool,job_id,*,transport,key):
@@ -185,15 +264,16 @@ def _inspect(pool,job_id,*,transport,key,admission):
             receipt_fn=lambda conn,uid,eid:STEP4.receipt(conn,uid,eid,transport=transport,key=key,repository=port))
         extra={}
         if admission:
-            if not old and port.has_first_touch_dependency(job["customer_id"]):
-                raise NotImplementedError("original_first_touch_dependency_write_not_integrated")
+            prior_task=port.first_touch_dependency(job,customer,person) if not old else None
             budget=BUDGET.check(c,"email",customer_id=job["customer_id"],repository=PostgresApprovalRepository(c))
             if not budget["allowed"]:raise RuntimeError("approval_cap_reached")
             sender=SENDER.ai_sender_context(c,job["customer_id"],repository=port.identity_store)
             if not sender or sender["user_id"]!=job["owner_user_id"] or (job["verification_reason"]==P.REASON and old and sender["mailbox_account_id"]!=old["mailbox_account_id"]):
                 raise RuntimeError("recovery_frozen_sender_unavailable")
             extra={"admission_snapshot_passed":True,"sender_binding":{k:sender[k] for k in ("user_id","mailbox_account_id","signature_hash")},
-                   "approval_remaining":budget["remaining"]["email"]}
+                   "approval_remaining":budget["remaining"]["email"],
+                   "original_task_id":prior_task["id"] if prior_task else None,
+                   "original_task_note":prior_task["note"] if prior_task else None}
         return {**extra,"local_checks_passed":True,"job_id":job_id,"selected_contact_id":person["id"],
             "old_email_id":old["id"] if old else None,"old_content_hash":old["content_hash"] if old else None,
             "old_updated_at":old["updated_at"] if old else None,"signed_mock_not_found":bool(old),

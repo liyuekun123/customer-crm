@@ -524,8 +524,15 @@ def run(admin,root,source):
                 draft_role=RecoveryDraftEvidence.role
                 draft_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,draft_password,role=draft_role,grants={t:{"SELECT":cols} for t,cols in DRAFT_READS.items()})
+                from postgres_recovery_draft_preflight import PREWRITE_WRITES,prepare_generic_isolated
+                from postgres_qev_gate import GenericPrewriteEvidence
+                prewrite_role=GenericPrewriteEvidence.role
+                prewrite_password=secrets.token_urlsafe(32)
+                prewrite_grants={t:{"SELECT":cols} for t,cols in DRAFT_READS.items()}
+                prewrite_grants["lanjing_generic_prewrite_reviews"].update(PREWRITE_WRITES)
+                install_fixture_role(admin,root,prewrite_password,role=prewrite_role,grants=prewrite_grants)
                 with admin.transaction():
-                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader")
+                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite")
                 def bind_fixture(c,m):
                     c.execute("UPDATE crm_users SET username="+m+" WHERE id='usr_recovery_fixture'",("fixture-recovery@lanjingchemical.com",))
                     c.execute("UPDATE channel_accounts SET company_id='LANJING',address_normalized="+m+" WHERE id='mail-fixture'",("fixture-recovery@lanjingchemical.com",))
@@ -693,6 +700,66 @@ def run(admin,root,source):
                             try:GENERIC.before_new_cold_draft(c,"research","info@research.example.invalid",repository=port)
                             except NotImplementedError as exc:assert "generic_prewrite_ledger_write_not_integrated" in str(exc);checks+=1
                             else:raise AssertionError("Unintegrated generic ledger allowed")
+                        # Original durable generic prewrite ledger, exact
+                        # synthetic purpose job, no provider or draft writes.
+                        from datetime import date
+                        both("UPDATE contacts SET is_do_not_send=1 WHERE id='purpose-buyer'")
+                        both("UPDATE crm_contact_recovery_jobs SET selected_contact_id='purpose-info' WHERE customer_id='purpose'")
+                        with open_runtime(postgres_root=root,postgres_role=prewrite_role,postgres_password=prewrite_password,postgres_schema_contract=contract,max_size=1) as prewrite_pool:
+                            def prep(day):
+                                pg=prepare_generic_isolated(prewrite_pool,jid,today=day)
+                                sq=GENERIC.before_new_cold_draft(local,"purpose","info@purpose.example.invalid",today=day);local.commit()
+                                assert pg=={**sq,"ai_authorized":False,"created":False,"sent":False},(pg,sq)
+                                return pg
+                            start=date(2026,11,30)
+                            from postgres_recovery_draft_preflight import GenericPrewritePort
+                            try:
+                                with prewrite_pool.transaction() as c:
+                                    port=GenericPrewritePort(c)
+                                    port.qev_repo.admission_lock()
+                                    assert not GENERIC.before_new_cold_draft(c,"purpose","info@purpose.example.invalid",today=start,repository=port)["allowed"]
+                                    raise RuntimeError("fixture_rollback")
+                            except RuntimeError as exc:assert str(exc)=="fixture_rollback"
+                            with prewrite_pool.transaction(read_only=True) as c:
+                                assert not c.execute("SELECT 1 FROM lanjing_generic_prewrite_reviews WHERE customer_id='purpose'").fetchone();checks+=1
+                            assert not prep(start)["allowed"];checks+=1
+                            assert not prep(start)["allowed"];checks+=1
+                            with prewrite_pool.transaction(read_only=True) as c:
+                                assert c.execute("SELECT count(*) FROM lanjing_generic_prewrite_reviews WHERE customer_id='purpose'").fetchone()[0]==1;checks+=1
+                                assert c.execute("SELECT started_at,deadline_date,base_research_attempts,state FROM lanjing_generic_prewrite_reviews WHERE customer_id='purpose'").fetchone()[:]==tuple(local.execute("SELECT started_at,deadline_date,base_research_attempts,state FROM lanjing_generic_prewrite_reviews WHERE customer_id='purpose'").fetchone());checks+=1
+                            # Scheduler retries and duplicate receipts are not
+                            # independent completed AI research attempts.
+                            for column in ("receipt_source","receipt_id"):
+                                if column not in {r["name"] for r in local.execute("PRAGMA table_info(provider_call_audit)")}:local.execute("ALTER TABLE provider_call_audit ADD COLUMN "+column+" TEXT")
+                            local.commit()
+                            for n,receipt,status,source in ((1,"fixture-receipt","completed","new_codex_execution"),(2,"fixture-receipt","completed","new_codex_execution"),(3,"other","failed","new_codex_execution"),(4,"legacy","completed","legacy")):
+                                both("INSERT INTO provider_call_audit(id,customer_id,task_name,prompt_version,provider_mode,skill_routing_version,status,started_at,receipt_source,receipt_id) VALUES(?,'purpose','discover_procurement_contacts_v1','fixture','codex','fixture',?,?,?,?)",("fixture-prewrite-"+str(n),status,STAMP,source,receipt))
+                            assert prep(start)["attempts"]==1;checks+=1
+                            # A later named route still takes precedence.
+                            both("UPDATE contacts SET is_do_not_send=0 WHERE id='purpose-buyer'")
+                            assert not prep(start)["allowed"];checks+=1
+                            both("UPDATE contacts SET is_do_not_send=1 WHERE id='purpose-buyer'")
+                            # Deadline fallback and independent receipt-count fallback.
+                            assert prep(date(2026,12,4))["allowed"];checks+=1
+                            both("UPDATE lanjing_generic_prewrite_reviews SET state='research' WHERE customer_id='purpose'")
+                            both("INSERT INTO provider_call_audit(id,customer_id,task_name,prompt_version,provider_mode,skill_routing_version,status,started_at,receipt_source,receipt_id) VALUES('fixture-prewrite-5','purpose','discover_procurement_contacts_v1','fixture','codex','fixture','completed',?,'new_codex_execution','fixture-second-receipt')",(STAMP,))
+                            assert prep(start)["allowed"];checks+=1
+                            with prewrite_pool.transaction(read_only=True) as c:
+                                assert c.execute("SELECT state FROM lanjing_generic_prewrite_reviews WHERE customer_id='purpose'").fetchone()[0]=="fallback_ready";checks+=1
+                            with draft_pool.transaction(read_only=True) as c:
+                                assert GENERIC.before_new_cold_draft(c,"purpose","info@purpose.example.invalid",today=date(2026,12,4),repository=RecoveryDraftPort(c))["allowed"];checks+=1
+                            for sql in ("DELETE FROM lanjing_generic_prewrite_reviews","UPDATE lanjing_generic_prewrite_reviews SET started_at='2000-01-01'","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='cancelled'","UPDATE crm_contact_recovery_jobs SET state='completed'","UPDATE provider_call_audit SET status='completed'"):
+                                try:
+                                    with prewrite_pool.transaction() as c:c.execute(sql)
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Unexpected ledger permission "+sql)
+                            with admin.transaction():admin.execute("REVOKE UPDATE(state) ON p3_prospect.lanjing_generic_prewrite_reviews FROM p3_qev_prewrite")
+                            try:prepare_generic_isolated(prewrite_pool,jid,today=start)
+                            except PermissionError:checks+=1
+                            else:raise AssertionError("Missing ledger permission accepted")
+                            with admin.transaction():admin.execute("GRANT UPDATE(state) ON p3_prospect.lanjing_generic_prewrite_reviews TO p3_qev_prewrite")
+                        both("UPDATE contacts SET is_do_not_send=0 WHERE id='purpose-buyer'")
+                        both("UPDATE crm_contact_recovery_jobs SET selected_contact_id='purpose-buyer' WHERE customer_id='purpose'")
                         # Nonzero real pending count, held drafts excluded,
                         # another employee consumes only company-mode capacity.
                         usage=BUDGET.pending_usage(local)
@@ -724,9 +791,50 @@ def run(admin,root,source):
                         assert admit()["admission_snapshot_passed"];checks+=1
                         with admin.transaction():
                             admin.execute("INSERT INTO p3_prospect.tasks(id,customer_id,status,task_type,is_send) VALUES('ready-dependency','ready','open','first_touch',0)")
-                        reject("original_first_touch_dependency_write_not_integrated",ids["ready"]);checks+=1
-                        with admin.transaction():admin.execute("DELETE FROM p3_prospect.tasks WHERE id='ready-dependency'")
+                        reject("original_first_touch_dependency_not_ready",ids["ready"]);checks+=1
+                        local.execute("INSERT INTO tasks(id,customer_id,status,task_type,is_send) VALUES('ready-dependency','ready','open','first_touch',0)");local.commit()
+                        import prospect_first_touch_qev as QDEP
+                        import customer_lifecycle_service as CLS
+                        note="agent_source=prospect:fixture:initial\n"+QDEP.PREFIX+json.dumps({"state":"alternative","owner":"usr_recovery_fixture","email":addr("ready"),"contact_id":"ready-old","addresses":[addr("ready")]})
+                        both("UPDATE tasks SET note=?,processing_state='deferred' WHERE id='ready-dependency'",(note,))
+                        def safe_compare():
+                            with draft_pool.transaction(read_only=True) as c:
+                                port=RecoveryDraftPort(c)
+                                t=port.procurement._lookup("post_existing_tasks","ready").fetchone()
+                                customer=port.customer("ready")
+                                pg=QDEP._safe(c,t,customer,repository=port)
+                                sq=QDEP._safe(local,local.execute("SELECT * FROM tasks WHERE id='ready-dependency'").fetchone(),local.execute("SELECT * FROM customers WHERE id='ready'").fetchone())
+                                assert pg==sq,(pg,sq)
+                                assert CLS.automatic_outreach_guard(c,"ready",repository=port.lifecycle)==CLS.automatic_outreach_guard(local,"ready")
+                                return pg
+                        assert safe_compare();checks+=1
+                        snap=admit(ids["ready"]);assert snap["original_task_id"]=="ready-dependency" and snap["original_task_note"]==note and not snap["ai_authorized"];checks+=1
+                        for sql,undo in (
+                            ("UPDATE tasks SET lease_until='2099-01-01' WHERE id='ready-dependency'","UPDATE tasks SET lease_until=NULL WHERE id='ready-dependency'"),
+                            ("UPDATE tasks SET is_send=1 WHERE id='ready-dependency'","UPDATE tasks SET is_send=0 WHERE id='ready-dependency'"),
+                            ("UPDATE customers SET status='暂停' WHERE id='ready'","UPDATE customers SET status='待背调' WHERE id='ready'"),
+                            ("INSERT INTO tasks(id,customer_id,status,task_type,is_send) VALUES('duplicate-dependency','ready','open','first_touch',0)","DELETE FROM tasks WHERE id='duplicate-dependency'"),
+                            ("INSERT INTO tasks(id,customer_id,status,task_type,is_send) VALUES('low-frequency-dependency','ready','open','low_frequency_review',0)","DELETE FROM tasks WHERE id='low-frequency-dependency'")):
+                            both(sql);assert not safe_compare();checks+=1
+                            reject("original_first_touch_dependency_not_ready",ids["ready"]);checks+=1
+                            both(undo)
+                        both("INSERT INTO task_gates(id,task_id,customer_id,gate_type,gate_source,entered_at,last_checked_at,created_at,updated_at) VALUES('ready-gate','ready-dependency','ready','no_valid_email','fixture',?,?,?,?)",(STAMP,STAMP,STAMP,STAMP))
+                        assert not safe_compare();checks+=1
+                        reject("original_first_touch_dependency_not_ready",ids["ready"]);checks+=1
+                        both("DELETE FROM task_gates WHERE id='ready-gate'")
+                        both("UPDATE tasks SET note=? WHERE id='ready-dependency'",(note+"\noperator hold",))
+                        reject("original_first_touch_dependency_not_ready",ids["ready"]);checks+=1
+                        both("UPDATE tasks SET note=? WHERE id='ready-dependency'",(note.replace(addr("ready"),"wrong@ready.example.invalid"),))
+                        reject("original_first_touch_dependency_mismatch",ids["ready"]);checks+=1
+                        both("UPDATE tasks SET note=? WHERE id='ready-dependency'",(note,))
+                        assert admit(ids["ready"])["original_task_id"]=="ready-dependency";checks+=1
+                        both("DELETE FROM tasks WHERE id='ready-dependency'")
                         assert admit(ids["ready"])["admission_snapshot_passed"];checks+=1
+                        both("INSERT INTO tasks(id,customer_id,status,task_type,is_send,processing_state,note) VALUES('ready-dependency','ready','open','first_touch',0,'deferred',?)",(note,))
+                        both("INSERT INTO events(id,customer_id,channel,direction,event_type,occurred_at_bj) VALUES('ready-reply','ready','email','inbound','reply',?)",(STAMP,))
+                        assert not safe_compare();checks+=1
+                        reject("original_first_touch_dependency_not_ready",ids["ready"]);checks+=1
+                        # Preserve the synthetic inbound event and attribution until cluster teardown.
                     for sql in ("UPDATE email_outbox SET status='cancelled'","UPDATE contacts SET email='other@example.invalid'","UPDATE crm_contact_recovery_jobs SET state='completed'","SELECT credential_ref FROM mailbox_transport_profiles","SELECT credential_ref FROM crm_users","SELECT email FROM crm_qev_api_audit","UPDATE approval_runtime_config SET configured=false","UPDATE email_account_signatures SET signature_text='changed'","SELECT phone FROM prospect_contacts"):
                         try:
                             with draft_pool.transaction() as c:c.execute(sql)

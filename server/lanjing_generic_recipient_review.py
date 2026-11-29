@@ -424,7 +424,8 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
     """
     if repository is not None:
         from postgres_recovery_draft_preflight import RecoveryDraftPort
-        if type(repository) is not RecoveryDraftPort or repository.conn is not conn:
+        from postgres_recovery_draft_preflight import GenericPrewritePort
+        if type(repository) not in (RecoveryDraftPort,GenericPrewritePort) or repository.conn is not conn:
             raise PermissionError("Isolated recipient admission port required")
     if mailbox_kind_for_customer(conn,customer_id,address,repository=repository)=="sales":
         return {"allowed":False,"decision":"sales_referral_prohibited",
@@ -446,30 +447,29 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
     # never introduce persistent prewrite state in a legacy database.
     import multi_sales_email_policy as SENDER
     if result["kind"]=="info" and SENDER.native_employee_drafts_enabled():
-        if repository is not None:
-            # The original fallback path creates/updates a durable ledger.
-            # A read-only rehearsal cannot pretend that transition occurred.
-            raise NotImplementedError("generic_prewrite_ledger_write_not_integrated")
-        ensure_schema(conn)
+        if repository is None:ensure_schema(conn)
         addr=str(address or "").strip().lower()
         from db import now_str
         stamp=now_str()
-        conn.execute(
-            """INSERT OR IGNORE INTO lanjing_generic_prewrite_reviews
-               (customer_id,recipient,started_at,deadline_date,
-                base_research_attempts,state,updated_at)
-               VALUES (?,?,?,?,?,'research',?)""",
-            (customer_id,addr,day.isoformat(),_deadline(day).isoformat(),
-             _research_count(conn,customer_id),stamp))
-        row=conn.execute(
-            """SELECT * FROM lanjing_generic_prewrite_reviews
-               WHERE customer_id=? AND recipient=?""",
-            (customer_id,addr)).fetchone()
-        attempts=_completed_ai_research_count(
-            conn,customer_id,row["started_at"])
+        if repository is not None:
+            row=repository.prewrite_review(customer_id,addr,day.isoformat(),_deadline(day).isoformat(),stamp)
+        else:
+            conn.execute(
+                """INSERT OR IGNORE INTO lanjing_generic_prewrite_reviews
+                   (customer_id,recipient,started_at,deadline_date,
+                    base_research_attempts,state,updated_at)
+                   VALUES (?,?,?,?,?,'research',?)""",
+                (customer_id,addr,day.isoformat(),_deadline(day).isoformat(),
+                 _research_count(conn,customer_id),stamp))
+            row=conn.execute(
+                """SELECT * FROM lanjing_generic_prewrite_reviews
+                   WHERE customer_id=? AND recipient=?""",
+                (customer_id,addr)).fetchone()
+        attempts=(repository.completed_research(customer_id,row["started_at"])
+                  if repository is not None else _completed_ai_research_count(conn,customer_id,row["started_at"]))
         decision=evaluate(conn,customer_id,addr,today=day,
                           created_at=row["started_at"],
-                          research_attempts=attempts)
+                          research_attempts=attempts,repository=repository)
         if decision["decision"]=="review_named_replacement":
             return {"allowed":False,**decision,"provider_called":False}
         limit_met=(day.isoformat()>=row["deadline_date"] or
@@ -480,7 +480,9 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
                     "deadline_date":row["deadline_date"],
                     "attempts":attempts,"provider_called":False,
                     "reason":"generic_recipient_research_before_copy"}
-        if row["state"]=="research":
+        if row["state"]=="research" and repository is not None:
+            repository.prewrite_ready(customer_id,addr,stamp)
+        elif row["state"]=="research":
             conn.execute(
                 """UPDATE lanjing_generic_prewrite_reviews
                    SET state='fallback_ready',updated_at=?
