@@ -134,13 +134,14 @@ class PublicHTTPS:
     Each hop checks the deadline before connecting or reading more data.
     """
     def __init__(self, *, resolver=_addresses, connection=NETWORK.PinnedHTTPSConnection,
-                 clock=time.monotonic, timeout=MAX_SECONDS):
+                 clock=time.monotonic, timeout=MAX_SECONDS, attempt_hook=None):
         if not 0 < timeout <= MAX_SECONDS:
             raise ValueError("invalid fetch timeout")
         self._resolver = resolver
         self._connection = connection
         self._clock = clock
         self._timeout = timeout
+        self.attempt_hook = attempt_hook
 
     def _remaining(self, deadline):
         remaining = deadline-self._clock()
@@ -157,10 +158,11 @@ class PublicHTTPS:
         if not _NETWORK_SLOTS.acquire(blocking=False):
             raise WebToolError("network_capacity")
         deadline=self._clock()+min(self._timeout,timeout if timeout is not None else self._timeout)
+        attempt_hook=self.attempt_hook
         result=queue.Queue(maxsize=1)
         def run():
             try:
-                result.put((True,self._fetch(initial,deadline,authorize,search_transport,official_domain)))
+                result.put((True,self._fetch(initial,deadline,authorize,search_transport,official_domain,attempt_hook)))
             except WebToolError as exc:
                 result.put((False,exc.code))
             except Exception:
@@ -180,7 +182,7 @@ class PublicHTTPS:
             raise WebToolError(value)
         return value
 
-    def _fetch(self, initial, deadline, authorize, search_transport, official_domain):
+    def _fetch(self, initial, deadline, authorize, search_transport, official_domain, attempt_hook=None):
         current=initial
         visited=set()
         for hop in range(MAX_REDIRECTS+1):
@@ -197,6 +199,12 @@ class PublicHTTPS:
                 raise WebToolError("offsite_search_redirect")
             ips=public_addresses(parsed.hostname,self._resolver)
             remaining=self._remaining(deadline)
+            if attempt_hook is not None:
+                try:
+                    attempt_hook(current,hop,search_transport)
+                except Exception as exc:
+                    raise WebToolError(getattr(exc,"code","source_admission_denied")) from None
+                remaining=self._remaining(deadline)
             conn=self._connection(parsed.hostname,verified_host=parsed.hostname,ip=ips[0],
                                   timeout=remaining,context=ssl.create_default_context())
             try:
