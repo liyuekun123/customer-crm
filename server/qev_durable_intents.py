@@ -54,25 +54,39 @@ def _current_intent_address(conn,d,*,repository):
 
 
 def drain(conn,limit=200):
-    import quickemailverification_service as Q
     from qev_repository import QEVRepository
     root=directory(conn)
     if root is None or not root.exists():return 0
-    done=[]
     repo=QEVRepository(conn)
     if not repo.query("intent_contacts_table").fetchone():return 0
+    done=_process_batch(conn,root,limit,repository=repo)
+    return _commit_and_remove(conn.commit,done)
+
+
+def _process_batch(conn,root,limit,*,repository):
+    """Original batch processing; caller owns commit and file consumption.
+
+    Full gate replay remains SQLite-only until the PG evidence/write role
+    contract is integrated. Never discard a valid intent on an unsupported
+    backend.
+    """
+    import quickemailverification_service as Q
+    if repository.conn is not conn:raise ValueError("Intent repository connection mismatch")
+    done=[]
     for path in sorted(root.glob("*.json"))[:limit]:
         if path.is_symlink():continue
         try:
             d=json.loads(path.read_text())
-            addr=_current_intent_address(conn,d,repository=repo)
+            addr=_current_intent_address(conn,d,repository=repository)
             if addr:
+                if repository.index:
+                    raise NotImplementedError("PostgreSQL durable intent gate not integrated")
                 Q.gate(conn,addr,customer_id=d["customer_id"],contact_id=d["contact_id"],lane="durable_intent_replay")
             done.append(path)
         except (ValueError,KeyError,TypeError,OSError):
             # Retain malformed/unreadable intent for investigation.
             continue
-    return _commit_and_remove(conn.commit,done)
+    return done
 
 
 def _commit_and_remove(commit,done):

@@ -1847,6 +1847,33 @@ def run(admin,root,source):
         assert INTENTS._commit_and_remove(reconcile_committed,[path])==1;file_checks+=1
         assert not path.exists();file_checks+=1
         print(json.dumps({"qev_intent_file_transaction_checks":file_checks}),flush=True)
+        # Exercise the actual drain batch parser and current identity checks.
+        # A valid PG intent is retained until the full gate role is integrated.
+        batch_checks=0
+        with tempfile.TemporaryDirectory(prefix="qev-batch-") as folder:
+            batch_root=Path(folder)
+            stale_file=batch_root/"01.json"
+            stale_file.write_text(json.dumps({"email":"changed@intent.example","customer_id":"INTENT-ordinary","contact_id":"CON-INTENT-ordinary"}))
+            bad_file=batch_root/"02.json"
+            bad_file.write_text("{")
+            symlink=batch_root/"03.json"
+            symlink.symlink_to(stale_file)
+            valid_file=batch_root/"04.json"
+            valid_file.write_text(json.dumps({"email":"ordinary@intent.example","customer_id":"INTENT-ordinary","contact_id":"CON-INTENT-ordinary"}))
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=QEVRepository(admin,dialect="postgresql")
+                try:INTENTS._process_batch(admin,batch_root,200,repository=repo)
+                except NotImplementedError:batch_checks+=1
+                else:raise AssertionError("Unsupported valid PG intent was consumed")
+                assert all(p.exists() for p in (stale_file,bad_file,symlink,valid_file));batch_checks+=1
+                a=INTENTS._process_batch(admin,batch_root,3,repository=repo)
+                b=INTENTS._process_batch(local,batch_root,3,repository=QEVRepository(local))
+                assert a==b==[stale_file];batch_checks+=1
+                assert stale_file.exists();batch_checks+=1
+            assert INTENTS._commit_and_remove(lambda:None,a)==1;batch_checks+=1
+            assert not stale_file.exists() and bad_file.exists() and symlink.is_symlink() and valid_file.exists();batch_checks+=1
+        print(json.dumps({"qev_intent_batch_checks":batch_checks}),flush=True)
         # Only isolated database claims; no QEV transport, gate bypass,
         # or new role. The same transaction lock must serialize both the
         # DNS claim and the subsequent daily ledger reservation.
