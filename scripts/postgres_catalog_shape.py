@@ -23,7 +23,7 @@ def source_catalog(*,source_path=None):
         c.execute("PRAGMA query_only=ON");c.execute("BEGIN")
         tables=sorted(r[1] for r in c.execute("PRAGMA main.table_list")
             if r[0]=="main" and r[2]=="table" and not r[1].startswith("sqlite_"))
-        data={};stats=Counter();details={"indexes":[],"fks":[],"defaults":[],"table_ddl":{},"special_indexes":[]}
+        data={};stats=Counter();details={"indexes":[],"fks":[],"defaults":[],"table_ddl":{},"special_indexes":[],"nocase_primary_keys":[]}
         for t in tables:
             cols=c.execute("PRAGMA table_xinfo("+quote(t)+")").fetchall()
             if any(r[6] for r in cols):raise RuntimeError("Generated/hidden column requires mapping")
@@ -40,6 +40,13 @@ def source_catalog(*,source_path=None):
             for r in fks:by_id[r[0]].append(r)
             for group in by_id.values():details["fks"].append((t,sorted(group,key=lambda r:r[1])))
             for r in c.execute("PRAGMA index_list("+quote(t)+")"):
+                if r[3]=="pk":
+                    x=[v for v in c.execute("PRAGMA index_xinfo("+quote(r[1])+")") if v[5]]
+                    if any(v[4].upper()=="NOCASE" for v in x):
+                        if len(x)!=1 or x[0][1]<0 or x[0][4].upper()!="NOCASE":
+                            raise RuntimeError("Unsupported NOCASE primary key requires review")
+                        details["nocase_primary_keys"].append((t,x[0][2]))
+                        stats["nocase_primary_keys"]+=1
                 if r[3]!="pk":
                     stats["non_pk_indexes"]+=1
                     x=[v for v in c.execute("PRAGMA index_xinfo("+quote(r[1])+")") if v[5]]
@@ -90,6 +97,7 @@ def verify_shape(conn,*,extended=False,schema="catalog_shape_only",keep=False,so
         if extended:
             from postgres_schema_p3 import install_remaining
             additional=install_remaining(conn,schema,data,details)
+            assert additional.get("nocase_primary_keys",0)==stats.get("nocase_primary_keys",0)
             assert additional["special_indexes"]+mapped["mapped"]["plain_indexes"]==stats["non_pk_indexes"]
             assert additional["utc_text_defaults"]+mapped["mapped"]["literal_defaults"]==stats["defaults"]
             assert additional["identity_columns"]==stats["autoincrement_tables"]

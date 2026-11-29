@@ -1728,6 +1728,39 @@ def run(admin,root,source):
         with closing(PG.connect(root)) as competitor:
             assert competitor.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];admission_checks+=1
         print(json.dumps({"qev_admission_transaction_checks":admission_checks}),flush=True)
+        nocase_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            stamp="2026-12-26 10:00:00"
+            addr="Case-Fixture@Example.Invalid"
+            domain="MX-Fixture.Example.Invalid"
+            assert report["p3_candidates"]["nocase_primary_keys"]==2;nocase_checks+=1
+            both("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(?,?,?)",(addr,"queued",stamp))
+            with patch.object(QEV,"_now",return_value=datetime.fromisoformat(stamp)):
+                proof={"evidence":"fixture","evidence_id":"case","checked_at":stamp}
+                QEV._mark_historical(admin,addr.lower(),proof,repository=repo)
+                QEV._mark_historical(local,addr.lower(),proof)
+            assert dict(repo.query("verification",addr.lower()).fetchone())==dict(sqrepo.query("verification",addr.lower()).fetchone());nocase_checks+=1
+            assert repo.query("verification",addr.lower()).fetchone()["email"]==addr;nocase_checks+=1
+            for r in (repo,sqrepo):
+                r.query("mx_save",domain,"ok",2,stamp,"2027-01-02 00:00:00")
+                r.query("mx_save",domain.lower(),"none",0,stamp,"2027-01-03 00:00:00")
+            assert dict(repo.query("mx_cache",domain.lower(),stamp).fetchone())==dict(sqrepo.query("mx_cache",domain.lower(),stamp).fetchone());nocase_checks+=1
+            assert admin.execute("SELECT count(*) FROM crm_qev_mx_domains WHERE lower(domain)=%s",(domain.lower(),)).fetchone()[0]==1;nocase_checks+=1
+            import psycopg
+            try:
+                with admin.transaction():
+                    repo.query("gate_queue_new",addr.lower(),stamp,stamp)
+            except psycopg.errors.UniqueViolation:nocase_checks+=1
+            else:raise AssertionError("PG accepted duplicate NOCASE key")
+            try:sqrepo.query("gate_queue_new",addr.lower(),stamp,stamp)
+            except sqlite3.IntegrityError:nocase_checks+=1
+            else:raise AssertionError("SQLite accepted duplicate NOCASE key")
+            assert admin.execute("SELECT count(*) FROM crm_qev_verifications WHERE lower(email)=%s",(addr.lower(),)).fetchone()[0]==1;nocase_checks+=1
+        local.commit()
+        print(json.dumps({"qev_nocase_primary_key_checks":nocase_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

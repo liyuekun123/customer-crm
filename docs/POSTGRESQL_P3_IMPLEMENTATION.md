@@ -546,3 +546,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原run_background两处BEGIN IMMEDIATE归入QEVRepository.admission_lock；SQLite仍执行原BEGIN IMMEDIATE，PG要求已开启RC读写事务并获取固定事务级advisory lock 76431007。原业务判断、MX及付费调用前提交顺序不变，不新增Worker或权限，不持锁执行网络请求。
 - [x] 真PG新增11/11、潜客/采购/QEV/Provider专项累计791/791；SQLite原QEV恢复/可见性/投递政策/历史可达性/首封依赖70/70。隔离双连接同地址DNS认领唯一、不同地址竞争最后额度仅一条in_flight记录、旧认领拒绝、只读事务拒绝、回滚释放锁通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] PG使用隔离管理员与合成额度/认领测试，不是正式run_background全链路；锁仅约束遵循同一锁的事务，gate/drain、证据读取、正式运行角色及完整连接仍需接通验证，不能视为所有写入并发保护完成。主分支最新修复仍待基线同步。仅数据库适配，不改业务逻辑、不部署、不切换、不双写。
+
+#### P3-3D-10 QEV NOCASE主键映射缺口修正（隔离验收）
+- [x] 核对源库只读catalog发现仅crm_qev_verifications.email与crm_qev_mx_domains.domain两个NOCASE主键。源catalog新增识别、目标保留原普通主键并补充ASCII translate唯一索引，分别核算，不改变原普通索引统计、业务数据或外键形状。历史可达与MX cache UPSERT使用相应表达式冲突键，保留原始主键拼写；原SQLite SQL不变。
+- [x] 真PG新增8/8，潜客/采购/QEV/Provider专项累计799/799；SQLite相关回归70/70。两处大小写混合合成键的历史记录及MX更新、原拼写保留、重复键拒绝、唯一记录数对照通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 本轮补齐ASCII唯一性和两个UPSERT，尚非全部历史混合大小写数据及非ASCII查询语义验收；全量导入前仍需实际数据预检、所有相关SQL读写一致性及迁移后的约束回归。正式Worker/gate/drain、运行角色与统一连接依旧未接通；主分支新增提交待同步。仅数据库适配，不改变业务逻辑、不部署、不切换、不双写。

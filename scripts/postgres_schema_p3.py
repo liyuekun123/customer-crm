@@ -94,6 +94,16 @@ def install_remaining(c,schema,data,details):
             suffix=sql.SQL(" WHERE ")+expression(m[1],columns)
         c.execute(sql.SQL("CREATE {}INDEX {} ON {} ({}){}").format(sql.SQL("UNIQUE " if unique else ""),name("p3idx_",table,index),obj(table),sql.SQL(",").join(terms),suffix))
         counts["special_indexes"]+=1
+    # Keep the ordinary PK for FK/identity shape, plus SQLite's original
+    # ASCII case-insensitive uniqueness. Do not use locale-dependent lower().
+    for table,column in details.get("nocase_primary_keys",[]):
+        pk=[x for x in data[table] if x["pk"]]
+        if len(pk)!=1 or pk[0]["name"]!=column or pk[0]["type"]!="text":
+            raise ValueError("Unsupported NOCASE primary key")
+        c.execute(sql.SQL("CREATE UNIQUE INDEX {} ON {} (translate({}, {}, {}))").format(
+            name("p3pk_nocase_",table,column),obj(table),sql.Identifier(column),
+            sql.Literal(ASCII_UPPER),sql.Literal(ASCII_LOWER)))
+        counts["nocase_primary_keys"]+=1
     actual=c.execute("""SELECT count(*) FROM pg_constraint WHERE contype='c'
         AND convalidated AND connamespace=(SELECT oid FROM pg_namespace WHERE nspname=%s)""",(schema,)).fetchone()[0]
     assert actual==counts["check_constraints"]
