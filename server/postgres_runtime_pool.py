@@ -36,6 +36,7 @@ class OutcomeUnknown(RuntimeError):
 
 
 PROCUREMENT_WORKER_LOCK=76431006
+PROCUREMENT_BUDGET_LOCK=76431008
 
 
 @contextmanager
@@ -60,6 +61,41 @@ class _WorkerSession:
     def __init__(self,conn):
         self._conn=conn
         self._active=True
+        self._budget_lock_active=False
+
+    @contextmanager
+    def procurement_budget_lock(self,conn):
+        """Original shared procurement mutex across short transactions."""
+        from psycopg.pq import TransactionStatus
+        if conn is not self._conn or not self._active or conn.closed or conn.broken:
+            raise RuntimeError("Procurement budget session unavailable")
+        if self._budget_lock_active or conn.info.transaction_status!=TransactionStatus.IDLE:
+            raise RuntimeError("Procurement budget lock requires an idle worker session")
+        from approval_repository import PostgresApprovalRepository
+        with self.transaction(read_only=True) as c:
+            store=PostgresApprovalRepository(c)
+            with store.snapshot():
+                configured=store.configured()
+        if not configured:
+            yield True
+            return
+        held=False
+        try:
+            held=bool(conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s)",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0])
+            self._budget_lock_active=held
+            yield held
+        finally:
+            self._budget_lock_active=False
+            if held:
+                try:
+                    if conn.closed or conn.broken or conn.info.transaction_status!=TransactionStatus.IDLE:
+                        raise RuntimeError("Procurement budget lock session lost")
+                    if not conn.execute("SELECT pg_catalog.pg_advisory_unlock(%s)",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0]:
+                        raise RuntimeError("Procurement budget lock lost")
+                except BaseException:
+                    self._active=False
+                    conn.close()
+                    raise
 
     @contextmanager
     def transaction(self,*,read_only=False):

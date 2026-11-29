@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import tempfile
+import sqlite3
 
 KEYS=("email","whatsapp","procurement_daily","prospect_daily")
 MODES=("company","per_account")
@@ -124,8 +125,14 @@ def update(conn,actor,mode,values):
 
 
 @contextlib.contextmanager
-def procurement_lock(conn,owner):
+def procurement_lock(conn,owner,*,session=None):
     """Serialize procurement admission across scope switches and processes."""
+    if session is not None:
+        with session.procurement_budget_lock(conn) as acquired:
+            yield acquired
+        return
+    if not isinstance(conn,sqlite3.Connection):
+        raise RuntimeError("PostgreSQL procurement lock requires an explicit worker session")
     p=path(conn)
     if not enabled(conn) or not p:
         yield True

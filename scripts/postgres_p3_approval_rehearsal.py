@@ -282,6 +282,59 @@ def run(root,admin,s,bin_dir,*,source_path=None):
             with lease.transaction() as p:
                 assert p.execute("SELECT pg_backend_pid()").fetchone()[0]!=pid;generic_session_checks+=1
         print(json.dumps({"generic_worker_session_checks":generic_session_checks}),flush=True)
+        from postgres_runtime_pool import PROCUREMENT_BUDGET_LOCK
+        budget_lock_checks=0
+        with pool.worker_session() as lease:
+            with lease.transaction(read_only=True) as p:
+                assert not PostgresApprovalRepository(p).configured();budget_lock_checks+=1
+            with C.procurement_lock(p,"u1",session=lease) as acquired:
+                assert acquired;budget_lock_checks+=1
+                assert admin.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0]==0;budget_lock_checks+=1
+            try:
+                with C.procurement_lock(p,"u1"):pass
+            except RuntimeError:budget_lock_checks+=1
+            else:raise AssertionError("PG budget lock silently fell back")
+        # Toggle only the synthetic config fixture; restore before parity.
+        with admin.transaction():
+            admin.execute("UPDATE p3_budget.approval_runtime_config SET configured=true WHERE id=1")
+        try:
+            with pool.worker_session() as lease, pool.worker_session() as competitor:
+                with lease.transaction() as p:
+                    pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+                with competitor.transaction() as q:pass
+                with C.procurement_lock(p,"u1",session=lease) as acquired:
+                    assert acquired;budget_lock_checks+=1
+                    with C.procurement_lock(q,"u2",session=competitor) as other:
+                        assert not other;budget_lock_checks+=1
+                    with lease.transaction(read_only=True) as same:
+                        assert same.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;budget_lock_checks+=1
+                    try:
+                        with C.procurement_lock(p,"u1",session=lease):pass
+                    except RuntimeError:budget_lock_checks+=1
+                    else:raise AssertionError("Nested budget lock accepted")
+                    try:
+                        with C.procurement_lock(q,"u1",session=lease):pass
+                    except RuntimeError:budget_lock_checks+=1
+                    else:raise AssertionError("Wrong connection accepted")
+                with C.procurement_lock(q,"u2",session=competitor) as acquired:
+                    assert acquired;budget_lock_checks+=1
+                    try:
+                        with competitor.transaction():raise ValueError("fixture rollback")
+                    except ValueError:pass
+                    with C.procurement_lock(p,"u1",session=lease) as other:
+                        assert not other;budget_lock_checks+=1
+                try:
+                    with C.procurement_lock(p,"u1",session=lease) as acquired:
+                        assert acquired
+                        raise ValueError("fixture exit")
+                except ValueError:budget_lock_checks+=1
+                with C.procurement_lock(q,"u2",session=competitor) as acquired:
+                    assert acquired;budget_lock_checks+=1
+            assert admin.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0]==0;budget_lock_checks+=1
+        finally:
+            with admin.transaction():
+                admin.execute("UPDATE p3_budget.approval_runtime_config SET configured=false WHERE id=1")
+        print(json.dumps({"procurement_shared_budget_lock_checks":budget_lock_checks}),flush=True)
         import lanjing_procurement_contact_research_service as RESEARCH
         import prospect_research_continuity as CONT
         procurement_config_checks=0
