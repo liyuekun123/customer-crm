@@ -533,6 +533,19 @@ def run(s,pool,admin,archive):
             addr=name+"@example.invalid"
             assert Q.historical_reachability(s,addr,customer_id="ca")==Q.historical_reachability(p,addr,customer_id="ca",repository=store)
             counts["qev"]+=1
+        # Same existing-evidence branch as gate, not a writable PG gate.
+        gate_existing_checks=0
+        for name,expected in (("good",True),("bad",False),("uncertain",False),
+                ("history",True),("reply",True),("later",None),("missing",None),
+                ("namedcard",True),("ledgerwrongowner",False)):
+            addr=name+"@example.invalid"
+            ctx=dict(customer_id="ca",contact_id="con-"+name,now=STAMP)
+            a=Q._gate_existing_decision(s,addr,EvidenceRepository(s).qev(addr),**ctx)
+            b=Q._gate_existing_decision(p,addr,store.qev(addr),repository=store,**ctx)
+            assert a==b,(name,a,b)
+            assert (b[0]["allowed"] if b[0] is not None else None)==expected,(name,b)
+            gate_existing_checks+=1
+        print(json.dumps({"qev_gate_existing_evidence_checks":gate_existing_checks}),flush=True)
         for name in ("cool","oldcool"):
             for at in (STAMP,"2026-12-10 06:00:00"):
                 assert T.cooldown(s,name+"@example.invalid",at)==T.cooldown(p,name+"@example.invalid",at,repository=store)

@@ -423,26 +423,60 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
     from qev_repository import QEVRepository
     repo=QEVRepository(conn)
     row=repo.query("verification",addr).fetchone()
-    if row and row["verdict"]=="invalid":
-        return {"allowed":False,"reason":"qev_blocked","provider_called":False}
-    proof=historical_reachability(conn,addr,customer_id=customer_id)
-    if proof:
-        if not row or (row["verdict"] is None and row["status"]!="verifying"):
+    result,history_to_store=_gate_existing_decision(conn,addr,row,customer_id=customer_id,contact_id=contact_id,now=now)
+    if result is not None:
+        if history_to_store:
             import qev_durable_intents as INTENTS
             INTENTS.remember(conn,addr,customer_id,contact_id)
-            _mark_historical(conn,addr,proof)
-        return proof
+            _mark_historical(conn,addr,history_to_store,repository=repo)
+        return result
+    policy=attempt_policy(conn,addr,row,repository=repo)
+    result=_gate_pending_decision(row,policy,now)
+    if result is not None:return result
+    # This intent survives a rollback of the caller's draft transaction.
+    # The independent worker revalidates the contact before materializing it.
+    import qev_durable_intents as INTENTS
+    INTENTS.remember(conn,addr,customer_id,contact_id)
+    if row:
+        repo.query("gate_queue_existing",now,now,addr)
+    else:
+        repo.query("gate_queue_new",addr,now,now)
+    # No do-not-contact flag and no guessed deliverability status.
+    return {"allowed":False,
+            "reason":"qev_api_key_missing" if not configured()
+                     else "qev_verification_pending",
+            "provider_called":False}
+
+
+def _gate_existing_decision(conn,addr,row,*,customer_id,contact_id,now,repository=None):
+    """Original existing-evidence decision, without queue or history writes.
+
+    The caller must still apply the preceding cooldown and subsequent
+    attempt/queue checks. Neither a read-only decision nor a history hint
+    authorizes a worker reservation.
+    """
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("QEV evidence repository connection mismatch")
+    if row and row["verdict"]=="invalid":
+        return {"allowed":False,"reason":"qev_blocked","provider_called":False},None
+    proof=historical_reachability(conn,addr,customer_id=customer_id,repository=repository)
+    if proof:
+        return proof,proof if not row or (row["verdict"] is None and row["status"]!="verifying") else None
     if row and row["status"]=="historical_reachable":
         # A once-reachable address with new contrary evidence is not a
         # never-seen mailbox. Require contact review rather than paid retry.
-        return {"allowed":False,"reason":"historical_reachability_requires_review","provider_called":False}
+        return {"allowed":False,"reason":"historical_reachability_requires_review","provider_called":False},None
     if _fresh(row,now):
-        result=assess_cached(conn,row,addr,customer_id=customer_id,contact_id=contact_id,now=now)
-        return {**result,"checked_at":row["checked_at"],"valid_until":row["valid_until"],"provider_called":False}
+        result=assess_cached(conn,row,addr,customer_id=customer_id,contact_id=contact_id,now=now,repository=repository)
+        return {**result,"checked_at":row["checked_at"],"valid_until":row["valid_until"],"provider_called":False},None
     if row and row["status"]=="verifying":
         return {"allowed":False,"reason":"qev_verification_running",
-                "provider_called":False}
-    policy=attempt_policy(conn,addr,row)
+                "provider_called":False},None
+    return None,None
+
+
+def _gate_pending_decision(row,policy,now):
+    """Original retry/queue decisions after the existing-evidence stage."""
     if policy["has_attempt"]:
         if policy["retryable"]:
             return {"allowed":False,"reason":"qev_verification_pending","provider_called":False,
@@ -461,19 +495,7 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
             row["next_due_at"] and row["next_due_at"]>now):
         return {"allowed":False,"reason":"qev_mx_retry",
                 "provider_called":False}
-    # This intent survives a rollback of the caller's draft transaction.
-    # The independent worker revalidates the contact before materializing it.
-    import qev_durable_intents as INTENTS
-    INTENTS.remember(conn,addr,customer_id,contact_id)
-    if row:
-        repo.query("gate_queue_existing",now,now,addr)
-    else:
-        repo.query("gate_queue_new",addr,now,now)
-    # No do-not-contact flag and no guessed deliverability status.
-    return {"allowed":False,
-            "reason":"qev_api_key_missing" if not configured()
-                     else "qev_verification_pending",
-            "provider_called":False}
+    return None
 
 
 def require(conn,email,*,customer_id=None,contact_id=None,lane="email"):

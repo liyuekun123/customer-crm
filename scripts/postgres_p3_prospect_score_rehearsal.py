@@ -854,6 +854,9 @@ def run(admin,root,source):
                     assert dict(QEV._attempt_evidence(admin,i,repository=repo))==dict(QEV._attempt_evidence(local,i));qev_checks+=1
                 compare_policy(addr,{"has_attempt":True,"retryable":result=="retry",
                     "technical_attempts":int(reason in QEV.TRANSIENT_REASONS)});qev_checks+=1
+                a=QEV._gate_pending_decision(repo.query("verification",addr).fetchone(),QEV.attempt_policy(admin,addr,repository=repo),stamp)
+                b=QEV._gate_pending_decision(QEVRepository(local).query("verification",addr).fetchone(),QEV.attempt_policy(local,addr),stamp)
+                assert a==b and not a["allowed"];qev_checks+=1
             assert QEV._provider_pause(admin,stamp,repository=repo)==QEV._provider_pause(local,stamp)=="2026-11-29 00:05:00";qev_checks+=1
             assert QEV._provider_pause(admin,"2026-11-30 00:00:00",repository=repo) is None;qev_checks+=1
             for addr in ("not-attempted@qev.example","newbuyer@example.org","held@example.org"):

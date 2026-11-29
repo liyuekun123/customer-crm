@@ -627,3 +627,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原drain共用_process_batch，文件读取、现有联系人精确匹配、原SQLite gate调用及确认提交后删除顺序不变；文件批次返回待清理路径，由调用者负责提交，未接通PG gate时遇有效意图明确拒绝，不误删有效意图，不新增业务执行器或权限。
 - [x] 隔离PG新增6/6，专项累计926/926；SQLite QEV、持久化意图及用途恢复79/79。合成变更地址、无效JSON、符号链接、有效意图未接通保护、提交前文件保留及双库批次筛选一致通过。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 本轮仅实际批次处理与清理边界，不代表PG有效意图gate/drain已接通；现有证据读取角色与QEV写入的正式事务契约仍待解决。不得跳过原证据核验。正式目录权限、完整Worker、主分支dfa99cf同步及整体验收仍待完成。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 原QEV gate现有证据及重试判断共用（部分接入）
+- [x] 原gate调用_gate_existing_decision及_gate_pending_decision，原开关、地址规范、冷却、schema、Invalid、历史证据、缓存、在途、不可重试/技术重试及持久化意图写入顺序保持；证据读取接收原同连接EvidenceRepository，返回历史写入提示但不执行写入，不构成单独准入或授权入口。保留原SQLite完整gate/drain，不新增Worker或权限。
+- [x] 既有真实PG证据角色新增9/9，原审批证据及授权专项通过；隔离账本重试新增6/6，潜客/采购/QEV/Provider累计932/932；SQLite QEV及用途恢复79/79。覆盖有效、Invalid、未知、历史回复、后续负面证据、缺失、名片证据与不匹配来源，以及已付费/在途/重试条件。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 正式角色阻塞：p3_evidence_reader要求RR只读，p3_approval_writer仅既有审批事务，当前证据角色的QEV审计仅SELECT(id)，没有完整attempt账本和QEV写入权限；不能将其当作通用Worker角色，也不能以跨连接或模拟证据替代原准入。PG完整gate/drain、正式运行配置、原采购/QEV Worker及主分支dfa99cf同步仍待完成。仅数据库适配，不部署、不切换、不双写。
