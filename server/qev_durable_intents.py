@@ -7,15 +7,23 @@ No external requests, no commit of a caller's unrelated business writes.
 import hashlib,json,os,tempfile
 from pathlib import Path
 
-def directory(conn):
+def directory(conn,*,repository=None,configured_path=None):
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("Intent repository connection mismatch")
+    if repository is not None and repository.index:
+        if not configured_path:raise ValueError("Explicit PostgreSQL intent directory required")
+        p=Path(configured_path)
+        if not p.is_absolute():raise ValueError("PostgreSQL intent directory must be absolute")
+        return p
+    if configured_path is not None:raise ValueError("SQLite intent directory derives from database path")
     main=next((r[2] for r in conn.execute("PRAGMA database_list") if r[1]=="main"),"")
     if not main:return None
     p=Path(main)
     return p.parent/(p.name+".qev_intents")
 
-def remember(conn,addr,cid,contact_id):
+def remember(conn,addr,cid,contact_id,*,repository=None,configured_path=None):
     if not cid or not contact_id:return
-    root=directory(conn)
+    root=directory(conn,repository=repository,configured_path=configured_path)
     if root is None:return
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
     data={"email":addr,"customer_id":str(cid),"contact_id":str(contact_id)}
@@ -64,6 +72,11 @@ def drain(conn,limit=200):
         except (ValueError,KeyError,TypeError,OSError):
             # Retain malformed/unreadable intent for investigation.
             continue
-    conn.commit()
+    return _commit_and_remove(conn.commit,done)
+
+
+def _commit_and_remove(commit,done):
+    """Remove already-processed files only after confirmed commit."""
+    commit()
     for path in done:path.unlink(missing_ok=True)
     return len(done)

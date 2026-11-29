@@ -1604,6 +1604,65 @@ def run(admin,root,source):
             assert INTENTS._current_intent_address(admin,{"email":"ordinary@intent.example","customer_id":"INTENT-absent","contact_id":"CON-INTENT-ordinary"},repository=repo) is None;intent_checks+=1
         local.commit()
         print(json.dumps({"qev_gate_intent_sql_checks":intent_checks}),flush=True)
+        from postgres_runtime_pool import OutcomeUnknown
+        import stat
+        file_checks=0
+        intent_root=Path(root)/"qev-intent-fixture"
+        addr="ordinary@intent.example"
+        cid="INTENT-ordinary"
+        contact="CON-"+cid
+        stamp="2026-12-22 10:00:00"
+        with admin.transaction(force_rollback=True):
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            for bad in (None,"relative-intents"):
+                try:INTENTS.directory(admin,repository=repo,configured_path=bad)
+                except ValueError:file_checks+=1
+                else:raise AssertionError("Unconfigured PG intent path accepted")
+            INTENTS.remember(admin,addr,cid,contact,repository=repo,configured_path=intent_root)
+            INTENTS.remember(admin,addr,cid,contact,repository=repo,configured_path=intent_root)
+            paths=list(intent_root.glob("*.json"))
+            assert len(paths)==1;file_checks+=1
+            path=paths[0]
+            assert stat.S_IMODE(path.stat().st_mode)==0o600;file_checks+=1
+            assert stat.S_IMODE(intent_root.stat().st_mode)&0o077==0;file_checks+=1
+            assert json.loads(path.read_text())=={"email":addr,"customer_id":cid,"contact_id":contact};file_checks+=1
+            repo.query("gate_queue_new",addr,stamp,stamp)
+        assert path.is_file();file_checks+=1
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            assert repo.query("verification",addr).fetchone() is None;file_checks+=1
+        def failed_commit():
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                QEVRepository(admin,dialect="postgresql").query("gate_queue_new",addr,stamp,stamp)
+                raise RuntimeError("fixture rollback")
+        try:INTENTS._commit_and_remove(failed_commit,[path])
+        except RuntimeError:assert path.is_file();file_checks+=1
+        else:raise AssertionError("Rollback consumed intent")
+        def commit_queue():
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                assert path.is_file()
+                QEVRepository(admin,dialect="postgresql").query("gate_queue_new",addr,stamp,stamp)
+        def unknown_commit():
+            commit_queue()
+            raise OutcomeUnknown("fixture lost acknowledgement after successful commit")
+        try:INTENTS._commit_and_remove(unknown_commit,[path])
+        except OutcomeUnknown:assert path.is_file();file_checks+=1
+        else:raise AssertionError("Unknown outcome consumed intent")
+        # Confirm the durable row on a later transaction, without repeating
+        # the insert or invoking gate/Provider. Only then consume the fixture.
+        def reconcile_committed():
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                row=QEVRepository(admin,dialect="postgresql").query("verification",addr).fetchone()
+                assert row["status"]=="queued"
+                assert path.is_file()
+        assert INTENTS._commit_and_remove(reconcile_committed,[path])==1;file_checks+=1
+        assert not path.exists();file_checks+=1
+        print(json.dumps({"qev_intent_file_transaction_checks":file_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
