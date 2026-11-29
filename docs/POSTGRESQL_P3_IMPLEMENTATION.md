@@ -602,3 +602,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原business_evidence复用原PROGRESS.project同一投影，13组固定数据库查询归入现有PromotionRepository；原客户归属、接入记录、官网采集、行业识别、采购状态、名片证据及联系人查询等共用，复用原SHARED证据读取。保留SQLite原缺表处理、原业务判断；PG未接通回执配置时对未结算回执场景明确拒绝，不吞掉PG数据库错误，不新增业务执行器或权限。
 - [x] 真PG新增18/18，潜客/采购/QEV/Provider专项累计885/885；SQLite原Intake进度、依赖恢复、采购研究、采购优先51/51。合成缺接入记录、未完成研究、非同域证据、行业不明确、官网证据完整、缺国家及联系人记录等投影/商业证据结果一致，0新增Provider/外发记录；154张表、0生产业务行、0真实外部调用，临时集群清理。既有SQLite ResourceWarning保留。
 - [ ] PG仍是隔离管理员验证，未完整覆盖非空名片确认、共享独立证据、PTMEG产品提示及未结算回执分支；正式运行角色、回执路径配置、原采购/QEV完整Worker和主分支AG-05同步仍待完成，不视为D10整体验收。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 原Intake Provider回执只读投影接入（部分验收）
+- [x] 原provider_receipt_recovery复用固定双方言查询，原project与business_evidence透传同连接repository和显式receipt_root；SQLite沿用原目录，PG在未结算回执场景要求绝对、存在、非符号链接目录，不默认回退生产路径；复用原inspect元数据查询及业务语义，不恢复/归档回执、不触发新调用，不增加权限。
+- [x] 隔离PG新增9/9，潜客/采购/QEV/Provider专项累计894/894；SQLite Intake、依赖恢复、回执、采购研究52/52。缺配置、相对/不存在目录、无审计记录、无回执、已完成回执、原投影一致及文件无变更通过。首次夹具缺skill_routing_version必填字段，补齐合成记录后完整回归通过。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 正式运行配置注入、目录权限及进程归属验收、实际回执恢复链与原采购/QEV完整Worker未接通；未结算回执仅验证只读投影，不代表正式配置或恢复机制完成。既有SQLite ResourceWarning及主分支AG-05待同步，其他上轮未验收场景继续保留。仅数据库适配，不部署、不切换、不双写。

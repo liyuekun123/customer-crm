@@ -170,32 +170,39 @@ def _json(raw, fallback):
         return fallback
 
 
-def provider_receipt_recovery(conn, customer_id, trial):
+def provider_receipt_recovery(conn, customer_id, trial, *, repository=None, receipt_root=None):
     """Safe read-only hint for an owner-confirmed, potentially billed retry."""
     if (trial.get("stage")!="needs_human"
             or not str(trial.get("last_error") or "").startswith(
                 "provider_receipt_unsettled:")):
         return {"available":False}
-    try:
+    from prospect_promotion_repository import PromotionRepository
+    from pathlib import Path
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Intake receipt repository connection mismatch")
+    if repo.index:
+        if receipt_root is None:
+            raise RuntimeError("PostgreSQL Intake receipt root must be configured")
+        root=Path(receipt_root)
+        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+            raise RuntimeError("Invalid PostgreSQL Intake receipt root")
+    else:
         import email_ai_provider as AIP
+        root=AIP.RUNTIME_SETTINGS_PATH.parent/"provider_receipts"
+    try:
         import provider_result_receipt as RECEIPTS
-        row=conn.execute(
-            """SELECT receipt_id FROM provider_call_audit
-               WHERE customer_id=? AND task_name='generate_initial_outreach_v1'
-                 AND receipt_source='deduplicated_no_call'
-               ORDER BY started_at DESC LIMIT 1""",(customer_id,)
-        ).fetchone()
+        row=repo.row("intake_progress_receipt",customer_id)
         if not row:
             return {"available":False}
         state=RECEIPTS.inspect(
-            AIP.RUNTIME_SETTINGS_PATH.parent/"provider_receipts",
+            root,
             str(row["receipt_id"] or ""))
         return {"available":True,**state}
     except (OSError,ValueError,TypeError):
         return {"available":False}
 
 
-def project(conn, customer_id: str, *, repository=None) -> dict | None:
+def project(conn, customer_id: str, *, repository=None, receipt_root=None) -> dict | None:
     """Project the latest intake customer; only stored evidence can count."""
     from prospect_promotion_repository import PromotionRepository
     repo=repository or PromotionRepository(conn,dialect="sqlite")
@@ -216,8 +223,6 @@ def project(conn, customer_id: str, *, repository=None) -> dict | None:
     job = dict(job) if job else {}
     trial_row=repo.row("intake_progress_trial",customer_id)
     trial=dict(trial_row) if trial_row else {}
-    if repo.index and trial.get("stage")=="needs_human" and str(trial.get("last_error") or "").startswith("provider_receipt_unsettled:"):
-        raise NotImplementedError("PostgreSQL Intake receipt recovery configuration not integrated")
     deadline_dt=None
     try:
         deadline_dt=dt.datetime.fromisoformat(str(intake["created_at"])[:19])+dt.timedelta(minutes=30)
@@ -669,7 +674,7 @@ def project(conn, customer_id: str, *, repository=None) -> dict | None:
             if trial.get("stage") in ("auto_deferred_no_contact",
                                      "auto_deferred_no_domain") else None),
         "provider_receipt_recovery":provider_receipt_recovery(
-            conn,customer_id,trial),
+            conn,customer_id,trial,repository=repo,receipt_root=receipt_root),
         "trial_blocker_detail":trial_blocker_detail,
         "trial_official_inbox_verified":verified_official_inbox,
         "trial_first_touch_research_checks_passed":(

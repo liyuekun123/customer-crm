@@ -292,6 +292,9 @@ QUERIES.update({
     "intake_progress_provider_error":(
         "SELECT error FROM provider_call_audit WHERE customer_id=? AND task_name='generate_initial_outreach_v1' ORDER BY started_at DESC LIMIT 1",
         "SELECT error FROM provider_call_audit WHERE customer_id=%s AND task_name='generate_initial_outreach_v1' ORDER BY started_at DESC NULLS LAST LIMIT 1"),
+    "intake_progress_receipt":(
+        "SELECT receipt_id FROM provider_call_audit WHERE customer_id=? AND task_name='generate_initial_outreach_v1' AND receipt_source='deduplicated_no_call' ORDER BY started_at DESC LIMIT 1",
+        "SELECT receipt_id FROM provider_call_audit WHERE customer_id=%s AND task_name='generate_initial_outreach_v1' AND receipt_source='deduplicated_no_call' ORDER BY started_at DESC NULLS LAST LIMIT 1"),
 })
 
 

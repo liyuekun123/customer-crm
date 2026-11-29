@@ -1597,6 +1597,51 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;intake_progress_checks+=1
         local.commit()
         print(json.dumps({"intake_progress_database_checks":intake_progress_checks}),flush=True)
+        # Read-only original Intake receipt projection, with an isolated
+        # explicit directory. Never recover or archive a provider receipt.
+        import email_ai_provider as AIP
+        import tempfile
+        receipt_projection_checks=0
+        with tempfile.TemporaryDirectory(prefix="intake-receipt-fixture-") as folder:
+            base=Path(folder)
+            root_receipts=base/"provider_receipts"
+            root_receipts.mkdir(mode=0o700)
+            with patch.object(AIP,"RUNTIME_SETTINGS_PATH",base/"settings.json"),admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=PromotionRepository(admin,dialect="postgresql")
+                cid="INTAKE-PROGRESS-SYN"
+                trial={"stage":"needs_human","last_error":"provider_receipt_unsettled:fixture"}
+                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,last_error,updated_at) VALUES(?,?,?,?,?)",
+                    (cid,trial["stage"],stamp,trial["last_error"],stamp))
+                try:PROGRESS.project(admin,cid,repository=repo)
+                except RuntimeError:receipt_projection_checks+=1
+                else:raise AssertionError("Missing PG receipt root accepted")
+                for bad_root in (Path("relative"),base/"missing"):
+                    try:PROGRESS.provider_receipt_recovery(admin,cid,trial,repository=repo,receipt_root=bad_root)
+                    except RuntimeError:receipt_projection_checks+=1
+                    else:raise AssertionError("Invalid PG receipt root accepted")
+                def compare_receipt():
+                    a=PROGRESS.project(admin,cid,repository=repo,receipt_root=root_receipts)
+                    b=PROGRESS.project(local,cid)
+                    assert a==b,(a,b)
+                    return a["provider_receipt_recovery"]
+                assert compare_receipt()=={"available":False};receipt_projection_checks+=1
+                prefix="a"*20
+                both("""INSERT INTO provider_call_audit(id,task_name,prompt_version,provider_mode,status,customer_id,
+                    skill_routing_version,started_at,receipt_source,receipt_id) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    ("PCA-RECEIPT-PROJECTION","generate_initial_outreach_v1","fixture","fixture","failed",cid,"fixture",stamp,"deduplicated_no_call",prefix))
+                assert compare_receipt()["status"]=="missing_or_ambiguous";receipt_projection_checks+=1
+                path=root_receipts/(prefix+"b"*44)
+                path.mkdir(mode=0o700)
+                raw=json.dumps({"status":"completed","created_at":"2026-01-01T00:00:00+00:00"})
+                (path/"state.json").write_text(raw,encoding="utf-8")
+                result=compare_receipt()
+                assert result["available"] and result["status"]=="completed" and not result["can_confirm"];receipt_projection_checks+=1
+                assert (path/"state.json").read_text(encoding="utf-8")==raw;receipt_projection_checks+=1
+                assert not (root_receipts/".retry_archive").exists();receipt_projection_checks+=1
+                assert DEPENDENCY.business_evidence(admin,cid,repository=repo,receipt_root=root_receipts)==DEPENDENCY.business_evidence(local,cid);receipt_projection_checks+=1
+        local.commit()
+        print(json.dumps({"intake_receipt_projection_checks":receipt_projection_checks}),flush=True)
         queue_checks=0
         with admin.transaction():
             admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
