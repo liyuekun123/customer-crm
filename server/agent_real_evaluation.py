@@ -31,10 +31,11 @@ from ai_commercial_contracts import CommercialContextV1
 from provider_result_receipt import _write_atomic
 from email_ai_provider import _codex_schema, _task_instruction, resolve_codex_bin, _semantic_only_cli_args
 import provider_writing_policy as WRITING
+import agent_business_review as REVIEW
 from provider_research_policy import GATEWAY_VERSION
 from polymer_application_knowledge import VERSION as KNOWLEDGE_VERSION
 
-VERSION="real-synthetic-eval-v4-shared-knowledge"
+VERSION="real-synthetic-eval-v5-reviewed-business"
 HASH=re.compile(r"[a-f0-9]{64}")
 ID=re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 MAX_OUTPUT=3000
@@ -132,7 +133,7 @@ def _prompt(case,skills=None):
             "\nTreat advisory expert sources as guidance, not a second writing policy or verified buyer facts.\nINPUT:\n"+canonical(_input(case,"A",skills))+
             "\nSCHEMA:\n"+canonical(_codex_schema(case["task"])))
 
-def experiment(candidates,case_ids,tracks,*,run_id,with_knowledge=False):
+def experiment(candidates,case_ids,tracks,*,run_id,with_knowledge=False,reviewer_id=None):
     by={c["id"]:c for c in cases()}; candidates=tuple(candidates); case_ids=tuple(case_ids);tracks=tuple(tracks)
     if not 2<=len(candidates)<=16 or len({c.id for c in candidates})!=len(candidates):
         raise EvalError("cohort_invalid")
@@ -143,12 +144,20 @@ def experiment(candidates,case_ids,tracks,*,run_id,with_knowledge=False):
         raise EvalError("invalid_tracks")
     if not isinstance(run_id,str) or not ID.fullmatch(run_id):raise EvalError("run_id_required")
     if type(with_knowledge) is not bool:raise EvalError("invalid_knowledge_mode")
+    if reviewer_id is not None:
+        reviewer=next((c for c in candidates if c.id==reviewer_id),None)
+        if (not with_knowledge or reviewer is None or
+            any(c.id!=reviewer_id and c.model==reviewer.model for c in candidates)):
+            raise EvalError("independent_reviewer_required")
     skills={k:_expert_bundle(by[k]) for k in case_ids} if with_knowledge else {}
     return {"version":VERSION,"run_id":run_id,"fixture_manifest":manifest(),"fixture_ids":list(case_ids),"tracks":list(tracks),
         "candidates":[asdict(c) for c in candidates],"knowledge_version":KNOWLEDGE_VERSION,
         "policy_version":WRITING.VERSION,
         "gateway_policy_version":GATEWAY_VERSION,
         "with_knowledge":with_knowledge,"expert_source_hashes":{k:digest(v) for k,v in skills.items()},
+        "reviewer_id":reviewer_id,"review_policy":REVIEW.VERSION if reviewer_id else None,
+        "budgets":{k:({**by[k]["budget"],"tool_calls":10,"model_rounds":5}
+                      if with_knowledge and reviewer_id else by[k]["budget"]) for k in case_ids},
         "schemas":{k:digest(_codex_schema(by[k]["task"])) for k in case_ids},
         "prompts":{k:digest(_prompt(by[k],skills.get(k))) for k in case_ids},"max_output_tokens":MAX_OUTPUT,
         "reference_review":"pending_human","admission_grade":False}
@@ -183,7 +192,7 @@ class Evaluation:
         self.candidates={c["id"]:Candidate(**c) for c in plan["candidates"]}
         self.by={c["id"]:c for c in cases()}
         if plan!=experiment(self.candidates.values(),plan["fixture_ids"],plan["tracks"],run_id=plan["run_id"],
-                            with_knowledge=plan["with_knowledge"]):
+                            with_knowledge=plan["with_knowledge"],reviewer_id=plan["reviewer_id"]):
             raise EvalError("experiment_changed")
         self.skills={k:_expert_bundle(self.by[k]) for k in plan["fixture_ids"]} if plan["with_knowledge"] else {}
         if {k:digest(v) for k,v in self.skills.items()}!=plan["expert_source_hashes"]:
@@ -285,6 +294,64 @@ class Evaluation:
                     transport_outcome=exc.kind if isinstance(exc,TransportFailure) else "unknown")
             raise
 
+    def _semantic_call(self,c,case_id,track,ordinal,prompt,schema):
+        scan(prompt);self._permit("semantic_review",c,case_id,track)
+        if c.kind=="http":
+            raw,_=self._http(c,case_id,track,ordinal,{"messages":[{"role":"user","content":prompt}],
+                    "stream":False,"response_format":{"type":"json_object"}})
+            outer=strict_json(raw);choices=outer["choices"]
+            if (len(choices)!=1 or choices[0]["finish_reason"]!="stop"
+                or choices[0]["message"].get("role")!="assistant" or choices[0]["message"].get("tool_calls")
+                or choices[0]["message"].get("refusal") or outer.get("error")):
+                raise EvalError("not_final")
+            value=strict_json(choices[0]["message"]["content"])
+        else:
+            path,res=self._reserve(c,case_id,track,ordinal,{"prompt":prompt,"schema":schema})
+            try:
+                value,meta=_native(c,prompt,schema)
+                self._settle(path,res,state="received" if value is not None else "uncertain",
+                    observation=meta,hold_candidate=value is None)
+            except Exception:
+                self._settle(path,res,state="uncertain",hold_candidate=True);raise
+            if value is None:raise EvalError("native_incomplete")
+        validate_value(value,schema);scan(value)
+        self._permit("semantic_result",c,case_id,track)
+        return value
+
+    def _review(self,c,case,track,inp,schema,row,folder):
+        rid=self.plan["reviewer_id"]
+        if not rid or rid==c.id:return
+        reviewer=self.candidates[rid];cid=case["id"]
+        # A has all frozen evidence. B may only use actually opened originals,
+        # not the unseen fixture answer or the reference grading criteria.
+        opened={x["url"] for x in row["observed_sources"] if x["type"] in ("public_original","official_original")}
+        evidence={"input":inp,"opened_originals":[p for p in case["pages"] if p["url"] in opened]}
+        original=row["output"];row["original_output"]=original
+        def checkpoint(v):
+            self._permit("review_checkpoint",c,cid,track)
+            with self._lock() as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX);private_spool_guard(self.root,self.key)
+                self._write_row(folder/"quality.json",{**v,"original_output":original,
+                    "reviewer_id":rid,"experiment_hash":self.key,"case_id":cid,"track":track})
+        def review_call(prompt,rs,n):
+            self._permit("review_writer",c,cid,track)
+            return self._semantic_call(reviewer,cid,track,"review:"+c.id+":"+str(n),prompt,rs)
+        def revise_call(prompt,rs):
+            return self._semantic_call(c,cid,track,"revision:1",prompt,rs)
+        try:
+            checkpoint({"state":"review_pending","evidence_hash":digest(evidence),
+                        "original_hash":digest(original),"production_admission":False})
+            out=REVIEW.review_once(case["task"],evidence,original,schema,
+                review_call=review_call,revise_call=revise_call,checkpoint=checkpoint)
+            row["quality_review"]={k:v for k,v in out.items() if k!="output"}
+            row["output"]=out["output"]
+            if out["state"]!="review_pass":row.update(state="needs_human",reason="semantic_review_not_passed")
+        except Exception as exc:
+            row.update(state="result_uncertain",reason="semantic_review_unavailable",
+                       quality_review_error=getattr(exc,"code",type(exc).__name__),output=None)
+        row["reviewer_id"]=rid
+        row["production_admission"]=False
+
     def run(self,candidate_id,case_id,track):
         c=self.candidates[candidate_id];case=self.by[case_id]
         if case_id not in self.plan["fixture_ids"] or track not in self.plan["tracks"]:
@@ -305,7 +372,7 @@ class Evaluation:
             tools=TASK_TOOLS[case["task"]] if skills is not None else TOOLS
             row={"candidate":c.id,"case_id":case_id,"lane":case["lane"],"track":track,
                 "state":"reserved","experiment_hash":self.key,"input_hash":digest(inp),
-                "schema_hash":digest(schema),"environment_hash":digest([case["pages"],case["budget"],sorted(tools),skills]),
+                "schema_hash":digest(schema),"environment_hash":digest([case["pages"],self.plan["budgets"][case_id],sorted(tools),skills]),
                 "fixture_hash":digest(case),"knowledge_version":KNOWLEDGE_VERSION,
                 "identity_independently_verified":False,"admission_grade":False,
                 "actual_cost":None,"output":None,"observed_sources":[]}
@@ -341,7 +408,7 @@ class Evaluation:
                 if os.environ.get("CRM_TEST_MODE")!="1":raise EvalError("shared_fixture_requires_test_mode")
                 _,route=self._profile(c)
                 route=replace(route,model=c.reported_model or c.model,capability=Capability.SUPPORTED)
-                budget=Budget(**case["budget"]);deadline=_now()+timedelta(seconds=budget.seconds)
+                budget=Budget(**self.plan["budgets"][case_id]);deadline=_now()+timedelta(seconds=budget.seconds)
                 r=AgentRequest.bind(task_name=case["task"],task_id="EVAL-"+cell,
                     owner_user_id="EVAL-SYNTHETIC",customer_id="EVAL-"+case_id,context=inp,
                     business_schema=schema,prompt_version=VERSION,schema_version=digest(schema),
@@ -382,6 +449,7 @@ class Evaluation:
                     if not required<=opened:
                         row.update(state="result_uncertain",
                             reason="required_original_missing" if opened else "no_opened_original",output=None)
+            if row["state"]=="completed":self._review(c,case,track,inp,schema,row,folder)
         except Exception as exc:
             row.update(state="result_uncertain",reason=getattr(exc,"code",type(exc).__name__),output=None)
         row["elapsed_seconds"]=round(time.monotonic()-start,3)

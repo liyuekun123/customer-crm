@@ -122,6 +122,34 @@ class RealEvaluationTests(unittest.TestCase):
             with self.assertRaises(E.EvalError):
                 E.Evaluation(self.root,plan,a,authorize=self.auth,load_profile=lambda _:self.profile)
 
+    def test_reviewed_result_with_separate_durable_attempts_and_no_replay(self):
+        from test_agent_knowledge_tools import skill
+        self.case=next(c for c in cases() if c["id"]=="reply-03")
+        cid=self.case["id"];schema=_codex_schema(self.case["task"])
+        original=example(schema);original["suggested_reply_body"]="The TDS is attached."
+        fixed={**original,"suggested_reply_body":"I'll check TDS availability."}
+        review={"decision":"revise","summary":"Unsupported attachment.","issues":[{
+            "category":"commitment","excerpt":"The TDS is attached.","reason":"No attachment.",
+            "correction":"Check availability."}]}
+        passed={"decision":"pass","summary":"No material issue.","issues":[]}
+        with patch.object(E,"_expert_bundle",return_value=[skill()]):
+            plan=E.experiment([self.http,self.native],[cid],["A"],run_id="reviewed",
+                              with_knowledge=True,reviewer_id=self.native.id)
+            a=E.Approval("a"*64,digest(plan),(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(),4)
+            e=E.Evaluation(self.root,plan,a,authorize=self.auth,load_profile=lambda _:self.profile)
+        http=[envelope({"content":canonical(x)}) for x in (original,fixed)]
+        with patch.object(E,"_post",side_effect=http) as writer,patch.object(E,"_native",side_effect=[(review,{}),(passed,{})]) as reviewer:
+            result=e.run(self.http.id,cid,"A")
+            self.assertEqual(result["state"],"completed",result)
+            self.assertEqual(result["original_output"],original)
+            self.assertEqual(result["output"],fixed)
+            self.assertEqual(result["quality_review"]["state"],"review_pass")
+            self.assertEqual(e.run(self.http.id,cid,"A"),result)
+            self.assertEqual(writer.call_count,2);self.assertEqual(reviewer.call_count,2)
+            self.assertEqual(len(list((e.folder/"attempts").glob("*.json"))),4)
+            self.assertEqual(len(list(e.folder.glob("*/quality.json"))),1)
+        self.assertFalse(result["production_admission"])
+
     def test_manifest_and_route_changes_rejected(self):
         e=self.eval()
         with patch.object(E,"_post") as http:
