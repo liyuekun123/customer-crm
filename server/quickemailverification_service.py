@@ -794,6 +794,26 @@ def _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,
          None if evidence else reason,checked))
 
 
+def _eligible_mx_claim(conn,addr,stamp,checked,*,repository=None):
+    """Recheck original claim and retry policy under the admission lock."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("QEV claim repository connection mismatch")
+    claim=repo.query("verification",addr).fetchone()
+    policy=attempt_policy(conn,addr,claim,repository=repo)
+    if not claim or claim["status"]!="mx_checking" or claim["updated_at"]!=stamp or (policy["has_attempt"] and (not policy["retryable"] or policy["due"]>checked or not _current_retry_relevant(conn,addr,repository=repo))):
+        return None
+    return policy
+
+
+def _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evidence,http_status,policy,*,dialect="sqlite"):
+    """Original result write, committed by the caller's transaction factory."""
+    from qev_repository import QEVRepository
+    with transaction() as conn:
+        _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,policy,
+                            repository=QEVRepository(conn,dialect=dialect))
+
+
 def run_background(*,limit=4,transport=None,mx_resolver=None,
                    only_email=None):
     """Independent budgeted provider worker; no AI inference or SMTP.
@@ -811,6 +831,16 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         return {"ok":True,"key_configured":False,"verified":0,
                 "blocked":0,"sent":False,"ai_called":False}
     conn=get_conn()
+    from contextlib import contextmanager
+    @contextmanager
+    def result_transaction():
+        # Preserve SQLite's original implicit write transaction.
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     from qev_repository import QEVRepository
     repo=QEVRepository(conn)
     counts={"verified":0,"blocked":0,"uncertain":0,"retry":0,
@@ -869,9 +899,8 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
             repo.admission_lock()
             # Recheck under the same write lock as the reservation. Even
             # a stale DNS claim cannot reserve a second paid attempt.
-            claim=repo.query('verification',*(addr,)).fetchone()
-            policy=attempt_policy(conn,addr,claim)
-            if not claim or claim['status']!='mx_checking' or claim['updated_at']!=stamp or (policy['has_attempt'] and (not policy['retryable'] or policy['due']>checked or not _current_retry_relevant(conn,addr))):
+            policy=_eligible_mx_claim(conn,addr,stamp,checked,repository=repo)
+            if policy is None:
                 conn.rollback();continue
             pause=_provider_pause(conn,checked)
             if pause:
@@ -910,8 +939,7 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
                 # No exception string: transport errors may contain the API
                 # key URL and credentials.
                 reason="provider_exception"
-            _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,policy,repository=repo)
-            conn.commit()
+            _save_api_result_transaction(result_transaction,addr,attempt_id,status,reason,evidence,http_status,policy)
             counts["verified" if status=="passed" else status]+=1
             if reason in ("http_402","http_429"):break
         return {"ok":True,"key_configured":True,"seeded":seeded,**counts,

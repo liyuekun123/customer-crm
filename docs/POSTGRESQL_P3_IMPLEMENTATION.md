@@ -617,3 +617,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 合并主分支截至513cf75的5项提交（AG-05/06/09、b647d75联系人用途及f8729fd撤回首封恢复），两处冲突按原最新业务规则与既有数据库仓库接口合并：QEV恢复保留PURPOSE.seed及原repository分页；sales_recipient_policy保留sales_department/unsuitable双分类及EvidenceRepository。不扩展业务规则或权限。
 - [x] 合并后潜客/采购/QEV/Provider专项907/907；PG审批及证据完整专项通过；SQLite联系人用途、恢复、QEV、Agent等133/133。首次PG审批回归发现新manual_resume_allowed用途检查未透传原证据仓库，补齐同一事务repository后重跑通过。不移除门禁、不调整测试预期。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 新联系人用途恢复与Agent新账本的完整PG运行适配尚未验收，原采购/QEV完整入口及正式运行角色仍待完成。本轮主要完成基线同步，未新增付费认领/结果事务适配。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 原QEV认领复核与结果保存事务边界（部分接入）
+- [x] 原run_background共用_eligible_mx_claim及_save_api_result_transaction，保持原认领时间戳、重试条件、admission_lock、历史证据及额度检查、付费前提交顺序；SQLite保留原隐式写事务，结果异常显式回滚，PG隔离租约使用独立短写事务。不改变业务规则、无新Worker。
+- [x] 新增13/13、专项累计920/920，SQLite QEV/用途恢复79/79。验证旧认领拒绝、隔离合成认领提交后可见、事务空闲、重复认领拒绝、结果保存异常原子回滚、原in_flight保留及双库最终结果一致。首次新增夹具与后续统计日期重叠导致独立生成的审计ID比较不一致，分离合成日期后全量通过。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
+- [ ] PG认领为隔离合成账本测试，未执行正式历史证据/额度完整准入或真实传输；不视为正式PG Worker通过。正式角色、原gate/drain、采购/QEV完整入口和整体验收仍待完成。仅数据库适配，不部署、不切换、不双写。

@@ -1954,6 +1954,60 @@ def run(admin,root,source):
                 assert mx_conn.info.transaction_status==TransactionStatus.IDLE;mx_phase_checks+=1
             lease._active=False
         print(json.dumps({"qev_mx_phase_boundary_checks":mx_phase_checks}),flush=True)
+        result_phase_checks=0
+        with closing(PG.connect(root)) as result_conn:
+            result_conn.execute("SET search_path TO pg_catalog,p3_prospect,pg_temp")
+            lease=_WorkerSession(result_conn)
+            addr="result-phase@example.invalid"
+            current="2026-12-25 12:00:00"
+            with lease.transaction() as c:
+                r=QEVRepository(c,dialect="postgresql")
+                r.admission_lock()
+                c.execute("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(%s,'mx_checking',%s)",(addr,current))
+                local.execute("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(?,'mx_checking',?)",(addr,current))
+                local.commit()
+                sr=QEVRepository(local)
+                sr.admission_lock()
+                assert QEV._eligible_mx_claim(c,addr,"stale",current,repository=r) is None;result_phase_checks+=1
+                assert QEV._eligible_mx_claim(local,addr,"stale",current,repository=sr) is None;result_phase_checks+=1
+                policy=QEV._eligible_mx_claim(c,addr,current,current,repository=r)
+                assert policy==QEV._eligible_mx_claim(local,addr,current,current,repository=sr) and not policy["has_attempt"];result_phase_checks+=1
+                # Synthetic ledger reservation only; no provider transport.
+                pg_id=QEV._persist_api_reservation(c,addr,current,repository=r)
+                sq_id=QEV._persist_api_reservation(local,addr,current,repository=sr)
+                local.commit()
+            assert result_conn.info.transaction_status==TransactionStatus.IDLE and not local.in_transaction;result_phase_checks+=1
+            with closing(PG.connect(root)) as observer:
+                assert observer.execute("SELECT result FROM p3_prospect.crm_qev_api_audit WHERE id=%s",(pg_id,)).fetchone()[0]=="in_flight";result_phase_checks+=1
+            with lease.transaction() as c:
+                r=QEVRepository(c,dialect="postgresql")
+                r.admission_lock()
+                assert QEV._eligible_mx_claim(c,addr,current,current,repository=r) is None;result_phase_checks+=1
+            args=(addr,pg_id,"retry","api_timeout",None,None,policy)
+            with patch.object(QEV,"_now",return_value=datetime.fromisoformat(current)):
+                original=QEV._persist_api_result
+                def interrupted_result(*a,**kw):
+                    original(*a,**kw)
+                    raise RuntimeError("fixture result rollback")
+                with patch.object(QEV,"_persist_api_result",side_effect=interrupted_result):
+                    try:QEV._save_api_result_transaction(lease.transaction,*args,dialect="postgresql")
+                    except RuntimeError as exc:
+                        assert str(exc)=="fixture result rollback";result_phase_checks+=1
+                    else:raise AssertionError("Result rollback did not propagate")
+                with lease.transaction(read_only=True) as c:
+                    r=QEVRepository(c,dialect="postgresql")
+                    assert r.query("verification",addr).fetchone()["status"]=="verifying";result_phase_checks+=1
+                    assert c.execute("SELECT result FROM crm_qev_api_audit WHERE id=%s",(pg_id,)).fetchone()[0]=="in_flight";result_phase_checks+=1
+                    assert QEV._attempt_evidence(c,pg_id,repository=r) is None;result_phase_checks+=1
+                QEV._save_api_result_transaction(lease.transaction,*args,dialect="postgresql")
+                QEV._save_api_result_transaction(lambda:local,addr,sq_id,"retry","api_timeout",None,None,policy)
+            with lease.transaction(read_only=True) as c:
+                r=QEVRepository(c,dialect="postgresql")
+                assert dict(r.query("verification",addr).fetchone())==dict(QEVRepository(local).query("verification",addr).fetchone());result_phase_checks+=1
+                assert dict(QEV._attempt_evidence(c,pg_id,repository=r))==dict(QEV._attempt_evidence(local,sq_id));result_phase_checks+=1
+                assert c.execute("SELECT count(*) FROM crm_qev_api_audit WHERE email=%s",(addr,)).fetchone()[0]==1;result_phase_checks+=1
+            lease._active=False
+        print(json.dumps({"qev_paid_result_boundary_checks":result_phase_checks}),flush=True)
         nocase_checks=0
         with admin.transaction():
             admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
