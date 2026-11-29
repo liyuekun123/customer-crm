@@ -42,6 +42,10 @@ GRANTS["email_outbox"]["UPDATE"]="status,approval_status,approved_content_hash,a
 GRANTS["email_outbox"]["INSERT"]=",".join(FIELDS)
 GRANTS["tasks"]["UPDATE"]="processing_state,kind,is_send,requires_approval,next_worker_at,updated_at,note"
 GRANTS["tasks"]["INSERT"]="id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,note,created_at,updated_at"
+from postgres_initial_human_gate import TASK_FIELDS,GATE_FIELDS,GATE_INSERT,GATE_UPDATE
+GRANTS["tasks"]["INSERT"]=",".join(dict.fromkeys((GRANTS["tasks"]["INSERT"]+","+TASK_FIELDS).split(",")))
+GRANTS["tasks"]["UPDATE"]+=",action"
+GRANTS["task_gates"]={"SELECT":GATE_FIELDS,"INSERT":GATE_INSERT+",status","UPDATE":GATE_UPDATE}
 GRANTS["crm_intake_trial_jobs"]["UPDATE"]="contact_id,outbox_id,last_error,updated_at"
 GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,updated_at,selected_contact_id,new_email_id,draft_attempts,last_draft_date"
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}

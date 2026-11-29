@@ -84,7 +84,12 @@ class _WorkerSession:
             raise RuntimeError("Procurement budget lock requires an idle worker session")
         from approval_repository import PostgresApprovalRepository
         with self.transaction(read_only=True) as c:
-            store=PostgresApprovalRepository(c)
+            if c.execute("SELECT session_user::text").fetchone()[0]=="p3_procurement_admission":
+                from postgres_procurement_admission import BudgetConfig
+                from postgres_qev_gate import ProcurementAdmissionEvidence
+                store=BudgetConfig(c,ProcurementAdmissionEvidence(c))
+            else:
+                store=PostgresApprovalRepository(c)
             with store.snapshot():
                 configured=store.configured()
         if not configured:

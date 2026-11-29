@@ -1,5 +1,6 @@
 """Isolated original procurement admission; no external calls or send authority."""
 import os
+from pathlib import Path
 from contextlib import contextmanager
 from postgres_qev_gate import ProcurementAdmissionEvidence, READS
 from provider_audit_repository import ProviderAuditRepository
@@ -38,6 +39,13 @@ GRANTS.update({
     "approval_runtime_config":{"SELECT":"id,configured,payload"},
 })
 GRANTS["change_log"]["SELECT"]+=",changed_at"
+# Candidate selected-customer execution grants. Never change verified email,
+# DNC, MX, owner, approval or outbound state.
+GRANTS["contacts"].update({
+    "INSERT":"id,customer_id,name,role,role_class,email,email_type,is_primary,is_fallback,is_do_not_send,source,verify_result,verify_note,verified_at,email_mx,notes",
+    "UPDATE":"name,role,role_class,notes"})
+GRANTS["crm_procurement_research"]["UPDATE"]+=",attempt_count,queries_json,findings_json,covered_sources_json"
+
 
 
 class BudgetConfig:
@@ -72,6 +80,14 @@ def preflight_isolated(pool):
         if missing:raise PermissionError("Missing procurement admission privileges")
         BudgetConfig(conn,ev)
 
+def budget_for_owner(conn,now,owner):
+    evidence=ProcurementAdmissionEvidence(conn)
+    repo=ProviderAuditRepository(conn,dialect="postgresql")
+    config=PCR._procurement_budget_config(conn,store=BudgetConfig(conn,evidence))
+    return PCR._provider_research_budget_from_config(conn,now,owner_user_id=owner,
+        usage_breakdown=False,repository=repo,configuration=config)
+
+
 def admit_selected(conn,customer_id,now,*,receipt_root=None):
     """Original selected-customer admission in a caller-owned transaction.
 
@@ -85,10 +101,141 @@ def admit_selected(conn,customer_id,now,*,receipt_root=None):
     row=repo.row("post_customer",customer_id)
     if not row:raise ValueError("Selected customer missing")
     def budget(owner):
-        store=BudgetConfig(conn,evidence)
-        config=PCR._procurement_budget_config(conn,store=store)
-        return PCR._provider_research_budget_from_config(conn,now,owner_user_id=owner,
-            usage_breakdown=False,repository=repo,configuration=config)
+        return budget_for_owner(conn,now,owner)
     return PCR._admission_and_context(conn,dict(row),now,repository=repo,
         budget_for_owner=budget,
         receipt_root=receipt_root,evidence=evidence)
+
+def install_result_guard(conn,*,owner):
+    """Private offline DDL. The login cannot edit customer identity.
+    Short NOWAIT contact fence prevents duplicate cross-customer inserts
+    even from writers that do not participate in the procurement mutex.
+    """
+    from psycopg import sql
+    from postgres_rehearsal_adapter import require_transaction
+    require_transaction(conn)
+    data,network=conn.execute("SELECT current_setting('data_directory'),inet_server_addr()").fetchone()
+    root=Path(data).resolve().parent
+    if (os.environ.get("CRM_TEST_MODE")!="1" or network is not None
+        or root.parent!=Path("/tmp").resolve() or not root.name.startswith("crm-pg-rehearsal-")
+        or not (root/"REHEARSAL_ONLY").is_file()):
+        raise PermissionError("Private procurement rehearsal required")
+    role=conn.execute("SELECT rolcanlogin,rolsuper,rolcreaterole,rolcreatedb,rolbypassrls FROM pg_roles WHERE rolname=%s",(owner,)).fetchone()
+    if role is None or any(role):raise PermissionError("Restricted NOLOGIN owner required")
+    ident=sql.Identifier(owner)
+    conn.execute(sql.SQL("GRANT USAGE ON SCHEMA p3_prospect TO {}").format(ident))
+    conn.execute(sql.SQL("GRANT SELECT(id),UPDATE(id) ON p3_prospect.customers TO {}").format(ident))
+    conn.execute(sql.SQL("GRANT UPDATE ON p3_prospect.contacts TO {}").format(ident))
+    body="""BEGIN
+      IF session_user::text <> 'p3_procurement_admission'
+        OR current_setting('transaction_read_only') <> 'off'
+        OR current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'procurement guard denied' USING ERRCODE='42501';
+      END IF;
+      LOCK TABLE p3_prospect.contacts IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+      PERFORM id FROM p3_prospect.customers WHERE id=cid FOR UPDATE NOWAIT;
+    END"""
+    conn.execute(sql.SQL("CREATE FUNCTION p3_prospect.lock_procurement_result(cid text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog,pg_temp AS {}").format(sql.Literal(body)))
+    conn.execute(sql.SQL("ALTER FUNCTION p3_prospect.lock_procurement_result(text) OWNER TO {}").format(ident))
+    conn.execute("REVOKE ALL ON FUNCTION p3_prospect.lock_procurement_result(text) FROM PUBLIC")
+    conn.execute("GRANT EXECUTE ON FUNCTION p3_prospect.lock_procurement_result(text) TO p3_procurement_admission")
+    # Fixture policy: an INSERT cannot manufacture a verified/primary
+    # contact. Existing technical flags are not writable by this role.
+    conn.execute("ALTER TABLE p3_prospect.contacts ENABLE ROW LEVEL SECURITY")
+    conn.execute("CREATE POLICY procurement_read ON p3_prospect.contacts FOR SELECT TO p3_procurement_admission USING (true)")
+    conn.execute("""CREATE POLICY procurement_pending_insert ON p3_prospect.contacts FOR INSERT TO p3_procurement_admission
+        WITH CHECK (verify_result='待核验' AND verified_at IS NULL AND email_mx IS NULL
+          AND is_primary=0 AND is_fallback=0 AND is_do_not_send=0)""")
+    conn.execute("""CREATE POLICY procurement_enrich ON p3_prospect.contacts FOR UPDATE TO p3_procurement_admission
+        USING (is_do_not_send=0) WITH CHECK (is_do_not_send=0)""")
+
+
+class ResultRepository(ProviderAuditRepository):
+    """Reuse original persistence with shared IDs and a narrow identity lock."""
+    def __init__(self,conn):
+        ProcurementAdmissionEvidence(conn)._check()
+        super().__init__(conn,dialect="postgresql")
+        from postgres_display_ids import next_display_id
+        self.id_allocator=lambda entity:int(next_display_id(conn,entity).split("-",1)[1])
+
+    def _lookup(self,key,*args):
+        if key=="research_result_identity":
+            self.conn.execute("SELECT p3_prospect.lock_procurement_result(%s)",args)
+            return self.conn.execute("SELECT name,domain,merged_into,owner_user_id,excluded FROM customers WHERE id=%s",args)
+        cur=super()._lookup(key,*args)
+        if key=="research_finish" and cur.rowcount!=1:
+            raise RuntimeError("Procurement running record changed")
+        return cur
+
+
+def run_selected_isolated(pool,customer_id,now,*,search_fn,fetch_fn,provider_fn,receipt_root=None):
+    """Selected original research path with injected test transports only.
+    No production scheduler, real Provider permission or outbound action.
+    """
+    import procurement_schedule_policy as SCHED
+    import account_limit_config as LIMIT
+    from database_engine_config import selected_engine
+    if selected_engine()!="postgresql" or not all(callable(x) for x in (search_fn,fetch_fn,provider_fn)):
+        raise PermissionError("Explicit isolated research transports required")
+    preflight_isolated(pool)
+    with pool.transaction(read_only=True) as c:
+        for name in ("lock_procurement_result(text)","allocate_display_id(text)"):
+            if not c.execute("SELECT COALESCE(has_function_privilege(current_user,to_regprocedure(%s)::oid,'EXECUTE'),false)",("p3_prospect."+name,)).fetchone()[0]:
+                raise PermissionError("Missing procurement result function")
+    with pool.procurement_worker_session() as session:
+        if session is None:return {"action":"worker_busy","sent":False}
+        with session.transaction() as c:
+            repo=ResultRepository(c)
+            row=repo.row("post_customer",customer_id)
+            if not row:raise ValueError("Selected customer missing")
+            customer=dict(row)
+            previous=repo.row("procurement_row",customer_id)
+            if previous and previous["status"] in ("running","result_review"):
+                return {"action":"requires_reconciliation","sent":False}
+            early,manual,context=admit_selected(c,customer_id,now,receipt_root=receipt_root)
+        if early is not None:return early
+        original_name=customer["name"]
+        if PCR.RESEARCH_CONTEXT.suspicious_name(original_name):
+            # Preserve original identity resolution before any search/claim.
+            identity=PCR._resolve_official_identity(customer,fetch_fn=fetch_fn)
+            if identity.get("status")!="official_alias_for_research":
+                with session.transaction() as c:
+                    repo=ResultRepository(c)
+                    live=repo.row("research_result_identity",customer_id)
+                    if not live or any(live[k]!=customer.get(k) for k in ("name","domain","owner_user_id","excluded")) or live["merged_into"]:
+                        return {"action":"superseded","sent":False}
+                    old=repo.row("research_attempt_count",customer_id)
+                    repo._lookup("research_identity_hold",customer_id,PCR.VERSION,int(old["attempt_count"]) if old else 0,SCHED.next_day(now),"identity_presearch:"+str(identity.get("reason") or "unresolved"),now,PCR.now_str())
+                return {"action":"identity_hold","customer_id":customer_id,"sent":False,"provider_called":False}
+            customer["research_aliases"]=[identity["name"]]
+            customer["name"]=identity["name"]
+            context["official_identity"]=identity
+            context["public_company"]["name"]=identity["name"]
+            context["public_company"]["stored_name"]=original_name
+            context["existing_source_urls"]=[identity["url"]]+[u for u in context["existing_source_urls"] if u!=identity["url"]]
+        # The shared budget mutex spans short transactions and mock research,
+        # never a DB write transaction during network-shaped work.
+        with session.procurement_budget_lock(session._conn) as acquired:
+            if not acquired:return {"action":"worker_busy","sent":False}
+            with session.transaction() as c:
+                repo=ResultRepository(c)
+                budget=SCHED.reserve_budget(budget_for_owner(c,now,customer.get("owner_user_id")),manual)
+                if not budget["eligible"]:
+                    SCHED.defer(c,customer_id,now,budget["reason"],SCHED.next_day(now),repository=repo)
+                    return {"action":"deferred","provider_budget":budget,"sent":False}
+                attempts=PCR._start_research_record(c,customer,original_name,now,repository=repo)
+                if attempts is None:return {"action":"superseded","sent":False}
+            token=LIMIT.PROCUREMENT_OWNER.set(customer.get("owner_user_id"))
+            try:
+                result=PCR.investigate(customer,search_fn=search_fn,fetch_fn=fetch_fn,provider_fn=provider_fn,ai_allowed=budget["eligible"],research_context=context)
+            finally:LIMIT.PROCUREMENT_OWNER.reset(token)
+            with session.transaction() as c:
+                repo=ResultRepository(c)
+                # Preserve the original advisory-lock order before row locks.
+                c.execute("SELECT pg_advisory_xact_lock(76431004)")
+                # Protect the original running record from stale completion.
+                repo.row("research_result_identity",customer_id)
+                record=c.execute("SELECT status,version,attempt_count,updated_at FROM crm_procurement_research WHERE customer_id=%s FOR UPDATE",(customer_id,)).fetchone()
+                if not record or tuple(record)!=("running",PCR.VERSION,attempts+1,now):
+                    raise RuntimeError("Procurement running record changed")
+                return PCR._persist_research_result(c,customer,original_name,result,attempts,now,manual,budget,context,repository=repo)

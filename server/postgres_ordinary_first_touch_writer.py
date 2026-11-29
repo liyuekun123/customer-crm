@@ -257,6 +257,11 @@ def _settle_rejection(reader,writer,task_id,*,token,knowledge,fixture,error):
             AWS._persist_initial_ai_alert(c,fresh[6],s["candidate_id"],"email",
                 {"failure_kind":"safety_block","blocked":"provider_copy_rejected" if not cached else "provider_copy_rejected_cached"},
                 repository=port.qev_repo)
+            from postgres_initial_human_gate import InitialHumanGatePort
+            reasons=(repo.copy_attempt(s["customer_id"],YIELD_TASK)["reason"] if cached else "；".join(error.reasons))
+            AWS._ensure_human_gate_task(c,s["customer_id"],s["candidate_id"],
+                "AI 首轮开发文案需要人工复核："+str(reasons or ""),
+                evidence={"task_id":task_id},repository=InitialHumanGatePort(c))
         def write(record):
             c.execute("INSERT INTO change_log ("+",".join(AUDIT_COLUMNS)+") VALUES ("+",".join(["%s"]*len(AUDIT_COLUMNS))+")",tuple(record[k] for k in AUDIT_COLUMNS))
         AUDIT.log_change(c,"tasks",task_id,"processing_state","prospect_draft_running",target,reason=reason,actor="agent",write_row=write)

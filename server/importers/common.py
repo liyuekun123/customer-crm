@@ -479,6 +479,7 @@ def add_structured_task(
     next_worker_at=None,
     return_created=False,
     event_scoped=False,
+    repository=None,
 ):
     """Create one P2 Task Rule task without inferring machine logic from note.
 
@@ -490,7 +491,11 @@ def add_structured_task(
 
     if not action:
         return None
-    if event_scoped and event_id:
+    if repository is not None:
+        if repository.conn is not conn or task_type!="human_review" or event_scoped or event_id or opportunity_id or is_send:
+            raise ValueError("Unsupported isolated structured task contract")
+        row=repository.exact_task(customer_id,action,due_date)
+    elif event_scoped and event_id:
         # Inbound review work belongs to one immutable reply event. Never
         # reuse a done task solely because its display action and due minute
         # happen to match a genuinely new reply.
@@ -535,6 +540,18 @@ def add_structured_task(
     )
     tid = idgen.next()
     created = now_str()
+    fields = (
+        tid, customer_id, event_id, opportunity_id, action, due_date, kind, priority, note,
+        created, created, 1 if is_send else 0,
+        rule["task_type"], rule["rule_version"], rule["trigger_type"],
+        rule["trigger_at"], rule["attempt_index"], rule["max_attempts"],
+        rule["requires_approval"], rule["auto_policy"], rule["policy_json"],
+        rule["source_task_id"], rule["source_event_id"], rule["worker_state"],
+        rule["next_worker_at"],
+    )
+    if repository is not None:
+        repository.insert_task(fields)
+        return (tid, True) if return_created else tid
     conn.execute(
         """INSERT INTO tasks(
              id,customer_id,event_id,opportunity_id,action,due_date,kind,priority,note,status,
@@ -544,15 +561,7 @@ def add_structured_task(
            ) VALUES(
              ?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
            )""",
-        (
-            tid, customer_id, event_id, opportunity_id, action, due_date, kind, priority, note,
-            created, created, 1 if is_send else 0,
-            rule["task_type"], rule["rule_version"], rule["trigger_type"],
-            rule["trigger_at"], rule["attempt_index"], rule["max_attempts"],
-            rule["requires_approval"], rule["auto_policy"], rule["policy_json"],
-            rule["source_task_id"], rule["source_event_id"], rule["worker_state"],
-            rule["next_worker_at"],
-        ),
+        fields,
     )
     return (tid, True) if return_created else tid
 

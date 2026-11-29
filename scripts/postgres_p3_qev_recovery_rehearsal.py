@@ -1593,6 +1593,7 @@ def run(admin,root,source):
                                 both("UPDATE tasks SET note=? WHERE id=?",(tasknote,tid))
                                 with admin.transaction():
                                     before_counter=admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='email_outbox'").fetchone()[0]
+                                    before_task_counter=admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='tasks'").fetchone()[0]
                                 with admin.transaction():
                                     admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(tight),))
                                 try:invoke()
@@ -1656,6 +1657,19 @@ def run(admin,root,source):
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,)).fetchone();checks+=1
                                     assert admin.execute("SELECT processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[0]=="prospect_draft_running";checks+=1
                                     assert admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                from postgres_initial_human_gate import InitialHumanGatePort
+                                insert_original=InitialHumanGatePort.insert_task
+                                def fail_after_human_insert(self,fields):
+                                    insert_original(self,fields)
+                                    raise RuntimeError("fixture_human_gate_write_failure")
+                                with patch.object(InitialHumanGatePort,"insert_task",fail_after_human_insert):
+                                    try:invoke(reject_permit["claim_token"])
+                                    except RuntimeError as exc:assert str(exc)=="fixture_human_gate_write_failure";checks+=1
+                                    else:raise AssertionError("Partial human gate settlement accepted")
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.tasks WHERE customer_id=%s AND task_type='human_review'",(cid,)).fetchone();checks+=1
+                                    assert admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    assert admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='tasks'").fetchone()[0]==before_task_counter;checks+=1
                                 result=invoke(reject_permit["claim_token"])
                                 assert result["state"]=="needs_human" and result["claim_released"] and not result["created"];checks+=1
                                 assert len(ordinary_calls)==start+1;checks+=1
@@ -1666,7 +1680,34 @@ def run(admin,root,source):
                                     assert task[0]=="needs_human" and task[1].endswith("v3_first_touch_result=safety_block");checks+=1
                                     assert admin.execute("SELECT last_outcome,rejected_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,)).fetchone()[:]==("provider_copy_rejected",1);checks+=1
                                     assert admin.execute("SELECT kind FROM p3_prospect.crm_notifications WHERE dedupe_key=%s",("agent-initial-ai:"+candidate,)).fetchone()[0]=="agent_ai_safety_block";checks+=1
+                                    human=admin.execute("SELECT id,task_type,is_send,requires_approval,auto_policy,worker_state,note FROM p3_prospect.tasks WHERE customer_id=%s AND note LIKE %s",(cid,"%agent_source=prospect:"+candidate+":initial-blocked%")).fetchall()
+                                    assert len(human)==1;checks+=1
+                                    human_tid=human[0][0]
+                                    assert tuple(human[0][1:6])==("human_review",0,1,"human_review","pending");checks+=1
+                                    assert "置信度过低" in human[0][6];checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.task_gates WHERE task_id=%s",(human_tid,)).fetchone();checks+=1
+
                                     admin.execute("UPDATE p3_prospect.tasks SET processing_state='idle',updated_at=%s,note=%s WHERE id=%s",(STAMP,tasknote,tid))
+                                # Exercise original gate upsert and same-marker reuse.
+                                with sw.transaction() as c:
+                                    from postgres_writer_consistency import acquire
+                                    acquire(c)
+                                    port=InitialHumanGatePort(c)
+                                    same=AWS._ensure_human_gate_task(c,cid,candidate,"AI 首轮开发文案需要人工复核：置信度过低",repository=port)
+                                    assert same==human_tid;checks+=1
+                                    same=AWS._ensure_human_gate_task(c,cid,candidate,"provider_failure",repository=port)
+                                    assert same==human_tid;checks+=1
+                                    first_gate=dict(port.open_gate(human_tid))
+                                    assert first_gate["gate_type"]=="provider_failure" and first_gate["attempt_count"]==0;checks+=1
+                                    same=AWS._ensure_human_gate_task(c,cid,candidate,"provider unavailable",repository=port)
+                                    assert same==human_tid and port.open_gate(human_tid)["id"]==first_gate["id"];checks+=1
+                                    same=AWS._ensure_human_gate_task(c,cid,candidate,"no contact",repository=port)
+                                    assert same==human_tid and port.open_gate(human_tid)["gate_type"]=="no_contact";checks+=1
+                                    assert port.gate_row(first_gate["id"])["status"]=="superseded";checks+=1
+                                with admin.transaction():
+                                    admin.execute("DELETE FROM p3_prospect.task_gates WHERE task_id=%s",(human_tid,))
+                                    admin.execute("DELETE FROM p3_prospect.tasks WHERE id=%s",(human_tid,))
+                                    admin.execute("UPDATE p3_prospect.display_id_counters SET n=%s WHERE entity='tasks'",(before_task_counter,))
                                 both("UPDATE customers SET name='Fixture Unknown Polymers Ltd' WHERE id=?",(cid,))
                                 both("UPDATE prospect_candidates SET company_name='Fixture Unknown Polymers Ltd' WHERE id=?",(candidate,))
                                 unknown_permit=ordinary()

@@ -8,7 +8,7 @@ import secrets
 from unittest.mock import patch
 from postgres_p3_qev_role_rehearsal import (
     cluster, PG, verify_shape, source_catalog, install_fixture_role, SCHEMA, STAMP, open_runtime)
-from postgres_procurement_admission import ROLE, GRANTS, admit_selected, preflight_isolated
+from postgres_procurement_admission import ROLE, GRANTS, admit_selected, preflight_isolated, install_result_guard, run_selected_isolated, ResultRepository
 from postgres_qev_gate import ProcurementAdmissionEvidence
 from provider_audit_repository import ProviderAuditRepository
 import lanjing_procurement_contact_research_service as PCR
@@ -48,6 +48,16 @@ def run(admin,root,source):
         admin.execute("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,updated_at) VALUES('proc-intake','pending',%s,%s)",(STAMP,STAMP))
     password=secrets.token_urlsafe(32)
     install_fixture_role(admin,root,password,role=ROLE,grants=GRANTS)
+    from postgres_display_ids import CONTRACT as IDS,install as install_ids
+    contract["display_id_counters"]=IDS
+    with admin.transaction():
+        admin.execute("CREATE ROLE p3_proc_result_guard NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOINHERIT NOBYPASSRLS")
+        admin.execute("CREATE ROLE p3_proc_display_allocator NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOINHERIT NOBYPASSRLS")
+        install_result_guard(admin,owner="p3_proc_result_guard")
+        install_ids(admin,SCHEMA,owner="p3_proc_display_allocator",grantees={ROLE:("contacts",)})
+        for label in ("research","stale","uncertain","rollback","identity"):
+            name="AO-168" if label=="identity" else "Synthetic "+label+" Polymers Ltd"
+            admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,country,owner_user_id,source_primary) VALUES(%s,%s,%s,'India','proc-owner','Prospect Discovery')",("proc-"+label,name,label+".example.com"))
     checks=0
     with patch.dict(os.environ,{"CRM_DB_ENGINE":"postgresql",PROC.FLAG:"1","CRM_PROSPECT_POST_PROMOTION_V3":"1","CRM_SHARED_EVIDENCE_RECOVERY_V1":"1"}), patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
         with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=contract,max_size=2) as pool:
@@ -116,6 +126,70 @@ def run(admin,root,source):
                 else:raise AssertionError("Procurement role could write email")
             with pool.procurement_worker_session() as session:
                 assert session is not None;checks+=1
+            with admin.transaction():
+                config["defaults"]["procurement_daily"]=12
+                admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(config),))
+            import email_ai_provider as AIP
+            def invoke(label,*,fetch=None,provider=None):
+                name="Synthetic "+label+" Polymers Ltd"
+                address="procurement@"+label+".example.com"
+                def source(url):
+                    assert url.startswith("https://"+label+".example.com")
+                    # No write transaction or contact lock across mock I/O.
+                    with closing(PG.connect(root)) as observer:
+                        with observer.transaction():
+                            observer.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT")
+                    return name+"\nContact us\nPurchasing department: "+address
+                return run_selected_isolated(pool,"proc-"+label,STAMP,
+                    search_fn=lambda *_:[],fetch_fn=fetch or source,
+                    provider_fn=provider or (lambda _:{"contacts":[]}))
+            out=invoke("research")
+            assert out["action"]=="done" and out["new_contact_candidates"]>=1 and not out["sent"],out;checks+=1
+            with admin.transaction():
+                row=admin.execute("SELECT id,verify_result,verified_at,email_mx,is_do_not_send FROM p3_prospect.contacts WHERE customer_id='proc-research' AND email='procurement@research.example.com'").fetchone()
+                assert row[0].startswith("CON-") and tuple(row[1:])==("待核验",None,None,0),row;checks+=1
+                record=admin.execute("SELECT status,attempt_count,findings_json,queries_json FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-research'").fetchone()
+                assert record[:2]==("done",1) and json.loads(record[2]) and json.loads(record[3]);checks+=1
+            def stale(url):
+                with admin.transaction():
+                    admin.execute("UPDATE p3_prospect.customers SET name='Changed identity' WHERE id='proc-stale'")
+                return "Synthetic stale Polymers Ltd Purchasing department: procurement@stale.example.com"
+            assert invoke("stale",fetch=stale)["action"]=="superseded";checks+=1
+            with admin.transaction():
+                assert not admin.execute("SELECT 1 FROM p3_prospect.contacts WHERE customer_id='proc-stale'").fetchone();checks+=1
+            def uncertain(_):
+                raise AIP.ProviderResultUncertain("synthetic uncertain")
+            out=invoke("uncertain",fetch=lambda _:"",provider=uncertain)
+            assert out["action"]=="result_review",out;checks+=1
+            assert invoke("uncertain",fetch=lambda _:(_ for _ in ()).throw(AssertionError("unexpected retry")))["action"]=="requires_reconciliation";checks+=1
+            with admin.transaction():
+                row=admin.execute("SELECT status,next_due_at,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-uncertain'").fetchone()
+                assert tuple(row)==("result_review",None,1);checks+=1
+                before=admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='contacts'").fetchone()[0]
+            original=ResultRepository._lookup
+            def fail_finish(self,key,*args):
+                if key=="research_finish":raise RuntimeError("fixture result persistence failure")
+                return original(self,key,*args)
+            with patch.object(ResultRepository,"_lookup",fail_finish):
+                try:invoke("rollback")
+                except RuntimeError as exc:assert str(exc)=="fixture result persistence failure";checks+=1
+                else:raise AssertionError("Partial result accepted")
+            with admin.transaction():
+                assert not admin.execute("SELECT 1 FROM p3_prospect.contacts WHERE customer_id='proc-rollback'").fetchone();checks+=1
+                assert admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='contacts'").fetchone()[0]==before;checks+=1
+                assert admin.execute("SELECT status,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-rollback'").fetchone()[:]==("running",1);checks+=1
+            assert invoke("rollback")["action"]=="requires_reconciliation";checks+=1
+            assert invoke("identity",fetch=lambda _:"")["action"]=="identity_hold";checks+=1
+            with admin.transaction():
+                assert admin.execute("SELECT attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-identity'").fetchone()[0]==0;checks+=1
+            for sql in ("UPDATE customers SET name='FORBIDDEN' WHERE id='proc-research'",
+                        "UPDATE contacts SET verify_result='通过' WHERE customer_id='proc-research'",
+                        "INSERT INTO contacts(id,customer_id,email,verify_result,is_primary,is_fallback,is_do_not_send) VALUES('FORBIDDEN','proc-research','fake@example.com','通过',0,0,0)",
+                        "SELECT allocate_display_id('email_outbox')"):
+                try:
+                    with pool.transaction() as c:c.execute(sql)
+                except errors.InsufficientPrivilege:checks+=1
+                else:raise AssertionError("Procurement role escaped "+sql)
             with admin.transaction():
                 admin.execute("REVOKE SELECT (payload) ON p3_prospect.approval_runtime_config FROM p3_procurement_admission")
             try:preflight_isolated(pool)

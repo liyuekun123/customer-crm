@@ -1424,8 +1424,10 @@ def _ensure_task(conn, customer_id: str, candidate_id: str, state: str, due: str
 def _ensure_human_gate_task(
     conn, customer_id: str, candidate_id: str, reason: str,
     *, gate_type: str | None = None, gate_source: str = "agent_initial",
-    evidence: dict | None = None,
+    evidence: dict | None = None, repository=None,
 ) -> str:
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("Human gate repository connection mismatch")
     marker = f"agent_source=prospect:{candidate_id}:initial-blocked"
     resolved_type = gate_type or TGS.classify_reason(reason)
     auto_recovery = resolved_type in {
@@ -1437,7 +1439,7 @@ def _ensure_human_gate_task(
         if auto_recovery else
         "Agent停在人工门禁：补齐首触达渠道/时区后重新准备"
     )
-    existing = conn.execute(
+    existing = repository.existing(customer_id, marker) if repository is not None else conn.execute(
         """SELECT id FROM tasks WHERE customer_id=? AND status='open' AND note LIKE ?
            ORDER BY id LIMIT 1""",
         (customer_id, "%" + marker + "%"),
@@ -1445,7 +1447,10 @@ def _ensure_human_gate_task(
     if existing:
         tid = existing["id"]
         if auto_recovery:
-            conn.execute(
+            if repository is not None:
+                repository.reset(tid, action_text, now_str())
+            else:
+                conn.execute(
                 """UPDATE tasks SET action=?,processing_state='idle',updated_at=?
                    WHERE id=? AND status='open'""",
                 (action_text, now_str(), tid),
@@ -1455,7 +1460,7 @@ def _ensure_human_gate_task(
                 conn, task_id=tid, gate_type=resolved_type,
                 gate_source=gate_source,
                 evidence={"candidate_id": candidate_id, "reason": reason, **(evidence or {})},
-                actor="agent",
+                actor="agent", **({"repository":repository} if repository is not None else {}),
             )
         return tid
     due = now_str()
@@ -1469,20 +1474,20 @@ def _ensure_human_gate_task(
         )
     )
     tid = C.add_structured_task(
-        conn, IdGen(conn, "tasks", "TSK"), customer_id,
+        conn, repository if repository is not None else IdGen(conn, "tasks", "TSK"), customer_id,
         action=action_text,
         due_date=due, kind="action", priority="A", note=note, is_send=0,
         task_type="human_review", trigger_type="immediate", trigger_at=due,
         max_attempts=1, requires_approval=True, auto_policy="human_review",
         policy={"requires_approval": True},
-        next_worker_at=due,
+        next_worker_at=due, **({"repository":repository} if repository is not None else {}),
     )
     if resolved_type:
         TGS.upsert_gate(
             conn, task_id=tid, gate_type=resolved_type,
             gate_source=gate_source,
             evidence={"candidate_id": candidate_id, "reason": reason, **(evidence or {})},
-            actor="agent",
+            actor="agent", **({"repository":repository} if repository is not None else {}),
         )
     return tid
 
