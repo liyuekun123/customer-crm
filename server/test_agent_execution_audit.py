@@ -2,6 +2,10 @@
 import sqlite3
 import json
 import unittest
+import tempfile
+import os
+from datetime import datetime, timezone
+from unittest.mock import Mock
 from pathlib import Path
 from datetime import date
 from unittest.mock import patch
@@ -164,6 +168,165 @@ class AgentExecutionAuditTest(unittest.TestCase):
         detail = A.entry_detail(self.db, "usr_alex", "change", row["id"])
         self.assertEqual(len(detail["changes"]), 2)
         self.assertEqual(detail["run"]["worker_run_id"], "ORC-0001")
+
+    def test_runtime_ledger_default_closed_and_provider_observation(self):
+        self.db.executescript("""
+          CREATE TABLE provider_call_audit(id TEXT,task_name TEXT,prompt_version TEXT,
+            provider_mode TEXT,model TEXT,status TEXT,customer_id TEXT,crm_task_id TEXT,
+            prospect_candidate_id TEXT,receipt_source TEXT,receipt_id TEXT,error TEXT,
+            started_at TEXT,finished_at TEXT,skill_routing_json TEXT);
+        """)
+        route={"research_mode":"crm_supplied_evidence",
+               "observed_research_activity":{"opened_originals":2,"source_attempts":3,"status":"completed"},
+               "research":{"web_calls":99,"prompt":"PRIVATE MODEL CLAIM"}}
+        self.db.execute("INSERT INTO provider_call_audit VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("AUD-1","research_prospect_business_v2","v","http","agnes-3.0-flash","completed",
+            "CUS-SYN","TASK-SYN",None,"cached","r","password=synthetic-value",
+            "2026-11-21 10:00:00","2026-11-21 10:00:01",json.dumps(route)))
+        with patch.dict(os.environ,{"CRM_TEST_MODE":"0","CRM_ISOLATED_AGENT_AUDIT_ROOT":"/not-opened"}):
+            self.assertFalse(A.list_entries(self.db,"usr_alex",day="2026-11-21",source="agent_runtime")["enabled"])
+        out=A.entry_detail(self.db,"usr_alex","provider","AUD-1")
+        measured=out["run"]["observed_research"]
+        self.assertEqual(measured["mode"],"crm_supplied_evidence")
+        self.assertEqual(measured["opened_originals"],2)
+        self.assertIsNone(measured["web_calls"])
+        self.assertNotIn("PRIVATE MODEL CLAIM",str(out))
+        self.assertNotIn("synthetic-value",str(out))
+        listed=A.list_entries(self.db,"usr_alex",day="2026-11-21",source="provider")
+        self.assertNotIn("synthetic-value",str(listed))
+
+
+class RuntimeExecutionAuditTests(unittest.TestCase):
+    def setUp(self):
+        from agent_runtime_audit import AuditStore
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.store=AuditStore(self.root/"audit")
+        self.db=sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+
+    def run_case(self,*,task_id="TASK-AUDIT",timeout=False,crash=False,store=None):
+        from agent_research_loop import ResearchLoop
+        from agent_contracts import Status
+        from agent_provider_adapter import FUNCTION,TransportFailure
+        from test_agent_research_loop import req,build_tools,response,Crash
+        from test_agent_provider_adapter import emit_final
+        from test_agent_web_tools import URL,page,network,Response
+        from test_agent_session_receipt import policy
+        from test_agent_evidence import att
+        r=req(task_id=task_id)
+        tools,search,fetch=build_tools(r)
+        transport,network_log=network(Response(body=b"<p>Synthetic Buyer manufactures polymers. PRIVATE SOURCE BODY</p>"))
+        tools.web.transport=transport
+        model=Mock(side_effect=TransportFailure("timeout") if timeout else [
+            response(FUNCTION,"a","open_webpage",url=URL),
+            response(FUNCTION,"b","open_webpage",url=URL),
+            emit_final(FUNCTION,{"summary":"PRIVATE MODEL RESULT","research":{"status":"completed"}})])
+        hook=(lambda phase: (_ for _ in ()).throw(Crash()) if phase=="model_received" else None) if crash else None
+        loop=ResearchLoop(journal_root=self.root/"journal",mock_transport=model,gateway=tools,
+            authorize=lambda *a:True,project_context=lambda _:{"private":"PRIVATE PROMPT DATA"},
+            isolated_test_enabled=True,budget_policy=policy(r),business_admit=lambda *a:True,
+            source_reserve=lambda *a:True,evidence_attestation=att(r),checkpoint_hook=hook,
+            audit_store=store or self.store)
+        if crash:
+            with self.assertRaises(Crash):loop.run(r)
+            partial=self.store.detail(r.owner_user_id,r.logical_request_id,authorize=lambda *a:True)
+            self.assertEqual(partial["status"],"incomplete")
+            loop.checkpoint_hook=None
+        result=loop.run(r)
+        return r,loop,result,model,network_log
+
+    def test_multiround_receipts_cache_and_safe_metadata(self):
+        from agent_contracts import Status
+        from agent_runtime_audit import aggregate
+        r,loop,result,model,network=self.run_case()
+        self.assertEqual(result.status,Status.COMPLETED,result.error_code)
+        row=self.store.detail(r.owner_user_id,r.logical_request_id,authorize=lambda *a:True)
+        s=row["summary"]
+        self.assertEqual(s["model_receipts_received"],3)
+        self.assertEqual(s["tool_completed_unique"],2)
+        self.assertEqual(s["tool_cache_reuse"],1)
+        self.assertEqual(s["opened_originals"],1)
+        self.assertEqual(s["source_attempts_reserved"],1)
+        self.assertIsNone(s["actual_cost"])
+        self.assertIsNone(s["actual_paid_calls"])
+        self.assertEqual(sum(x[0]=="request" for x in network),1)
+        self.assertEqual(len([e for e in row["trace"] if e["phase"]=="model_received" and e["receipt_id"]]),3)
+        raw=(self.store.root/(r.logical_request_id+".json")).read_text()
+        for private in ("PRIVATE SOURCE BODY","PRIVATE PROMPT DATA","PRIVATE MODEL RESULT","https://synthetic.example/"):
+            self.assertNotIn(private,raw)
+        metrics=aggregate([row,row])[0]
+        self.assertEqual(metrics["sessions"],1)
+        self.assertEqual(metrics["cache_rate"],0.5)
+        self.assertEqual(metrics["tool_success_rate"],1.0)
+        self.assertEqual(metrics["original_per_attempt"],1.0)
+        self.assertIsNone(metrics["confirmed_claim_rate"])
+        self.assertIsNone(metrics["business_yield"])
+        loop.run(r)
+        model.assert_called() # terminal replay must not add an inference
+        self.assertEqual(model.call_count,3)
+
+    def test_incomplete_and_unknown_receipt_remain_distinct(self):
+        from agent_contracts import Status
+        r,_,result,model,_=self.run_case(task_id="TASK-UNKNOWN",timeout=True)
+        row=self.store.detail("usr_alex",r.logical_request_id,admin=True)
+        self.assertEqual(result.status,Status.RESULT_UNCERTAIN)
+        self.assertEqual(row["status"],"result_uncertain")
+        self.assertEqual(row["summary"]["model_receipts_uncertain"],1)
+        self.assertEqual(row["summary"]["model_receipts_received"],0)
+        self.assertFalse(row["summary"]["provider_token_usage_complete"])
+        model.assert_called_once()
+        r,_,result,model,_=self.run_case(task_id="TASK-RECOVER",crash=True)
+        self.assertEqual(result.status,Status.COMPLETED,result.error_code)
+        row=self.store.detail("usr_alex",r.logical_request_id,admin=True)
+        self.assertEqual(row["summary"]["model_receipts_received"],3)
+        self.assertTrue(any(e.get("execution_source")=="receipt_reuse" for e in row["trace"]))
+        self.assertEqual(model.call_count,3)
+
+    def test_admin_pagination_owner_reauth_and_read_only(self):
+        r,_,_,_,_=self.run_case(task_id="TASK-1")
+        r2,_,_,_,_=self.run_case(task_id="TASK-2")
+        row=self.store.detail("usr_alex",r.logical_request_id,admin=True)
+        day=row["started_at"][:10]
+        day_date=date.fromisoformat(day)
+        before={f.name:f.read_bytes() for f in self.store.root.glob("*.json")}
+        with patch.object(A,"_today_beijing",return_value=day_date),patch.dict(os.environ,{"CRM_ISOLATED_AGENT_AUDIT_ROOT":str(self.store.root),"CRM_TEST_MODE":"1"}):
+            a=A.list_entries(self.db,"usr_alex",day=day,source="agent_runtime",limit=1)
+            b=A.list_entries(self.db,"usr_alex",day=day,source="agent_runtime",limit=1,offset=1)
+            self.assertEqual(a["total"],2)
+            self.assertEqual({a["items"][0]["id"],b["items"][0]["id"]},{r.logical_request_id,r2.logical_request_id})
+            self.assertTrue(A.entry_detail(self.db,"usr_alex","agent_runtime",r.logical_request_id)["read_only"])
+            with self.assertRaises(PermissionError):
+                A.entry_detail(self.db,"usr_iris","agent_runtime",r.logical_request_id)
+            with self.assertRaises(LookupError):
+                self.store.detail("usr_iris",r.logical_request_id,authorize=lambda *a:True)
+            with self.assertRaises(LookupError):
+                self.store.detail(r.owner_user_id,r.logical_request_id,authorize=lambda *a:False)
+        self.assertEqual(before,{f.name:f.read_bytes() for f in self.store.root.glob("*.json")})
+        self.assertEqual(self.db.total_changes,0)
+
+    def test_retention_tamper_and_publish_failure(self):
+        from datetime import timedelta
+        from agent_contracts import Status
+        r,loop,result,model,_=self.run_case()
+        with self.assertRaises(LookupError):
+            self.store.detail("usr_alex",r.logical_request_id,admin=True,now=datetime.now(timezone.utc)+timedelta(days=8))
+        path=self.store.root/(r.logical_request_id+".json")
+        path.chmod(0o644)
+        with self.assertRaises(LookupError):self.store.detail("usr_alex",r.logical_request_id,admin=True)
+        path.chmod(0o600)
+        data=json.loads(path.read_text())
+        data["row"]["status"]="tampered"
+        path.write_text(json.dumps(data))
+        with self.assertRaises(LookupError):self.store.detail("usr_alex",r.logical_request_id,admin=True)
+        broken=Mock()
+        broken.publish.side_effect=OSError("synthetic disk error")
+        r,loop,result,model,_=self.run_case(task_id="TASK-LOG-FAIL",store=broken)
+        self.assertEqual(result.status,Status.COMPLETED,result.error_code)
+        self.assertTrue(result.usage["audit_publication_failed"])
+        loop.run(r)
+        self.assertEqual(model.call_count,3)
 
     def test_admin_page_has_direct_page_jump_and_today_has_no_ledger(self):
         root = Path(__file__).resolve().parent.parent

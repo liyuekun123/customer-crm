@@ -181,6 +181,7 @@ class SecurityPolicy:
         self.reauthorize=reauthorize
         self.public_query=public_query
         self.public_url=public_url
+        self.denial_count=0
         if knowledge_snapshot is not None and (
                 not isinstance(knowledge_snapshot,KnowledgeSnapshot)
                 or knowledge_snapshot.access!=grant.access
@@ -321,9 +322,12 @@ class SecurityPolicy:
             self._evaluate(kind,value)
         except SecurityError as exc:code=exc.code
         except Exception:code="authorization_unavailable"
+        if code!="allowed":self.denial_count+=1
         if callable(self.audit):
             # No prompt, body, query, URL, token, or exception text.
             try:self.audit({"logical_request_id":self.request.logical_request_id,
                 "event":kind if kind in EVENTS else "unknown","allowed":code=="allowed","reason":code})
-            except Exception:return False
+            except Exception:
+                if code=="allowed":self.denial_count+=1
+                return False
         return code=="allowed"

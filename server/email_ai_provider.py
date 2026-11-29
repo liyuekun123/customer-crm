@@ -1064,6 +1064,12 @@ def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: st
             ).fetchone():
                 return False
             refs = meta.get("refs") or {}
+            # Preserve only measured server-side counts in the existing
+            # routing JSON, never the model's self-reported research object.
+            from agent_runtime_audit import safe_legacy_activity
+            observed_routing=dict(meta.get("skill_routing") or {})
+            if meta.get("research_activity") is not None:
+                observed_routing["observed_research_activity"]=safe_legacy_activity(meta["research_activity"])
             columns = [
                 "id","task_name","prompt_version","provider_mode","model","status",
                 "customer_id","crm_task_id","event_id","inbound_id",
@@ -1075,7 +1081,7 @@ def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: st
                 meta.get("model"),status,refs.get("customer_id"),refs.get("crm_task_id"),
                 refs.get("event_id"),refs.get("inbound_id"),
                 (meta.get("skill_routing") or {}).get("version") or SKILL_ROUTING_VERSION,
-                json.dumps(meta.get("skill_routing") or {},ensure_ascii=False),
+                json.dumps(observed_routing,ensure_ascii=False),
                 json.dumps(meta.get("skills_loaded") or [],ensure_ascii=False),
                 json.dumps(meta.get("skill_manifests") or [],ensure_ascii=False),
                 json.dumps({

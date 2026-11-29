@@ -8780,6 +8780,30 @@ function agentAuditDetailHtml(data) {
       ' · 模型：' + esc(run.model || "未记录") + '</div>' +
       (run.error ? '<div>调用失败原因：' + esc(run.error) + '</div>' : '') +
       '<div class="faint">模型调用记录不代表邮件已完成审批或发送。</div>' +
+      '<div>研究模式：' + esc(run.observed_research?.mode || "unknown") +
+      ' · 观察到的网页工具：' + esc(run.observed_research?.web_calls ?? "未知") +
+      ' · 预取原文：' + esc(run.observed_research?.opened_originals ?? "未知") +
+      ' · 实际费用：未知</div>' +
+      agentAuditTechnicalHtml(run) + '</div>';
+  }
+  if (data.source === "agent_runtime") {
+    const s = run.summary || {};
+    const trace = Array.isArray(run.trace) ? run.trace : [];
+    return '<div class="agent-audit-detail-content"><b>隔离 Agent 执行链</b>' +
+      '<div>模型：' + esc(run.model) + ' · 协议：' + esc(run.protocol) + '</div>' +
+      '<div>模型子收据：' + esc(s.model_receipts_received ?? "未知") +
+      ' · 工具完成：' + esc(s.tool_completed_unique ?? "未知") +
+      ' · 缓存复用：' + esc(s.tool_cache_reuse ?? "未知") + '</div>' +
+      '<div>已打开原文：' + esc(s.opened_originals ?? "未知") +
+      ' · 已绑定官方原文：' + esc(s.bound_official_originals ?? "未知") +
+      ' · 确认事实：' + esc(s.claims_confirmed ?? "未知") + '</div>' +
+      '<div>模拟报告 Token：' + esc(s.provider_tokens_reported ?? "未知") +
+      ' · 实际费用及业务成果：未验证</div>' +
+      trace.map(e => '<div class="agent-audit-step">轮次 ' + esc(e.round) +
+        ' · ' + esc(e.phase) + ' ' + esc(e.tool || "") +
+        ' · ' + esc(e.execution_source || e.status || "") +
+        ' · ' + esc(e.outcome || e.reason || e.error_code || "") +
+        ' · ' + esc(e.duration_ms ?? "—") + ' ms</div>').join("") +
       agentAuditTechnicalHtml(run) + '</div>';
   }
   if (data.source !== "change") {
