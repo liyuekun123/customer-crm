@@ -3,7 +3,7 @@
 No new recovery seeding, contact MX write, draft replacement or remote receipt.
 Reuse original source/eligible/current decisions and canonical content hash.
 """
-from postgres_qev_gate import RecoveryEvidence
+from postgres_qev_gate import RecoveryEvidence, PurposeRecoveryEvidence, PurposeSeedEvidence
 from qev_repository import QEVRepository
 import approval_evidence_repository as E
 from database_access import Statement
@@ -13,7 +13,7 @@ CONTACT="id,customer_id,email,name,role,role_class,email_type,notes"
 READS={
     "email_outbox":MAIL,
     "contacts":CONTACT,
-    "customers":"id,status,excluded,merged_into,owner_user_id",
+    "customers":"id,status,excluded,merged_into,owner_user_id,domain",
     "tasks":"id,customer_id,status,task_type,is_send,claimed_by,lease_until",
     "personal_email_handoff_intents":"email_id,state,remote_msgid,sales_owner_user_id,mailbox_account_id",
     "whatsapp_outbox":"customer_id,status,sent_event_id,extension_status",
@@ -28,9 +28,11 @@ RECIPIENT=Statement("SELECT "+CONTACT+" FROM contacts WHERE customer_id=:cid AND
 
 
 class PurposeEvidence:
-    def __init__(self,conn):
+    def __init__(self,conn,*,identity=None):
         self.conn=conn
-        self.identity=RecoveryEvidence(conn)
+        self.identity=identity if identity is not None else RecoveryEvidence(conn)
+        if type(self.identity) not in (RecoveryEvidence,PurposeRecoveryEvidence,PurposeSeedEvidence) or self.identity.conn is not conn:
+            raise PermissionError("Purpose source identity mismatch")
         self.qev_repo=QEVRepository(conn,dialect="postgresql")
         for table in READS:self._relation(table)
 

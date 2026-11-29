@@ -1,4 +1,4 @@
-"""Isolated invalid-QEV and recorded mailbox-full recovery decisions.
+"""Isolated invalid-QEV, recorded mailbox-full and purpose recovery decisions.
 
 No DSN ingestion, draft/approval/send authority or production activation.
 """
@@ -41,20 +41,31 @@ def reconcile_recorded(pool, *, configured_path, limit=20, seed=True):
     return _reconcile(pool,configured_path=configured_path,limit=limit,seed=seed,include_temporary=True)
 
 
-def _reconcile(pool, *, configured_path, limit, seed, include_temporary):
+def reconcile_purpose(pool, *, configured_path, limit=20):
+    """Advance already-recorded purpose jobs using the original decision path."""
+    return _reconcile(pool,configured_path=configured_path,limit=limit,seed=False,include_temporary=False,purpose_only=True)
+
+
+def _reconcile(pool, *, configured_path, limit, seed, include_temporary,purpose_only=False):
     if os.environ.get("CRM_TEST_MODE")!="1":
         raise PermissionError("Isolated recovery only")
     root=private_directory(configured_path,allow_missing_leaf=True)
+    if purpose_only:
+        from postgres_recipient_purpose_worker import PurposeWorkerPort
     with pool.transaction(read_only=True) as c:
-        RecoveryEvidence(c)
-        if missing_prerequisites(c,"qev_recovery"):
+        if purpose_only:PurposeWorkerPort(c)
+        else:RecoveryEvidence(c)
+        if missing_prerequisites(c,"qev_purpose_worker" if purpose_only else "qev_recovery"):
             raise PermissionError("Missing isolated QEV recovery privileges")
     with pool.transaction() as c:
-        evidence=RecoveryEvidence(c)
+        purpose_port=PurposeWorkerPort(c) if purpose_only else None
+        evidence=purpose_port.identity if purpose_port else RecoveryEvidence(c)
         repo=QEVRepository(c,dialect="postgresql")
         repo.admission_lock()
         created=R.backfill_invalid(c,repository=repo)["created"] if seed else 0
-        rows=repo.recovery_due(R.nowstr(),max(1,min(int(limit),100)),exclude_reasons=(REASON,) if include_temporary else (REASON,RECOVERY_REASON))
+        rows=repo.recovery_due(R.nowstr(),max(1,min(int(limit),100)),
+            only_reason=REASON if purpose_only else None,
+            exclude_reasons=() if purpose_only else (REASON,) if include_temporary else (REASON,RECOVERY_REASON))
         results=[]
         for row in rows:
             job=dict(row)
@@ -65,7 +76,7 @@ def _reconcile(pool, *, configured_path, limit, seed, include_temporary):
                     result=R._advance_one(c,job,repo=repo,evidence=evidence,
                         admit=lambda email,cid,contact:_replay_gate(c,email,cid,contact,repo=repo,evidence=evidence,root=root),
                         paused=lambda cid:bool(repo.query("recovery_pause",cid,PAUSE_MARKER+"%").fetchone()),
-                        queue=lambda j:R._queue_research_record(c,j,repository=repo))
+                        queue=lambda j:R._queue_research_record(c,j,repository=repo),purpose_repository=purpose_port)
             except Exception as exc:
                 # Do not retry permission/connection/transaction/unknown
                 # outcomes, or a competing state claim. Fail the batch closed.

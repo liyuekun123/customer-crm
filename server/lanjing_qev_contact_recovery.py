@@ -293,8 +293,8 @@ def advance_one(conn,job,*,evaluate_only=False):
         paused=lambda cid:research_paused(conn,cid),queue=lambda j:_queue_research(conn,j))
 
 
-def _advance_one(conn,job,*,repo,evidence,admit,paused,queue):
-    """Shared original decision path; explicit ports for isolated PG invalid recovery."""
+def _advance_one(conn,job,*,repo,evidence,admit,paused,queue,purpose_repository=None):
+    """Shared original decision path; explicit ports for isolated PG recovery."""
     if repo.conn is not conn:raise ValueError("Recovery repository connection mismatch")
     def transition(conn,job,state,reason,**kwargs):
         return _transition(conn,job,state,reason,repository=repo,**kwargs)
@@ -312,9 +312,11 @@ def _advance_one(conn,job,*,repo,evidence,admit,paused,queue):
         return transition(conn,job,"needs_human","consecutive_mailbox_full_research_paused")
     import lanjing_recipient_purpose_recovery as PURPOSE
     purpose=job["verification_reason"]==PURPOSE.REASON
-    if repo.index and purpose:
-        raise PermissionError("Non-QEV recovery source not yet ported")
-    if purpose and not PURPOSE.current(conn,job):
+    if repo.index and purpose and purpose_repository is None:
+        raise PermissionError("Purpose recovery requires explicit evidence and MX port")
+    if purpose_repository is not None and purpose_repository.conn is not conn:
+        raise ValueError("Purpose recovery connection mismatch")
+    if purpose and not PURPOSE.current(conn,job,repository=purpose_repository):
         return transition(conn,job,"needs_human","recipient_purpose_source_or_customer_changed")
     temporary=job["verification_reason"]==RECOVERY_REASON
     original=repo.query("recovery_original",job["failed_email"]).fetchone()
@@ -335,7 +337,7 @@ def _advance_one(conn,job,*,repo,evidence,admit,paused,queue):
     waiting=False
     for c in _candidate_rows(conn,job,repository=repo,evidence=evidence):
         if purpose:
-            c=PURPOSE.apply_cached_mx(conn,c,dict(customer))
+            c=PURPOSE.apply_cached_mx(conn,c,dict(purpose_repository.customer(job["customer_id"])) if purpose_repository else dict(customer),repository=purpose_repository)
         verdict=admit(c["email"],job["customer_id"],c["id"])
         checked.append({"contact_id":c["id"],
                         "qev":verdict["reason"] or "passed"})

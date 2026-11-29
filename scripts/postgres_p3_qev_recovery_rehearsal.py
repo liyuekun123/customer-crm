@@ -355,6 +355,185 @@ def run(admin,root,source):
                     with pool.transaction() as c:c.execute(sql)
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Unexpected source write authority "+sql)
+            # Separate writer role for technical verification fields only.
+            from postgres_recipient_purpose_worker import GRANTS as PURPOSE_GRANTS, PurposeWorkerPort
+            from postgres_qev_gate import PurposeRecoveryEvidence
+            from postgres_qev_recovery import reconcile_purpose
+            import crm_contact_research_service as C
+            purpose_role=PurposeRecoveryEvidence.role
+            purpose_password=secrets.token_urlsafe(32)
+            install_fixture_role(admin,root,purpose_password,role=purpose_role,grants=PURPOSE_GRANTS)
+            def seed_candidate(c,m):
+                c.execute("UPDATE customers SET domain="+m+" WHERE id='purpose'",("purpose.example.invalid",))
+                def ins(t,d):c.execute("INSERT INTO "+t+" ("+",".join(d)+") VALUES ("+",".join([m]*len(d))+")",tuple(d.values()))
+                ins("contacts",dict(id="purpose-buyer",customer_id="purpose",name="Fixture Buyer",role="Purchasing Manager",email="buyer@purpose.example.invalid",source=C.SOURCE_PREFIX+":https://purpose.example.invalid/contact",verify_result="待核验",verify_note=C.PENDING_VERIFY_NOTE,notes="页面摘录：buyer@purpose.example.invalid",email_mx=0))
+                ins("contacts",dict(id="purpose-info",customer_id="purpose",email="info@purpose.example.invalid",source="fixture",verify_result="通过",email_mx=1,verified_at=STAMP))
+                ins("crm_qev_verifications",dict(email="info@purpose.example.invalid",status="passed",verdict="valid",safe_to_send=1,accept_all=0,disposable=0,checked_at=STAMP,updated_at=STAMP,valid_until="2099-01-01"))
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                seed_candidate(admin,"%s")
+            seed_candidate(local,"?")
+            from postgres_recipient_purpose_seed import GRANTS as SEED_GRANTS, seed_isolated, PurposeSeedPort
+            from postgres_qev_gate import PurposeSeedEvidence
+            seed_role=PurposeSeedEvidence.role
+            seed_password=secrets.token_urlsafe(32)
+            install_fixture_role(admin,root,seed_password,role=seed_role,grants=SEED_GRANTS)
+            # Existing P3 reservation guard pattern: trigger has a dedicated
+            # NOLOGIN definer, never give the seed role reservation writes.
+            with admin.transaction():
+                admin.execute("CREATE ROLE p3_purpose_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
+                admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_purpose_guard")
+                admin.execute("GRANT SELECT,INSERT,DELETE ON p3_prospect.active_task_reservations TO p3_purpose_guard")
+                admin.execute("ALTER FUNCTION p3_prospect.active_task_guard() OWNER TO p3_purpose_guard")
+                admin.execute("ALTER FUNCTION p3_prospect.active_task_guard() SECURITY DEFINER")
+                admin.execute("ALTER FUNCTION p3_prospect.active_task_guard() SET search_path TO pg_catalog,p3_prospect,pg_temp")
+                admin.execute("REVOKE ALL ON FUNCTION p3_prospect.active_task_guard() FROM PUBLIC")
+                admin.execute("ALTER TABLE p3_prospect.email_outbox ENABLE ROW LEVEL SECURITY")
+                admin.execute("CREATE POLICY purpose_fixture_read ON p3_prospect.email_outbox FOR SELECT TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker USING(true)")
+                eligible="status='awaiting_approval' AND approval_status='awaiting_approval' AND approved_at IS NULL AND approved_content_hash IS NULL AND scheduled_at IS NULL AND sent_at IS NULL AND smtp_message_id IS NULL AND email_mcp_msgid IS NULL"
+                admin.execute("CREATE POLICY purpose_fixture_hold ON p3_prospect.email_outbox FOR UPDATE TO p3_qev_purpose_seed USING("+eligible+") WITH CHECK("+eligible+" AND review_held_at IS NOT NULL)")
+
+
+            with admin.transaction():
+                admin.execute("UPDATE p3_prospect.email_outbox SET review_held_at=NULL WHERE id='purpose-clone'")
+            local.execute("UPDATE email_outbox SET review_held_at=NULL WHERE id='purpose-clone'")
+            with open_runtime(postgres_root=root,postgres_role=seed_role,postgres_password=seed_password,postgres_schema_contract=contract,max_size=1) as seed_pool,patch.object(P,"now_str",return_value=STAMP):
+                # Permission failure must leave the source and task unchanged.
+                with admin.transaction():
+                    admin.execute("REVOKE INSERT (new_value) ON p3_prospect.change_log FROM p3_qev_purpose_seed")
+                try:seed_isolated(seed_pool,customer_ids=["purpose"])
+                except PermissionError:checks+=1
+                else:raise AssertionError("Missing audit privilege not detected")
+                with admin.transaction():
+                    assert admin.execute("SELECT review_held_at FROM p3_prospect.email_outbox WHERE id='purpose-clone'").fetchone()[0] is None;checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id='purpose'").fetchone()[0]==0;checks+=1
+                    admin.execute("GRANT INSERT (new_value) ON p3_prospect.change_log TO p3_qev_purpose_seed")
+                with patch.object(PurposeSeedPort,"update_seed_task",side_effect=RuntimeError("fixture task failure")):
+                    try:seed_isolated(seed_pool,customer_ids=["purpose"])
+                    except RuntimeError as exc:
+                        assert str(exc)=="fixture task failure";checks+=1
+                    else:raise AssertionError("Partial seed committed")
+                with admin.transaction():
+                    assert admin.execute("SELECT review_held_at FROM p3_prospect.email_outbox WHERE id='purpose-clone'").fetchone()[0] is None;checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id='purpose'").fetchone()[0]==0;checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id='purpose-clone'").fetchone()[0]==0;checks+=1
+                with patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
+                    assert seed_isolated(seed_pool,customer_ids=["purpose"])==1;checks+=1
+                    assert seed_isolated(seed_pool,customer_ids=["purpose"])==0;checks+=1
+                assert P.seed(local,customer_ids=["purpose"])==1;local.commit()
+                assert P.seed(local,customer_ids=["purpose"])==0;checks+=1
+                with admin.transaction():
+                    for table,cols,where in (
+                        ("email_outbox","review_held_at,status,approval_status,content_hash","id='purpose-clone'"),
+                        ("tasks","processing_state,kind,next_worker_at,note,updated_at","id='purpose-task'"),
+                        ("crm_contact_recovery_jobs","customer_id,owner_user_id,failed_contact_id,failed_email,verification_reason,state,last_reason,next_worker_at","customer_id='purpose'"),
+                        ("change_log","entity,entity_id,field,old_value,new_value,actor,reason","entity_id IN ('purpose-clone','purpose-task') ORDER BY entity,field")):
+                        pg=admin.execute("SELECT "+cols+" FROM p3_prospect."+table+" WHERE "+where).fetchall()
+                        sq=local.execute("SELECT "+cols+" FROM "+table+" WHERE "+where).fetchall()
+                        assert pg and [tuple(x) for x in pg]==[tuple(x) for x in sq],(table,pg,sq);checks+=1
+                with seed_pool.transaction() as c:
+                    assert c.execute("UPDATE email_outbox SET review_held_at=%s WHERE id='protected-draft'",(STAMP,)).rowcount==0;checks+=1
+                for sql in ("UPDATE email_outbox SET status='cancelled'","UPDATE tasks SET is_send=1","UPDATE contacts SET verify_result='通过'","UPDATE personal_email_handoff_intents SET state='cancelled'","UPDATE crm_contact_recovery_jobs SET state='completed'","UPDATE crm_intake_trial_jobs SET outbox_id=NULL","DELETE FROM active_task_reservations"):
+                    try:
+                        with seed_pool.transaction() as c:c.execute(sql)
+                    except errors.InsufficientPrivilege:checks+=1
+                    else:raise AssertionError("Unexpected seed write "+sql)
+            with open_runtime(postgres_root=root,postgres_role=purpose_role,postgres_password=purpose_password,postgres_schema_contract=contract,max_size=1) as purpose_pool,patch.object(P,"now_str",return_value=STAMP):
+                # Seed timestamp is real SQLite time; use a fixed due instant
+                # in both engines without changing the original decision.
+                with admin.transaction():
+                    admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET next_worker_at=%s WHERE customer_id='purpose'",(STAMP,))
+                local.execute("UPDATE crm_contact_recovery_jobs SET next_worker_at=? WHERE customer_id='purpose'",(STAMP,));local.commit()
+                def compare_state(state):
+                    with purpose_pool.transaction(read_only=True) as c:
+                        pg=R.customer_snapshot(c,"purpose",repository=QEVRepository(c,dialect="postgresql"))[0]
+                    sq=R.customer_snapshot(local,"purpose")[0]
+                    assert pg["state"]==sq["state"]==state,(pg,sq)
+                    for key in ("last_reason","selected_contact_id","candidates_checked","research_calls"):
+                        assert pg[key]==sq[key],(key,pg,sq)
+                with patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")),patch.object(Q,"_default_transport",side_effect=AssertionError("Real provider")):
+                    outcome=reconcile_purpose(purpose_pool,configured_path=folder)
+                assert outcome["processed"]==1 and not outcome["ai_called"] and not outcome["qev_called"];checks+=1
+                R.reconcile(local,seed=False,customer_ids=["purpose"]);local.commit()
+                compare_state("verifying_email");checks+=1
+                with purpose_pool.transaction(read_only=True) as c:
+                    assert QEVRepository(c,dialect="postgresql").query("verification","buyer@purpose.example.invalid").fetchone()["status"]=="queued";checks+=1
+                    assert c.execute("SELECT verify_result FROM contacts WHERE id='purpose-buyer'").fetchone()[0]=="待核验";checks+=1
+                # Actual independent QEV role, injected DNS/paid response.
+                with open_runtime(postgres_root=root,postgres_role=WORKER_ROLE,postgres_password=worker_password,postgres_schema_contract=contract,max_size=1) as worker:
+                    result=run_isolated(worker,configured_path=folder,limit=1,only_email="buyer@purpose.example.invalid",mx_resolver=lambda _:("ok",1),
+                        transport=lambda email,key:{"success":True,"email":email,"result":"valid","safe_to_send":True,"accept_all":False,"disposable":False,"role":False,"reason":"fixture"})
+                    assert result["verified"]==1 and result["api_calls"]==1;checks+=1
+                # Mirror the exact synthetic provider and DNS evidence into
+                # SQLite for the original policy parity comparison.
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    for table,where in (("crm_qev_verifications","email='buyer@purpose.example.invalid'"),("crm_qev_mx_domains","domain='purpose.example.invalid'"),("crm_qev_mx_audit","email='buyer@purpose.example.invalid'")):
+                        cursor=admin.execute("SELECT * FROM "+table+" WHERE "+where)
+                        names=[d.name for d in cursor.description]
+                        rows=cursor.fetchall()
+                        local.execute("DELETE FROM "+table+" WHERE "+where)
+                        if table=="crm_qev_mx_audit":names.remove("id")
+                        for row in rows:
+                            local.execute("INSERT INTO "+table+" ("+",".join(names)+") VALUES ("+",".join(["?"]*len(names))+")",tuple(row[k] for k in names))
+                local.commit()
+                # Negative evidence: stale/mismatched source, explicit operator
+                # restriction, no same-address MX audit. No contact writes.
+                with purpose_pool.transaction(read_only=True) as c:
+                    port=PurposeWorkerPort(c)
+                    candidate=dict(c.execute("SELECT id,customer_id,name,role,role_class,email,email_type,is_do_not_send,source,verified_at,email_mx,verify_result,verify_note,notes FROM contacts WHERE id='purpose-buyer'").fetchone())
+                    customer=dict(port.customer("purpose"))
+                    for changes in ({"is_do_not_send":1},{"source":"fixture"},{"source":C.SOURCE_PREFIX+":https://other.example.invalid/contact"},{"notes":"页面摘录：other@purpose.example.invalid"},{"verify_note":"operator note"},{"email":"other@purpose.example.invalid","notes":"页面摘录：other@purpose.example.invalid"}):
+                        bad={**candidate,**changes}
+                        assert P.apply_cached_mx(c,bad,customer,repository=port)==bad;checks+=1
+                    assert port.cached_mx("purpose.example.invalid","2099-01-02","buyer@purpose.example.invalid") is None;checks+=1
+                # A row-local audit failure after technical UPDATE rolls
+                # back the entire job savepoint, including MX and audit.
+                with patch.object(R,"nowstr",return_value="2026-11-30 10:21:00"),patch.object(PurposeWorkerPort,"audit",side_effect=ValueError("fixture audit failure")):
+                    failed=reconcile_purpose(purpose_pool,configured_path=folder)
+                    assert failed["items"][0]["state"]=="retry_wait";checks+=1
+                with purpose_pool.transaction(read_only=True) as c:
+                    assert c.execute("SELECT verify_result FROM contacts WHERE id='purpose-buyer'").fetchone()[0]=="待核验";checks+=1
+                    assert c.execute("SELECT count(*) FROM change_log WHERE entity_id='purpose-buyer'").fetchone()[0]==0;checks+=1
+                with patch.object(R,"nowstr",return_value="2026-11-30 10:21:00"):
+                    reconcile_purpose(purpose_pool,configured_path=folder)
+                    R.reconcile(local,seed=False,customer_ids=["purpose"]);local.commit()
+                compare_state("existing_email_protected");checks+=1
+                with purpose_pool.transaction(read_only=True) as c:
+                    assert c.execute("SELECT verify_result,email_mx,verified_at,verify_note FROM contacts WHERE id='purpose-buyer'").fetchone()[:]==tuple(local.execute("SELECT verify_result,email_mx,verified_at,verify_note FROM contacts WHERE id='purpose-buyer'").fetchone());checks+=1
+                    pg_audit=c.execute("SELECT field,old_value,new_value,actor,reason FROM change_log WHERE entity='contacts' AND entity_id='purpose-buyer' ORDER BY field").fetchall()
+                    sq_audit=local.execute("SELECT field,old_value,new_value,actor,reason FROM change_log WHERE entity='contacts' AND entity_id='purpose-buyer' ORDER BY field").fetchall()
+                    assert len(pg_audit)==4 and [tuple(x) for x in pg_audit]==[tuple(x) for x in sq_audit];checks+=1
+                    assert c.execute("SELECT status,approval_status FROM email_outbox WHERE id='purpose-clone'").fetchone()[:]==("awaiting_approval","awaiting_approval");checks+=1
+                    assert c.execute("SELECT verdict FROM crm_qev_verifications WHERE email='investors@purpose.example.invalid'").fetchone()[0]=="valid";checks+=1
+                # A later human restriction must not be overwritten by a
+                # cached technical result, even with valid address MX proof.
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    admin.execute("UPDATE contacts SET verify_result='待核验',verify_note=%s,email_mx=0,verified_at=NULL WHERE id='purpose-buyer'",(C.PENDING_VERIFY_NOTE,))
+                    admin.execute("INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) VALUES('contacts','purpose-buyer','verify_result','通过','待核验','web','fixture operator restriction',%s)",(STAMP,))
+                local.execute("UPDATE contacts SET verify_result='待核验',verify_note=?,email_mx=0,verified_at=NULL WHERE id='purpose-buyer'",(C.PENDING_VERIFY_NOTE,))
+                local.execute("INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) VALUES('contacts','purpose-buyer','verify_result','通过','待核验','web','fixture operator restriction',?)",(STAMP,));local.commit()
+                with purpose_pool.transaction(read_only=True) as c:
+                    port=PurposeWorkerPort(c)
+                    candidate=dict(c.execute("SELECT id,customer_id,name,role,role_class,email,email_type,is_do_not_send,source,verified_at,email_mx,verify_result,verify_note,notes FROM contacts WHERE id='purpose-buyer'").fetchone())
+                    assert P.apply_cached_mx(c,candidate,dict(port.customer("purpose")),repository=port)==candidate;checks+=1
+                    sq=dict(local.execute("SELECT * FROM contacts WHERE id='purpose-buyer'").fetchone())
+                    assert P.apply_cached_mx(local,sq,dict(local.execute("SELECT * FROM customers WHERE id='purpose'").fetchone()))==sq;checks+=1
+                # Changed cancellation evidence after seed: no further
+                # research or draft readiness, original needs-human decision.
+                with admin.transaction():
+                    admin.execute("UPDATE p3_prospect.personal_email_handoff_intents SET state='delivery_unknown' WHERE email_id='purpose-parent'")
+                local.execute("UPDATE personal_email_handoff_intents SET state='delivery_unknown' WHERE email_id='purpose-parent'");local.commit()
+                with patch.object(R,"nowstr",return_value="2026-11-30 10:21:00"):
+                    reconcile_purpose(purpose_pool,configured_path=folder)
+                    R.reconcile(local,seed=False,customer_ids=["purpose"]);local.commit()
+                compare_state("needs_human");checks+=1
+                for sql in ("UPDATE contacts SET email='other@example.invalid'","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='cancelled'","UPDATE tasks SET processing_state='idle'","UPDATE personal_email_handoff_intents SET state='cancelled'","UPDATE crm_qev_verifications SET verdict='valid'","DELETE FROM change_log"):
+                    try:
+                        with purpose_pool.transaction() as c:c.execute(sql)
+                    except errors.InsufficientPrivilege:checks+=1
+                    else:raise AssertionError("Unexpected purpose write "+sql)
     print(json.dumps({"qev_recovery_role_checks":checks,"ordinary_tables":report["ordinary_tables"],"production_rows_loaded":0,"real_external_calls":0,"full_recovery_ready":False}),flush=True)
 
 if __name__=="__main__":

@@ -362,14 +362,15 @@ def _card_contact(conn,customer,contact,*,repository=None):
         for x in _intake_card_leads(conn,customer["id"],repository=store))
 
 
-def _contact_has_operator_restriction(conn,contact,*,card_claim=False):
+def _contact_has_operator_restriction(conn,contact,*,card_claim=False,repository=None):
     """An import audit is provenance, not an operator's no-contact decision.
 
     Only a card contact exactly matched to the original intake can ignore the
     precise legacy *creation* audit. Subsequent edits, opt-outs and bounces
     retain their normal priority.
     """
-    rows=conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Operator evidence connection mismatch")
+    rows=repository.operator_rows(contact["id"]) if repository else conn.execute(
         """SELECT actor,reason,field,new_value FROM change_log
            WHERE entity='contacts' AND entity_id=?
              AND field IN ('is_do_not_send','verify_result','email')
@@ -379,7 +380,7 @@ def _contact_has_operator_restriction(conn,contact,*,card_claim=False):
                  'system','agent','lanjing_legacy_referral_worker',
                  'lanjing_intake_trial_worker')""",
         (contact["id"],)).fetchall()
-    repaired=not contact.get("is_do_not_send") and bool(conn.execute(
+    repaired=not contact.get("is_do_not_send") and bool(repository.operator_repair(contact["id"],IMPORT_DNC_REPAIR_REASON) if repository else conn.execute(
         """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=? AND field='is_do_not_send'
             AND actor='lanjing_intake_trial_worker' AND reason=? AND old_value='1' AND new_value='0'""",
         (contact["id"],IMPORT_DNC_REPAIR_REASON)).fetchone())

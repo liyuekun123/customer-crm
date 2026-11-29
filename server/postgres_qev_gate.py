@@ -98,6 +98,14 @@ class RecoveryEvidence(QEVEvidence):
     role = "p3_qev_recovery"
 
 
+class PurposeRecoveryEvidence(RecoveryEvidence):
+    role = "p3_qev_purpose"
+
+
+class PurposeSeedEvidence(RecoveryEvidence):
+    role = "p3_qev_purpose_seed"
+
+
 def replay_intents(pool, *, configured_path, limit=200):
     """Replay the original gate only after current exact identity validation.
 
@@ -120,7 +128,7 @@ def _replay_gate(conn, addr, cid, contact, *, repo, evidence, root):
     import qev_durable_intents as I
     import quickemailverification_service as Q
     from temporary_delivery_policy import cooldown
-    if type(evidence) not in (QEVEvidence, RecoveryEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
+    if type(evidence) not in (QEVEvidence, RecoveryEvidence, PurposeRecoveryEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
         raise PermissionError("QEV replay requires the isolated evidence role")
     evidence._check()
     if not Q.required():

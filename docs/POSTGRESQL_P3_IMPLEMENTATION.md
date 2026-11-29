@@ -723,3 +723,10 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 独立qev_purpose_source只读权限预检，隔离p3_qev_recovery夹具仅增加所需SELECT（正文为原内容哈希必需），未扩大原Invalid/临时退信Worker的必要权限或启用用途恢复；撤销远端ID读取时来源检查失败，原恢复预检仍通过。禁止修改handoff、旧稿挂起、任务、Intake等保护数据。可选旧immediate-intent表存在时需读取email_id；当前映射无该表。
 - [x] 恢复专项119/119（新增49），合成已撤回后继的原SQLite/PG资格、内容哈希、远端状态及身份、客户归属/状态、任务认领、Intake、其他邮件/WA/收发历史变化对照及恢复后重查；原QEV Valid保持。原专项987/987、账本30/30、gate53/53、Worker27/27，合计1216项；SQLite回归147/147。初次夹具缺channel_accounts外键、关闭客户触发原保护、事件清理需先清理activity_attribution；仅修正夹具，不放宽约束。154表、0生产业务行、0真实外部调用、临时集群清理。
 - [ ] 本轮只验证已记录撤回来源的只读证据，非真实4193签名查询、非seed/advance_one用途恢复、非缓存MX审计回写或写稿。尚需接通原用途恢复状态推进、受控MX回写与旧稿原子替换及Intake/任务关联；随后集中验收原采购Worker、S1/D10，不增加无关业务范围。跨写者竞争及正式角色认证仍待验收。主分支最新04f1c3b仍待同步。不部署、不切换、不双写。
+
+#### P3-3D-10 商务用途恢复原Seed及Worker执行（隔离阶段）
+- [x] 原recipient_purpose_recovery.seed、apply_cached_mx、原operator restriction及原recovery._advance_one复用，SQLite默认入口与策略不变；PG独立p3_qev_purpose_seed角色只负责挂起原未审批后继、创建恢复记录/事件、更新原任务及审计，同一事务、QEV admission lock、原任务/邮件行锁、重查原撤回证据、幂等；p3_qev_purpose角色只推进已记录用途恢复、复用同地址真实MX审计及技术字段回写，原Invalid/临时退信角色不扩大权限。两入口独立只读预检、明确角色及关系schema、无SQLite回退。
+- [x] 真实隔离PG Seed -> 原待核验采购候选优先 -> 独立QEV Worker（注入合成DNS/Provider响应）-> 同地址MX缓存及人工限制检查 -> 四个技术字段及原审计 -> existing_email_protected；SQLite对照状态、原因、候选、技术字段、审计、原任务/挂起记录一致。原邮箱QEV Valid不变；撤回证据变更转needs_human；过期/异地址MX、来源不符、人工限制均不回写。Seed任务异常回滚挂起/记录/审计，Worker审计异常savepoint回滚并进入retry_wait。权限不足前置拒绝；禁止审批/发送、变更地址/DNC/原QEV verdict、修改handoff/Intake、删除审计或预约占位。
+- [x] 隔离夹具沿用P3专用NOLOGIN reservation trigger definer、固定search_path、撤销PUBLIC执行，未向Seed角色开放预约占位表写权限；对未审批邮件挂起使用夹具RLS，已审批邮件不可挂起。初次测试暴露原active_task_guard调用者权限不足，修复隔离夹具而非放宽Worker权限。原主分支04f1c3b仍待同步。
+- [x] 恢复专项171/171（新增52），原专项987/987、账本30/30、gate53/53、Worker27/27，合计1268项；SQLite147/147。154表，0生产业务行、0真实外部调用，临时集群清理。生产不部署、不重启、不切换、不双写。
+- [ ] 下一阶段：原write_ready_one的重新核验、签名4193回执、AI写稿及原子替换（旧稿/新稿/Intake/任务/审计）和失败回滚；本轮没有生成新稿、没有真实4193查询。正式角色认证/生产RLS与跨非QEV写者竞争仍需综合验收；Seed扫描仍沿用原候选全量扫描语义，规模及并发验收待补。之后完成采购独立Worker及S1/D10综合验收，不扩展业务范围。
