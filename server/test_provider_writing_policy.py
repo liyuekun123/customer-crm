@@ -211,7 +211,9 @@ class WritingPolicyTests(unittest.TestCase):
 
     def test_classification_and_non_email_schema_unchanged(self):
         for task in ("classify_inbound_inquiry_v1", "generate_linkedin_outreach_v1"):
-            self.assertEqual(POLICY.instructions(task), "")
+            import polymer_application_knowledge as K
+            self.assertEqual(POLICY.instructions(task), K.instructions(task))
+            self.assertNotIn("OWNER SALES WRITING POLICY",POLICY.instructions(task))
             research = AIP._codex_schema(task)["properties"].get("research", {})
             self.assertNotIn("writing_decision", research.get("properties", {}))
 

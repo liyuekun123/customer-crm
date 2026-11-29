@@ -12,8 +12,9 @@ from agent_research_loop import ResearchLoop, SessionJournal
 from agent_security import SecurityPolicy, private_spool_guard, scan
 from agent_evidence import EvidenceLedger
 import agent_writing_entrypoints as ENTRY
+import polymer_application_knowledge as APPLICATION
 
-VERSION="agent-research-entry-v1"
+VERSION="agent-research-entry-v2:"+APPLICATION.VERSION
 TASKS=frozenset(("research_prospect_business_v2","discover_procurement_contacts_v1"))
 # The full old worker payload is hashed, not disclosed. Only trusted service
 # projections of public company facts and previous public evidence are allowed.
@@ -52,7 +53,8 @@ def system_instructions(request):
         "Do not upgrade a name-only, stale employment, guessed mailbox or sales inbox to a verified purchasing contact. "
         "Report literal names even without emails, and exact original evidence. "
         "No QEV, approval, promotion, outbound or CRM mutation authority. "
-        "Report unresolved conflicts and source limitations in the original task schema.")
+        "Report unresolved conflicts and source limitations in the original task schema."+
+        APPLICATION.instructions(request.task_name))
 
 
 class ResearchPlan(ENTRY.WritingPlan):

@@ -40,6 +40,33 @@ class OfflineEvaluationTests(unittest.TestCase):
             self.assertNotIn("expected_behavior",canonical(b))
         self.assertFalse(E.experiment_manifest()["actual_models_evaluated"])
 
+    def test_extensible_three_protocol_cohort(self):
+        from agent_provider_adapter import FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT
+        import polymer_application_knowledge as K
+        import provider_writing_policy as W
+        profiles={"mock-original":FUNCTION,"mock-new-a":STRUCTURED_SCHEMA,"mock-new-b":STRUCTURED_OBJECT}
+        chosen=[next(c for c in self.samples if c["lane"]==lane) for lane in EXPECTED]
+        results=[E.run_case(c,p,t,self.root,"multi-model",profiles=profiles)
+                 for c in chosen for p in profiles for t in ("A","B")]
+        self.assertEqual(len(results),36)
+        self.assertTrue(all(r["status"]=="completed" for r in results))
+        packets,mapping=E.blind_pairs(results,nonce="multi-test",profiles=profiles)
+        self.assertEqual(len(packets),12)
+        self.assertTrue(all(len(p["candidates"])==3 for p in packets))
+        scored=E.score(mapping,[self.make_review(k) for k in mapping])
+        report=E.report(mapping,scored,profiles=profiles,baseline="mock-original")
+        self.assertEqual(len(report["comparisons"]),4)
+        self.assertTrue(all(x["reviewed_pairs"]==6 for x in report["comparisons"]))
+        self.assertFalse(report["real_quality_verified"])
+        self.assertNotEqual(E.experiment_manifest()["provider_profiles"],E.experiment_manifest(profiles)["provider_profiles"])
+        self.assertIn(K.VERSION,W.VERSION)
+        for task in K.TASKS:
+            self.assertIn(K.GUIDANCE,W.instructions(task))
+        self.assertEqual(K.instructions("discover_procurement_contacts_v1"),"")
+        self.assertEqual(K.instructions("classify_inbound_inquiry_v1"),"")
+        with self.assertRaises(ValueError):
+            E.cohort({"real-production-model":FUNCTION,"mock-other":STRUCTURED_SCHEMA})
+
     def test_all_160_runs_use_schema_and_shared_fixture(self):
         self.assertEqual(len(self.results),160)
         for r in self.results:
