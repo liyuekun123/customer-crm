@@ -605,6 +605,7 @@ class HttpProviderContractTests(unittest.TestCase):
             sent.append(json.loads(request.data.decode("utf-8")))
             return FakeResponse()
         with patch.object(AIP,"MODE","http"),\
+             patch.object(AIP,"active_profile",return_value=None),\
              patch.object(AIP,"HTTP_URL","http://127.0.0.1:18181/mock"),\
              patch.object(AIP,"HTTP_TOKEN",""),\
              patch.object(AIP,"require_provider_enabled"),\

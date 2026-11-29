@@ -837,7 +837,13 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                         "Report person and corporate source verbatim, not only guessed email patterns",
                         "Research only. No communications or CRM writes"],
                 }
+                from agent_research_entrypoints import active_plan
+                agent_plan=active_plan("discover_procurement_contacts_v1")
+                if agent_plan is not None:
+                    agent_plan.validate_input("discover_procurement_contacts_v1",
+                        "procurement-public-sources-v1",payload,agent_plan.request.business_schema)
                 report=provider_fn(payload)
+                gateway_originals=agent_plan.opened_originals(report) if agent_plan is not None else None
                 ai_status="completed" if isinstance(report,dict) else "invalid_json"
                 # Do not silently drop the model's 13th+ named lead.
                 # Original-page network verification remains independently
@@ -880,10 +886,11 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     # trusted fetch of the original URL with the actual
                     # literal buyer + company + email shown in its body.
                     entries=[]
-                    if fetch_count<MAX_DOCUMENT_FETCH:
-                        fetch_count+=1
+                    if gateway_originals is not None or fetch_count<MAX_DOCUMENT_FETCH:
+                        if gateway_originals is None:
+                            fetch_count+=1
                         try:
-                            actual=fetcher(url)
+                            actual=gateway_originals[url][1] if gateway_originals is not None else fetcher(url)
                             person=_independently_supported_ai_person(
                                 actual,customer,url,row)
                             if person is not None:
@@ -983,7 +990,9 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     "candidate_dispositions":ai_candidate_audit})
             except Exception as exc:
                 import email_ai_provider as AIP
-                ai_status="provider_quota_wait" if isinstance(exc,AIP.ProviderQuotaError) else "unavailable:"+type(exc).__name__
+                ai_status=("provider_quota_wait" if isinstance(exc,AIP.ProviderQuotaError)
+                    else "result_uncertain" if isinstance(exc,AIP.ProviderResultUncertain) or isinstance(exc.__cause__,(AIP.RECEIPTS.OutcomeUncertain,AIP.RECEIPTS.DuplicatePending))
+                    else "unavailable:"+type(exc).__name__)
                 attempts.append({"category":"ai_live_public_source",
                                  "status":ai_status,"results":0})
     if customer.get("research_domain_unconfirmed"):
@@ -1637,7 +1646,8 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
     unreliable=(unavailable>=MAX_QUERIES or no_matching_search_evidence)
     ai_status=str(result.get("ai_fallback_status") or "")
     quota_wait=not buyer and ai_status=="provider_quota_wait"
-    status=("done" if buyer
+    status=("result_review" if ai_status=="result_uncertain"
+            else "done" if buyer
             else "deferred" if ai_status in ("daily_budget_deferred","provider_quota_wait")
             else "retry" if unreliable and attempts<2
             else "done_no_buyer")
@@ -1651,6 +1661,8 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
             next_due=SCHED.next_day(now)
     if ai_status=="daily_budget_deferred":
         next_due=SCHED.next_day(now)
+    if status=="result_review":
+        next_due=None
     if quota_wait:
         import email_ai_provider as AIP
         state=AIP.quota_wait_state("discover_procurement_contacts_v1") or {}
@@ -1665,7 +1677,7 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
          json.dumps(combined_coverage,ensure_ascii=False),
          json.dumps((result.get("findings") or [])[:16],ensure_ascii=False),
          json.dumps(result.get("sources_checked") or [],ensure_ascii=False),
-         "provider_quota_wait" if quota_wait else budget.get("reason","daily_budget_exhausted") if ai_status=="daily_budget_deferred" else "public_sources_off_topic_or_unavailable" if status=="retry" else
+         "provider_result_uncertain" if status=="result_review" else "provider_quota_wait" if quota_wait else budget.get("reason","daily_budget_exhausted") if ai_status=="daily_budget_deferred" else "public_sources_off_topic_or_unavailable" if status=="retry" else
          "research_coverage_incomplete_low_frequency" if STAGE.enabled() and STAGE.linked(conn,customer["id"],repository=repo) and status=="done_no_buyer" and (unreliable or ai_status!="completed") else None,
          now_str(),int(quota_wait),customer["id"],VERSION)
     return {"action":status,"customer_id":customer["id"],"sources_checked":

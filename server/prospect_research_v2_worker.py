@@ -253,11 +253,13 @@ def _persist(conn, item: dict, result: dict, *, failure: str | None = None,
         'research_difficulty':strategy['difficulty'],
         'research_budget':strategy['budget'],
         'source_attempts_consumed':strategy['source_attempts_consumed'],
-        'round_source_attempts':round_sources+len((verification or {}).get('crm_prefetch_attempts') or []),
+        'round_source_attempts':round_sources+len((verification or {}).get('crm_prefetch_attempts') or [])+int((verification or {}).get('gateway_source_attempts_reserved') or 0),
         'crm_prefetch_attempts':(verification or {}).get('crm_prefetch_attempts') or [],
         'crm_prefetch_search_status':(verification or {}).get('crm_prefetch_search_status'),
         'crm_prefetch_attempted_urls':old_note.get('crm_prefetch_attempted_urls') or [],
         'crm_prefetch_pages':old_note.get('crm_prefetch_pages') or [],
+        'gateway_source_reservations':old_note.get('gateway_source_reservations') or {},
+        'gateway_reused_originals':(verification or {}).get('gateway_reused_originals',0),
         'source_attempts_history_complete':bool((verification or {}).get('source_attempts') is not None and (not int(item.get('attempt_index') or 0) or old_note.get('source_attempts_history_complete'))),
         'research_plan_decision':strategy['decision'],
         'buyer_fit_hypothesis':fit,
@@ -599,6 +601,55 @@ def _record_prefetch_packet(conn,item,packet):
     conn.commit()
 
 
+def _gateway_source_reserve(item,context,request,info,*,connection_factory=None):
+    """Isolated gateway mirror into the EXISTING source-attempt task note.
+
+    Separate connection because the bounded network tool runs in a thread.
+    Reuse the original transaction helper; no schema or new business quota.
+    Each unique AG-09 attempt is charged before network, including failures.
+    """
+    import re
+    import dispatch_dependency_state as DS
+    if os.environ.get("CRM_TEST_MODE")!="1":return False
+    if (request.task_id!=item["task_id"] or request.customer_id!=item["customer_id"]
+            or request.owner_user_id!=item.get("owner_user_id",request.owner_user_id)):
+        return False
+    key=info.get("attempt_id","")
+    if not re.fullmatch(r"[a-f0-9]{64}",key):return False
+    conn=(connection_factory or get_conn)()
+    try:
+        DS.begin_immediate(conn)
+        row=conn.execute("""SELECT t.note,t.attempt_index FROM tasks t JOIN customers c ON c.id=t.customer_id
+             WHERE t.id=? AND t.customer_id=? AND t.status='open' AND t.processing_state='research_running'
+               AND c.owner_user_id=? AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
+               AND c.source_primary='Prospect Discovery'""",
+             (request.task_id,request.customer_id,request.owner_user_id)).fetchone()
+        if not row or int(row["attempt_index"] or 0)!=int(item.get("attempt_index") or 0):
+            conn.rollback();return False
+        note=json.loads(row["note"] or "{}")
+        if not isinstance(note,dict):conn.rollback();return False
+        reservations=note.get("gateway_source_reservations") or {}
+        if not isinstance(reservations,dict):conn.rollback();return False
+        marker={"logical_request_id":request.logical_request_id,"kind":info.get("kind"),
+                "url_hash":info.get("url_hash"),"hop":info.get("hop")}
+        if key in reservations:
+            conn.rollback()
+            return reservations[key]==marker
+        used=max(int(note.get("source_attempts_consumed") or 0),int(context.get("source_attempts_consumed") or 0))
+        cap=int(context.get("source_attempts_consumed") or 0)+int(context.get("remaining_source_attempts") or 0)
+        if used>=cap or len(reservations)>=64:
+            conn.rollback();return False
+        reservations[key]=marker
+        note["source_attempts_consumed"]=used+1
+        note["gateway_source_reservations"]=reservations
+        conn.execute("UPDATE tasks SET note=? WHERE id=? AND processing_state='research_running'",
+                     (json.dumps(note,ensure_ascii=False),request.task_id))
+        conn.commit();return True
+    except Exception:
+        conn.rollback();return False
+    finally:conn.close()
+
+
 def run_batch(*, limit: int = 1, owner_user_id: str,
               provider=None, verifier=None, secondary_verifier=None) -> dict:
     if not _enabled():
@@ -675,9 +726,12 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                 phase='provider'
                 prefetch=None; cached_pages={}
                 selected_profile=AI.active_profile() if provider is None else None
+                from agent_research_entrypoints import worker_plan
+                agent_plan=worker_plan("research_prospect_business_v2",context,selected_profile,
+                    owner=owner_user_id,task_id=item["task_id"]) if provider is None else None
                 # Real external model lane only. Custom test/provider injection
                 # and native Codex retain their original research flow.
-                if selected_profile and verifier is None:
+                if selected_profile and verifier is None and agent_plan is None:
                     import provider_independent_research as INDEPENDENT
                     # Existing source ledger may be ahead of the old task note.
                     row=conn.execute("SELECT note FROM tasks WHERE id=?",(item["task_id"],)).fetchone()
@@ -695,8 +749,17 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                         "remaining_source_attempts":max(0,int(context.get("remaining_source_attempts") or 0)-len(prefetch["attempts"]))}
                 if selected_profile:
                     pin=AI._PINNED_PROFILE.set(selected_profile)
+                    loop=agent_plan.runtime._research_loop if agent_plan else None
+                    previous_reserve=loop.source_reserve if loop else None
+                    if loop:
+                        def reserve_gateway(req,info):
+                            return (previous_reserve(req,info) is True
+                                    and _gateway_source_reserve(item,context,req,info))
+                        loop.source_reserve=reserve_gateway
                     try:result=AI.research_prospect_business(context)
-                    finally:AI._PINNED_PROFILE.reset(pin)
+                    finally:
+                        if loop:loop.source_reserve=previous_reserve
+                        AI._PINNED_PROFILE.reset(pin)
                 else:
                     result = (provider or AI.research_prospect_business)(context)
                 phase='verification'
@@ -705,7 +768,9 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                 remaining=int(context.get('remaining_source_attempts') or 0)
                 rows=result.get('evidence') or []
                 if not isinstance(rows,list):raise ValueError('invalid evidence array')
-                if prefetch is not None:
+                if agent_plan is not None:
+                    verification=agent_plan.verify_prospect(result,str(item.get("domain") or ""),str(item.get("name") or ""))
+                elif prefetch is not None:
                     # Re-check the model's quote against the actual fetched
                     # original, not the model's text. Source attempts already
                     # reserved durably; no second HTTP fetch or double count.
@@ -724,7 +789,9 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                 else:
                     verification=verifier(str(item.get('domain') or ''),rows)
                 remaining=max(0,remaining-int(verification.get('source_attempts') or 0))
-                if secondary_verifier is not None:
+                if agent_plan is not None:
+                    pass # verified against the same authorized originals above
+                elif secondary_verifier is not None:
                     verification['secondary']=secondary_verifier(str(item.get('name') or ''),str(item.get('domain') or ''),rows)
                 elif verifier is None:
                     secondary_rows=rows
@@ -750,7 +817,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                         cause is None or isinstance(cause,AI.RECEIPTS.CircuitPausedNoCall)))):
                     persistence=_defer_known_no_call_or_uncertain(conn,item,reason='provider_paused_no_call')
                     status='provider_paused_no_call'
-                elif (phase in ('context','verification','persistence') or isinstance(cause,
+                elif (phase in ('context','verification','persistence') or isinstance(exc,AI.ProviderResultUncertain) or isinstance(cause,
                         (AI.RECEIPTS.OutcomeUncertain,AI.RECEIPTS.DuplicatePending))):
                     persistence=_defer_known_no_call_or_uncertain(conn,item,
                          reason='provider_or_result_persistence_uncertain',uncertain=True)

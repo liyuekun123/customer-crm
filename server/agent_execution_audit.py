@@ -10,10 +10,12 @@ from zoneinfo import ZoneInfo
 import json
 import orchestrator_log_codec as LOG_CODEC
 import re
+import os
+from pathlib import Path
 
 SOURCES = {"all", "orchestrator", "discovery", "research", "change",
            "provider", "intake", "source_research", "held_research",
-           "category_research", "first_touch", "acquisition"}
+           "category_research", "first_touch", "acquisition", "agent_runtime"}
 STEP_LABELS = {
     "inbound_sync": "客户来信和发送结果同步",
     "bounce_sync": "退信同步",
@@ -58,6 +60,38 @@ def _retention_meta():
     start, end = _visible_dates()
     return {"retention_days": VISIBLE_DAYS, "available_from": start.isoformat(),
             "available_to": end.isoformat()}
+
+
+def _runtime_now():
+    # Same Beijing calendar window as the original admin ledger.
+    return datetime.combine(_today_beijing(),datetime.min.time(),tzinfo=ZoneInfo("Asia/Shanghai"))
+
+
+def _runtime_store():
+    # Not a user-controlled path and never enabled in production by this stage.
+    root=os.environ.get("CRM_ISOLATED_AGENT_AUDIT_ROOT")
+    if os.environ.get("CRM_TEST_MODE")!="1" or not root:return None
+    from agent_runtime_audit import AuditStore
+    return AuditStore(Path(root))
+
+
+def _runtime_list(uid,day,limit,offset):
+    store=_runtime_store()
+    records,total,partial=store.list_day(uid,day,admin=True,now=_runtime_now(),limit=limit,offset=offset) if store else ([],0,False)
+    items=[]
+    for r in records:
+        summary=r["summary"]
+        items.append({"source":"agent_runtime","source_label":"新版 Agent（隔离）",
+            "id":r["id"],"at":r["started_at"],"status":r["status"],
+            "status_label":r["status"],"subject":r["task"],"origin":r["model"],
+            "action":r["task"]+" / "+r["model"]+" / "+r["route_mode"],
+            "result":f"模拟模型轮次 {summary['model_rounds']}；工具完成 {summary['tool_completed_unique']}；原文 {summary['opened_originals']}",
+            "reason":r["terminal_reason"] or "", "outcome":"隔离验证，不计业务成果或真实付费"})
+    return {"date":day,"source":"agent_runtime","offset":offset,"limit":limit,
+            "total":total,"total_pages":max(1,(total+limit-1)//limit),
+            "page":offset//limit+1,"has_more":offset+len(items)<total,
+            "items":items,"read_only":True,"scope":"all_company_agent_runs_admin_only",
+            "partial":partial,"isolated_only":True,"enabled":store is not None,**_retention_meta()}
 
 
 def _ensure_visible_day(value):
@@ -219,7 +253,7 @@ _QUERIES = {
     "provider": """SELECT 'provider' source,id,started_at at,status,
             COALESCE(receipt_source,provider_mode,'unknown') origin,
             NULL metric,COALESCE(task_name,'AI Provider 请求') subject,
-            COALESCE(model,'')||' / '||COALESCE(error,'') note
+            COALESCE(model,'')||CASE WHEN COALESCE(error,'')<>'' THEN ' / 调用异常，原始诊断受限' ELSE '' END note
         FROM provider_call_audit WHERE started_at>=? AND started_at<?""",
     "intake": """SELECT 'intake' source,id,updated_at at,status,
             'crm_intake_research' origin,attempts metric,
@@ -282,6 +316,8 @@ def list_entries(conn, uid, *, day=None, source="all", limit=25, offset=0):
     offset = int(offset)
     if offset < 0 or offset > 1000000:
         raise ValueError("日志页码超出可查询范围")
+    if source=="agent_runtime":
+        return _runtime_list(uid,day,limit,offset)
     kinds = (list(_QUERIES) if source == "all" else
              ["research", "source_research", "held_research", "category_research",
               "intake"] if source == "research" else [source])
@@ -413,6 +449,11 @@ def entry_detail(conn, uid, source, entry_id):
     _admin(uid)
     if source not in SOURCES - {"all"} or not re.fullmatch(r"[\w-]{1,80}", entry_id):
         raise ValueError("未知日志记录")
+    if source=="agent_runtime":
+        store=_runtime_store()
+        if not store:raise LookupError("新版 Agent 隔离日志尚未启用")
+        return {"source":source,"run":store.detail(uid,entry_id,admin=True,
+            now=_runtime_now()),"read_only":True}
     _ensure_visible_entry(conn, source, entry_id)
     if source == "orchestrator":
         r = conn.execute("""SELECT id,status,requested_by,started_at,finished_at,
@@ -490,6 +531,17 @@ def entry_detail(conn, uid, source, entry_id):
         data = dict(row)
         if "result_json" in data:
             data["result"] = _safe(_parse(data.pop("result_json")))
+        if source=="provider":
+            # Optional existing JSON column, no schema migration on read.
+            columns={r[1] for r in conn.execute("PRAGMA table_info(provider_call_audit)")}
+            routing={}
+            if "skill_routing_json" in columns:
+                raw=conn.execute("SELECT skill_routing_json FROM provider_call_audit WHERE id=?",(entry_id,)).fetchone()
+                routing=_parse(raw[0]) if raw else {}
+            from agent_runtime_audit import legacy_activity
+            data["observed_research"]=legacy_activity(routing,data.get("provider_mode"))
+            # Raw provider error text may contain private request data.
+            data["error"]="调用异常，原始诊断受限" if data.get("error") else None
         return {"source": source, "run": _safe(data), "read_only": True}
     r = conn.execute("""SELECT * FROM change_log WHERE id=?
             AND trim(COALESCE(worker_run_id,''))<>''""", (entry_id,)).fetchone()

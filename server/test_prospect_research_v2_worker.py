@@ -81,6 +81,20 @@ class OwnerResearchWorkerTests(unittest.TestCase):
             'SELECT processing_state FROM tasks WHERE id=?',(self.tid,)
         ).fetchone()[0], 'needs_human')
 
+    def test_uncertain_external_attempt_needs_human_without_replay(self):
+        import email_ai_provider as A
+        provider=mock.Mock(side_effect=A.ProviderResultUncertain("synthetic unverified result"))
+        with mock.patch.dict(os.environ,{WORKER.FLAG:"1",WORKER.COHORT_FLAG:"CUS-V2"}), \
+             mock.patch.object(WORKER.SCOPE,"active_company",return_value="LANJING"), \
+             mock.patch.object(WORKER,"get_conn",side_effect=lambda:db.get_conn(self.path)):
+            result=WORKER.run_batch(owner_user_id="usr_alex",provider=provider)
+            self.assertEqual(result["items"][0]["status"],"result_uncertain_needs_human",result)
+            self.assertEqual(WORKER.run_batch(owner_user_id="usr_alex",provider=provider)["processed"],0)
+        provider.assert_called_once()
+        row=self.conn.execute("SELECT processing_state FROM tasks WHERE id=?",(self.tid,)).fetchone()
+        self.assertEqual(row[0],"needs_human")
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0],0)
+
     def test_priority_is_bounded_by_overdue_fairness(self):
         today=db.now_str()[:10]
         oldest=(dt.datetime.fromisoformat(today)-dt.timedelta(days=5)).date().isoformat()

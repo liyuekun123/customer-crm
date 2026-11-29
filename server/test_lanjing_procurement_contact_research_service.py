@@ -182,6 +182,25 @@ class ProcurementEvidenceTests(unittest.TestCase):
             self.assertTrue(r["next_due_at"])
             self.assertEqual(conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0],1)
 
+    def test_uncertain_provider_result_is_quarantined_not_no_buyer_or_retry(self):
+        import email_ai_provider as A
+        from unittest.mock import Mock
+        real_get=db.get_conn
+        provider=Mock(side_effect=A.ProviderResultUncertain("synthetic unverified result"))
+        with patch("db.get_conn",side_effect=lambda path=None:real_get(self.path)), \
+             patch("company_runtime_scope.active_company",return_value="LANJING"):
+            result=P.run_batch(search_fn=lambda *_:[],fetch_fn=lambda _:"",
+                               provider_fn=provider)
+            self.assertEqual(result["results"][0]["action"],"result_review",result)
+            second=P.run_batch(search_fn=lambda *_:[],fetch_fn=lambda _:"",
+                               provider_fn=provider)
+            self.assertEqual(second["results"][0]["action"],"idle")
+        provider.assert_called_once()
+        with self.conn() as conn:
+            row=conn.execute("SELECT status,next_due_at,last_error FROM crm_procurement_research WHERE customer_id='CUS-SYNTH'").fetchone()
+            self.assertEqual(tuple(row),("result_review",None,"provider_result_uncertain"))
+            self.assertEqual(conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0],1)
+
     def test_required_six_source_classes_are_covered(self):
         groups={x[0] for x in P.queries(
             {"name":"ALOK MASTER BATCHES PVT LTD","country":"India"})}

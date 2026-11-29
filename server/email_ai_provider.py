@@ -152,6 +152,15 @@ class EmailAIError(RuntimeError):
     pass
 
 
+class ProviderResultUncertain(EmailAIError):
+    """A provider attempt may have been charged; result requires review.
+
+    Do not classify as a definitive no-call or automatically retry with
+    modified context. Preserve the separate receipt and business state.
+    """
+    pass
+
+
 class ProviderPausedError(EmailAIError):
     pass
 
@@ -1078,6 +1087,11 @@ def _write_provider_audit(conn,meta,*,status,error=None,repository=None):
     repo=repository or ProviderAuditRepository(conn)
     if repo.conn is not conn:raise ValueError("Provider audit repository connection mismatch")
     refs = meta.get("refs") or {}
+    # Preserve the main branch's measured server-side activity only.
+    from agent_runtime_audit import safe_legacy_activity
+    observed_routing=dict(meta.get("skill_routing") or {})
+    if meta.get("research_activity") is not None:
+        observed_routing["observed_research_activity"]=safe_legacy_activity(meta["research_activity"])
     columns = [
         "id","task_name","prompt_version","provider_mode","model","status",
         "customer_id","crm_task_id","event_id","inbound_id",
@@ -1089,7 +1103,7 @@ def _write_provider_audit(conn,meta,*,status,error=None,repository=None):
         meta.get("model"),status,refs.get("customer_id"),refs.get("crm_task_id"),
         refs.get("event_id"),refs.get("inbound_id"),
         (meta.get("skill_routing") or {}).get("version") or SKILL_ROUTING_VERSION,
-        json.dumps(meta.get("skill_routing") or {},ensure_ascii=False),
+        json.dumps(observed_routing,ensure_ascii=False),
         json.dumps(meta.get("skills_loaded") or [],ensure_ascii=False),
         json.dumps(meta.get("skill_manifests") or [],ensure_ascii=False),
         json.dumps({
@@ -1704,6 +1718,8 @@ def _compatible_request(task_name,prompt_version,context,profile):
         PUP.require_task(task_name)
         try:
             return AGENT_WRITING.invoke(task_name,prompt_version,context,profile,_codex_schema(task_name))
+        except RECEIPTS.OutcomeUncertain as exc:
+            raise EmailAIError("Agent research result uncertain; do not replay") from exc
         except AGENT_WRITING.WritingAdapterError as exc:
             raise EmailAIError(str(exc)) from None
     token=_PINNED_PROFILE.set(profile)
@@ -1786,7 +1802,7 @@ def _compatible_request(task_name,prompt_version,context,profile):
                     RECEIPTS.uncertain(receipt,"external_result_unverified")
                     audit["receipt_outcome"]="result_uncertain"
                     _finish_provider_audit({},audit,error="external provider result unverified")
-                    raise EmailAIError("外部 API 未返回可核验结果，未自动重试") from None
+                    raise ProviderResultUncertain("外部 API 未返回可核验结果，未自动重试") from None
                 success=True
                 return _finish_provider_audit(data,audit)
             finally:
@@ -2061,7 +2077,8 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         pid=pinned["id"] if pinned else "codex"
         routes.sort(key=lambda x:x[0]!=pid)
     eligible=[x for x in routes if x[3]]
-    if task_name=="research_prospect_business_v2" and not context.get("crm_independent_research"):
+    import agent_writing_entrypoints as AGENT_WRITING
+    if task_name=="research_prospect_business_v2" and not context.get("crm_independent_research") and not AGENT_WRITING.active():
         # Native research can use tools; external research requires the
         # worker's separately budgeted prefetch. On quota refusal the next
         # natural round selects the external path and prepares it properly.

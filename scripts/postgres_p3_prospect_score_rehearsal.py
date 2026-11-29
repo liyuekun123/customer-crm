@@ -1018,6 +1018,7 @@ def run(admin,root,source):
                     "prompt_version":"fixture-v1","provider_mode":"fixture","model":"fixture-model",
                     "refs":{"customer_id":"REC-A","prospect_candidate_id":"manual-promotion","crm_task_id":"TSK-FIXTURE"},
                     "skill_routing":{"version":"fixture","jev_routing":{"scope":"fixture scope"}},
+                    "research_activity":{"web_calls":2,"local_commands":1,"status":"completed","raw_prompt":"fixture-not-persisted"},
                     "skills_loaded":["fixture-skill"],"skill_manifests":[{"name":"fixture-skill","bytes":10}],
                     "receipt_source":source,"receipt_id":f"receipt-{i}",
                     "started_at":f"2026-12-03 10:0{i}:00","finished_at":f"2026-12-03 10:0{i}:01",
@@ -1028,6 +1029,8 @@ def run(admin,root,source):
                 AIP._write_provider_audit(local,meta,status=status)
                 key=meta["audit_id"]
                 assert dict(admin.execute("SELECT * FROM provider_call_audit WHERE id=%s",(key,)).fetchone())==dict(local.execute("SELECT * FROM provider_call_audit WHERE id=?",(key,)).fetchone());provider_checks+=1
+                activity=json.loads(admin.execute("SELECT skill_routing_json FROM provider_call_audit WHERE id=%s",(key,)).fetchone()[0])["observed_research_activity"]
+                assert activity=={"web_calls":2,"local_commands":1,"opened_originals":None,"source_attempts":None,"status":"completed"};provider_checks+=1
                 assert dict(admin.execute("SELECT * FROM provider_prompt_context_audit WHERE audit_id=%s",(key,)).fetchone())==dict(local.execute("SELECT * FROM provider_prompt_context_audit WHERE audit_id=?",(key,)).fetchone());provider_checks+=1
                 meta["context_metrics"]["total_input_bytes"]+=10
                 AIP._write_provider_audit(admin,meta,status=status,repository=repo)
@@ -1511,6 +1514,20 @@ def run(admin,root,source):
                 assert dict(row)==dict(local.execute("SELECT * FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone());boundary_checks+=1
                 assert observer.execute("SELECT count(*) FROM p3_prospect.provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;boundary_checks+=1
                 assert observer.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;boundary_checks+=1
+            # Latest mainline uncertain-result protection must survive the
+            # shared persistence transaction, not become a normal retry.
+            later=SCHED.next_day(now)
+            assert PCR._claim_research_transaction(pg_write,customer,cid,later,dialect="postgresql")==PCR._claim_research_transaction(sq_write,customer,cid,later)==1;boundary_checks+=1
+            result={"findings":[],"coverage":[],"ai_fallback_status":"result_uncertain"}
+            args=(customer,cid,result,1,later,False,{"reason":"daily_budget_exhausted"},{})
+            with patch.object(PCR,"now_str",return_value=later):
+                x=PCR._save_research_transaction(pg_write,*args,dialect="postgresql",
+                    repository_factory=lambda c:PromotionRepository(c,dialect="postgresql",id_allocator=lambda t:c.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0]))
+                y=PCR._save_research_transaction(sq_write,*args)
+            assert x==y and x["action"]=="result_review";boundary_checks+=1
+            with closing(PG.connect(root)) as observer:
+                row=observer.execute("SELECT status,last_error,next_due_at,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(cid,)).fetchone()
+                assert tuple(row)==tuple(local.execute("SELECT status,last_error,next_due_at,attempt_count FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone())==("result_review","provider_result_uncertain",None,2);boundary_checks+=1
         finally:
             session._active=False
             assert admin.execute("SELECT pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
