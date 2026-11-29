@@ -37,17 +37,17 @@ KINDS=("buyer_fact","buyer_interest","supplier_capability","hypothesis")
 STATUSES=("confirmed_fact","historical_fact","supported_inference","hypothesis","unknown","contradicted")
 STR={"type":"string"}
 VERIFY_SPEC=ToolSpec("verify_evidence",
-    "Check bound originals and exact excerpts. Submit distinct claim scope and requested status; self-reported confidence is not proof.",
+    "Check bound originals and exact excerpts. Scope is the topic (e.g. employment or email); claim_kind is the type of assertion (e.g. buyer_fact or hypothesis), never the topic. For a current purchasing role use scope=employment, claim_kind=buyer_fact; for a published personal mailbox assess scope=email separately. Use exact evidence IDs and quotes. Self-reported confidence is not proof.",
     {"type":"object","properties":{
         "evidence_ids":{"type":"array","items":dict(STR,maxLength=128),"minItems":1,"maxItems":10},
         "claim":dict(STR,maxLength=1000),
-        "scope":dict(STR,enum=list(SCOPES)),
-        "claim_kind":dict(STR,enum=list(KINDS)),
-        "requested_status":dict(STR,enum=list(STATUSES)),
+        "scope":dict(STR,enum=list(SCOPES),description="Topic of the claim; employment and email belong here, not in claim_kind."),
+        "claim_kind":dict(STR,enum=list(KINDS),description="Assertion type. Use buyer_fact for a factual customer/contact assertion; hypothesis for a tentative possibility. Never use employment or email here."),
+        "requested_status":dict(STR,enum=list(STATUSES),description="Requested evidential assessment, not a confirmed fact. Independent review may downgrade it."),
         "model_confidence":{"type":"number","minimum":0,"maximum":1},
         "grade":dict(STR,maxLength=128),"contact_id":dict(STR,maxLength=128),
-        "original_offset":{"type":"integer","minimum":0,"maximum":2000000},
-        "original_length":{"type":"integer","minimum":1,"maximum":4000},
+        "original_offset":{"type":"integer","minimum":0,"maximum":2000000,"description":"Optional original text pagination; only for exactly one evidence ID. Omit for multi-source claim review."},
+        "original_length":{"type":"integer","minimum":1,"maximum":4000,"description":"Optional original text page length; only for exactly one evidence ID. Omit for multi-source claim review."},
         "quotes":{"type":"array","items":{"type":"object","properties":{
             "evidence_id":dict(STR,maxLength=128),"excerpt":dict(STR,maxLength=1200)},
             "required":["evidence_id","excerpt"],"additionalProperties":False},"maxItems":10}},
