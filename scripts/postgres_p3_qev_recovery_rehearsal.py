@@ -27,7 +27,12 @@ def run(admin,root,source):
     contract,_,_=source_catalog(source_path=source)
     contract["active_task_reservations"]=[{"name":n,"type":"text","pk":int(n=="task_id"),"notnull":True} for n in ("task_id","channel","outbox_id")]
     password=secrets.token_urlsafe(32)
-    install_fixture_role(admin,root,password,role=ROLE,grants=GRANTS)
+    from postgres_recipient_purpose_evidence import READS as PURPOSE_READS
+    grants=deepcopy(GRANTS)
+    for table,cols in PURPOSE_READS.items():
+        ops=grants.setdefault(table,{})
+        ops["SELECT"]=",".join(dict.fromkeys((ops.get("SELECT","")+","+cols).strip(",").split(",")))
+    install_fixture_role(admin,root,password,role=ROLE,grants=grants)
     worker_password=secrets.token_urlsafe(32)
     worker_grants=deepcopy(LEDGER_GRANTS)
     worker_grants["crm_qev_verifications"]["INSERT"]+=",reason,checked_at"
@@ -249,6 +254,107 @@ def run(admin,root,source):
                     with pool.transaction(read_only=True) as c:c.execute(sql)
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Excess read privilege "+sql)
+            # Revalidate the actual cancellation successor against original
+            # SQLite policy. No writes or dispatch from the evidence port.
+            import lanjing_recipient_purpose_recovery as P
+            from postgres_recipient_purpose_evidence import PurposeEvidence
+            from email_outbox_service import compute_content_hash
+            from multi_sales_personal_handoff_m645 import SCHEMA as HANDOFF_SCHEMA
+            local.execute(HANDOFF_SCHEMA)
+            def purpose_seed(c,m):
+                def ins(t,d):c.execute("INSERT INTO "+t+" ("+",".join(d)+") VALUES ("+",".join([m]*len(d))+")",tuple(d.values()))
+                for account in ("mail-fixture","wrong"):
+                    ins("channel_accounts",dict(id=account,company_id="fixture",channel="email",address_normalized=account+"@example.invalid"))
+                ins("customers",dict(id="purpose",name="Fixture",status="待开发",owner_user_id="usr_recovery_fixture"))
+                ins("contacts",dict(id="purpose-old",customer_id="purpose",email="investors@purpose.example.invalid",role="Investor Relations"))
+                ins("tasks",dict(id="purpose-task",customer_id="purpose",status="open",task_type="first_touch",is_send=0))
+                for eid,status,approval,remote,meta in (
+                    ("purpose-parent","cancelled","revoked","REMOTE-FIXTURE",{}),
+                    ("purpose-clone","awaiting_approval","awaiting_approval",None,{"restored_personal_cancelled_schedule":True,"supersedes_email_id":"purpose-parent"})):
+                    row=dict(id=eid,customer_id="purpose",contact_id="purpose-old",task_id="purpose-task",to_addr="investors@purpose.example.invalid",cc="",subject="Fixture",body_text="Fixture",body_html="Fixture",attachments_json="[]",status=status,approval_status=approval,email_mcp_msgid=remote,mailbox_account_id="mail-fixture",sales_owner_user_id="usr_recovery_fixture",ai_metadata_json=json.dumps(meta),created_at=STAMP,updated_at=STAMP,review_held_at=STAMP if eid=="purpose-clone" else None)
+                    row["content_hash"]=compute_content_hash(row)
+                    ins("email_outbox",row)
+                ins("personal_email_handoff_intents",dict(email_id="purpose-parent",sales_owner_user_id="usr_recovery_fixture",mailbox_account_id="mail-fixture",approved_content_hash="fixture",send_at_beijing=STAMP,state="cancelled",remote_msgid="REMOTE-FIXTURE",created_at=STAMP,changed_at=STAMP))
+                ins("crm_intake_trial_jobs",dict(customer_id="purpose",stage="awaiting_approval",next_attempt_at=STAMP,contact_id="purpose-old",outbox_id="purpose-clone",updated_at=STAMP))
+                ins("crm_qev_verifications",dict(email="investors@purpose.example.invalid",status="passed",verdict="valid",checked_at=STAMP,updated_at=STAMP))
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                purpose_seed(admin,"%s")
+            purpose_seed(local,"?");local.commit()
+            job=dict(verification_reason=P.REASON,customer_id="purpose",failed_contact_id="purpose-old",failed_email="investors@purpose.example.invalid")
+            def compare(expected):
+                with pool.transaction(read_only=True) as c:
+                    with patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
+                        pg=P.current(c,job,repository=PurposeEvidence(c))
+                    sq=P.current(local,job)
+                    assert bool(pg)==bool(sq)==expected,(pg,sq)
+                    if expected:assert pg["id"]==sq["id"]=="purpose-clone" and pg["content_hash"]==sq["content_hash"]
+            compare(True);checks+=1
+            # Each mutation is independently rolled back; same original policy
+            # for owner, receipt, content, current task and cross-channel state.
+            for sql in (
+                "UPDATE personal_email_handoff_intents SET state='delivery_unknown' WHERE email_id='purpose-parent'",
+                "UPDATE personal_email_handoff_intents SET remote_msgid='wrong' WHERE email_id='purpose-parent'",
+                "UPDATE personal_email_handoff_intents SET mailbox_account_id='wrong' WHERE email_id='purpose-parent'",
+                "UPDATE email_outbox SET body_text='tampered' WHERE id='purpose-clone'",
+                "UPDATE email_outbox SET review_held_at=NULL WHERE id='purpose-clone'",
+                "UPDATE email_outbox SET sent_at='2026-11-29' WHERE id='purpose-parent'",
+                "UPDATE email_outbox SET approved_at='2026-11-29' WHERE id='purpose-clone'",
+                "UPDATE email_outbox SET mailbox_account_id='wrong' WHERE id='purpose-parent'",
+                "UPDATE customers SET status='已回复' WHERE id='purpose'",
+                "UPDATE customers SET owner_user_id=NULL WHERE id='purpose'",
+                "UPDATE tasks SET claimed_by='fixture' WHERE id='purpose-task'",
+                "UPDATE tasks SET is_send=1 WHERE id='purpose-task'",
+                "UPDATE crm_intake_trial_jobs SET outbox_id='purpose-parent' WHERE customer_id='purpose'",
+                "UPDATE contacts SET email='other@purpose.example.invalid' WHERE id='purpose-old'",
+                "INSERT INTO tasks(id,customer_id,status,is_send) VALUES('purpose-other','purpose','open',1)",
+                "INSERT INTO whatsapp_outbox(id,customer_id,status,recipient_name,phone_e164,message,send_at_beijing,content_hash) VALUES('purpose-wa','purpose','draft','Fixture','+10000000000','Fixture','2026-11-29','fixture')",
+                "INSERT INTO email_outbox(id,customer_id,status) VALUES('purpose-other-email','purpose','draft')",
+                "INSERT INTO events(id,customer_id,direction,event_type,channel) VALUES('purpose-in','purpose','in','客户回复','email')",
+                "INSERT INTO events(id,customer_id,direction,event_type,channel) VALUES('purpose-out','purpose','out','fixture','email')",
+            ):
+                # Admin transaction is committed for the independent role;
+                # explicit inverse restoration is fixture-only.
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    admin.execute(sql)
+                local.execute(sql);compare(False);checks+=1
+                local.rollback()
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    # Restore just the fixture rows using the original local snapshot.
+                    for table,key in (("events","id"),("whatsapp_outbox","id"),("email_outbox","id"),("tasks","id"),("personal_email_handoff_intents","email_id"),("crm_intake_trial_jobs","customer_id"),("contacts","id"),("customers","id")):
+                        if sql.startswith("INSERT INTO "+table+"("):
+                            if table=="events":admin.execute("DELETE FROM activity_attribution WHERE event_id IN ('purpose-in','purpose-out')")
+                            admin.execute("DELETE FROM "+table+" WHERE "+key+" LIKE 'purpose-%%' AND "+key+" NOT IN ('purpose-parent','purpose-clone','purpose-task','purpose-old')")
+                        elif sql.startswith("UPDATE "+table+" SET"):
+                            column=sql.split(" SET ",1)[1].split("=",1)[0]
+                            for row in local.execute("SELECT "+key+","+column+" FROM "+table+" WHERE "+key+" LIKE 'purpose%'"):
+                                admin.execute("UPDATE "+table+" SET "+column+"=%s WHERE "+key+"=%s",(row[1],row[0]))
+                compare(True);checks+=1
+            with pool.transaction(read_only=True) as c:
+                assert QEVRepository(c,dialect="postgresql").query("verification",job["failed_email"]).fetchone()["verdict"]=="valid";checks+=1
+            # Required source proof cannot be omitted or forged by this role.
+            with admin.transaction():
+                admin.execute("REVOKE SELECT (remote_msgid) ON p3_prospect.personal_email_handoff_intents FROM p3_qev_recovery")
+            try:
+                with pool.transaction(read_only=True) as c:P.current(c,job,repository=PurposeEvidence(c))
+            except errors.InsufficientPrivilege:checks+=1
+            else:raise AssertionError("Missing source proof accepted")
+            from postgres_worker_preflight import missing_prerequisites
+            with pool.transaction(read_only=True) as c:
+                assert ("personal_email_handoff_intents","SELECT","remote_msgid") in missing_prerequisites(c,"qev_purpose_source");checks+=1
+                assert not missing_prerequisites(c,"qev_recovery");checks+=1
+            with admin.transaction():
+                admin.execute("GRANT SELECT (remote_msgid) ON p3_prospect.personal_email_handoff_intents TO p3_qev_recovery")
+            compare(True);checks+=1
+            with pool.transaction(read_only=True) as c:
+                assert not missing_prerequisites(c,"qev_purpose_source");checks+=1
+            for sql in ("UPDATE personal_email_handoff_intents SET state='cancelled'","UPDATE email_outbox SET review_held_at=NULL","UPDATE tasks SET processing_state='idle'","UPDATE crm_intake_trial_jobs SET outbox_id=NULL"):
+                try:
+                    with pool.transaction() as c:c.execute(sql)
+                except errors.InsufficientPrivilege:checks+=1
+                else:raise AssertionError("Unexpected source write authority "+sql)
     print(json.dumps({"qev_recovery_role_checks":checks,"ordinary_tables":report["ordinary_tables"],"production_rows_loaded":0,"real_external_calls":0,"full_recovery_ready":False}),flush=True)
 
 if __name__=="__main__":

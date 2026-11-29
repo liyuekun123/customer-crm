@@ -11,8 +11,9 @@ from db import now_str
 REASON="recipient_business_purpose_ineligible"
 ACTOR="recipient_purpose_recovery"
 
-def source(conn,mail):
+def source(conn,mail,*,repository=None):
     """Only a receipt-confirmed, unsent, same-owner cancellation successor."""
+    if repository is not None and repository.conn is not conn:raise ValueError("Purpose evidence connection mismatch")
     if (mail.get("status")!="awaiting_approval" or
         mail.get("approval_status")!="awaiting_approval" or
         any(mail.get(k) for k in ("approved_at","approved_content_hash",
@@ -20,7 +21,7 @@ def source(conn,mail):
             "crm_event_id","reply_to_inbound_id","in_reply_to","message_id","cc"))
         or str(mail.get("references_json") or "[]") not in ("[]","null")
         or not mail.get("contact_id") or not mail.get("task_id")
-        or not POLICY.errors(conn,mail)):
+        or not POLICY.errors(conn,mail,repository=repository)):
         return None
     try:meta=json.loads(mail.get("ai_metadata_json") or "{}")
     except (ValueError,TypeError):return None
@@ -28,9 +29,9 @@ def source(conn,mail):
         return None
     from multi_sales_original_draft_m632 import _has_personal_handoff
     import email_outbox_service as EOS
-    if _has_personal_handoff(conn,mail["id"]) or EOS.compute_content_hash(mail)!=mail["content_hash"]:
+    if (repository.has_handoff(mail["id"]) if repository else _has_personal_handoff(conn,mail["id"])) or EOS.compute_content_hash(mail)!=mail["content_hash"]:
         return None
-    old=conn.execute("SELECT * FROM email_outbox WHERE id=?",(meta.get("supersedes_email_id"),)).fetchone()
+    old=repository.parent(meta.get("supersedes_email_id")) if repository else conn.execute("SELECT * FROM email_outbox WHERE id=?",(meta.get("supersedes_email_id"),)).fetchone()
     if not old:return None
     old=dict(old)
     if (old["status"]!="cancelled" or old["approval_status"]!="revoked"
@@ -38,35 +39,36 @@ def source(conn,mail):
         or any(old.get(k)!=mail.get(k) for k in ("customer_id","contact_id",
              "task_id","sales_owner_user_id","mailbox_account_id","to_addr"))
         or not old.get("email_mcp_msgid")):return None
-    h=conn.execute("SELECT state,remote_msgid,sales_owner_user_id,mailbox_account_id FROM personal_email_handoff_intents WHERE email_id=?",(old["id"],)).fetchone()
+    h=repository.handoff(old["id"]) if repository else conn.execute("SELECT state,remote_msgid,sales_owner_user_id,mailbox_account_id FROM personal_email_handoff_intents WHERE email_id=?",(old["id"],)).fetchone()
     if not h or h["state"]!="cancelled" or h["remote_msgid"]!=old["email_mcp_msgid"] or h["sales_owner_user_id"]!=old["sales_owner_user_id"] or h["mailbox_account_id"]!=old["mailbox_account_id"]:return None
     return old
 
-def eligible(conn,mail):
-    old=source(conn,mail)
+def eligible(conn,mail,*,repository=None):
+    old=source(conn,mail,repository=repository)
     if not old:return False
-    c=conn.execute("SELECT * FROM customers WHERE id=?",(mail["customer_id"],)).fetchone()
-    t=conn.execute("SELECT * FROM tasks WHERE id=? AND customer_id=?",(mail["task_id"],mail["customer_id"])).fetchone()
+    c=repository.customer(mail["customer_id"]) if repository else conn.execute("SELECT * FROM customers WHERE id=?",(mail["customer_id"],)).fetchone()
+    t=repository.task(mail["task_id"],mail["customer_id"]) if repository else conn.execute("SELECT * FROM tasks WHERE id=? AND customer_id=?",(mail["task_id"],mail["customer_id"])).fetchone()
     if (not c or c["status"]!="待开发" or c["excluded"] or c["merged_into"]
         or c["owner_user_id"]!=mail["sales_owner_user_id"] or not t
         or t["status"]!="open" or t["task_type"]!="first_touch" or t["is_send"]
         or t["claimed_by"] or t["lease_until"]):return False
-    if conn.execute("SELECT 1 FROM tasks WHERE customer_id=? AND id<>? AND status='open' AND is_send=1 LIMIT 1",(c["id"],t["id"])).fetchone():return False
-    if conn.execute("SELECT 1 FROM whatsapp_outbox WHERE customer_id=? AND status NOT IN ('cancelled','failed') LIMIT 1",(c["id"],)).fetchone():return False
+    if (repository.other_send_task(c["id"],t["id"]) if repository else conn.execute("SELECT 1 FROM tasks WHERE customer_id=? AND id<>? AND status='open' AND is_send=1 LIMIT 1",(c["id"],t["id"])).fetchone()):return False
+    if (repository.other_whatsapp(c["id"]) if repository else conn.execute("SELECT 1 FROM whatsapp_outbox WHERE customer_id=? AND status NOT IN ('cancelled','failed') LIMIT 1",(c["id"],)).fetchone()):return False
     import lanjing_initial_outreach_service as FIRST
-    if FIRST._has_touch(conn,c["id"]) or FIRST._has_customer_inbound(conn,c["id"]):return False
-    if conn.execute("SELECT 1 FROM email_outbox WHERE customer_id=? AND id<>? AND status NOT IN ('cancelled','failed') LIMIT 1",(c["id"],mail["id"])).fetchone():return False
-    trial=conn.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(c["id"],)).fetchone()
+    if FIRST._has_touch(conn,c["id"],repository=repository) or FIRST._has_customer_inbound(conn,c["id"],repository=repository.qev_repo if repository else None):return False
+    if (repository.other_email(c["id"],mail["id"]) if repository else conn.execute("SELECT 1 FROM email_outbox WHERE customer_id=? AND id<>? AND status NOT IN ('cancelled','failed') LIMIT 1",(c["id"],mail["id"])).fetchone()):return False
+    trial=repository.trial(c["id"]) if repository else conn.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(c["id"],)).fetchone()
     if trial and (trial["stage"]!="awaiting_approval" or trial["outbox_id"]!=mail["id"] or trial["contact_id"]!=mail["contact_id"]):return False
-    ct=conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(mail["contact_id"],c["id"])).fetchone()
+    ct=repository.contact(mail["contact_id"],c["id"]) if repository else conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(mail["contact_id"],c["id"])).fetchone()
     if not ct or str(ct["email"] or "").strip().lower()!=str(mail["to_addr"]).strip().lower():return False
     return True
 
-def current(conn,job):
+def current(conn,job,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Purpose evidence connection mismatch")
     if job["verification_reason"]!=REASON:return None
-    for r in conn.execute("SELECT * FROM email_outbox WHERE customer_id=? AND contact_id=? AND status='awaiting_approval' AND lower(trim(to_addr))=?",(job["customer_id"],job["failed_contact_id"],job["failed_email"])):
+    for r in (repository.current(job) if repository else conn.execute("SELECT * FROM email_outbox WHERE customer_id=? AND contact_id=? AND status='awaiting_approval' AND lower(trim(to_addr))=?",(job["customer_id"],job["failed_contact_id"],job["failed_email"]))):
         m=dict(r)
-        if m.get("review_held_at") and eligible(conn,m):return m
+        if m.get("review_held_at") and eligible(conn,m,repository=repository):return m
     return None
 
 def seed(conn,*,limit=100,customer_ids=None):
