@@ -334,6 +334,10 @@ def advance_one(conn,job,*,evaluate_only=False):
     from temporary_delivery_policy import research_paused,cooldown,RECOVERY_REASON
     if research_paused(conn,job["customer_id"]):
         return _transition(conn,job,"needs_human","consecutive_mailbox_full_research_paused")
+    import lanjing_recipient_purpose_recovery as PURPOSE
+    purpose=job["verification_reason"]==PURPOSE.REASON
+    if purpose and not PURPOSE.current(conn,job):
+        return _transition(conn,job,"needs_human","recipient_purpose_source_or_customer_changed")
     temporary=job["verification_reason"]==RECOVERY_REASON
     original=conn.execute(
         """SELECT status,verdict,safe_to_send,accept_all,disposable,valid_until
@@ -342,8 +346,8 @@ def advance_one(conn,job,*,evaluate_only=False):
     if temporary:
         if not cooldown(conn,job["failed_email"]):
             return _transition(conn,job,"needs_human","mailbox_full_cooldown_ended_review_before_contact")
-    elif not original or not (
-            original["status"]=="blocked" and original["verdict"]=="invalid"):
+    elif not purpose and (not original or not (
+            original["status"]=="blocked" and original["verdict"]=="invalid")):
         # QEV may reclassify the old address after a new check. Never
         # replace a pending original draft based on an obsolete Invalid.
         return _transition(conn,job,"completed",
@@ -355,6 +359,8 @@ def advance_one(conn,job,*,evaluate_only=False):
     checked=[]
     waiting=False
     for c in _candidate_rows(conn,job):
+        if purpose:
+            c=PURPOSE.apply_cached_mx(conn,c,dict(customer))
         verdict=QEV.gate(conn,c["email"],customer_id=job["customer_id"],
                          contact_id=c["id"],lane="qev_contact_recovery")
         checked.append({"contact_id":c["id"],
@@ -377,6 +383,7 @@ def advance_one(conn,job,*,evaluate_only=False):
                 "qev_verification_running","qev_api_key_missing",
                 "qev_mx_check_running","qev_retry"):
             waiting=True
+            if purpose:break  # higher-priority candidate still being verified
     if selected:
         if temporary:
             # This is a new contact, not a retry of the old conversation.
@@ -411,7 +418,11 @@ def reconcile(conn,*,limit=20,seed=True,customer_ids=None):
     """Safe sync stage for orchestrator; does not spend AI/QEV credits."""
     ensure_schema(conn)
     QEV.ensure_schema(conn)
-    initiated=backfill_invalid(conn) if seed else {"created":0}
+    initiated={"created":0}
+    if seed:
+        import lanjing_recipient_purpose_recovery as PURPOSE
+        initiated["created"]+=PURPOSE.seed(conn,customer_ids=customer_ids)
+        initiated["created"]+=backfill_invalid(conn)["created"]
     params=[]
     where=""
     if customer_ids is not None:
@@ -525,6 +536,10 @@ def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None):
         raise RuntimeError("recovery_multiple_active_mail_threads")
     old=active[0]
     from qev_delivery_policy import recovery_hold
+    import lanjing_recipient_purpose_recovery as PURPOSE
+    purpose=job["verification_reason"]==PURPOSE.REASON
+    if purpose and not PURPOSE.current(conn,job):
+        raise RuntimeError("recovery_original_draft_immutable_or_changed")
     if (old["contact_id"]!=job["failed_contact_id"]
         or QEV.normalize(old["to_addr"])!=job["failed_email"]
         or old["status"] not in ("draft","awaiting_approval")
@@ -533,7 +548,7 @@ def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None):
         or old.get("scheduled_at") or old.get("sent_at")
         or old.get("smtp_message_id") or old.get("email_mcp_msgid")
         or old.get("in_reply_to") or old.get("reply_to_inbound_id")
-        or (old.get("review_held_at") and not recovery_hold(conn,old["id"]))
+        or (old.get("review_held_at") and not purpose and not recovery_hold(conn,old["id"]))
         or old.get("message_id")
         or old.get("references_json") not in (None,"","[]")
         or EDIT._has_personal_handoff(conn,old["id"])
@@ -578,6 +593,12 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
     if not latest or latest["new_email_id"]:
         return {"created":False,"reason":"recovery_already_replaced"}
     job=dict(latest)
+    import lanjing_recipient_purpose_recovery as PURPOSE
+    purpose=job["verification_reason"]==PURPOSE.REASON
+    if purpose and not PURPOSE.current(conn,job):
+        _transition(conn,job,"needs_human","recipient_purpose_source_or_customer_changed")
+        conn.commit()
+        return {"created":False,"reason":"recipient_purpose_source_or_customer_changed"}
     from temporary_delivery_policy import research_paused,RECOVERY_REASON
     if research_paused(conn,job["customer_id"]) or job["verification_reason"]==RECOVERY_REASON:
         return {"created":False,"reason":"mailbox_full_research_review_required"}
@@ -594,6 +615,12 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
         return {"created":False,"reason":"recovery_customer_no_longer_eligible"}
     try:
         person=_revalidated_writing_contact(conn,job)
+        if purpose:
+            from lanjing_generic_recipient_review import before_new_cold_draft
+            gate=before_new_cold_draft(conn,job["customer_id"],person["email"])
+            if not gate["allowed"]:
+                conn.commit()
+                return {"created":False,"reason":"recipient_prewrite_research_pending","sent":False}
         old=_old_draft_for_atomic_replacement(
             conn,job,receipt_fn=receipt_fn)
         import prospect_first_touch_v3 as PFT
@@ -615,7 +642,7 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
         if not BUDGET.check(conn,"email",customer_id=job["customer_id"])["allowed"]:
             return {"created":False,"reason":"approval_cap_reached","sent":False}
         sender=SENDER.ai_sender_context(conn,job["customer_id"])
-        if not sender or sender["user_id"]!=job["owner_user_id"]:
+        if not sender or sender["user_id"]!=job["owner_user_id"] or (purpose and old and sender["mailbox_account_id"]!=old["mailbox_account_id"]):
             raise RuntimeError("recovery_frozen_sender_unavailable")
         # Dry-run/research cannot consume writing credits. The paid V3
         # provider is ONLY called after every recipient and 4193 gate.
@@ -640,6 +667,8 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
                 job["selected_contact_id"] or current["new_email_id"]):
             raise RuntimeError("recovery_job_changed_before_draft")
         person=_revalidated_writing_contact(conn,current)
+        if purpose and not PURPOSE.current(conn,current):
+            raise RuntimeError("recovery_original_draft_immutable_or_changed")
         if old:
             original=conn.execute(
                 "SELECT * FROM email_outbox WHERE id=?",(old["id"],)
@@ -694,10 +723,10 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
             "provider":{"mode":provider.get("mode") if author is None else "codex",
                         "effective_model":provider.get("effective_model")},
             "prompt_version":VERSION,
-            "audit_reason":"原联系人邮箱经 QEV 判 Invalid；独立核验备用收件人后，"
+            "audit_reason":("原联系人商务用途不适合主动开发；" if purpose else "原联系人邮箱经 QEV 判 Invalid；")+"独立核验备用收件人后，"
                            "新建澜晶待审批首封，不继承旧批准或线程",
             "metadata":{"company_id":"LANJING","workflow":VERSION,
-                        "qev_contact_recovery":{
+                        ("recipient_purpose_recovery" if purpose else "qev_contact_recovery"):{
                             "job_id":job["id"],"failed_email":job["failed_email"],
                             "old_email_id":old["id"] if old else None,
                             "selected_contact_id":person["id"]},
@@ -742,17 +771,19 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
             dep=QDEP.active(prior_task)
             payload={**dep,"state":"draft_created","reason":"verified_alternative_draft","contact_id":person["id"],"email":QEV.normalize(person["email"])}
             conn.execute("UPDATE tasks SET processing_state='awaiting_email_approval',kind='waiting',is_send=0,requires_approval=1,next_worker_at=NULL,note=note||char(10)||?,updated_at=? WHERE id=? AND status='open'",(QDEP.PREFIX+json.dumps(payload,ensure_ascii=False,sort_keys=True),nowstr(),task_id))
+        if purpose:
+            PURPOSE.finish(conn,old,new_id,person)
         _transition(conn,current,"awaiting_approval",
                     "new_independent_verified_contact_awaits_human",
                     contact=person["id"],email_id=new_id)
         if old:
             AUDIT.log_change(conn,"email_outbox",old["id"],"status",
                              old["status"],"cancelled",
-                             reason="QEV Invalid 原收件人；4193 签名回执证明无远端任务；"
+                             reason=("原收件人商务用途不适合；" if purpose else "QEV Invalid 原收件人；")+"4193 签名回执证明无远端任务；"
                                     "新待审稿 "+new_id+" 原子创建成功，旧正文留档",
                              actor="qev_contact_recovery_worker")
         AUDIT.log_change(conn,"email_outbox",new_id,"created",None,
-                         "awaiting_approval",reason="QEV 无效邮箱恢复；"
+                         "awaiting_approval",reason=("收件人商务用途恢复；" if purpose else "QEV 无效邮箱恢复；")+
                          "新联系人独立首封，仍需要人工审批",
                          actor="qev_contact_recovery_worker")
         conn.commit()

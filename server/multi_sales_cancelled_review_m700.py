@@ -109,6 +109,13 @@ def create(conn,old,owner):
                 reason=("已核验4193取消并由本人继续人工复核；保持任务指向最新待审稿，"
                         "旧稿封存，不继承审批、排程和发送权限"),
                 actor="personal_delivery_reconciler")
+    import sales_recipient_policy as POLICY
+    if POLICY.errors(conn,candidate):
+        import services as SV
+        stamp=now_str()
+        conn.execute("UPDATE email_outbox SET review_held_at=?,updated_at=? WHERE id=?",(stamp,stamp,candidate["id"]))
+        SV.log_change(conn,"email_outbox",candidate["id"],"review_held_at",None,stamp,
+                      reason=POLICY.MESSAGE,actor="recipient_purpose_recovery")
     return {"ok":True,"new_id":candidate["id"],"status":"awaiting_approval",
             "already_exists":False,"sent":False,
             "approved":False,"scheduled":False}
