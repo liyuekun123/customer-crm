@@ -63,6 +63,17 @@ def missing_prerequisites(conn,worker):
             for table,ops in GRANTS.items() for operation,cols in ops.items())
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
+    elif worker in ("qev_draft_claim","qev_draft_swap"):
+        if worker=="qev_draft_swap":
+            from postgres_recovery_draft_swap import GRANTS
+        else:
+            from postgres_recovery_draft_claim import GRANTS
+        requirements=tuple((table,operation,tuple(cols.split(",")) if cols else None)
+            for table,ops in GRANTS.items() for operation,cols in ops.items())
+        if not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user, pg_catalog.to_regprocedure('p3_prospect.lock_approval_runtime()')::oid, 'EXECUTE'),false)").fetchone()[0]:
+            return [("lock_approval_runtime","EXECUTE",None)]
+        if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
+            requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
     elif worker in ("qev_draft_reader","qev_prewrite"):
         from postgres_recovery_draft_preflight import GRANTS, PREWRITE_WRITES
         requirements=tuple((table,"SELECT",tuple(cols.split(",")) if cols else None) for table,cols in GRANTS.items())

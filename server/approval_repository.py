@@ -32,7 +32,7 @@ class PostgresApprovalRepository:
         if role in ("p3_task_context_reader","p3_qev_draft_reader"):
             if conn.execute("SHOW transaction_read_only").fetchone()[0]!="on":
                 raise PermissionError("Task capacity projection is read-only")
-        elif role not in ("p3_budget_worker","p3_budget_config"):
+        elif role not in ("p3_budget_worker","p3_budget_config","p3_qev_draft_claim","p3_qev_draft_swap"):
             raise PermissionError("Approval ledger requires internal rehearsal role")
         self._role=role
     def configured(self):

@@ -424,8 +424,8 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
     """
     if repository is not None:
         from postgres_recovery_draft_preflight import RecoveryDraftPort
-        from postgres_recovery_draft_preflight import GenericPrewritePort
-        if type(repository) not in (RecoveryDraftPort,GenericPrewritePort) or repository.conn is not conn:
+        from postgres_recovery_draft_preflight import GenericPrewritePort,RecoveryClaimPort,RecoverySwapPort
+        if type(repository) not in (RecoveryDraftPort,GenericPrewritePort,RecoveryClaimPort,RecoverySwapPort) or repository.conn is not conn:
             raise PermissionError("Isolated recipient admission port required")
     if mailbox_kind_for_customer(conn,customer_id,address,repository=repository)=="sales":
         return {"allowed":False,"decision":"sales_referral_prohibited",

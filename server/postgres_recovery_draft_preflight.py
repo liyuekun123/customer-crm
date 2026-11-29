@@ -5,7 +5,7 @@ The later write transaction must revalidate; snapshots do not reserve work.
 """
 import os
 import httpx
-from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence
+from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence
 from postgres_recipient_purpose_evidence import PurposeEvidence, READS, MAIL
 from postgres_qev_recovery import GRANTS as RECOVERY_GRANTS
 from mailbox_identity_repository import IdentityRepository
@@ -201,6 +201,15 @@ class GenericPrewritePort(RecoveryDraftPort):
             WHERE customer_id=%s AND recipient=%s AND state='research'""",stamp,cid,addr)
 
 
+class RecoveryClaimPort(RecoveryDraftPort):
+    evidence_type=RecoveryClaimEvidence
+    read_only="off"
+
+
+class RecoverySwapPort(RecoveryClaimPort):
+    evidence_type=RecoverySwapEvidence
+
+
 def prepare_generic_isolated(pool,job_id,*,today=None):
     """Commit the original prewrite ledger only; no draft or external call."""
     if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated generic prewrite only")
@@ -242,39 +251,53 @@ def _inspect(pool,job_id,*,transport,key,admission):
     with pool.transaction(read_only=True) as c:
         port=RecoveryDraftPort(c)
         if missing_prerequisites(c,"qev_draft_reader"):raise PermissionError("Missing recovery draft read privileges")
-        row=port.job(job_id)
-        if not row or row["state"] not in ("ready_for_draft","existing_email_protected") or row["new_email_id"]:
-            raise RuntimeError("recovery_not_ready")
-        job=dict(row)
-        from temporary_delivery_policy import RECOVERY_REASON, PAUSE_MARKER
-        if job["verification_reason"]==RECOVERY_REASON or port.qev_repo.query("recovery_pause",job["customer_id"],PAUSE_MARKER+"%").fetchone():
-            raise RuntimeError("mailbox_full_research_review_required")
-        if job["last_draft_date"]==R.nowstr()[:10] and int(job["draft_attempts"] or 0)>=1:
-            raise RuntimeError("one_generation_attempt_per_day")
-        customer=port.customer(job["customer_id"])
-        if not customer or customer["owner_user_id"]!=job["owner_user_id"] or customer["excluded"] or customer["merged_into"]:
-            raise RuntimeError("recovery_customer_no_longer_eligible")
-        if job["verification_reason"]==P.REASON and not P.current(c,job,repository=port):
-            raise RuntimeError("recipient_purpose_source_or_customer_changed")
-        person=R._revalidated_writing_contact(c,job,repository=port)
-        if admission and job["verification_reason"]==P.REASON:
-            gate=GENERIC.before_new_cold_draft(c,job["customer_id"],person["email"],repository=port)
-            if not gate["allowed"]:raise RuntimeError("recipient_prewrite_research_pending")
-        old=R._old_draft_for_atomic_replacement(c,job,repository=port,
+        return inspect_port(port,job_id,admission=admission,
             receipt_fn=lambda conn,uid,eid:STEP4.receipt(conn,uid,eid,transport=transport,key=key,repository=port))
-        extra={}
-        if admission:
-            prior_task=port.first_touch_dependency(job,customer,person) if not old else None
-            budget=BUDGET.check(c,"email",customer_id=job["customer_id"],repository=PostgresApprovalRepository(c))
-            if not budget["allowed"]:raise RuntimeError("approval_cap_reached")
-            sender=SENDER.ai_sender_context(c,job["customer_id"],repository=port.identity_store)
-            if not sender or sender["user_id"]!=job["owner_user_id"] or (job["verification_reason"]==P.REASON and old and sender["mailbox_account_id"]!=old["mailbox_account_id"]):
-                raise RuntimeError("recovery_frozen_sender_unavailable")
-            extra={"admission_snapshot_passed":True,"sender_binding":{k:sender[k] for k in ("user_id","mailbox_account_id","signature_hash")},
-                   "approval_remaining":budget["remaining"]["email"],
-                   "original_task_id":prior_task["id"] if prior_task else None,
-                   "original_task_note":prior_task["note"] if prior_task else None}
-        return {**extra,"local_checks_passed":True,"job_id":job_id,"selected_contact_id":person["id"],
-            "old_email_id":old["id"] if old else None,"old_content_hash":old["content_hash"] if old else None,
-            "old_updated_at":old["updated_at"] if old else None,"signed_mock_not_found":bool(old),
-            "ai_authorized":False,"created":False,"approved":False,"sent":False}
+
+
+def inspect_port(port,job_id,*,admission,receipt_fn,approval=None):
+    c=port.conn
+    row=port.job(job_id)
+    if not row or row["state"] not in ("ready_for_draft","existing_email_protected") or row["new_email_id"]:
+        raise RuntimeError("recovery_not_ready")
+    job=dict(row)
+    from temporary_delivery_policy import RECOVERY_REASON, PAUSE_MARKER
+    if job["verification_reason"]==RECOVERY_REASON or port.qev_repo.query("recovery_pause",job["customer_id"],PAUSE_MARKER+"%").fetchone():
+        raise RuntimeError("mailbox_full_research_review_required")
+    if job["last_draft_date"]==R.nowstr()[:10] and int(job["draft_attempts"] or 0)>=1:
+        raise RuntimeError("one_generation_attempt_per_day")
+    customer=port.customer(job["customer_id"])
+    if not customer or customer["owner_user_id"]!=job["owner_user_id"] or customer["excluded"] or customer["merged_into"]:
+        raise RuntimeError("recovery_customer_no_longer_eligible")
+    if job["verification_reason"]==P.REASON and not P.current(c,job,repository=port):
+        raise RuntimeError("recipient_purpose_source_or_customer_changed")
+    person=R._revalidated_writing_contact(c,job,repository=port)
+    if admission and job["verification_reason"]==P.REASON:
+        gate=GENERIC.before_new_cold_draft(c,job["customer_id"],person["email"],repository=port)
+        if not gate["allowed"]:raise RuntimeError("recipient_prewrite_research_pending")
+    old=R._old_draft_for_atomic_replacement(c,job,repository=port,
+        receipt_fn=receipt_fn)
+    extra={}
+    if admission:
+        prior_task=port.first_touch_dependency(job,customer,person) if not old else None
+        budget=BUDGET.check(c,"email",customer_id=job["customer_id"],repository=approval or PostgresApprovalRepository(c))
+        if not budget["allowed"]:raise RuntimeError("approval_cap_reached")
+        sender=SENDER.ai_sender_context(c,job["customer_id"],repository=port.identity_store)
+        if not sender or sender["user_id"]!=job["owner_user_id"] or (job["verification_reason"]==P.REASON and old and sender["mailbox_account_id"]!=old["mailbox_account_id"]):
+            raise RuntimeError("recovery_frozen_sender_unavailable")
+        extra={"admission_snapshot_passed":True,"sender_binding":{k:sender[k] for k in ("user_id","mailbox_account_id","signature_hash")},
+               "approval_remaining":budget["remaining"]["email"],
+               "sender_email":sender["sender_email"],"sender_display_name":sender["sender_display_name"],
+               "original_task_id":prior_task["id"] if prior_task else None,
+               "original_task_note":prior_task["note"] if prior_task else None}
+    return {**extra,"local_checks_passed":True,"job_id":job_id,"selected_contact_id":person["id"],
+        "old_email_id":old["id"] if old else None,"old_content_hash":old["content_hash"] if old else None,
+        "old_updated_at":old["updated_at"] if old else None,
+        "old_status":old["status"] if old else None,"old_task_id":old["task_id"] if old else None,
+        "old_review_held_at":old["review_held_at"] if old else None,
+        "selected_email":R.QEV.normalize(person["email"]),"owner_user_id":job["owner_user_id"],
+        "customer_id":job["customer_id"],"job_state":job["state"],
+        "failed_email":job["failed_email"],"failed_contact_id":job["failed_contact_id"],
+        "verification_reason":job["verification_reason"],"verification_at":job["verification_at"],
+        "job_updated_at":job["updated_at"],"draft_attempts":job["draft_attempts"],"last_draft_date":job["last_draft_date"],"signed_mock_not_found":bool(old),
+        "ai_authorized":False,"created":False,"approved":False,"sent":False}

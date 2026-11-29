@@ -127,8 +127,8 @@ def assessment(conn,cid,*,repository=None,evidence=None):
     import quickemailverification_service as QEV
     verified=[x for x in contacts if technical(x)]
     if evidence is not None:
-        from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence
-        if type(evidence) not in (RecoveryDraftEvidence,GenericPrewriteEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
+        from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence
+        if type(evidence) not in (RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
             raise PermissionError("Isolated procurement evidence required")
     if repo.index and verified and evidence is None:
         raise NotImplementedError("PostgreSQL procurement verified-contact evidence repository not yet integrated")

@@ -34,6 +34,13 @@ def run(admin,root,source):
         admin.execute("CREATE TABLE p3_prospect.approval_runtime_config(id integer PRIMARY KEY CHECK(id=1),configured boolean NOT NULL,payload jsonb NOT NULL)")
         admin.execute("INSERT INTO p3_prospect.approval_runtime_config VALUES(1,true,%s)",(Jsonb(config),))
     contract["approval_runtime_config"]=[{"name":n,"type":t,"pk":int(n=="id"),"notnull":True} for n,t in (("id","integer"),("configured","boolean"),("payload","jsonb"))]
+    from postgres_recovery_draft_claim import CONTRACT as CLAIM_CONTRACT, GRANTS as CLAIM_GRANTS, claim_isolated
+    with admin.transaction():
+        admin.execute("""CREATE TABLE p3_prospect.recovery_draft_claims(
+            job_id bigint PRIMARY KEY NOT NULL REFERENCES p3_prospect.crm_contact_recovery_jobs(id),customer_id text NOT NULL UNIQUE REFERENCES p3_prospect.customers(id),
+            owner_user_id text NOT NULL,claim_token text NOT NULL UNIQUE,
+            claimed_at text NOT NULL,snapshot jsonb NOT NULL)""")
+    contract["recovery_draft_claims"]=CLAIM_CONTRACT
     password=secrets.token_urlsafe(32)
     from postgres_recipient_purpose_evidence import READS as PURPOSE_READS
     grants=deepcopy(GRANTS)
@@ -533,6 +540,30 @@ def run(admin,root,source):
                 install_fixture_role(admin,root,prewrite_password,role=prewrite_role,grants=prewrite_grants)
                 with admin.transaction():
                     admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite")
+                from postgres_qev_gate import RecoveryClaimEvidence
+                claim_role=RecoveryClaimEvidence.role
+                claim_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,claim_password,role=claim_role,grants=CLAIM_GRANTS)
+                from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture
+                from postgres_qev_gate import RecoverySwapEvidence
+                swap_role=RecoverySwapEvidence.role
+                swap_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,swap_password,role=swap_role,grants=SWAP_GRANTS)
+                from postgres_p3_permissions import definer
+                with admin.transaction():
+                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap")
+                    admin.execute("GRANT SELECT(id),UPDATE(configured) ON p3_prospect.approval_runtime_config TO p3_purpose_guard")
+                    definer(admin,SCHEMA,"lock_approval_runtime","","void","""BEGIN
+                        PERFORM 1 FROM approval_runtime_config WHERE id=1 FOR UPDATE;
+                        IF NOT FOUND THEN RAISE EXCEPTION 'missing config'; END IF;
+                    END""","p3_purpose_guard",(claim_role,swap_role))
+                    definer(admin,SCHEMA,"serialize_occupancy","","trigger","""BEGIN
+                        PERFORM lock_approval_runtime(); RETURN NULL;
+                    END""","p3_purpose_guard",())
+                    admin.execute("CREATE POLICY fixture_swap_cancel ON p3_prospect.email_outbox FOR UPDATE TO p3_qev_draft_swap USING("+eligible+") WITH CHECK(status='cancelled' AND approval_status='revoked' AND approved_at IS NULL AND scheduled_at IS NULL AND sent_at IS NULL)")
+                    admin.execute("CREATE POLICY fixture_swap_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK(id LIKE 'EML-fixture-swap-%' AND "+eligible+")")
+                    for table in ("email_outbox","whatsapp_outbox","customers","crm_users"):
+                        admin.execute("CREATE TRIGGER budget_lock BEFORE INSERT OR UPDATE OR DELETE ON p3_prospect."+table+" FOR EACH STATEMENT EXECUTE FUNCTION p3_prospect.serialize_occupancy()")
                 def bind_fixture(c,m):
                     c.execute("UPDATE crm_users SET username="+m+" WHERE id='usr_recovery_fixture'",("fixture-recovery@lanjingchemical.com",))
                     c.execute("UPDATE channel_accounts SET company_id='LANJING',address_normalized="+m+" WHERE id='mail-fixture'",("fixture-recovery@lanjingchemical.com",))
@@ -830,6 +861,148 @@ def run(admin,root,source):
                         assert admit(ids["ready"])["original_task_id"]=="ready-dependency";checks+=1
                         both("DELETE FROM tasks WHERE id='ready-dependency'")
                         assert admit(ids["ready"])["admission_snapshot_passed"];checks+=1
+                        # Durable generation admission: no provider, no draft.
+                        from concurrent.futures import ThreadPoolExecutor
+                        from threading import Barrier
+                        from contextlib import contextmanager
+                        from postgres_runtime_pool import OutcomeUnknown
+                        with open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=2) as claim_pool:
+                            def claim(j=jid,tx=transport):
+                                return claim_isolated(draft_pool,claim_pool,j,transport=tx,key=key)
+                            def claim_reject(reason,j=jid,tx=transport):
+                                try:claim(j,tx)
+                                except (RuntimeError,PermissionError) as exc:assert reason in str(exc),(reason,str(exc))
+                                else:raise AssertionError("Unexpected claim")
+                            # Missing function privilege rejects before receipt.
+                            with admin.transaction():admin.execute("REVOKE EXECUTE ON FUNCTION p3_prospect.lock_approval_runtime() FROM p3_qev_draft_claim")
+                            n=len(calls);claim_reject("Missing recovery claim privileges");assert len(calls)==n;checks+=1
+                            with admin.transaction():admin.execute("GRANT EXECUTE ON FUNCTION p3_prospect.lock_approval_runtime() TO p3_qev_draft_claim")
+                            # Signed receipt is outside the write lock. A change
+                            # during that request must invalidate the snapshot.
+                            def changed(req):
+                                result=handler(req)
+                                with admin.transaction():admin.execute("UPDATE p3_prospect.email_account_signatures SET signature_text='Changed fixture signature' WHERE account_id='mail-fixture'")
+                                return result
+                            claim_reject("recovery_generation_snapshot_changed",tx=httpx.MockTransport(changed));checks+=1
+                            with admin.transaction():
+                                admin.execute("UPDATE p3_prospect.email_account_signatures SET signature_text='Fixture signature' WHERE account_id='mail-fixture'")
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.recovery_draft_claims").fetchone()[0]==0;checks+=1
+                            # Real competing sessions: only one confirmed claim.
+                            barrier=Barrier(2)
+                            def compete():
+                                barrier.wait(timeout=5)
+                                try:return claim()
+                                except RuntimeError as exc:return str(exc)
+                            with ThreadPoolExecutor(max_workers=2) as ex:
+                                results=[f.result(timeout=15) for f in (ex.submit(compete),ex.submit(compete))]
+                            wins=[v for v in results if isinstance(v,dict)]
+                            assert len(wins)==1 and "recovery_generation_claim_exists" in results;checks+=1
+                            win=wins[0]
+                            assert win["claim_committed"] and win["synthetic_generation_permitted"] and not win["ai_authorized"] and not win["created"];checks+=1
+                            with claim_pool.transaction(read_only=True) as c:
+                                stored=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(jid,)).fetchone()
+                                assert stored[0]==win["claim_token"] and stored[1]["old_content_hash"]==win["old_content_hash"];checks+=1
+                                assert c.execute("SELECT status,approval_status FROM email_outbox WHERE id='EML-purpose-clone'").fetchone()[:]==("awaiting_approval","awaiting_approval");checks+=1
+                            n=len(calls);claim_reject("recovery_generation_claim_exists");assert len(calls)==n;checks+=1
+                            for mode in ("per_account","company"):
+                                capped=deepcopy(config);capped["modes"]["email"]=mode
+                                capped["defaults"]["email"]=(own_count if mode=="per_account" else company_count)+1
+                                with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(capped),))
+                                claim_reject("recovery_generation_capacity_claimed",ids["ready"]);checks+=1
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(config),))
+                            # Simulate lost acknowledgement AFTER actual commit.
+                            # The caller gets no token and a later attempt stops.
+                            class LostAck:
+                                @contextmanager
+                                def transaction(self,*,read_only=False):
+                                    with claim_pool.transaction(read_only=read_only) as c:yield c
+                                    if not read_only:raise OutcomeUnknown("fixture lost commit acknowledgement")
+                            try:claim_isolated(draft_pool,LostAck(),ids["ready"],transport=transport,key=key)
+                            except OutcomeUnknown:checks+=1
+                            else:raise AssertionError("Unknown commit returned a permit")
+                            claim_reject("recovery_generation_claim_exists",ids["ready"]);checks+=1
+                            with claim_pool.transaction(read_only=True) as c:
+                                assert c.execute("SELECT count(*) FROM recovery_draft_claims").fetchone()[0]==2;checks+=1
+                            for sql in ("DELETE FROM recovery_draft_claims","UPDATE recovery_draft_claims SET claim_token='forged'","UPDATE email_outbox SET status='cancelled'","UPDATE crm_contact_recovery_jobs SET state='completed'","UPDATE approval_runtime_config SET configured=false","UPDATE tasks SET is_send=1"):
+                                try:
+                                    with claim_pool.transaction() as c:c.execute(sql)
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Unexpected claim privilege "+sql)
+                        # Existing purpose old/new draft atomic transaction.
+                        with open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as swap_pool:
+                            def swap(token=win["claim_token"]):
+                                return swap_fixture(draft_pool,swap_pool,jid,token=token,new_id="EML-fixture-swap-new",transport=transport,key=key)
+                            try:swap("wrong-token")
+                            except RuntimeError as exc:assert str(exc)=="recovery_generation_claim_mismatch";checks+=1
+                            else:raise AssertionError("Wrong token accepted")
+                            with admin.transaction():
+                                oldjob=dict(admin.execute("SELECT * FROM p3_prospect.crm_contact_recovery_jobs WHERE id=%s",(jid,)).fetchone())
+                                oldtask=dict(admin.execute("SELECT * FROM p3_prospect.tasks WHERE id='purpose-task'").fetchone())
+                                oldtrial=dict(admin.execute("SELECT * FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id='purpose'").fetchone())
+                                oldmail=dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone())
+                            capped=deepcopy(config);capped["defaults"]["email"]=0
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(capped),))
+                            try:swap()
+                            except RuntimeError as exc:assert str(exc)=="approval_cap_reached";checks+=1
+                            else:raise AssertionError("Capacity changed after claim")
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(config),))
+                            response[:]=[200,{"ok":True,"external_id":"EML-purpose-clone","request_hash":None,"send_at_beijing":None,"status":"scheduled"}]
+                            try:swap()
+                            except RuntimeError as exc:assert str(exc)=="recovery_remote_queue_not_confirmed_absent";checks+=1
+                            else:raise AssertionError("Remote job appeared after claim")
+                            response[:]=[404,{"status":"not_found"}]
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.contacts SET is_do_not_send=1 WHERE id='purpose-buyer'")
+                            try:swap()
+                            except RuntimeError as exc:assert "no_longer_eligible" in str(exc);checks+=1
+                            else:raise AssertionError("Contact restriction changed after claim")
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.contacts SET is_do_not_send=0 WHERE id='purpose-buyer'")
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.email_account_signatures SET signature_text='New fixture signature' WHERE account_id='mail-fixture'")
+                            try:swap()
+                            except RuntimeError as exc:assert str(exc)=="recovery_generation_snapshot_changed";checks+=1
+                            else:raise AssertionError("Sender changed after claim")
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.email_account_signatures SET signature_text='Fixture signature' WHERE account_id='mail-fixture'")
+                            with patch.object(R,"_transition",side_effect=RuntimeError("fixture late write failure")):
+                                try:swap()
+                                except RuntimeError as exc:assert str(exc)=="fixture late write failure";checks+=1
+                                else:raise AssertionError("Partial transaction accepted")
+                            with admin.transaction():
+                                assert dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone())==oldmail;checks+=1
+                                assert dict(admin.execute("SELECT * FROM p3_prospect.tasks WHERE id='purpose-task'").fetchone())==oldtask;checks+=1
+                                assert dict(admin.execute("SELECT * FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id='purpose'").fetchone())==oldtrial;checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE id='EML-fixture-swap-new'").fetchone();checks+=1
+                                assert admin.execute("SELECT claim_token FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(jid,)).fetchone()[0]==win["claim_token"];checks+=1
+                            result=swap();assert result["created"] and not result["approved"] and not result["sent"];checks+=1
+                            with admin.transaction():
+                                assert admin.execute("SELECT status,approval_status,body_text FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone()[:]==("cancelled","revoked",oldmail["body_text"]);checks+=1
+                                new=dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id='EML-fixture-swap-new'").fetchone())
+                                assert new["status"]=="awaiting_approval" and new["contact_id"]=="purpose-buyer" and compute_content_hash(new)==new["content_hash"];checks+=1
+                                assert admin.execute("SELECT contact_id,outbox_id FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id='purpose'").fetchone()[:]==("purpose-buyer","EML-fixture-swap-new");checks+=1
+                                assert admin.execute("SELECT processing_state,is_send,requires_approval FROM p3_prospect.tasks WHERE id='purpose-task'").fetchone()[:]==("awaiting_email_approval",0,1);checks+=1
+                                assert admin.execute("SELECT state,new_email_id FROM p3_prospect.crm_contact_recovery_jobs WHERE id=%s",(jid,)).fetchone()[:]==("awaiting_approval","EML-fixture-swap-new");checks+=1
+                                assert admin.execute("SELECT outbox_id FROM p3_prospect.active_task_reservations WHERE task_id='purpose-task'").fetchone()[0]=="EML-fixture-swap-new";checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(jid,)).fetchone();checks+=1
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id='EML-fixture-swap-new' AND field='created'").fetchone()[0]==1;checks+=1
+                            try:swap()
+                            except RuntimeError:checks+=1
+                            else:raise AssertionError("Completed swap repeated")
+                            for sql in ("UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='approved'","UPDATE email_outbox SET body_text='forged'","UPDATE personal_email_handoff_intents SET state='cancelled'","DELETE FROM change_log"):
+                                try:
+                                    with swap_pool.transaction() as c:
+                                        n=c.execute(sql).rowcount
+                                        if n==0:raise PermissionError("RLS denied")
+                                except (errors.InsufficientPrivilege,PermissionError):checks+=1
+                                else:raise AssertionError("Unexpected swap permission "+sql)
+                            # Restore only the isolated fixture's original state
+                            # for the pre-existing later source-revocation test.
+                            # Preserve synthetic new draft and audits, cancel it.
+                            with admin.transaction():
+                                admin.execute("UPDATE p3_prospect.email_outbox SET status='cancelled',approval_status='revoked' WHERE id='EML-fixture-swap-new'")
+                                admin.execute("UPDATE p3_prospect.email_outbox SET status=%s,approval_status=%s,updated_at=%s WHERE id='EML-purpose-clone'",(oldmail["status"],oldmail["approval_status"],oldmail["updated_at"]))
+                                for table,record,keys,where in (
+                                    ("tasks",oldtask,("processing_state","kind","is_send","requires_approval","next_worker_at","updated_at"),"id='purpose-task'"),
+                                    ("crm_intake_trial_jobs",oldtrial,("contact_id","outbox_id","last_error","updated_at"),"customer_id='purpose'"),
+                                    ("crm_contact_recovery_jobs",oldjob,("state","last_reason","next_worker_at","updated_at","selected_contact_id","new_email_id"),"customer_id='purpose'")):
+                                    admin.execute("UPDATE p3_prospect."+table+" SET "+",".join(k+"=%s" for k in keys)+" WHERE "+where,tuple(record[k] for k in keys))
                         both("INSERT INTO tasks(id,customer_id,status,task_type,is_send,processing_state,note) VALUES('ready-dependency','ready','open','first_touch',0,'deferred',?)",(note,))
                         both("INSERT INTO events(id,customer_id,channel,direction,event_type,occurred_at_bj) VALUES('ready-reply','ready','email','inbound','reply',?)",(STAMP,))
                         assert not safe_compare();checks+=1
