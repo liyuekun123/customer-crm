@@ -7,6 +7,27 @@ import db
 
 
 class DatabaseSafetyTests(unittest.TestCase):
+    def test_legacy_direct_business_connections_fail_closed(self):
+        import company_runtime_scope as scope
+        import lanjing_workspace_service as ws
+        import lanjing_draft_service as draft
+        import quickemailverification_service as qev
+        with tempfile.TemporaryDirectory() as root:
+            path=os.path.join(root,"lanjing_crm.db")
+            for engine in ("postgresql","invalid"):
+                with self.subTest(engine=engine),patch.dict(os.environ,{"CRM_DB_ENGINE":engine}),patch("sqlite3.connect") as opened:
+                    with self.assertRaises(RuntimeError):scope.assert_scoped_runtime()
+                    self.assertFalse(scope.outbound_transport_ready())
+                    self.assertFalse(scope.whatsapp_transport_ready())
+                    with self.assertRaises(RuntimeError):ws._open(dbfile=path)
+                    with self.assertRaises(RuntimeError):ws._open(writable=True,dbfile=path)
+                    with self.assertRaises(RuntimeError):draft._db(path)
+                    with patch.object(qev,"required",return_value=True):
+                        with self.assertRaisesRegex(qev.VerificationBlocked,"qev_provider_database_unavailable"):
+                            qev.require_provider_context("generate_initial_outreach_v1",{"contact":{"email":"buyer@example.invalid"}})
+                    opened.assert_not_called()
+                    self.assertFalse(os.path.exists(path))
+
     def test_explicit_engine_rejects_unready_backend_before_open_or_create(self):
         with tempfile.TemporaryDirectory() as root:
             path=os.path.join(root,"missing","crm.db")

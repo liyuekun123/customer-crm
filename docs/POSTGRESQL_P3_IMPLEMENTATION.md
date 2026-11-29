@@ -652,3 +652,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 新增database_engine_config.selected_engine及require_legacy_sqlite，在原db.get_conn/init_db入口显式校验CRM_DB_ENGINE，默认sqlite，合法值仅sqlite/postgresql；PG尚未接通时拒绝打开或创建SQLite、拒绝在显式传入SQLite连接上初始化，不静默回退、不读凭据、不改生产配置。SQLite路径、安全检查、初始化及业务行为保持不变。
 - [x] SQLite数据库安全、连接、访问层、schema、QEV、采购与Intake回归85/85（新增3个引擎配置测试，覆盖未配置、显式SQLite、尚未就绪PG、非法/空/大小写错误配置、显式SQLite连接拒绝及无文件创建）；真实隔离PG专项939/939，154张映射表、0生产业务行、0真实外部调用，临时集群清理。既有SQLite ResourceWarning保留。
 - [ ] 独立角色实施仍未完成；原QEV/采购Worker完整事务需各自受控服务身份、原归属与证据校验、最小操作权限、同事务准入和记账、外部调用前提交及未知结果恢复，禁止复用审批身份或以预检通过代替实际角色测试。此前65项缺口仅必要条件而非可直接授权清单。S1当前只覆盖共享db入口，独立连接入口、正式PG连接工厂及全部服务统一配置仍待验收；不将此保护标为S1或D10完成。主分支b763e04（AG-08/11）尚待同步。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 / S1 独立业务连接与运行入口引擎保护（部分接入）
+- [x] 原公司启动检查、Email/WhatsApp就绪检查、QEV调用Provider前独立只读连接、Lanjing workspace读写及offline draft连接使用同一require_legacy_sqlite。未就绪PG或非法配置拒绝访问旧业务库；原QEV保留VerificationBlocked语义，原传输就绪返回false，不改变SQLite业务规则，不修改历史归档、独立控制及私有队列存储。
+- [x] 新增直接业务入口负面测试，两个非法/未就绪引擎场景均无连接或文件创建。目标SQLite回归73/73、隔离PG专项939/939，154张映射表、0生产业务行、0真实外部调用，临时集群清理。首次扩大SQLite回归76/77，原test_lanjing_batch_import.test_hold_preview预期历史excluded直接阻断，与未改动的现行country-only _hold逻辑不一致；保留失败及原业务规则，不修改该测试预期。原ResourceWarning保留。
+- [ ] 仅完成所列独立业务入口配置保护，其他直接SQLite入口（含邮件控制/归档恢复等）仍需逐类核对。正式PG连接工厂、独立Worker角色、完整入口及S1/D10验收均未完成；主分支最新Agent提交待同步。仅数据库适配，不部署、不切换、不双写。

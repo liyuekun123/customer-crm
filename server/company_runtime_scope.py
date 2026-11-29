@@ -41,6 +41,8 @@ def selected_db() -> Path:
 
 def assert_scoped_runtime() -> None:
     """Fail startup before accepting requests on a mismatched company/database."""
+    from database_engine_config import require_legacy_sqlite
+    require_legacy_sqlite()
     active = active_company()
     selected = selected_db()
     if active == "LANJING":
@@ -61,6 +63,9 @@ def cutover_safe_mode() -> bool:
 
 def outbound_transport_ready() -> bool:
     """Necessary, not sufficient: the transport itself verifies sender identity."""
+    from database_engine_config import require_legacy_sqlite
+    try:require_legacy_sqlite()
+    except RuntimeError:return False
     if active_company() != "LANJING" or cutover_safe_mode():
         return False
     try:
@@ -79,6 +84,9 @@ def outbound_transport_ready() -> bool:
 
 def whatsapp_transport_ready() -> bool:
     """WhatsApp commissioning is independent of Email authentication."""
+    from database_engine_config import require_legacy_sqlite
+    try:require_legacy_sqlite()
+    except RuntimeError:return False
     from urllib.parse import urlparse
     endpoint = urlparse(str(os.environ.get("WA_SCHEDULER_URL") or ""))
     return bool(

@@ -11,6 +11,8 @@ import re
 
 
 def _db(path=None):
+    from database_engine_config import require_legacy_sqlite
+    require_legacy_sqlite()
     p=Path(path or WORK).resolve()
     if p.name!='lanjing_crm.db':
         raise WorkspaceError('Only the Lanjing database may contain these drafts')

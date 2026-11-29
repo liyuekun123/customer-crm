@@ -538,6 +538,10 @@ def require_provider_context(task_name, context):
     # work item and misclassify a deterministic QEV wait as WriterError.
     # Preflight queues independently; this boundary verifies a committed,
     # exact-address verdict using a read-only connection.
+    from database_engine_config import require_legacy_sqlite
+    try:require_legacy_sqlite()
+    except RuntimeError:
+        raise VerificationBlocked("qev_provider_database_unavailable") from None
     import company_runtime_scope as SCOPE
     path=SCOPE.selected_db()
     conn=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",
