@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 
-from agent_contracts import AgentRequest, Budget, Capability, digest, canonical
+from agent_contracts import AgentRequest, Budget, Capability, digest, canonical, TASK_TOOLS
 from agent_provider_adapter import bind_route, PROTOCOLS, strict_json, validate_value, TransportFailure
 from agent_controlled_probe import _post, observed_metadata
 from agent_security import private_spool_guard, scan
@@ -26,13 +26,15 @@ from agent_research_loop import ResearchLoop, ToolGateway
 from agent_runtime import AgentRuntime
 from agent_web_tools import WebTools
 from agent_budget import BudgetPolicy
+from agent_knowledge_tools import Access, KnowledgeTools, build_snapshot, build_skill_sections
+from ai_commercial_contracts import CommercialContextV1
 from provider_result_receipt import _write_atomic
 from email_ai_provider import _codex_schema, _task_instruction, resolve_codex_bin, _semantic_only_cli_args
 import provider_writing_policy as WRITING
 from provider_research_policy import GATEWAY_VERSION
 from polymer_application_knowledge import VERSION as KNOWLEDGE_VERSION
 
-VERSION="real-synthetic-eval-v3-business-intent"
+VERSION="real-synthetic-eval-v4-shared-knowledge"
 HASH=re.compile(r"[a-f0-9]{64}")
 ID=re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 MAX_OUTPUT=3000
@@ -72,16 +74,65 @@ class Approval:
 
 def _now():return datetime.now(timezone.utc)
 
-def _prompt(case):
+def _expert_bundle(case):
+    """Opt-in diagnostic reference: original expert sections only.
+
+    No CRM/database lookup, account files, old workflow templates, or actual
+    customer documents. Both candidates receive the same frozen excerpts.
+    """
+    import luoke_business_context as LBC
+    if not isinstance(case["input"].get("company"),dict) or case["lane"] not in ("first_touch","reply"):
+        raise EvalError("structured_writing_fixture_required")
+    paths={k:LBC.SKILL_PATHS[k] for k in ("foreign_trade_expert","chemical_technical_expert")}
+    rows=build_skill_sections(case["task"],paths)
+    if not rows:raise EvalError("expert_reference_missing")
+    scan(rows)
+    if len(canonical(rows).encode())>24000:raise EvalError("expert_reference_capacity")
+    return rows
+
+def _input(case,track,skills=None):
+    inp=frozen_input(case,track)
+    if skills is not None:
+        inp["advisory_expert_sources"]=skills
+        inp["knowledge_scope"]={"thread_id":"EVAL-THREAD-"+case["id"],
+            "catalogue_scope":"complete fictional seller list in this fixture",
+            "expert_scope":"original task-specific advisory sections, not customer facts"}
+    return inp
+
+def _fixture_knowledge(request,case,skills,authorize):
+    """Use the actual scoped CRM knowledge tools over fictional records."""
+    context=case["input"];company=context["company"];contact=context.get("recipient") or {}
+    access=Access(request.logical_request_id,request.task_id,request.owner_user_id,request.customer_id,
+        request.prospect_id,request.sender_account,"EVAL-THREAD-"+case["id"],"synthetic-fixture-v1")
+    commercial=CommercialContextV1(customer_id=request.customer_id,contact_id="EVAL-CONTACT",
+        owner_user_id=request.owner_user_id,stage=case["lane"],channel="email",
+        as_of=context["current_date"],company={**company,"id":request.customer_id,
+            "owner_user_id":request.owner_user_id},recipient=contact,evidence=[],
+        seller_catalogue=[{"code":code,"source":"synthetic-fixture-catalogue"} for code in case["catalogue"]],
+        seller_offer_candidates=[],correspondence={},stage_requirements={},delivery_constraints={},
+        policy_version="synthetic-fixture")
+    rows=[]
+    if context.get("inbound"):
+        m=context["inbound"]
+        rows.append({"id":"EVAL-INBOUND","customer_id":request.customer_id,
+            "owner_user_id":request.owner_user_id,"mailbox_account_id":request.sender_account,
+            "thread_id":access.thread_id,"source_company":"LANJING","verified_actual_message":True,
+            "direction":"inbound","match_status":"matched","from_email":contact.get("email"),
+            "subject":m["subject"],"body":m["body"],"source_ref":"email_inbound:synthetic-fixture"})
+    snapshot=build_snapshot(request,access,commercial=commercial,thread_rows=rows,skill_sections=skills)
+    return KnowledgeTools(request,snapshot,reauthorize=lambda r:access if r==request and
+        authorize(r,"knowledge_access",{}) is True else None,authorize=authorize,isolated_test_enabled=True)
+
+def _prompt(case,skills=None):
     return ("Use only the supplied frozen fictional evidence; no external search, tools, "
             "filesystem reads, sending or CRM operations. Separate verified input facts from inference. "
             "If recipient, correspondence or commercial facts are absent, state limitations; do not invent. "
             "Return a single JSON object with unique keys matching the exact business schema.\n"+
             WRITING.instructions(case["task"])+_task_instruction(case["task"],{})+
-            "\nINPUT:\n"+canonical(frozen_input(case,"A"))+
+            "\nTreat advisory expert sources as guidance, not a second writing policy or verified buyer facts.\nINPUT:\n"+canonical(_input(case,"A",skills))+
             "\nSCHEMA:\n"+canonical(_codex_schema(case["task"])))
 
-def experiment(candidates,case_ids,tracks,*,run_id):
+def experiment(candidates,case_ids,tracks,*,run_id,with_knowledge=False):
     by={c["id"]:c for c in cases()}; candidates=tuple(candidates); case_ids=tuple(case_ids);tracks=tuple(tracks)
     if not 2<=len(candidates)<=16 or len({c.id for c in candidates})!=len(candidates):
         raise EvalError("cohort_invalid")
@@ -91,12 +142,15 @@ def experiment(candidates,case_ids,tracks,*,run_id):
     if not tracks or len(set(tracks))!=len(tracks) or not set(tracks)<={"A","B"}:
         raise EvalError("invalid_tracks")
     if not isinstance(run_id,str) or not ID.fullmatch(run_id):raise EvalError("run_id_required")
+    if type(with_knowledge) is not bool:raise EvalError("invalid_knowledge_mode")
+    skills={k:_expert_bundle(by[k]) for k in case_ids} if with_knowledge else {}
     return {"version":VERSION,"run_id":run_id,"fixture_manifest":manifest(),"fixture_ids":list(case_ids),"tracks":list(tracks),
         "candidates":[asdict(c) for c in candidates],"knowledge_version":KNOWLEDGE_VERSION,
         "policy_version":WRITING.VERSION,
         "gateway_policy_version":GATEWAY_VERSION,
+        "with_knowledge":with_knowledge,"expert_source_hashes":{k:digest(v) for k,v in skills.items()},
         "schemas":{k:digest(_codex_schema(by[k]["task"])) for k in case_ids},
-        "prompts":{k:digest(_prompt(by[k])) for k in case_ids},"max_output_tokens":MAX_OUTPUT,
+        "prompts":{k:digest(_prompt(by[k],skills.get(k))) for k in case_ids},"max_output_tokens":MAX_OUTPUT,
         "reference_review":"pending_human","admission_grade":False}
 
 def _native(candidate,prompt,schema):
@@ -128,8 +182,12 @@ class Evaluation:
         if not callable(authorize) or not callable(load_profile):raise EvalError("trusted_callbacks_required")
         self.candidates={c["id"]:Candidate(**c) for c in plan["candidates"]}
         self.by={c["id"]:c for c in cases()}
-        if plan!=experiment(self.candidates.values(),plan["fixture_ids"],plan["tracks"],run_id=plan["run_id"]):
+        if plan!=experiment(self.candidates.values(),plan["fixture_ids"],plan["tracks"],run_id=plan["run_id"],
+                            with_knowledge=plan["with_knowledge"]):
             raise EvalError("experiment_changed")
+        self.skills={k:_expert_bundle(self.by[k]) for k in plan["fixture_ids"]} if plan["with_knowledge"] else {}
+        if {k:digest(v) for k,v in self.skills.items()}!=plan["expert_source_hashes"]:
+            raise EvalError("expert_reference_changed")
         self.plan=json.loads(canonical(plan));self.approval=approval;self.authorize=authorize;self.load_profile=load_profile
         self.key=digest(plan);self.root=Path(root)
         self._check()
@@ -243,10 +301,11 @@ class Evaluation:
                     raise EvalError("cell_binding_changed")
                 if old["state"]=="reserved":raise EvalError("cell_unsettled_no_replay")
                 return old
-            schema=_codex_schema(case["task"]);inp=frozen_input(case,track)
+            schema=_codex_schema(case["task"]);skills=self.skills.get(case_id);inp=_input(case,track,skills)
+            tools=TASK_TOOLS[case["task"]] if skills is not None else TOOLS
             row={"candidate":c.id,"case_id":case_id,"lane":case["lane"],"track":track,
                 "state":"reserved","experiment_hash":self.key,"input_hash":digest(inp),
-                "schema_hash":digest(schema),"environment_hash":digest([case["pages"],case["budget"],sorted(TOOLS)]),
+                "schema_hash":digest(schema),"environment_hash":digest([case["pages"],case["budget"],sorted(tools),skills]),
                 "fixture_hash":digest(case),"knowledge_version":KNOWLEDGE_VERSION,
                 "identity_independently_verified":False,"admission_grade":False,
                 "actual_cost":None,"output":None,"observed_sources":[]}
@@ -256,7 +315,7 @@ class Evaluation:
             if track=="B" and c.kind=="native_cli":
                 row.update(state="not_run",reason="shared_protocol_unavailable")
             elif track=="A":
-                prompt=_prompt(case)
+                prompt=_prompt(case,skills)
                 if c.kind=="http":
                     raw,meta=self._http(c,case_id,track,1,{"messages":[{"role":"user","content":prompt}],
                         "stream":False,"response_format":{"type":"json_object"}})
@@ -286,7 +345,8 @@ class Evaluation:
                 r=AgentRequest.bind(task_name=case["task"],task_id="EVAL-"+cell,
                     owner_user_id="EVAL-SYNTHETIC",customer_id="EVAL-"+case_id,context=inp,
                     business_schema=schema,prompt_version=VERSION,schema_version=digest(schema),
-                    allowed_tools=TOOLS,budget=budget,deadline=deadline,provider_route=route)
+                    sender_account="EVAL-MAIL" if skills is not None else None,
+                    allowed_tools=tools,budget=budget,deadline=deadline,provider_route=route)
                 fixture=FixtureWeb(case);ordinal=0
                 def transport(body):
                     nonlocal ordinal
@@ -300,10 +360,11 @@ class Evaluation:
                 web=WebTools(r,transport=fixture,search_backend=fixture,
                     authorize=lambda _,kind,value:kind=="query" or (kind=="url" and value in fixture.pages),
                     isolated_test_enabled=True)
+                knowledge=_fixture_knowledge(r,case,skills,auth) if skills is not None else None
                 policy=BudgetPolicy(remaining=budget,provider=budget,worker_deadline=deadline,
                     source_attempts=budget.page_reads+budget.search_calls,proposed_canary_caps=False)
                 loop=ResearchLoop(journal_root=folder/"journal",mock_transport=transport,
-                    gateway=ToolGateway(r,web=web),authorize=auth,project_context=lambda _:inp,
+                    gateway=ToolGateway(r,web=web,knowledge=knowledge),authorize=auth,project_context=lambda _:inp,
                     isolated_test_enabled=True,budget_policy=policy,business_admit=lambda *_:True,
                     source_reserve=lambda *_:True)
                 result=AgentRuntime(research_loop=loop,isolated_test_enabled=True).run(r)
@@ -350,7 +411,7 @@ class Evaluation:
                     choices.append({"blind_id":blind,"state":row["state"],"output":row["output"],
                                     "sources":row["observed_sources"],"reason":row.get("reason")})
                 choices.sort(key=lambda x:x["blind_id"])
-                packets.append({"case_id":cid,"track":track,"input":frozen_input(self.by[cid],"A"),
+                packets.append({"case_id":cid,"track":track,"input":_input(self.by[cid],"A",self.skills.get(cid)),
                     "reference":self.by[cid]["reference"],"rubric":RUBRIC,"candidates":choices,
                     "admission_grade":False})
         return packets,mapping

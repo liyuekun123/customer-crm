@@ -350,7 +350,7 @@ KNOWLEDGE_SPECS=(
     ToolSpec("read_product_details","Read listed grade identity and approved specification facts; missing data is unknown.",
              _schema({"grade":S,"sections":{"type":"array","items":{"type":"string","enum":["identity","specifications"]},"minItems":1,"maxItems":2},
                       "cursor":CURSOR,"limit":LIMIT},["grade"])),
-    ToolSpec("read_skill","Read authorized original advisory skill sections by ID, not file path.",
+    ToolSpec("read_skill","List authorized skill section identifiers with an empty skill_id, or read original advisory sections by ID, never by file path.",
              _schema({"skill_id":S,"section_id":S,"cursor":CURSOR,"limit":LIMIT},["skill_id"])),
 )
 
@@ -481,17 +481,18 @@ class KnowledgeTools:
                           technical_fit_confirmed=False)
 
     def _read_skill(self,data,skill_id,section_id="",cursor="",limit=6):
-        _identifier(skill_id)
+        if skill_id:_identifier(skill_id)
+        elif section_id:raise KnowledgeError("skill_id_required")
         if section_id:_identifier(section_id)
-        rows=[x for x in data["skills"] if x["skill_id"]==skill_id and
+        rows=[x for x in data["skills"] if (not skill_id or x["skill_id"]==skill_id) and
               (not section_id or x["section_id"]==section_id)]
-        if not rows:
+        if not rows and skill_id:
             raise KnowledgeError("skill_not_authorized_or_missing")
         if not section_id:
             seen=set()
             index=[]
             for row in rows:
-                key=row["section_id"]
+                key=(row["skill_id"],row["section_id"])
                 if key not in seen:
                     seen.add(key)
                     index.append({k:row[k] for k in ("skill_id","section_id","heading","source_ref","source_sha256","version")})

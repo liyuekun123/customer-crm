@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 VERSION = "autonomous-writing-research-v1"
-GATEWAY_VERSION = "shared-autonomous-business-v3"
+GATEWAY_VERSION = "shared-autonomous-business-v4"
 PROCUREMENT_RESEARCH_TASKS = frozenset({
     "discover_procurement_contacts_v1", "research_prospect_business_v2",
 })
@@ -196,7 +196,7 @@ def gateway_instructions(task_name: str, tools) -> str:
     if "read_product_details" in available:
         common+="Use read_product_details for approved grade facts and specifications, not to infer buyer purchases. "
     if "read_skill" in available:
-        common+="Use read_skill for relevant authorized business guidance and reference sections as needed. "
+        common+="Use read_skill for relevant authorized business guidance and reference sections as needed; an empty skill_id lists available section identifiers. "
     if task_name=="discover_procurement_contacts_v1":
         common+=("Resolve the specific company first. Investigate current named purchasing or sourcing decision makers, "
                  "then relevant technical, production or management leads if needed. Preserve a sourced name and role even "

@@ -188,6 +188,9 @@ class KnowledgeToolTests(unittest.TestCase):
         r,a,s=fixture(skill_sections=[skill()])
         web=gateway(r,a,s)
         index=web.invoke("read_skill",{"skill_id":"chemical_technical_expert"})["records"][0]
+        self.assertEqual(web.invoke("read_skill",{"skill_id":""})["records"],[index])
+        with self.assertRaises(KnowledgeError):
+            web.invoke("read_skill",{"skill_id":"","section_id":index["section_id"]})
         self.assertNotIn("text",index)
         got=web.invoke("read_skill",{"skill_id":index["skill_id"],"section_id":index["section_id"]})
         self.assertIn("Synthetic advisory source",got["records"][0]["text"])

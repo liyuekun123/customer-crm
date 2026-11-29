@@ -86,6 +86,42 @@ class RealEvaluationTests(unittest.TestCase):
             self.assertEqual(r["state"],"completed",r)
             self.assertEqual(r["fixture_reads"],1);self.assertEqual(http.call_count,2)
             self.assertFalse(r["admission_grade"])
+    def test_opt_in_shared_experts_and_scoped_knowledge_tools(self):
+        from test_agent_knowledge_tools import skill
+        from test_agent_provider_adapter import emit_calls,emit_final
+        from test_agent_research_loop import call
+        self.case=next(c for c in cases() if c["id"]=="reply-03")
+        cid=self.case["id"];skills=[skill()]
+        with patch.object(E,"_expert_bundle",return_value=skills):
+            plan=E.experiment([self.http,self.native],[cid],["A","B"],run_id="knowledge",with_knowledge=True)
+            a=E.Approval("a"*64,digest(plan),(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(),10)
+            e=E.Evaluation(self.root,plan,a,authorize=self.auth,load_profile=lambda _:self.profile)
+        replies=iter([
+            emit_calls(FUNCTION,[call("skills","read_skill",skill_id=""),
+                call("catalogue","search_product_catalog",query="HALS-944"),
+                call("history","read_communication_history",thread_id="EVAL-THREAD-"+cid)]),
+            emit_final(FUNCTION,example(_codex_schema(self.case["task"])))])
+        def post(profile,raw):
+            messages=json.loads(raw)["messages"]
+            wire=canonical(messages)
+            self.assertIn("Synthetic advisory source",wire)
+            self.assertNotIn("expected_behavior",wire)
+            if len(messages)>3:
+                self.assertIn("Please quote HALS-944",wire)
+                self.assertIn("synthetic-fixture-catalogue",wire)
+                self.assertIn("chemical_technical_expert",wire)
+            return next(replies)
+        with patch.object(E,"_post",side_effect=post) as transport:
+            result=e.run(self.http.id,cid,"B")
+            self.assertEqual(result["state"],"completed",result)
+            self.assertEqual(result["usage"]["tool_executions"],3)
+            self.assertEqual(transport.call_count,2)
+            self.assertEqual(result["fixture_reads"],0)
+        self.assertEqual(plan["expert_source_hashes"][cid],digest(skills))
+        with patch.object(E,"_expert_bundle",return_value=[skill("## 技术判断\nChanged source.")]):
+            with self.assertRaises(E.EvalError):
+                E.Evaluation(self.root,plan,a,authorize=self.auth,load_profile=lambda _:self.profile)
+
     def test_manifest_and_route_changes_rejected(self):
         e=self.eval()
         with patch.object(E,"_post") as http:
