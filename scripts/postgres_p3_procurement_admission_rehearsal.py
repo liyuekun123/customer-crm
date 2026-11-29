@@ -1,0 +1,145 @@
+"""Original procurement admission on private real PostgreSQL; synthetic rows only."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import secrets
+from unittest.mock import patch
+from postgres_p3_qev_role_rehearsal import (
+    cluster, PG, verify_shape, source_catalog, install_fixture_role, SCHEMA, STAMP, open_runtime)
+from postgres_procurement_admission import ROLE, GRANTS, admit_selected, preflight_isolated
+from postgres_qev_gate import ProcurementAdmissionEvidence
+from provider_audit_repository import ProviderAuditRepository
+import lanjing_procurement_contact_research_service as PCR
+import prospect_procurement_first_v3 as PROC
+import db
+
+def run(admin,root,source):
+    from psycopg import errors
+    from psycopg.types.json import Jsonb
+    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source)
+    contract,_,_=source_catalog(source_path=source)
+    contract["active_task_reservations"]=[{"name":n,"type":"text","pk":int(n=="task_id"),"notnull":True}
+        for n in ("task_id","channel","outbox_id")]
+    contract["approval_runtime_config"]=[{"name":n,"type":t,"pk":int(n=="id"),"notnull":True}
+        for n,t in (("id","integer"),("configured","boolean"),("payload","jsonb"))]
+    config={"version":5,"mode":"mixed","modes":{"email":"per_account","whatsapp":"company",
+        "procurement_daily":"per_account","prospect_daily":"company"},
+        "defaults":{"email":25,"whatsapp":8,"procurement_daily":12,"prospect_daily":50},"history":[]}
+    with admin.transaction():
+        admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+        admin.execute("CREATE TABLE approval_runtime_config(id integer PRIMARY KEY CHECK(id=1),configured boolean NOT NULL,payload jsonb NOT NULL)")
+        admin.execute("INSERT INTO approval_runtime_config VALUES(1,true,%s)",(Jsonb(config),))
+        admin.execute("INSERT INTO crm_users(id,username,display_name,role,status) VALUES('proc-owner','proc-fixture','Fixture Owner','sales','active')")
+        for label in ("valid","invalid","missing"):
+            cid="proc-"+label
+            pid="prospect-"+label
+            domain=label+".example.invalid"
+            email="purchase@"+domain
+            admin.execute("INSERT INTO customers(id,name,domain,country,owner_user_id,source_primary,source_ref) VALUES(%s,%s,%s,'India','proc-owner','Prospect Discovery',%s)",(cid,"Synthetic "+label,domain,pid))
+            admin.execute("INSERT INTO prospect_candidates(id,company_name,domain,crm_customer_id,discovery_status) VALUES(%s,%s,%s,%s,'promoted_to_crm')",(pid,"Synthetic "+label,domain,cid))
+            admin.execute("INSERT INTO contacts(id,customer_id,role,email,email_type,source,notes,verify_result,email_mx,verified_at) VALUES(%s,%s,'Procurement department',%s,'general',%s,%s,'通过',1,%s)",
+                ("contact-"+label,cid,email,"Agent官网研究:https://"+domain+"/contact","Official purchasing department "+email,STAMP))
+            if label!="missing":
+                admin.execute("INSERT INTO crm_qev_verifications(email,status,verdict,checked_at,safe_to_send,accept_all,disposable,role_email,updated_at) VALUES(%s,'verified',%s,%s,%s,0,0,1,%s)",
+                    (email,label,STAMP,int(label=="valid"),STAMP))
+        admin.execute("INSERT INTO customers(id,name,domain,owner_user_id,excluded,source_primary) VALUES('proc-intake','Synthetic Intake','intake.example.invalid','proc-owner',1,'Customer Intake')")
+        admin.execute("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,updated_at) VALUES('proc-intake','pending',%s,%s)",(STAMP,STAMP))
+    password=secrets.token_urlsafe(32)
+    install_fixture_role(admin,root,password,role=ROLE,grants=GRANTS)
+    checks=0
+    with patch.dict(os.environ,{"CRM_DB_ENGINE":"postgresql",PROC.FLAG:"1","CRM_PROSPECT_POST_PROMOTION_V3":"1","CRM_SHARED_EVIDENCE_RECOVERY_V1":"1"}), patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
+        with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=contract,max_size=2) as pool:
+            preflight_isolated(pool);checks+=1
+            with pool.procurement_worker_session() as session:
+                assert session is not None;checks+=1
+                with pool.procurement_worker_session() as competing:
+                    assert competing is None;checks+=1
+                with session.transaction() as c:
+                    repo=ProviderAuditRepository(c,dialect="postgresql")
+                    ev=ProcurementAdmissionEvidence(c)
+                    a=PROC.assessment(c,"proc-valid",repository=repo,evidence=ev)
+                    assert a["state"]=="buyer_route_ready" and a["qev_eligible_email_count"]==1,a;checks+=1
+                    early,manual,context=admit_selected(c,"proc-valid",STAMP)
+                    assert early["action"]=="reused_verified_buyer_route" and not early["provider_called"] and not manual and context is None;checks+=1
+                    row=repo.row("procurement_row","proc-valid")
+                    assert row["attempt_count"]==0 and row["status"]=="done";checks+=1
+                with session.transaction() as c:
+                    repo=ProviderAuditRepository(c,dialect="postgresql")
+                    a=PROC.assessment(c,"proc-invalid",repository=repo,evidence=ProcurementAdmissionEvidence(c))
+                    assert a["state"]!="buyer_route_ready" and a["qev_eligible_email_count"]==0,a;checks+=1
+                    early,manual,context=admit_selected(c,"proc-invalid",STAMP)
+                    assert early is None and not manual and context["customer_id"]=="proc-invalid";checks+=1
+                    assert context["known_contacts"][0]["email"]=="purchase@invalid.example.invalid";checks+=1
+                    assert repo.row("procurement_row","proc-invalid") is None;checks+=1
+                    # Original strategy separates a technically verified buyer
+                    # route from QEV send eligibility. Missing QEV is not invalid.
+                    a=PROC.assessment(c,"proc-missing",repository=repo,evidence=ProcurementAdmissionEvidence(c))
+                    assert a["state"]=="buyer_route_ready" and a["qev_eligible_email_count"]==0,a;checks+=1
+                    with pool.transaction() as other:
+                        try:PCR._admission_and_context(other,dict(repo.row("post_customer","proc-valid")),STAMP,
+                            repository=ProviderAuditRepository(other,dialect="postgresql"),budget_for_owner=lambda _: {},
+                            evidence=ProcurementAdmissionEvidence(c))
+                        except PermissionError:checks+=1
+                        else:raise AssertionError("Cross-connection evidence accepted")
+                # A caller failure after admission must undo the original schedule write.
+                try:
+                    with session.transaction() as c:
+                        assert admit_selected(c,"proc-missing",STAMP)[0]["action"]=="reused_verified_buyer_route"
+                        raise ValueError("fixture rollback")
+                except ValueError as exc:
+                    assert str(exc)=="fixture rollback";checks+=1
+                with session.transaction() as c:
+                    assert ProviderAuditRepository(c,dialect="postgresql").row("procurement_row","proc-missing") is None;checks+=1
+                with session.transaction() as c:
+                    result=admit_selected(c,"proc-intake",STAMP)[0]
+                    assert result["action"]=="business_evidence_wait" and result["reason"]=="intake_link_unverified";checks+=1
+                    assert c.execute("SELECT stage FROM crm_intake_trial_jobs WHERE customer_id='proc-intake'").fetchone()[0]=="category_evidence_waiting";checks+=1
+                with admin.transaction():
+                    config["defaults"]["procurement_daily"]=0
+                    admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(config),))
+                with session.transaction() as c:
+                    early,manual,context=admit_selected(c,"proc-invalid",STAMP)
+                    assert early["action"]=="deferred" and early["provider_budget"]["reason"]=="daily_budget_exhausted" and context is None;checks+=1
+                    assert early["provider_budget"]["max_new_provider_calls"]==0;checks+=1
+                    assert ProviderAuditRepository(c,dialect="postgresql").row("procurement_row","proc-invalid")["attempt_count"]==0;checks+=1
+                try:
+                    with session.transaction() as c:
+                        c.execute("UPDATE crm_qev_verifications SET verdict='valid' WHERE email='purchase@invalid.example.invalid'")
+                except errors.InsufficientPrivilege:checks+=1
+                else:raise AssertionError("Procurement role could modify QEV verdict")
+                try:
+                    with session.transaction() as c:
+                        c.execute("INSERT INTO email_outbox(id,customer_id,status) VALUES('FORBIDDEN','proc-valid','draft')")
+                except errors.InsufficientPrivilege:checks+=1
+                else:raise AssertionError("Procurement role could write email")
+            with pool.procurement_worker_session() as session:
+                assert session is not None;checks+=1
+            with admin.transaction():
+                admin.execute("REVOKE SELECT (payload) ON p3_prospect.approval_runtime_config FROM p3_procurement_admission")
+            try:preflight_isolated(pool)
+            except PermissionError:checks+=1
+            else:raise AssertionError("Missing configuration grant accepted")
+            with admin.transaction():
+                admin.execute("GRANT SELECT (payload) ON p3_prospect.approval_runtime_config TO p3_procurement_admission")
+            preflight_isolated(pool);checks+=1
+            with pool.transaction(read_only=True) as c:
+                assert not any(c.execute("SELECT rolsuper,rolcreaterole,rolcreatedb,rolbypassrls,rolinherit FROM pg_roles WHERE rolname=current_user").fetchone());checks+=1
+        assert pool._pool.closed;checks+=1
+    with admin.transaction():
+        admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
+        assert admin.execute("SELECT count(*) FROM provider_call_audit").fetchone()[0]==0;checks+=1
+        assert admin.execute("SELECT count(*) FROM email_outbox").fetchone()[0]==0;checks+=1
+    print(json.dumps({"procurement_admission_checks":checks,"production_rows":0,"real_external_calls":0}),flush=True)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--bin",type=Path,required=True)
+    p.add_argument("--schema-source",type=Path,required=True)
+    args=p.parse_args()
+    if not __debug__:p.error("Assertions required")
+    with cluster(args.bin) as root,closing(PG.connect(root)) as admin:
+        run(admin,root,args.schema_source)
+
+if __name__=="__main__":main()

@@ -80,6 +80,10 @@ def missing_prerequisites(conn,worker):
             return [("lock_recovery_writer_facts","EXECUTE",None)]
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
+    elif worker=="procurement_admission":
+        from postgres_procurement_admission import GRANTS
+        requirements=tuple((table,op,tuple(cols.split(",")) if cols else None)
+            for table,ops in GRANTS.items() for op,cols in ops.items())
     elif worker=="provider_audit":
         from postgres_provider_audit import GRANTS
         requirements=tuple((t,op,tuple(cols.split(","))) for t,ops in GRANTS.items() for op,cols in ops.items())

@@ -26,6 +26,7 @@ ROLES={
     "p3_prospect_discovery":"p3_prospect",
     "p3_qev_ledger":"p3_prospect",
     "p3_qev_worker":"p3_prospect",
+    "p3_procurement_admission":"p3_prospect",
     "p3_qev_recovery":"p3_prospect",
     "p3_qev_purpose":"p3_prospect",
     "p3_qev_purpose_seed":"p3_prospect",

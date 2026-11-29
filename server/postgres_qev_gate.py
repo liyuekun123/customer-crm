@@ -94,6 +94,11 @@ class QEVEvidence:
             **({"cid": cid} if cid else {}), **({"contact": contact} if contact else {})).fetchall()
 
 
+class ProcurementAdmissionEvidence(QEVEvidence):
+    """Read-only QEV evidence for the independently authenticated procurement admission role."""
+    role = "p3_procurement_admission"
+
+
 class RecoveryEvidence(QEVEvidence):
     role = "p3_qev_recovery"
 

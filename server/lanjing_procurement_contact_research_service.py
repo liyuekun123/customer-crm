@@ -1479,7 +1479,7 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         search_fn=search_fn,fetch_fn=fetch_fn,provider_fn=provider_fn,diagnostic=diagnostic)
 
 
-def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=None,receipt_root=None):
+def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=None,receipt_root=None,evidence=None):
     """Original pre-research decisions; caller owns transaction and Worker lock."""
     from prospect_promotion_repository import PromotionRepository
     repo=repository or PromotionRepository(conn,dialect="sqlite")
@@ -1489,12 +1489,17 @@ def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=
         from postgres_rehearsal_adapter import require_transaction
         require_transaction(conn)
         if budget_for_owner is None:raise ValueError("Explicit admission budget contract required")
+    if evidence is not None:
+        from postgres_qev_gate import ProcurementAdmissionEvidence
+        if not repo.index or type(evidence) is not ProcurementAdmissionEvidence or evidence.conn is not conn:
+            raise PermissionError("Same-transaction procurement admission evidence required")
+        evidence._check()
     budget_for_owner=budget_for_owner or (lambda owner:_provider_research_budget(conn,now,owner_user_id=owner))
     import procurement_schedule_policy as SCHED
     manual=customer["id"] in SCHED.manual_requests(conn,now,**kw)
     import prospect_procurement_first_v3 as STAGE
     if STAGE.enabled() and not manual and STAGE.linked(conn,customer["id"],**kw):
-        stage=STAGE.assessment(conn,customer["id"],**kw)
+        stage=STAGE.assessment(conn,customer["id"],**kw,**({"evidence":evidence} if evidence is not None else {}))
         recovery=repo._lookup("research_recovery_active",*(customer["id"],)).fetchone() if STAGE.table(conn,"crm_contact_recovery_jobs",**kw) else None
         if stage["state"]=="buyer_route_ready" and not recovery:
             next_due=(dt.datetime.fromisoformat(now)+dt.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
