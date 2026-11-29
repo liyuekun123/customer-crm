@@ -146,6 +146,8 @@ def fixtures(c,pg):
         add(c,"contacts",row,pg)
     for name,verdict,safe,accept,disposable in (("good","valid",1,0,0),("bad","invalid",0,0,0),("uncertain","unknown",0,0,0),("risk","valid",0,1,0),("unproven","valid",0,1,0),("card","valid",0,1,0),("cool","valid",1,0,0),("oldcool","valid",1,0,0)):
         add(c,"crm_qev_verifications",dict(email=name+"@example.invalid",status="passed" if verdict=="valid" else "blocked",verdict=verdict,safe_to_send=safe,accept_all=accept,role_email=0,disposable=disposable,checked_at=AT,updated_at=AT),pg)
+    for addr,verdict in (("MiXeD-Evidence@Example.Invalid","invalid"),("Ä-evidence@example.invalid","invalid"),("ä-evidence@example.invalid","valid")):
+        add(c,"crm_qev_verifications",dict(email=addr,status="blocked" if verdict=="invalid" else "passed",verdict=verdict,safe_to_send=int(verdict=="valid"),accept_all=0,role_email=0,disposable=0,checked_at=AT,updated_at=AT),pg)
     # Synthetic card provenance, including a stale/forged ledger receipt.
     add(c,"crm_customer_intake",dict(id="card-source",owner_user_id="usr_fixture_a",
         source="business_card",request_key="fixture-card-source",customer_id="ca",
@@ -382,6 +384,12 @@ def run(s,pool,admin,archive):
     counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,purpose=0,recipient=0,full_initial=0,commercial=0,negative=0)
     with pool.transaction(read_only=True) as p:
         store=EvidenceRepository(p,dialect="postgresql")
+        for addr,verdict in (("mixed-evidence@example.invalid","invalid"),("MIXED-EVIDENCE@EXAMPLE.INVALID","invalid"),("Ä-EVIDENCE@EXAMPLE.INVALID","invalid"),("ä-EVIDENCE@EXAMPLE.INVALID","valid")):
+            assert dict(store.qev(addr))==dict(EvidenceRepository(s).qev(addr))
+            assert store.qev(addr)["verdict"]==verdict
+            counts["qev"]+=1
+        assert Q.explicitly_invalid(s,"mixed-evidence@example.invalid")==Q.explicitly_invalid(p,"mixed-evidence@example.invalid",repository=store)==True
+        counts["qev"]+=1
         sale=dict(customer_id="ca",contact_id="con-sales",to_addr="sales@example.invalid",
             reply_to_inbound_id="in-sales",in_reply_to="<sales-fixture@example.invalid>",
             mailbox_account_id="mail-fixture-a",cc="buyer@example.invalid")

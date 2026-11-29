@@ -109,7 +109,8 @@ class EvidenceRepository:
     def classified_contact(self,cid,addr):return self.execute(CLASSIFIED_CONTACT,cid=cid,addr=addr).fetchone()
 
 
-QEV=Statement("SELECT * FROM crm_qev_verifications WHERE email=:addr","SELECT * FROM crm_qev_verifications WHERE email=%(addr)s",("addr",))
+QEV=Statement("SELECT * FROM crm_qev_verifications WHERE email=:addr",
+    "SELECT * FROM crm_qev_verifications WHERE translate(email,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=translate(%(addr)s,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')",("addr",))
 TEMPORARY=Statement("SELECT status_code,occurred_at,outbox_id FROM email_temporary_delivery_failures WHERE recipient=:addr ORDER BY occurred_at DESC,id DESC LIMIT 1",
  "SELECT status_code,occurred_at,outbox_id FROM email_temporary_delivery_failures WHERE recipient=%(addr)s ORDER BY occurred_at DESC NULLS LAST,id DESC LIMIT 1",("addr",))
 REPLY_AFTER=Statement("SELECT 1 FROM email_inbound WHERE lower(trim(from_addr))=:addr AND kind='reply' AND match_status='applied' AND received_at_bj>:at LIMIT 1",

@@ -128,7 +128,9 @@ def assessment(conn,cid,*,repository=None):
     verified=[x for x in contacts if technical(x)]
     if repo.index and verified:
         raise NotImplementedError("PostgreSQL procurement verified-contact evidence repository not yet integrated")
-    usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"])]
+    from approval_evidence_repository import EvidenceRepository
+    evidence=EvidenceRepository(conn) if not repo.index else None
+    usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"],repository=evidence)]
     # A terminal address review is NOT a DNC or a role downgrade. Exclude
     # that exact address from automatic route selection only while the
     # original task owns its unresolved, already-attempted dependency.
@@ -139,15 +141,15 @@ def assessment(conn,cid,*,repository=None):
         if d and d.get("state")=="review" and d.get("reason")=="qev_paid_or_terminal_evidence_review":
             ct=next((x for x in usable if x["id"]==d.get("contact_id") and QEV.normalize(x["email"])==d.get("email")),None)
             if ct and table(conn,"crm_qev_verifications",repository=repo):
-                q=repo._lookup("procurement_qev",*(d["email"],)).fetchone()
-                if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"])["allowed"]:held.add(ct["id"])
+                q=evidence.qev(d["email"])
+                if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"],repository=evidence)["allowed"]:held.add(ct["id"])
     usable=[x for x in usable if x["id"] not in held]
     proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x,repository=repo)]
     qev_ready=[]
     if table(conn,"crm_qev_verifications",repository=repo):
         for x in usable:
-            verdict=repo._lookup("procurement_qev",*(norm(x["email"]),)).fetchone()
-            if verdict and QEV.assess_cached(conn,verdict,x["email"],customer_id=cid,contact_id=x["id"])["allowed"]:
+            verdict=evidence.qev(norm(x["email"]))
+            if verdict and QEV.assess_cached(conn,verdict,x["email"],customer_id=cid,contact_id=x["id"],repository=evidence)["allowed"]:
                 qev_ready.append(x)
     buyers=sorted([x for x in proved if P.classification(x) in BUYER],key=P.priority)
     related=sorted([x for x in proved if P.classification(x) in RELATED and not P.SALES_ROLE.search(str(x.get("role") or ""))],key=P.priority)

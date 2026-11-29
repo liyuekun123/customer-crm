@@ -581,3 +581,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原SQLite自动选择输入复用_selection_eligible_owners及_selection_capacity_owners，保留原员工排序、原SCHED.reserve_budget、仅个人额度模式计算eligible、原POST开关及ABS.check；PG审批容量可通过既有同连接ApprovalRepository只读快照读取，不预留额度或审批槽。不改变优先级与原业务判断。
 - [x] 合成双库账本新增4/4，潜客/采购/QEV/Provider累计867/867；真实现有审批角色容量新增9/9，覆盖四种邮件/WA额度组合、停用POST、零容量；原审批152/152、配置9/6、租约及共享锁回归通过。SQLite原采购入口等74/74。154张映射表，0生产业务行、0真实外部调用，临时集群清理；原SQLite ResourceWarning保留。
 - [ ] PG员工额度计算使用隔离合成账本和合成配置，审批容量使用既有真实角色，未在同一正式角色事务接通完整自动输入。原审批角色对Provider账本权限拒绝保持不变。完整证据/正式运行角色、run_batch及QEV入口和主分支同步仍待完成。仅数据库适配，不改变业务逻辑、不部署、不切换、不双写。
+
+#### P3-3D-10 原采购评估证据接口收敛与NOCASE读取修正（部分接入）
+- [x] 原assessment的SQLite verified/held/qev_ready路径共用EvidenceRepository，移除重复procurement_qev查询；原技术核验、QEV invalid、终态依赖、来源证明、采购排序与业务门槛保持不变。PG证据仓库QEV读使用ASCII translate匹配原NOCASE；保留完整PG verified联系人评估NotImplementedError及既有证据角色/事务保护，不授予新权限。
+- [x] 现有真实PG证据角色新增5/5（混合ASCII大小写、非ASCII区分、Invalid原判断），证据及审批完整专项回归通过，SQLite采购优先、首封QEV依赖、QEV恢复、历史可达及投递政策73/73；154张映射表、0生产业务行、0生产审批写入，临时集群清理。此前867项潜客专项本轮未重跑。
+- [ ] 原verified联系人PG评估仍需正式同一角色/快照的采购来源与核验证据读取整合，不能以隔离证据查询通过代替完整assessment或Worker验收。运行角色、原run_batch及QEV入口、主分支同步仍待完成。仅数据库适配，不改业务逻辑、不部署、不切换、不双写。
