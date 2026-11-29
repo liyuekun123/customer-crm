@@ -1558,6 +1558,45 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'PRECHECK-%'").fetchone()[0]==0;precheck_checks+=1
         local.commit()
         print(json.dumps({"procurement_precheck_sql_checks":precheck_checks}),flush=True)
+        import lanjing_intake_progress_service as PROGRESS
+        import lanjing_intake_dependency_recovery as DEPENDENCY
+        intake_progress_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=PromotionRepository(admin,dialect="postgresql")
+            cid="INTAKE-PROGRESS-SYN"
+            both("INSERT INTO customers(id,name,domain,country,status,owner_user_id,source_primary) VALUES(?,?,?,?,?,?,?)",
+                (cid,"Fixture Compounder","progress.example.invalid","India","待背调",MS.ALEX_ID,"Customer Intake"))
+            def compare_progress(expected):
+                a=PROGRESS.project(admin,cid,repository=repo)
+                b=PROGRESS.project(local,cid)
+                assert a==b,(a,b)
+                x=DEPENDENCY.business_evidence(admin,cid,repository=repo)
+                assert x==DEPENDENCY.business_evidence(local,cid) and x["ready"]==expected,x
+                return 2
+            intake_progress_checks+=compare_progress(False)
+            both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,status,customer_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("INT-PROGRESS-SYN",MS.ALEX_ID,"manual_quick","progress-fixture","created_hold",cid,stamp,stamp))
+            intake_progress_checks+=compare_progress(False)
+            both("INSERT INTO crm_intake_research_jobs(id,intake_id,customer_id,status,due_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                ("IRJ-PROGRESS-SYN","INT-PROGRESS-SYN",cid,"retry",stamp,stamp,stamp))
+            intake_progress_checks+=compare_progress(False)
+            def evidence(site,category):
+                return json.dumps({"official_evidence":1,"official_findings":[{"site":site,"company_type":category,"application_keywords":[],"product_matches":[]}]})
+            for site,category,ready in (("other.example.invalid","compounder",False),
+                    ("progress.example.invalid","unknown",False),("progress.example.invalid","compounder",True)):
+                both("UPDATE crm_intake_research_jobs SET status='done',result_json=? WHERE customer_id=?",(evidence(site,category),cid))
+                intake_progress_checks+=compare_progress(ready)
+            both("UPDATE customers SET country=NULL WHERE id=?",(cid,))
+            intake_progress_checks+=compare_progress(False)
+            both("UPDATE customers SET country='India' WHERE id=?",(cid,))
+            both("INSERT INTO contacts(id,customer_id,name,role,email,wechat,verify_result) VALUES(?,?,?,?,?,?,?)",
+                ("CON-PROGRESS-SYN",cid,"Fixture Contact","Buyer","buyer@progress.example.invalid","fixture-wechat","待核验"))
+            intake_progress_checks+=compare_progress(True)
+            assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;intake_progress_checks+=1
+            assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;intake_progress_checks+=1
+        local.commit()
+        print(json.dumps({"intake_progress_database_checks":intake_progress_checks}),flush=True)
         queue_checks=0
         with admin.transaction():
             admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")

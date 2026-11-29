@@ -110,7 +110,7 @@ def first_party_report_category(profile_md, domain, job_id):
     return ""
 
 
-def _ptmeg_stabilizer_hypotheses(conn, verified_chain):
+def _ptmeg_stabilizer_hypotheses(conn, verified_chain, *, repository=None):
     """Advisory supplier-side fit, never company purchasing/grade evidence.
 
     PTMEG in an independently fetched *official* manufacturing chain can
@@ -122,11 +122,10 @@ def _ptmeg_stabilizer_hypotheses(conn, verified_chain):
             or not re.search(r"(?<![A-Z0-9])PTMEG(?![A-Z0-9])",
                              verified_chain,re.I)):
         return []
-    catalog=conn.execute(
-        "SELECT code FROM products WHERE code='AO-264'").fetchone()
-    discovery=conn.execute(
-        "SELECT is_active FROM discovery_products WHERE product_code='AO-264'"
-    ).fetchone()
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    catalog=repo.row("intake_progress_catalog")
+    discovery=repo.row("intake_progress_discovery")
     if not catalog or not discovery or discovery["is_active"]!=1:
         return []
     return [{
@@ -196,19 +195,16 @@ def provider_receipt_recovery(conn, customer_id, trial):
         return {"available":False}
 
 
-def project(conn, customer_id: str) -> dict | None:
+def project(conn, customer_id: str, *, repository=None) -> dict | None:
     """Project the latest intake customer; only stored evidence can count."""
-    customer = conn.execute(
-        "SELECT * FROM customers WHERE id=?", (customer_id,)
-    ).fetchone()
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Intake progress repository connection mismatch")
+    customer = repo.row("intake_progress_customer",customer_id)
     if not customer or customer["source_primary"] != "Customer Intake":
         return None
     customer = dict(customer)
-    intake = conn.execute(
-        """SELECT * FROM crm_customer_intake
-           WHERE customer_id=? AND status='created_hold'
-           ORDER BY created_at DESC,id DESC LIMIT 1""", (customer_id,)
-    ).fetchone()
+    intake = repo.row("intake_progress_link",customer_id)
     if not intake:
         return None
     intake = dict(intake)
@@ -216,16 +212,12 @@ def project(conn, customer_id: str) -> dict | None:
         "manual_quick":"员工筛选后主动建档",
         "external_agent":"授权外部 Agent 筛选后提报（直接建档或已人工核实准入）",
     }.get(str(intake.get("source") or ""),"主动提报并通过客户接入审核")
-    job = conn.execute(
-        """SELECT * FROM crm_intake_research_jobs WHERE customer_id=?
-           ORDER BY created_at DESC LIMIT 1""", (customer_id,)
-    ).fetchone()
+    job = repo.row("intake_progress_job",customer_id)
     job = dict(job) if job else {}
-    trial_row=conn.execute(
-        "SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",
-        (customer_id,)
-    ).fetchone()
+    trial_row=repo.row("intake_progress_trial",customer_id)
     trial=dict(trial_row) if trial_row else {}
+    if repo.index and trial.get("stage")=="needs_human" and str(trial.get("last_error") or "").startswith("provider_receipt_unsettled:"):
+        raise NotImplementedError("PostgreSQL Intake receipt recovery configuration not integrated")
     deadline_dt=None
     try:
         deadline_dt=dt.datetime.fromisoformat(str(intake["created_at"])[:19])+dt.timedelta(minutes=30)
@@ -237,16 +229,8 @@ def project(conn, customer_id: str) -> dict | None:
         job.get("status") in ("needs_human","retry")
         and "403" in str(job.get("last_error") or "")
     )
-    alternate_403_recorded=bool(conn.execute(
-        """SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
-           AND entity_id=? AND field='official_www_403_recovery' LIMIT 1""",
-        (job.get("id") or "",)
-    ).fetchone()) if official_403 else False
-    sitemap_recovery_recorded=bool(conn.execute(
-        """SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
-           AND entity_id=? AND field='official_sitemap_403_recovery' LIMIT 1""",
-        (job.get("id") or "",)
-    ).fetchone()) if (official_403 or job.get("status") in ("retry","running")) else False
+    alternate_403_recorded=bool(repo.row("intake_progress_www",job.get("id") or "")) if official_403 else False
+    sitemap_recovery_recorded=bool(repo.row("intake_progress_sitemap",job.get("id") or "")) if (official_403 or job.get("status") in ("retry","running")) else False
     evidence = int(result.get("official_evidence") or 0)
     findings = result.get("official_findings") or []
     if not isinstance(findings, list):
@@ -259,13 +243,10 @@ def project(conn, customer_id: str) -> dict | None:
         customer.get("profile_md"),customer.get("domain"),job.get("id"))
         if official_done else "")
     industry=first_party_category(valid_findings) or verified_chain
-    technical_opportunities=_ptmeg_stabilizer_hypotheses(conn,verified_chain)
+    technical_opportunities=_ptmeg_stabilizer_hypotheses(conn,verified_chain,repository=repo)
     # Procurement investigation is an independent evidence lane. The intake
     # company/website can be complete even if no real buyer mailbox exists.
-    procurement_record=conn.execute(
-        "SELECT status,attempt_count,next_due_at,last_error "
-        "FROM crm_procurement_research WHERE customer_id=?",
-        (customer_id,)).fetchone()
+    procurement_record=repo.row("intake_progress_procurement",customer_id)
     procurement=dict(procurement_record) if procurement_record else {}
 
 
@@ -315,22 +296,13 @@ def project(conn, customer_id: str) -> dict | None:
                   "（仅说明经营相关产品，不代表当前采购需求）")
 
     import shared_business_evidence as SHARED
-    external=SHARED.stored(conn,customer)
+    external=SHARED.stored(conn,customer,repository=repo)
     external_ready=bool(external["ready"] and not (official_done and industry))
     business_industry=industry or ("独立原文交叉核验："+", ".join(external.get("categories") or []) if external_ready else "")
     import owner_card_application_evidence as CARD_EVIDENCE
-    owner_card_evidence=CARD_EVIDENCE.confirmed(conn,customer_id)
-    manual_wechat_contacts=[dict(x) for x in conn.execute(
-        """SELECT id,name,wechat,phone FROM contacts
-           WHERE customer_id=? AND wechat IS NOT NULL AND trim(wechat)<>''
-             AND name IS NOT NULL AND trim(name)<>''
-             AND is_do_not_send=0 ORDER BY is_primary DESC,id""",
-        (customer_id,)).fetchall()]
-    contacts = [dict(x) for x in conn.execute(
-        """SELECT name,role,role_class,email,phone,wechat,source,verify_result,email_mx,
-                  verified_at,is_do_not_send FROM contacts
-           WHERE customer_id=? ORDER BY id""", (customer_id,)
-    )]
+    owner_card_evidence=CARD_EVIDENCE.confirmed(conn,customer_id,repository=repo)
+    manual_wechat_contacts=[dict(x) for x in repo.rows("intake_progress_wechat",customer_id)]
+    contacts = [dict(x) for x in repo.rows("intake_progress_contacts",customer_id)]
     official_contacts = [x for x in contacts
                          if str(x.get("source") or "").startswith(ACCEPTED_SOURCE)
                          and _same_official(str(x["source"])[len(ACCEPTED_SOURCE):],
@@ -632,13 +604,10 @@ def project(conn, customer_id: str) -> dict | None:
         # record, not from an invented hard gate about buyer contact/SKUs.
         provider_error=""
         try:
-            provider_row=conn.execute(
-                """SELECT error FROM provider_call_audit
-                   WHERE customer_id=? AND task_name='generate_initial_outreach_v1'
-                   ORDER BY started_at DESC LIMIT 1""",(customer_id,)
-            ).fetchone()
+            provider_row=repo.row("intake_progress_provider_error",customer_id)
             provider_error=str(provider_row["error"] or "") if provider_row else ""
         except Exception:
+            if repo.index:raise
             pass
         if ("in flight or interrupted" in provider_error or
                 "provider_receipt_unsettled" in last_trial_error):
@@ -690,7 +659,7 @@ def project(conn, customer_id: str) -> dict | None:
             (state in {"queued","researching","evidence_gap"}
              and trial.get("stage") in (None,"pending","retry"))),
         "business_evidence_basis":"official_original" if official_done and industry else "independent_original_profiles" if external_ready else "insufficient",
-        "independent_business_evidence":SHARED.context(conn,customer) if external_ready else None,
+        "independent_business_evidence":SHARED.context(conn,customer,repository=repo) if external_ready else None,
         "trial_stage":trial.get("stage") or "not_started",
         "trial_attempts":trial.get("attempts") or 0,
         "trial_outbox_id":trial.get("outbox_id"),

@@ -260,6 +260,41 @@ QUERIES.update({
 })
 
 
+QUERIES.update({
+    "intake_progress_customer":("SELECT * FROM customers WHERE id=?","SELECT * FROM customers WHERE id=%s"),
+    "intake_progress_link":(
+        "SELECT * FROM crm_customer_intake WHERE customer_id=? AND status='created_hold' ORDER BY created_at DESC,id DESC LIMIT 1",
+        "SELECT * FROM crm_customer_intake WHERE customer_id=%s AND status='created_hold' ORDER BY created_at DESC NULLS LAST,id COLLATE \"C\" DESC LIMIT 1"),
+    "intake_progress_job":(
+        "SELECT * FROM crm_intake_research_jobs WHERE customer_id=? ORDER BY created_at DESC LIMIT 1",
+        "SELECT * FROM crm_intake_research_jobs WHERE customer_id=%s ORDER BY created_at DESC NULLS LAST LIMIT 1"),
+    "intake_progress_trial":("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?","SELECT * FROM crm_intake_trial_jobs WHERE customer_id=%s"),
+    "intake_progress_www":(
+        "SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=? AND field='official_www_403_recovery' LIMIT 1",
+        "SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=%s AND field='official_www_403_recovery' LIMIT 1"),
+    "intake_progress_sitemap":(
+        "SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=? AND field='official_sitemap_403_recovery' LIMIT 1",
+        "SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=%s AND field='official_sitemap_403_recovery' LIMIT 1"),
+    "intake_progress_procurement":(
+        "SELECT status,attempt_count,next_due_at,last_error FROM crm_procurement_research WHERE customer_id=?",
+        "SELECT status,attempt_count,next_due_at,last_error FROM crm_procurement_research WHERE customer_id=%s"),
+    "intake_progress_catalog":("SELECT code FROM products WHERE code='AO-264'","SELECT code FROM products WHERE code='AO-264'"),
+    "intake_progress_discovery":("SELECT is_active FROM discovery_products WHERE product_code='AO-264'","SELECT is_active FROM discovery_products WHERE product_code='AO-264'"),
+    "intake_progress_wechat":(
+        "SELECT id,name,wechat,phone FROM contacts WHERE customer_id=? AND wechat IS NOT NULL AND trim(wechat)<>'' AND name IS NOT NULL AND trim(name)<>'' AND is_do_not_send=0 ORDER BY is_primary DESC,id",
+        "SELECT id,name,wechat,phone FROM contacts WHERE customer_id=%s AND wechat IS NOT NULL AND trim(wechat)<>'' AND name IS NOT NULL AND trim(name)<>'' AND is_do_not_send=0 ORDER BY is_primary DESC NULLS LAST,id COLLATE \"C\""),
+    "intake_progress_contacts":(
+        "SELECT name,role,role_class,email,phone,wechat,source,verify_result,email_mx,verified_at,is_do_not_send FROM contacts WHERE customer_id=? ORDER BY id",
+        "SELECT name,role,role_class,email,phone,wechat,source,verify_result,email_mx,verified_at,is_do_not_send FROM contacts WHERE customer_id=%s ORDER BY id COLLATE \"C\""),
+    "intake_progress_card":(
+        "SELECT * FROM crm_card_application_evidence WHERE customer_id=? AND source_kind=? AND source_status='owner_confirmed_card_notes' ORDER BY confirmed_at DESC",
+        "SELECT * FROM crm_card_application_evidence WHERE customer_id=%s AND source_kind=%s AND source_status='owner_confirmed_card_notes' ORDER BY confirmed_at DESC NULLS LAST"),
+    "intake_progress_provider_error":(
+        "SELECT error FROM provider_call_audit WHERE customer_id=? AND task_name='generate_initial_outreach_v1' ORDER BY started_at DESC LIMIT 1",
+        "SELECT error FROM provider_call_audit WHERE customer_id=%s AND task_name='generate_initial_outreach_v1' ORDER BY started_at DESC NULLS LAST LIMIT 1"),
+})
+
+
 class PromotionRepository(ProspectScoreRepository):
     def __init__(self,conn,*,dialect,id_allocator=None):
         super().__init__(conn,dialect=dialect)

@@ -26,9 +26,9 @@ def enabled():
     import os
     return os.environ.get("CRM_PROSPECT_POST_PROMOTION_V3")=="1"
 
-def business_evidence(conn,cid):
+def business_evidence(conn,cid,*,repository=None):
     """Same stored-evidence contract as the Intake first-touch worker."""
-    progress=PROGRESS.project(conn,cid)
+    progress=PROGRESS.project(conn,cid,repository=repository)
     if not progress:return {"ready":False,"missing":["intake_link"],"reason":"intake_link_unverified"}
     missing=[s["key"] for s in progress["stages"][:3] if not s["done"]]
     return {"ready":not missing,"missing":missing,
