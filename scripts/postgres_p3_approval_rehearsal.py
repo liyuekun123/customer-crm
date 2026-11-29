@@ -345,6 +345,7 @@ def run(root,admin,s,bin_dir,*,source_path=None):
             assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
             prospect_config_checks+=1
         comparisons=parity(s,pool)
+        selection_capacity_checks=0
         with RuntimePool(root,WORKER,passwords[WORKER],max_size=1) as one:
             with one.transaction() as p:
                 repo=PostgresApprovalRepository(p)
@@ -368,6 +369,10 @@ def run(root,admin,s,bin_dir,*,source_path=None):
                 procurement_config_checks+=1
                 assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
                 prospect_config_checks+=1
+                owners=["u2","u1","missing-owner"]
+                store=PostgresApprovalRepository(p)
+                assert RESEARCH._selection_capacity_owners(p,owners,post_enabled=True,repository=store)==RESEARCH._selection_capacity_owners(s,owners,post_enabled=True);selection_capacity_checks+=1
+                assert RESEARCH._selection_capacity_owners(p,owners,post_enabled=False,repository=store)==[];selection_capacity_checks+=1
         change(s,config,"company",{**CAPS,"email":0})
         comparisons+=parity(s,pool)
         with pool.transaction(read_only=True) as p:
@@ -375,6 +380,8 @@ def run(root,admin,s,bin_dir,*,source_path=None):
             procurement_config_checks+=1
             assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
             prospect_config_checks+=1
+            assert RESEARCH._selection_capacity_owners(p,["u1","u2"],post_enabled=True,repository=PostgresApprovalRepository(p))==[];selection_capacity_checks+=1
+        print(json.dumps({"selection_capacity_checks":selection_capacity_checks}),flush=True)
         with pool.transaction() as p:
             r=PostgresApprovalRepository(p)
             try:RESEARCH._procurement_budget_config(p,store=r)

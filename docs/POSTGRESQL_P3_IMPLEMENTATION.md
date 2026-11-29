@@ -576,3 +576,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原_next_customer调用同一_select_customer，保留手动到期研究→紧急QEV恢复→自动选择顺序；自动选择输入延迟计算，原SQLite schema/额度/容量判断及时间戳一致，原provider审计字段查询复用现有仓库。不修改优先级或业务规则，不新增Worker。
 - [x] 新增20/20双库选择顺序与提前返回检查，原选择专项31/31，潜客/采购/QEV/Provider累计863/863；SQLite相关74/74。自动输入只在自动分支读取，手动任务优先于紧急任务、手动结束后恢复紧急选择、紧急结束后恢复自动选择；PG与SQLite一致。测试夹具补齐显式方言及原手动研究到期记录后全量通过；154张映射表、0生产业务行、0真实外部调用。既有SQLite ResourceWarning保留。
 - [ ] PG自动输入仍为合成额度及容量条件，正式配置/证据/额度读取的同连接角色契约、实际run_batch及QEV入口、主分支同步仍待完成。不得将部分选择链测试标为完整运行验收。仅数据库适配，不改业务逻辑、不部署、不切换、不双写。
+
+#### P3-3D-10 原自动选择额度及容量输入共用计算（部分接入）
+- [x] 原SQLite自动选择输入复用_selection_eligible_owners及_selection_capacity_owners，保留原员工排序、原SCHED.reserve_budget、仅个人额度模式计算eligible、原POST开关及ABS.check；PG审批容量可通过既有同连接ApprovalRepository只读快照读取，不预留额度或审批槽。不改变优先级与原业务判断。
+- [x] 合成双库账本新增4/4，潜客/采购/QEV/Provider累计867/867；真实现有审批角色容量新增9/9，覆盖四种邮件/WA额度组合、停用POST、零容量；原审批152/152、配置9/6、租约及共享锁回归通过。SQLite原采购入口等74/74。154张映射表，0生产业务行、0真实外部调用，临时集群清理；原SQLite ResourceWarning保留。
+- [ ] PG员工额度计算使用隔离合成账本和合成配置，审批容量使用既有真实角色，未在同一正式角色事务接通完整自动输入。原审批角色对Provider账本权限拒绝保持不变。完整证据/正式运行角色、run_batch及QEV入口和主分支同步仍待完成。仅数据库适配，不改变业务逻辑、不部署、不切换、不双写。

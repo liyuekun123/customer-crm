@@ -1127,7 +1127,6 @@ def _select_customer(conn,due,*,repository,automatic_inputs):
 
 
 def _sqlite_selection_inputs(conn,due,*,repository):
-    import procurement_schedule_policy as SCHED
     # Both historical held-EML reviews AND new pre-AI contact reviews
     # prioritize research. The latter does not waste a first-touch writing
     # call merely to create an EML/hold. Neither may bypass daily budget.
@@ -1138,20 +1137,37 @@ def _sqlite_selection_inputs(conn,due,*,repository):
     # no-execution receipt sources are excluded when the column exists.
     audit_fields={str(r[1]) for r in repository.rows("provider_audit_fields")}
     import account_limit_config as LIMIT
-    eligible=[]
-    if LIMIT.per_account(conn,"procurement_daily"):
-        eligible=[x["id"] for x in LIMIT.accounts(conn)
-                  if SCHED.reserve_budget(_provider_research_budget(conn,due,owner_user_id=x["id"]),False)["eligible"]]
+    eligible=_selection_eligible_owners(
+        per_owner=LIMIT.per_account(conn,"procurement_daily"),
+        accounts=lambda:LIMIT.accounts(conn),
+        budget_for_owner=lambda uid:_provider_research_budget(conn,due,owner_user_id=uid))
     import prospect_procurement_first_v3 as STAGE
     import prospect_post_promotion_v3 as POST
     import lanjing_intake_dependency_recovery as DEP
-    capacity_owners=[]
-    if POST.enabled() and eligible:
-        import approval_budget_service as ABS
-        capacity_owners=[u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
+    capacity_owners=_selection_capacity_owners(conn,eligible,post_enabled=POST.enabled())
     return dict(eligible=eligible,capacity_owners=capacity_owners,
         receipt_column="receipt_source" in audit_fields,stage_enabled=STAGE.enabled(),
         post_enabled=POST.enabled(),dependency_enabled=DEP.enabled())
+
+
+def _selection_eligible_owners(*,per_owner,accounts,budget_for_owner):
+    """Original owner ordering and budget eligibility; no reservation."""
+    import procurement_schedule_policy as SCHED
+    if not per_owner:return []
+    return [x["id"] for x in accounts()
+            if SCHED.reserve_budget(budget_for_owner(x["id"]),False)["eligible"]]
+
+
+def _selection_capacity_owners(conn,eligible,*,post_enabled,repository=None):
+    """Original pending-email capacity projection, never acquire a slot."""
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("Selection capacity repository connection mismatch")
+    if not post_enabled or not eligible:return []
+    import approval_budget_service as ABS
+    if repository is None:
+        return [u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
+    with repository.snapshot():
+        return [u for u in eligible if ABS.check(conn,"email",owner_user_id=u,repository=repository)["allowed"]]
 
 
 def _urgent_recovery_customer(conn,due,*,repository=None):

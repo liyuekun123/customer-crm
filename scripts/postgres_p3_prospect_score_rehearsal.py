@@ -1150,7 +1150,27 @@ def run(admin,root,source):
                     compare_budget(owner,2,False);budget_checks+=1
                     compare_budget(MS.ALEX_ID,1,True);budget_checks+=1
                     compare_budget("missing-owner",0,False);budget_checks+=1
+                    def selected_owners():
+                        config=RESEARCH._procurement_budget_config(local)
+                        a=RESEARCH._selection_eligible_owners(per_owner=config[1],
+                            accounts=lambda:LIMIT.accounts(admin,repository=repo),
+                            budget_for_owner=lambda uid:RESEARCH._provider_research_budget_from_config(admin,day,owner_user_id=uid,
+                                usage_breakdown=False,repository=repo,configuration=config))
+                        b=RESEARCH._selection_eligible_owners(per_owner=config[1],
+                            accounts=lambda:LIMIT.accounts(local),
+                            budget_for_owner=lambda uid:RESEARCH._provider_research_budget(local,day,owner_user_id=uid))
+                        assert a==b
+                        return a
+                    selected=selected_owners()
+                    assert MS.ALEX_ID in selected and owner not in selected;budget_checks+=1
+                    LIMIT.update(local,MS.ALEX_ID,"per_account",{**caps,"procurement_daily":0})
+                    assert selected_owners()==[];budget_checks+=1
                     LIMIT.update(local,MS.ALEX_ID,"company",caps)
+                    assert selected_owners()==[];budget_checks+=1
+                    def unexpected():
+                        raise AssertionError("Company scope must not read owner roster")
+                    assert RESEARCH._selection_eligible_owners(per_owner=False,accounts=unexpected,
+                        budget_for_owner=lambda uid:unexpected())==[];budget_checks+=1
                     compare_budget(owner,4,False);budget_checks+=1
                     compare_budget(MS.ALEX_ID,4,False);budget_checks+=1
                     LIMIT.update(local,MS.ALEX_ID,"company",{**caps,"procurement_daily":5})
