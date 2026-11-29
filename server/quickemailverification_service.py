@@ -223,10 +223,25 @@ def _mx_lookup(email):
 def _mx_before_api(conn,email,*,resolver=None,repository=None):
     from qev_repository import QEVRepository
     repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("QEV MX repository connection mismatch")
+    return _mx_phase(email,resolver=resolver,
+        read_cache=lambda domain,stamp:repo.query("mx_cache",domain,stamp).fetchone(),
+        save_observation=lambda cache,audit:_persist_mx_observation(repo,cache,audit))
+
+
+def _persist_mx_observation(repo,cache,audit):
+    if cache is not None:
+        repo.query("mx_save",*cache)
+    repo.query("mx_audit",*audit)
+
+
+def _mx_phase(email,*,resolver,read_cache,save_observation):
+    """Original MX decision; backend callbacks own database phase boundaries."""
     domain=email.rsplit("@",1)[-1]
     now=_now()
     stamp=now.strftime("%Y-%m-%d %H:%M:%S")
-    cached=repo.query("mx_cache",*(domain,stamp)).fetchone()
+    cached=read_cache(domain,stamp)
+    cache=None
     if cached:
         state,count=cached["mx_status"],int(cached["record_count"])
         source="cached"
@@ -249,9 +264,22 @@ def _mx_before_api(conn,email,*,resolver=None,repository=None):
              timedelta(hours=6) if state=="none" else
              timedelta(minutes=15))
         expiry=(now+ttl).strftime("%Y-%m-%d %H:%M:%S")
-        repo.query("mx_save",*(domain,state,count,stamp,expiry))
-    repo.query("mx_audit",*(email,domain,stamp,state,source,int(state!="ok")))
+        cache=(domain,state,count,stamp,expiry)
+    save_observation(cache,(email,domain,stamp,state,source,int(state!="ok")))
     return state
+
+
+def _mx_session_phase(session,email,*,resolver=None):
+    """Explicit isolated worker lease; DNS runs between short transactions."""
+    from qev_repository import QEVRepository
+    def read_cache(domain,stamp):
+        with session.transaction(read_only=True) as conn:
+            row=QEVRepository(conn,dialect="postgresql").query("mx_cache",domain,stamp).fetchone()
+            return dict(row) if row else None
+    def save_observation(cache,audit):
+        with session.transaction() as conn:
+            _persist_mx_observation(QEVRepository(conn,dialect="postgresql"),cache,audit)
+    return _mx_phase(email,resolver=resolver,read_cache=read_cache,save_observation=save_observation)
 
 
 def _bool(value):

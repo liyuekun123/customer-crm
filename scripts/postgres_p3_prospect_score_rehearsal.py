@@ -1912,6 +1912,48 @@ def run(admin,root,source):
         with closing(PG.connect(root)) as competitor:
             assert competitor.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];admission_checks+=1
         print(json.dumps({"qev_admission_transaction_checks":admission_checks}),flush=True)
+        # Original MX phase via a leased backend; DNS fixture must run
+        # outside both the cache snapshot and the observation write.
+        from psycopg.pq import TransactionStatus
+        mx_phase_checks=0
+        with closing(PG.connect(root)) as mx_conn:
+            mx_conn.execute("SET search_path TO pg_catalog,p3_prospect,pg_temp")
+            lease=_WorkerSession(mx_conn)
+            with lease.transaction(read_only=True) as p:
+                pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+            seen=[]
+            def dns_fixture(addr):
+                seen.append((addr,mx_conn.info.transaction_status,local.in_transaction))
+                return ("ok",2)
+            addr="first@mx-phase.example.invalid"
+            with patch.object(QEV,"_now",return_value=datetime.fromisoformat("2026-12-25 10:00:00")):
+                assert QEV._mx_session_phase(lease,addr,resolver=dns_fixture)=="ok";mx_phase_checks+=1
+                assert QEV._mx_before_api(local,addr,resolver=dns_fixture)=="ok";mx_phase_checks+=1
+                local.commit()
+                assert seen==[(addr,TransactionStatus.IDLE,False)]*2;mx_phase_checks+=1
+                assert QEV._mx_session_phase(lease,"second@mx-phase.example.invalid",resolver=dns_fixture)=="ok";mx_phase_checks+=1
+                assert QEV._mx_before_api(local,"second@mx-phase.example.invalid",resolver=dns_fixture)=="ok";mx_phase_checks+=1
+                local.commit()
+                assert len(seen)==2;mx_phase_checks+=1
+                with lease.transaction(read_only=True) as p:
+                    assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;mx_phase_checks+=1
+                    assert [tuple(r) for r in p.execute("SELECT email,domain,mx_status,source,provider_skipped FROM crm_qev_mx_audit WHERE domain=%s ORDER BY id",("mx-phase.example.invalid",))]==[tuple(r) for r in local.execute("SELECT email,domain,mx_status,source,provider_skipped FROM crm_qev_mx_audit WHERE domain=? ORDER BY id",("mx-phase.example.invalid",))];mx_phase_checks+=1
+                    assert p.execute("SELECT count(*) FROM crm_qev_api_audit WHERE email=%s",(addr,)).fetchone()[0]==0;mx_phase_checks+=1
+                original=QEV._persist_mx_observation
+                def failed_write(repo,cache,audit):
+                    original(repo,cache,audit)
+                    raise RuntimeError("fixture observation rollback")
+                with patch.object(QEV,"_persist_mx_observation",side_effect=failed_write):
+                    try:QEV._mx_session_phase(lease,"rollback@mx-phase-rollback.example.invalid",resolver=dns_fixture)
+                    except RuntimeError as exc:
+                        assert str(exc)=="fixture observation rollback";mx_phase_checks+=1
+                    else:raise AssertionError("Failed observation silently accepted")
+                with lease.transaction(read_only=True) as p:
+                    assert p.execute("SELECT count(*) FROM crm_qev_mx_domains WHERE domain=%s",("mx-phase-rollback.example.invalid",)).fetchone()[0]==0;mx_phase_checks+=1
+                    assert p.execute("SELECT count(*) FROM crm_qev_mx_audit WHERE domain=%s",("mx-phase-rollback.example.invalid",)).fetchone()[0]==0;mx_phase_checks+=1
+                assert mx_conn.info.transaction_status==TransactionStatus.IDLE;mx_phase_checks+=1
+            lease._active=False
+        print(json.dumps({"qev_mx_phase_boundary_checks":mx_phase_checks}),flush=True)
         nocase_checks=0
         with admin.transaction():
             admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
