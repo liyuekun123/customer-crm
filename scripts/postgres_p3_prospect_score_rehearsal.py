@@ -1665,6 +1665,52 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;intake_progress_checks+=1
         local.commit()
         print(json.dumps({"intake_progress_database_checks":intake_progress_checks}),flush=True)
+        admission_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=ProviderAuditRepository(admin,dialect="postgresql")
+            sqrepo=ProviderAuditRepository(local,dialect="sqlite")
+            def compare_admission(cid,cap):
+                def budget(c,r,owner):
+                    return PCR._provider_research_budget_from_config(c,stamp,owner_user_id=owner,
+                        usage_breakdown=False,repository=r,configuration=(True,True,cap))
+                customer=dict(repo.row("post_customer",cid))
+                with patch.object(PROCUREMENT,"enabled",return_value=True),patch.object(DEPENDENCY,"enabled",return_value=True):
+                    a=PCR._admission_and_context(admin,customer,stamp,repository=repo,
+                        budget_for_owner=lambda o:budget(admin,repo,o))
+                    with patch.object(PCR,"_provider_research_budget",side_effect=lambda c,t,owner_user_id=None:budget(c,sqrepo,owner_user_id)):
+                        b=PCR._admission_and_context(local,dict(sqrepo.row("post_customer",cid)),stamp)
+                assert a==b,(a,b)
+                return a
+            cid="ADMISSION-SYN"
+            both("INSERT INTO customers(id,name,domain,country,owner_user_id) VALUES(?,?,?,?,?)",
+                (cid,"Fixture Compounder","admission.example.invalid","India",MS.ALEX_ID))
+            a=compare_admission(cid,100)
+            assert a[0] is None and not a[1] and a[2]["public_company"]["name"]=="Fixture Compounder";admission_checks+=1
+            assert repo.row("procurement_row",cid) is None;admission_checks+=1
+            a=compare_admission(cid,0)
+            assert a[0]["action"]=="deferred" and a[0]["provider_budget"]["reason"]=="daily_budget_exhausted" and a[2] is None;admission_checks+=1
+            assert dict(repo.row("procurement_row",cid))==dict(sqrepo.row("procurement_row",cid));admission_checks+=1
+            assert repo.row("procurement_row",cid)["attempt_count"]==0;admission_checks+=1
+            cid="ADMISSION-INTAKE"
+            both("INSERT INTO customers(id,name,domain,owner_user_id,excluded,source_primary) VALUES(?,?,?,?,?,?)",
+                (cid,"Fixture Intake","intake-admission.example.invalid",MS.ALEX_ID,1,"Customer Intake"))
+            both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,updated_at) VALUES(?,?,?,?)",(cid,"pending",stamp,stamp))
+            a=compare_admission(cid,0)
+            assert a[0]["action"]=="business_evidence_wait" and a[0]["reason"]=="intake_link_unverified" and a[2] is None;admission_checks+=1
+            assert dict(repo.row("procurement_row",cid))==dict(sqrepo.row("procurement_row",cid));admission_checks+=1
+            assert admin.execute("SELECT stage FROM crm_intake_trial_jobs WHERE customer_id=%s",(cid,)).fetchone()[0]=="category_evidence_waiting";admission_checks+=1
+            customer=dict(repo.row("post_customer",cid))
+            try:PCR._admission_and_context(admin,customer,stamp,repository=repo)
+            except ValueError:admission_checks+=1
+            else:raise AssertionError("Missing PG budget contract accepted")
+            try:PCR._admission_and_context(admin,customer,stamp,repository=sqrepo)
+            except ValueError:admission_checks+=1
+            else:raise AssertionError("Cross-connection admission repository accepted")
+            assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id LIKE 'ADMISSION-%'").fetchone()[0]==0;admission_checks+=1
+            assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id LIKE 'ADMISSION-%'").fetchone()[0]==0;admission_checks+=1
+        local.commit()
+        print(json.dumps({"procurement_admission_context_checks":admission_checks}),flush=True)
         # Read-only original Intake receipt projection, with an isolated
         # explicit directory. Never recover or archive a provider receipt.
         import email_ai_provider as AIP

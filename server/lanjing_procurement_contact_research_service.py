@@ -1453,9 +1453,6 @@ def _merge_research_lead_audit(existing_json, latest_coverage, latest_findings):
 
 def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,diagnostic=None):
     """Research only; never changes existing email, scheduled job or approval."""
-    import dispatch_dependency_state as DS
-    from prospect_promotion_repository import PromotionRepository
-    repo=PromotionRepository(conn,dialect="sqlite")
     diagnostic=diagnostic if diagnostic is not None else {}
     diagnostic.update(phase="schema_and_selection",customer_id=None)
     ensure_schema(conn)
@@ -1469,40 +1466,61 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         return {"action":"idle","research_only":True,"sent":False}
     customer=dict(customer_row)
     diagnostic.update(phase="admission_and_context",customer_id=customer["id"])
-    import procurement_schedule_policy as SCHED
-    manual=customer["id"] in SCHED.manual_requests(conn,now)
-    import prospect_procurement_first_v3 as STAGE
-    if STAGE.enabled() and not manual and STAGE.linked(conn,customer["id"]):
-        stage=STAGE.assessment(conn,customer["id"])
-        recovery=repo._lookup("research_recovery_active",*(customer["id"],)).fetchone() if STAGE.table(conn,"crm_contact_recovery_jobs") else None
-        if stage["state"]=="buyer_route_ready" and not recovery:
-            next_due=(dt.datetime.fromisoformat(now)+dt.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
-            repo._lookup("research_reuse_buyer",*(customer["id"],VERSION,next_due,now,now))
-            conn.commit()
-            return {"action":"reused_verified_buyer_route","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False}
-    import lanjing_intake_dependency_recovery as DEP
-    if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
-        e=DEP.business_evidence(conn,customer["id"])
-        if not e["ready"]:
-            # Existing independently approved card route remains a draft-only
-            # exception, not a grant to spend procurement AI without evidence.
-            SCHED.defer(conn,customer["id"],now,e["reason"],SCHED.next_day(now))
-            repo._lookup("research_intake_wait",*(now,customer["id"]))
-            conn.commit()
-            return {"action":"business_evidence_wait","customer_id":customer["id"],"reason":e["reason"],"provider_called":False,"sent":False}
-    admission=SCHED.reserve_budget(_provider_research_budget(conn,now,owner_user_id=customer.get("owner_user_id")),manual)
-    if not admission["eligible"]:
-        due=SCHED.next_day(now)
-        SCHED.defer(conn,customer["id"],now,admission["reason"],due)
-        conn.commit()
-        return {"action":"deferred","customer_id":customer["id"],"provider_budget":admission,
-                "next_due_at":due,"research_only":True,"sent":False,"provider_called":False}
+    early,manual,context=_admission_and_context(conn,customer,now)
+    conn.commit()
+    if early is not None:return early
     original_name=customer["name"]
-    context=RESEARCH_CONTEXT.compact_context(conn,customer)
     # Identity first. Product-grade labels such as 'ao-168' MUST NOT become
     # search terms. Official-domain evidence can furnish a research alias,
     # but never silently renames a production CRM customer.
-    conn.commit()
+    return _research_admitted_customer(conn,customer,original_name,context,now,manual,
+        search_fn=search_fn,fetch_fn=fetch_fn,provider_fn=provider_fn,diagnostic=diagnostic)
+
+
+def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=None,receipt_root=None):
+    """Original pre-research decisions; caller owns transaction and Worker lock."""
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Admission repository connection mismatch")
+    kw={"repository":repo} if repository is not None else {}
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        if budget_for_owner is None:raise ValueError("Explicit admission budget contract required")
+    budget_for_owner=budget_for_owner or (lambda owner:_provider_research_budget(conn,now,owner_user_id=owner))
+    import procurement_schedule_policy as SCHED
+    manual=customer["id"] in SCHED.manual_requests(conn,now,**kw)
+    import prospect_procurement_first_v3 as STAGE
+    if STAGE.enabled() and not manual and STAGE.linked(conn,customer["id"],**kw):
+        stage=STAGE.assessment(conn,customer["id"],**kw)
+        recovery=repo._lookup("research_recovery_active",*(customer["id"],)).fetchone() if STAGE.table(conn,"crm_contact_recovery_jobs",**kw) else None
+        if stage["state"]=="buyer_route_ready" and not recovery:
+            next_due=(dt.datetime.fromisoformat(now)+dt.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+            repo._lookup("research_reuse_buyer",*(customer["id"],VERSION,next_due,now,now))
+            return {"action":"reused_verified_buyer_route","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False},manual,None
+    import lanjing_intake_dependency_recovery as DEP
+    if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
+        e=DEP.business_evidence(conn,customer["id"],**kw,**({"receipt_root":receipt_root} if repo.index else {}))
+        if not e["ready"]:
+            # Existing independently approved card route remains a draft-only
+            # exception, not a grant to spend procurement AI without evidence.
+            SCHED.defer(conn,customer["id"],now,e["reason"],SCHED.next_day(now),**kw)
+            repo._lookup("research_intake_wait",*(now,customer["id"]))
+            return {"action":"business_evidence_wait","customer_id":customer["id"],"reason":e["reason"],"provider_called":False,"sent":False},manual,None
+    admission=SCHED.reserve_budget(budget_for_owner(customer.get("owner_user_id")),manual)
+    if not admission["eligible"]:
+        due=SCHED.next_day(now)
+        SCHED.defer(conn,customer["id"],now,admission["reason"],due,**kw)
+        return {"action":"deferred","customer_id":customer["id"],"provider_budget":admission,
+                "next_due_at":due,"research_only":True,"sent":False,"provider_called":False},manual,None
+    return None,manual,RESEARCH_CONTEXT.compact_context(conn,customer,**kw)
+
+
+def _research_admitted_customer(conn,customer,original_name,context,now,manual,*,search_fn,fetch_fn,provider_fn,diagnostic):
+    import dispatch_dependency_state as DS
+    import procurement_schedule_policy as SCHED
+    from prospect_promotion_repository import PromotionRepository
+    repo=PromotionRepository(conn,dialect="sqlite")
     if RESEARCH_CONTEXT.suspicious_name(original_name):
         identity=_resolve_official_identity(customer,fetch_fn=fetch_fn)
         if identity.get("status")!="official_alias_for_research":
