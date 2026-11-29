@@ -463,18 +463,19 @@ def _wrong_employee_sender_in_ai_body(body: str, sender: dict | None,
     )
 
 
-def _intake_sellable_offer_hints(conn, customer, catalog):
+def _intake_sellable_offer_hints(conn, customer, catalog,*,repository=None):
     """Intake product is a tentative supplier topic, NEVER evidence of buyer usage."""
     if not callable(getattr(conn, "execute", None)):
         return []
     try:
-        rows=conn.execute(
+        rows=repository.intake_offer_rows(customer["id"]) if repository is not None else conn.execute(
             """SELECT products_json FROM crm_customer_intake
                WHERE customer_id=? AND source IN ('external_agent','manual_quick')
                  AND status IN ('created_hold','existing')
                ORDER BY created_at DESC LIMIT 5""",
             (customer["id"],)).fetchall()
     except Exception:
+        if repository is not None:raise
         return []
     result=[]
     seen=set()
@@ -595,82 +596,10 @@ def _technical_supplier_hypothesis_offers(conn, customer, catalog):
 
 from ai_mail_validation_log import audited as _audit_ai_mail
 @_audit_ai_mail("verified_first_touch_copy")
-def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
-                         rejection_info=None, parallel_recipient=False,
-                         trial_inquiry_mode=False):
-    """Customer-specific language only; Provider cannot qualify or approve.
-
-    The caller runs this before BEGIN IMMEDIATE and at most once per cycle.
-    AI failure or uncertainty leaves the customer in the research/retry queue;
-    no generic or fixed template email may enter human review.
-    """
-    provider=AIP.provider_status()
-    if AIP.quota_wait_state("generate_initial_outreach_v1"):
-        return None,None,"provider_quota_wait"
-    if (not provider.get("callable") or provider.get("mode") in
-            ("fake","disabled","off","none")):
-        return None,None,"provider_unavailable"
-    warm_context=warm_context or {}
-    # Specialized authorized replacement and parallel-contact workflows
-    # retain their own duplicate/capacity/lifecycle decisions; they still
-    # require the live recipient and sender to be valid before writing.
-    if callable(getattr(conn,"execute",None)):
-        import email_generation_preflight as PRE
-        admission=PRE.new_first_touch(conn,customer,contact,parallel=True,
-            check_generic=False,check_capacity=False,check_lifecycle=False,
-            explicit_parallel_owner_action=parallel_recipient)
-        if not admission["allowed"]:
-            if rejection_info is not None:rejection_info["reasons"]=admission.get("reasons") or [admission["blocked"]]
-            return None,None,admission["blocked"]
-    from lanjing_historical_referral_intelligence import (
-        provider_history_pack,recipient_block,
-    )
-    historical=warm_context.get("full_historical_relationship")
-    if not historical:
-        # Do not use the company classification in place of the immutable
-        # complete customer relationship ledger. A missing archive is NOT a
-        # reason to fall back to a generic 'who handles purchasing' message.
-        try:
-            # This is the Lanjing prospect lane, including genuinely NEW
-            # clients with no old Luoke ID. The legacy _facts() default
-            # require_link=True silently blocked their Provider drafts with
-            # historical_context_unavailable even after a verified recipient
-            # passed the contact review. Still reconcile any real historical
-            # match and restrictions when one exists.
-            checked,archive=FIRST._facts(
-                conn,customer["id"],contact.get("email") or "",
-                require_link=False)
-            from lanjing_historical_referral_intelligence import (
-                recipient_block,relationship_first_touch_block)
-            if recipient_block(archive,
-                   company_domain=checked.get("domain") or "",
-                   to_addr=contact.get("email") or ""):
-                return None,None,"historical_referral_already_completed"
-            if relationship_first_touch_block(
-                    conn,checked,archive,contact.get("email") or ""):
-                return None,None,"historical_referral_already_completed"
-            historical=provider_history_pack(
-                archive,company_domain=checked.get("domain") or "")
-        except Exception:
-            return None,None,"historical_context_unavailable"
-    elif (historical.get("explicit_customer_referral") or {}).get("known"):
-        known=historical["explicit_customer_referral"]
-        permitted={x["email"] for x in known.get("targets",[])}
-        if str(contact.get("email") or "").lower() not in permitted:
-            # A *newer independently verified* named Lanjing buyer can
-            # supersede a restricted old Luoke referral. Verify via the
-            # shared cross-company resolver, never prompt-only reasoning.
-            try:
-                from lanjing_historical_referral_intelligence import relationship_first_touch_block
-                checked,archive=FIRST._facts(
-                    conn,customer["id"],contact.get("email") or "",
-                    require_link=False)
-                blocked=relationship_first_touch_block(
-                    conn,checked,archive,contact.get("email") or "")
-            except Exception:
-                return None,None,"historical_context_unavailable"
-            if blocked:
-                return None,None,"historical_referral_already_completed"
+def prepare_copy_context(conn,customer,contact,*,historical,warm_context,parallel_recipient=False,trial_inquiry_mode=False,rejection_info=None,repository=None):
+    """Shared original COPY strategy; PG recovery uses the non-trial parallel lane."""
+    if repository is not None and (repository.conn is not conn or trial_inquiry_mode):
+        raise PermissionError("Unsupported COPY strategy repository or trial lane")
     # An old internal product match is not proof of a buyer's demand.
     # Without documented quotation/sample continuity, introduce only broad
     # currently sellable families; do not invite invented grade claims.
@@ -684,7 +613,7 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
     # the category or redirect voluntarily. Generic switchboard mailboxes
     # alone should receive referral-led copy.
     gateway=not bool(str(contact.get("name") or "").strip())
-    company_policy=LBC.provider_context(conn,technical=False)
+    company_policy=LBC.provider_context(conn,technical=False,**({"repository":repository} if repository is not None else {}))
     # A product visible in the seller's catalog plus a documented website
     # application match is a permitted *offer*, NOT evidence of buyer demand.
     # Never let a generic company classification authorize a specific grade.
@@ -748,7 +677,7 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
         import first_touch_evidence_brief as COPY_BRIEF
         application_options=COPY_BRIEF.select_intro_offer_options(
             application_options,warm_context.get("official_application_terms") or [])
-    preselected_offers=_intake_sellable_offer_hints(conn,customer,catalog)
+    preselected_offers=_intake_sellable_offer_hints(conn,customer,catalog,**({"repository":repository} if repository is not None else {}))
     import first_touch_catalog_supply_offers as PORTFOLIO
     portfolio_offers=(PORTFOLIO.provider_options(conn,customer["id"],catalog)
                       if trial_inquiry_mode and callable(getattr(conn,"execute",None))
@@ -779,12 +708,12 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
     import multi_sales_email_policy as PERSONAL_SENDER
     try:
         sender=(
-            PERSONAL_SENDER.ai_sender_context(conn,customer["id"])
+            PERSONAL_SENDER.ai_sender_context(conn,customer["id"],**({"repository":repository.identity_store} if repository is not None else {}))
             if callable(getattr(conn,"execute",None)) else None)
     except Exception as exc:
         if rejection_info is not None:
             rejection_info["sender_error"]=type(exc).__name__
-        return None,None,"employee_sender_identity_not_ready"
+        return None
     binding=({k:sender[k] for k in
               ("user_id","mailbox_account_id","signature_hash")}
              if sender else None)
@@ -813,14 +742,15 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
                 "subject":str(item["subject"] or "")[:160],
                 "sent_at":str(item["sent_at"] or "")[:30],
                 "new_named_recipient_previously_received_this":False,
-            } for item in conn.execute(
+            } for item in (repository.prior_company_outbound(customer["id"],str(contact.get("email") or "").strip().lower()) if repository is not None else conn.execute(
                 """SELECT to_addr,subject,sent_at FROM email_outbox
                    WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
                      AND sent_at IS NOT NULL AND lower(trim(to_addr))<>?
                    ORDER BY sent_at DESC LIMIT 5""",
                 (customer["id"],str(contact.get("email") or "").strip().lower())
-            ).fetchall()]
+            ).fetchall())]
         except Exception:
+            if repository is not None:raise
             prior_company_outbound=[]
     context={
         **writer_identity,
@@ -1219,7 +1149,7 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
     if callable(getattr(conn,"execute",None)):
         import shared_business_evidence as SHARED
         if SHARED.enabled():
-            context["independent_business_evidence"]=SHARED.context(conn,customer)
+            context["independent_business_evidence"]=SHARED.context(conn,customer,**({"repository":repository.shared} if repository is not None else {}))
             context["constraints"].append("Independent company profile evidence is separate from official website, buying intent, recipient identity and mailbox evidence. Use only verified original operations as category context; do not claim a current purchase, exact grade use, or that we viewed their official website.")
     # Internal advisory: compare independently sourced buyer signals BEFORE
     # choosing a product. This is not a SKU approval gate, nor a purchase claim.
@@ -1228,7 +1158,7 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
         conn,customer,offerable_products,
         official_evidence=context.get("evidence"),
         application_fit_options=context.get("application_fit_options"),
-        preselected=preselected_offers,stage="first_touch")
+        preselected=preselected_offers,stage="first_touch",**({"repository":repository} if repository is not None else {}))
     context["buyer_product_decision"]=product_decision
     context["constraints"].append(
         "Before drafting, compare buyer_product_decision.primary_product with "
@@ -1242,17 +1172,17 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
         "actual buyer request may justify a different authorized product. "
         "Record the actual rationale in draft_strategy/personalization_basis; "
         "never paste scores or reasoning into customer-facing mail.")
-    # Central rejection cache shared by ALL first-touch entrypoints:
-    # activation, official contact, bounced-recipient recovery and other
-    # delegated workers. A lane-specific guard alone cannot stop another
-    # workflow from buying the same rejected text on each scheduler tick.
+    return context, sender, binding, catalog, intro_only, offerable_products, preselected_offers, portfolio_offers, application_options, technical_hypothesis_offers, grade_decisions, recipient_grade_verified, category_only_families, allowed_codes, priority_codes, product_decision, gateway
+
+
+_CURRENT_COPY_MODEL=object()
+
+def copy_context_digest(conn,customer,contact,historical,prepared,*,repository=None,model=_CURRENT_COPY_MODEL):
     import provider_efficiency_guard as EFFICIENCY
     import provider_skill_retrieval as SKILL_SOURCES
-    shared_task="generate_initial_outreach_v1:central_copy_gate"
-    # Some historical unit fixtures pass None/sentinel instead of an SQL
-    # connection; production workers always supply a real database handle.
     guard_active=callable(getattr(conn,"execute",None))
-    copy_digest=EFFICIENCY.evidence_digest(
+    (context, sender, binding, catalog, intro_only, offerable_products, preselected_offers, portfolio_offers, application_options, technical_hypothesis_offers, grade_decisions, recipient_grade_verified, category_only_families, allowed_codes, priority_codes, product_decision, gateway)=prepared
+    return EFFICIENCY.evidence_digest(
         {**customer,"updated_at":None},{**contact,"verified_at":None},{
             "history":historical,
             "allowed_products":offerable_products,
@@ -1266,11 +1196,337 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
             "personal_continuity":context.get("personal_continuity"),
             "gateway":gateway,"strategy":context.get("strategy"),
             "sender_binding":binding,
-        },prompt_version=VERSION,model=AIP.current_model(),
-        seller_catalogue_revision=(EFFICIENCY.seller_catalogue_revision(conn)
+        },prompt_version=VERSION,model=AIP.current_model() if model is _CURRENT_COPY_MODEL else model,
+        seller_catalogue_revision=(EFFICIENCY.seller_catalogue_revision(conn,**({"repository":repository} if repository is not None else {}))
                                    if guard_active else None),
         skill_source_revision=SKILL_SOURCES.source_revision(
             AIP.LBC.SKILL_PATHS))
+
+
+def review_copy_proposal(conn,customer,contact,proposal,prepared,*,historical,warm_context,trial_inquiry_mode=False,rejection_info=None,copy_digest=None,record_yield=True,repository=None):
+    """Original COPY post-Provider review; caller may own the yield transaction."""
+    (context, sender, binding, catalog, intro_only, offerable_products, preselected_offers, portfolio_offers, application_options, technical_hypothesis_offers, grade_decisions, recipient_grade_verified, category_only_families, allowed_codes, priority_codes, product_decision, gateway)=prepared
+    company_policy=context["luoke_business_context"]
+    commercial_brief=context["commercial_writing_brief"]
+    import buyer_product_decision_service as BUYER_DECISION
+    import first_touch_commercial_writing as COMMERCIAL
+    import first_touch_grade_confidence as GRADE_CONF
+    import first_touch_catalog_supply_offers as PORTFOLIO
+    import provider_efficiency_guard as EFFICIENCY
+    shared_task="generate_initial_outreach_v1:central_copy_gate"
+    guard_active=record_yield and callable(getattr(conn,"execute",None))
+    subject=str(proposal.get("suggested_subject") or "").strip()
+    model_subject=subject
+    import first_touch_subject_policy as SUBJECT
+    subject,rewritten=SUBJECT.supplier_subject(
+        subject,evidence=context.get("evidence"))
+    if rejection_info is not None:
+        rejection_info["subject_editorial_advisories"]=(
+            SUBJECT.subject_quality_advisories(subject))
+    if rewritten and rejection_info is not None:
+        rejection_info["subject_review"]="misleading_buyer_voice_corrected"
+        rejection_info["provider_subject_original"]=model_subject[:165]
+    body=str(proposal.get("suggested_body") or "").strip()
+    if (not warm_context.get("personal_continuity")
+            and _wrong_employee_sender_in_ai_body(body,sender,customer)):
+        if rejection_info is not None:
+            rejection_info["reasons"]=["wrong_employee_sender_in_ai_body"]
+        return None,None,"provider_copy_rejected"
+    # Provider prompts are not a sufficient safeguard: a fluent reply may
+    # STILL ignore a completed old referral. Refuse to queue such copy.
+    referral_known=(historical.get("explicit_customer_referral") or {}
+                    ).get("known",False)
+    repeats_referral=bool(re.search(
+        r"(?:connect|introduce|refer|point\s+me\s+to|put\s+me\s+in\s+touch)"
+        r".{0,130}(?:purchas|procure|sourc|responsible|right\s+person|colleague)"
+        r"|(?:who|which\s+colleague).{0,85}(?:handles|responsible)"
+        r".{0,75}(?:purchas|procure|sourc)",
+        body,re.I|re.S))
+    violations=[]
+    if (trial_inquiry_mode and warm_context.get(
+            "business_scope_quality_redraft") is True):
+        import first_touch_business_quality as BUSINESS_COPY
+        if rejection_info is not None:
+            rejection_info["business_scope_style_advisories"]=(
+                BUSINESS_COPY.quality_errors(
+                    subject,body,warm_context.get("business_scope") or {}))
+        # These are style/relevance suggestions, not a reason to reject
+        # a truthful email with a different natural English sentence.
+    if not isinstance(proposal,dict):violations.append("invalid_provider_result")
+    # The owner retired mandatory referral boilerplate on 2026-11-11.
+    # A named technical/commercial person can receive a respectful direct
+    # first introduction even before their exact purchasing role is
+    # confirmed. Keep referral as optional writing guidance, not an
+    # independent approval blocker. Product claims, DNC, supplier identity
+    # and grade authorization remain hard requirements.
+    # Model self-rated confidence is not an independent fact check.
+    # Never stall a truthful supplier introduction for a low subjective
+    # number: the separate source, SKU and contact gates own that risk.
+    if rejection_info is not None:
+        try:
+            reported=float(proposal.get("confidence"))
+            if reported<0.75:
+                rejection_info["provider_low_self_confidence_advisory"]=reported
+        except (TypeError,ValueError):
+            pass
+    if referral_known and repeats_referral and rejection_info is not None:
+        rejection_info.setdefault("semantic_advisories",[]).append(
+            "possible_repeated_procurement_referral")
+    hard_risks,soft_risks=_risk_review(proposal.get("risk_flags"))
+    if hard_risks:
+        violations.append("provider_hard_risk_flags")
+        if rejection_info is not None:
+            rejection_info["provider_hard_risks"]=[
+                str(x)[:150] for x in hard_risks[:4]]
+    if rejection_info is not None and soft_risks:
+        rejection_info["advisory_risk_flags"]=soft_risks[:5]
+    import first_touch_focus_policy as FOCUS
+    # '紫外线吸收剂' is a product FAMILY, not a precise grade code.
+    # Whitelist only independently authorized families or exact SKUs.
+    # The separate body/subject grade detector remains mandatory.
+    # Task shortlist is NON-EXCLUSIVE; only the actual seller catalogue
+    # can disallow a grade. Category-only and newly useful real SKUs are
+    # legitimate supplier statements even without buyer SKU evidence.
+    invalid_focus=FOCUS.rejected_focus_entries(
+        proposal.get("focus_products") or [],
+        authorized_codes=set(catalog),
+        authorized_families=category_only_families)
+    if invalid_focus:
+        violations.append("unapproved_focus_grade")
+    # Numeric-grade regex alone misses UV-P, 3988 and 6PPD. Scan the
+    # sellable catalogue and known specialty spellings so a Provider
+    # cannot hide an unauthorized SKU in the BODY with focus_products=[].
+    copy_text=subject+" "+body
+    mentioned_codes=set(_UNSUPPORTED_PRODUCT_CODE.findall(copy_text))
+    extra_codes=(set(catalog)|{"UV-P","3988","6PPD"})
+    mentioned_codes.update(code for code in extra_codes
+        if (len(code)>=3 and
+            (any(ch.isdigit() for ch in code) or "-" in code or
+             code in {"BDP","DBDPE","HPCTP","MCA","APP"}) and
+            re.search(r"(?<![A-Za-z0-9])"+re.escape(code)+
+                      r"(?![A-Za-z0-9])",copy_text,re.I)))
+    if any(str(code).upper() not in allowed_codes
+           for code in mentioned_codes):
+        violations.append("unknown_product_not_in_lanjing_catalogue")
+    # Keep only minimal transport sanity bounds, not a writing template.
+    if not subject or len(subject)>998:violations.append("invalid_subject_transport")
+    if not body or len(body)>20000:violations.append("invalid_body_transport")
+    if (not warm_context.get("personal_continuity")
+            and _UNSAFE_COLD_COPY.search(subject+" "+body)
+            and rejection_info is not None):
+        rejection_info.setdefault("semantic_advisories",[]).append(
+            "possible_unsupported_historical_claim")
+    # No lexical buyer-demand gate. Distinguishing actual purchase claims
+    # from natural inquiries requires contextual evidence, not keywords.
+    # The AI factual review can advise human approvers; independently
+    # verifiable SKU, false company identity and DNC controls remain.
+    # Owner removed the mandatory CRM-application-keyword gate (2026-11-11).
+    # The writer can choose a better evidenced angle after its own research;
+    # stale extracted terms must not force the body back into an old profile.
+    violations.extend("business_integrity:"+str(e)[:75]
+                      for e in LBC.validate_customer_facing_text(
+                          subject+"\n"+body,
+                          task_allowed_products=offerable_products,
+                          sellable_products=(company_policy.get(
+                              "product_policy") or {}).get(
+                                  "sellable_product_catalog") or [],
+                          allow_verified_personal_transition=bool(
+                              warm_context.get("personal_continuity"))))
+    if (not warm_context.get("personal_continuity") and
+            re.search(r"\bLuoke\b|洛可化工",subject+"\n"+body,re.I)):
+        # Historical CRM access does not prove a personal relationship.
+        # The model may not claim a prior-employer association in a
+        # genuine Lanjing cold first-touch without verified continuity.
+        violations.append("unverified_legacy_brand_relationship")
+    violations.extend("copy_policy:"+str(e)[:75]
+                      for e in FIRST.copy_errors(subject,body))
+    if violations:
+        if rejection_info is not None:
+            rejection_info["reasons"]=violations[:12]
+        if guard_active:
+            EFFICIENCY.mark(conn,customer["id"],copy_digest,
+                "provider_copy_rejected",reason=",".join(violations[:9]),
+                task_name=shared_task)
+        return None,None,"provider_copy_rejected"
+    # Actual provider output may correctly supersede a tie in the
+    # pre-model ranking. Freeze the true drafted product and a clearly
+    # attributed (not yet independently verified) source explanation.
+    # Freeze the actual drafted SELLER code even when it was absent from
+    # the advisory prescreened shortlist. Otherwise the UI misleadingly
+    # reports "no specific grade" for a real catalogue product the model
+    # legitimately introduced.
+    audit_products=list(offerable_products)
+    seen_audit={str(x.get("code") or "").upper() for x in audit_products}
+    try:
+        live=LBC.allowed_products(conn,repository=repository) if repository is not None else LBC.allowed_products(conn) if guard_active else list(catalog.values())
+        code_index=LBC._product_index(live)
+        mentioned={
+            code_index[public] for public in
+            LBC.product_mentions(subject+" "+body) if public in code_index}
+        for x in live:
+            code=str(x.get("code") or "").upper()
+            if code in mentioned and code not in seen_audit:
+                audit_products.append(x)
+                seen_audit.add(code)
+        normalized=dict(proposal)
+        normalized["focus_products"]=[
+            code_index.get(str(code or "").strip().upper().replace(" ","-"),
+                           str(code or "").strip().upper())
+            for code in proposal.get("focus_products") or []]
+    except Exception:
+        audit_products=list(offerable_products)
+        normalized=proposal
+    final_product_decision=BUYER_DECISION.reconcile_model_choice(
+        product_decision,normalized,subject=subject,body=body,
+        allowed_products=audit_products)
+    # Style observations aid subsequent human review, but are NOT extra
+    # barriers that permanently stall otherwise safe first-touch drafts.
+    if rejection_info is not None:
+        rejection_info["commercial_writing_review"]={
+            "version":COMMERCIAL.VERSION,
+            "recipient_role":commercial_brief["recipient_role"],
+            "single_commercial_goal":commercial_brief["single_commercial_goal"],
+            "advisories":COMMERCIAL.quality_advisories(
+                subject,body,role=commercial_brief["recipient_role"])
+        }
+    if rejection_info is not None:
+        rejection_info["provider_research"] = proposal.get("research")
+        rejection_info["provider_audit"] = proposal.get("_provider_audit")
+        rejection_info["buyer_product_decision"] = final_product_decision
+        rejection_info["buyer_product_provider_strategy"] = str(
+            proposal.get("draft_strategy") or "")[:700]
+        rejection_info["grounded_copy_evidence"]={
+            "official_application_terms":context.get("official_application_terms") or [],
+            "seller_offer_candidates":[x["code"] for x in
+                preselected_offers+portfolio_offers+application_options+technical_hypothesis_offers],
+            "supplier_catalog_portfolio_policy":(PORTFOLIO.VERSION
+                if portfolio_offers else None),
+            "supplier_catalog_portfolio_codes":[x["public_grade"]
+                for x in portfolio_offers],
+            "preselected_offer_policy":"owner_intake_tentative_supplier_offer_v1",
+            "preselected_offer_codes":[x["code"] for x in preselected_offers],
+            "technical_hypothesis_offer_codes":[
+                x["code"] for x in technical_hypothesis_offers],
+            "source_quality":context.get("research_evidence_quality"),
+            "quality_gate":"business_integrity_without_application_keyword_gate",
+            "buyer_purchase_confirmed":False,
+            "evidence_confidence_policy":(
+                GRADE_CONF.VERSION if trial_inquiry_mode else None),
+            "minimum_grade_confidence":(
+                GRADE_CONF.MIN_GRADE_CONFIDENCE if trial_inquiry_mode else None),
+            "grade_decisions":grade_decisions[:12],
+            "offered_grade_codes":[x["code"] for x in
+                preselected_offers+portfolio_offers+application_options+technical_hypothesis_offers],
+            "recipient_grade_role_verified":recipient_grade_verified,
+            "recipient_route":("named_direct_commercial"
+                if contact.get("name") else "company_gateway_referral"),
+            "category_only_families":category_only_families,
+            "business_scope_quality_revision":(
+                "business_scope_quality_redraft_v2"
+                if warm_context.get("business_scope_quality_redraft")
+                else None),
+        }
+    if guard_active:
+        EFFICIENCY.mark(conn,customer["id"],copy_digest,
+            "accepted",reason="copy_gate_passed_pending_crm_approval_checks",
+            task_name=shared_task)
+    return subject,body,"ai_provider"
+
+
+def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
+                         rejection_info=None, parallel_recipient=False,
+                         trial_inquiry_mode=False):
+    """Customer-specific language only; Provider cannot qualify or approve.
+
+    The caller runs this before BEGIN IMMEDIATE and at most once per cycle.
+    AI failure or uncertainty leaves the customer in the research/retry queue;
+    no generic or fixed template email may enter human review.
+    """
+    provider=AIP.provider_status()
+    if AIP.quota_wait_state("generate_initial_outreach_v1"):
+        return None,None,"provider_quota_wait"
+    if (not provider.get("callable") or provider.get("mode") in
+            ("fake","disabled","off","none")):
+        return None,None,"provider_unavailable"
+    warm_context=warm_context or {}
+    # Specialized authorized replacement and parallel-contact workflows
+    # retain their own duplicate/capacity/lifecycle decisions; they still
+    # require the live recipient and sender to be valid before writing.
+    if callable(getattr(conn,"execute",None)):
+        import email_generation_preflight as PRE
+        admission=PRE.new_first_touch(conn,customer,contact,parallel=True,
+            check_generic=False,check_capacity=False,check_lifecycle=False,
+            explicit_parallel_owner_action=parallel_recipient)
+        if not admission["allowed"]:
+            if rejection_info is not None:rejection_info["reasons"]=admission.get("reasons") or [admission["blocked"]]
+            return None,None,admission["blocked"]
+    from lanjing_historical_referral_intelligence import (
+        provider_history_pack,recipient_block,
+    )
+    historical=warm_context.get("full_historical_relationship")
+    if not historical:
+        # Do not use the company classification in place of the immutable
+        # complete customer relationship ledger. A missing archive is NOT a
+        # reason to fall back to a generic 'who handles purchasing' message.
+        try:
+            # This is the Lanjing prospect lane, including genuinely NEW
+            # clients with no old Luoke ID. The legacy _facts() default
+            # require_link=True silently blocked their Provider drafts with
+            # historical_context_unavailable even after a verified recipient
+            # passed the contact review. Still reconcile any real historical
+            # match and restrictions when one exists.
+            checked,archive=FIRST._facts(
+                conn,customer["id"],contact.get("email") or "",
+                require_link=False)
+            from lanjing_historical_referral_intelligence import (
+                recipient_block,relationship_first_touch_block)
+            if recipient_block(archive,
+                   company_domain=checked.get("domain") or "",
+                   to_addr=contact.get("email") or ""):
+                return None,None,"historical_referral_already_completed"
+            if relationship_first_touch_block(
+                    conn,checked,archive,contact.get("email") or ""):
+                return None,None,"historical_referral_already_completed"
+            historical=provider_history_pack(
+                archive,company_domain=checked.get("domain") or "")
+        except Exception:
+            return None,None,"historical_context_unavailable"
+    elif (historical.get("explicit_customer_referral") or {}).get("known"):
+        known=historical["explicit_customer_referral"]
+        permitted={x["email"] for x in known.get("targets",[])}
+        if str(contact.get("email") or "").lower() not in permitted:
+            # A *newer independently verified* named Lanjing buyer can
+            # supersede a restricted old Luoke referral. Verify via the
+            # shared cross-company resolver, never prompt-only reasoning.
+            try:
+                from lanjing_historical_referral_intelligence import relationship_first_touch_block
+                checked,archive=FIRST._facts(
+                    conn,customer["id"],contact.get("email") or "",
+                    require_link=False)
+                blocked=relationship_first_touch_block(
+                    conn,checked,archive,contact.get("email") or "")
+            except Exception:
+                return None,None,"historical_context_unavailable"
+            if blocked:
+                return None,None,"historical_referral_already_completed"
+    prepared=prepare_copy_context(conn,customer,contact,historical=historical,warm_context=warm_context,
+        parallel_recipient=parallel_recipient,trial_inquiry_mode=trial_inquiry_mode,rejection_info=rejection_info)
+    if prepared is None:return None,None,"employee_sender_identity_not_ready"
+    (context, sender, binding, catalog, intro_only, offerable_products, preselected_offers, portfolio_offers, application_options, technical_hypothesis_offers, grade_decisions, recipient_grade_verified, category_only_families, allowed_codes, priority_codes, product_decision, gateway)=prepared
+    import buyer_product_decision_service as BUYER_DECISION
+    import first_touch_commercial_writing as COMMERCIAL
+    import first_touch_grade_confidence as GRADE_CONF
+    # Central rejection cache shared by ALL first-touch entrypoints:
+    # activation, official contact, bounced-recipient recovery and other
+    # delegated workers. A lane-specific guard alone cannot stop another
+    # workflow from buying the same rejected text on each scheduler tick.
+    import provider_efficiency_guard as EFFICIENCY
+    import provider_skill_retrieval as SKILL_SOURCES
+    shared_task="generate_initial_outreach_v1:central_copy_gate"
+    # Some historical unit fixtures pass None/sentinel instead of an SQL
+    # connection; production workers always supply a real database handle.
+    guard_active=callable(getattr(conn,"execute",None))
+    copy_digest=copy_context_digest(conn,customer,contact,historical,prepared)
     replay_receipt=str(warm_context.get("verified_provider_receipt_replay") or "")
     # A previously VERIFIED, complete Provider receipt can be revalidated
     # after repairing a deterministic false positive, without spending a
@@ -1298,222 +1554,8 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
                 conn,customer,contact,context,
                 legacy_provider=AIP.generate_initial_outreach,
                 trace=rejection_info)
-        subject=str(proposal.get("suggested_subject") or "").strip()
-        model_subject=subject
-        import first_touch_subject_policy as SUBJECT
-        subject,rewritten=SUBJECT.supplier_subject(
-            subject,evidence=context.get("evidence"))
-        if rejection_info is not None:
-            rejection_info["subject_editorial_advisories"]=(
-                SUBJECT.subject_quality_advisories(subject))
-        if rewritten and rejection_info is not None:
-            rejection_info["subject_review"]="misleading_buyer_voice_corrected"
-            rejection_info["provider_subject_original"]=model_subject[:165]
-        body=str(proposal.get("suggested_body") or "").strip()
-        if (not warm_context.get("personal_continuity")
-                and _wrong_employee_sender_in_ai_body(body,sender,customer)):
-            if rejection_info is not None:
-                rejection_info["reasons"]=["wrong_employee_sender_in_ai_body"]
-            return None,None,"provider_copy_rejected"
-        # Provider prompts are not a sufficient safeguard: a fluent reply may
-        # STILL ignore a completed old referral. Refuse to queue such copy.
-        referral_known=(historical.get("explicit_customer_referral") or {}
-                        ).get("known",False)
-        repeats_referral=bool(re.search(
-            r"(?:connect|introduce|refer|point\s+me\s+to|put\s+me\s+in\s+touch)"
-            r".{0,130}(?:purchas|procure|sourc|responsible|right\s+person|colleague)"
-            r"|(?:who|which\s+colleague).{0,85}(?:handles|responsible)"
-            r".{0,75}(?:purchas|procure|sourc)",
-            body,re.I|re.S))
-        violations=[]
-        if (trial_inquiry_mode and warm_context.get(
-                "business_scope_quality_redraft") is True):
-            import first_touch_business_quality as BUSINESS_COPY
-            if rejection_info is not None:
-                rejection_info["business_scope_style_advisories"]=(
-                    BUSINESS_COPY.quality_errors(
-                        subject,body,warm_context.get("business_scope") or {}))
-            # These are style/relevance suggestions, not a reason to reject
-            # a truthful email with a different natural English sentence.
-        if not isinstance(proposal,dict):violations.append("invalid_provider_result")
-        # The owner retired mandatory referral boilerplate on 2026-11-11.
-        # A named technical/commercial person can receive a respectful direct
-        # first introduction even before their exact purchasing role is
-        # confirmed. Keep referral as optional writing guidance, not an
-        # independent approval blocker. Product claims, DNC, supplier identity
-        # and grade authorization remain hard requirements.
-        # Model self-rated confidence is not an independent fact check.
-        # Never stall a truthful supplier introduction for a low subjective
-        # number: the separate source, SKU and contact gates own that risk.
-        if rejection_info is not None:
-            try:
-                reported=float(proposal.get("confidence"))
-                if reported<0.75:
-                    rejection_info["provider_low_self_confidence_advisory"]=reported
-            except (TypeError,ValueError):
-                pass
-        if referral_known and repeats_referral and rejection_info is not None:
-            rejection_info.setdefault("semantic_advisories",[]).append(
-                "possible_repeated_procurement_referral")
-        hard_risks,soft_risks=_risk_review(proposal.get("risk_flags"))
-        if hard_risks:
-            violations.append("provider_hard_risk_flags")
-            if rejection_info is not None:
-                rejection_info["provider_hard_risks"]=[
-                    str(x)[:150] for x in hard_risks[:4]]
-        if rejection_info is not None and soft_risks:
-            rejection_info["advisory_risk_flags"]=soft_risks[:5]
-        import first_touch_focus_policy as FOCUS
-        # '紫外线吸收剂' is a product FAMILY, not a precise grade code.
-        # Whitelist only independently authorized families or exact SKUs.
-        # The separate body/subject grade detector remains mandatory.
-        # Task shortlist is NON-EXCLUSIVE; only the actual seller catalogue
-        # can disallow a grade. Category-only and newly useful real SKUs are
-        # legitimate supplier statements even without buyer SKU evidence.
-        invalid_focus=FOCUS.rejected_focus_entries(
-            proposal.get("focus_products") or [],
-            authorized_codes=set(catalog),
-            authorized_families=category_only_families)
-        if invalid_focus:
-            violations.append("unapproved_focus_grade")
-        # Numeric-grade regex alone misses UV-P, 3988 and 6PPD. Scan the
-        # sellable catalogue and known specialty spellings so a Provider
-        # cannot hide an unauthorized SKU in the BODY with focus_products=[].
-        copy_text=subject+" "+body
-        mentioned_codes=set(_UNSUPPORTED_PRODUCT_CODE.findall(copy_text))
-        extra_codes=(set(catalog)|{"UV-P","3988","6PPD"})
-        mentioned_codes.update(code for code in extra_codes
-            if (len(code)>=3 and
-                (any(ch.isdigit() for ch in code) or "-" in code or
-                 code in {"BDP","DBDPE","HPCTP","MCA","APP"}) and
-                re.search(r"(?<![A-Za-z0-9])"+re.escape(code)+
-                          r"(?![A-Za-z0-9])",copy_text,re.I)))
-        if any(str(code).upper() not in allowed_codes
-               for code in mentioned_codes):
-            violations.append("unknown_product_not_in_lanjing_catalogue")
-        # Keep only minimal transport sanity bounds, not a writing template.
-        if not subject or len(subject)>998:violations.append("invalid_subject_transport")
-        if not body or len(body)>20000:violations.append("invalid_body_transport")
-        if (not warm_context.get("personal_continuity")
-                and _UNSAFE_COLD_COPY.search(subject+" "+body)
-                and rejection_info is not None):
-            rejection_info.setdefault("semantic_advisories",[]).append(
-                "possible_unsupported_historical_claim")
-        # No lexical buyer-demand gate. Distinguishing actual purchase claims
-        # from natural inquiries requires contextual evidence, not keywords.
-        # The AI factual review can advise human approvers; independently
-        # verifiable SKU, false company identity and DNC controls remain.
-        # Owner removed the mandatory CRM-application-keyword gate (2026-11-11).
-        # The writer can choose a better evidenced angle after its own research;
-        # stale extracted terms must not force the body back into an old profile.
-        violations.extend("business_integrity:"+str(e)[:75]
-                          for e in LBC.validate_customer_facing_text(
-                              subject+"\n"+body,
-                              task_allowed_products=offerable_products,
-                              sellable_products=(company_policy.get(
-                                  "product_policy") or {}).get(
-                                      "sellable_product_catalog") or [],
-                              allow_verified_personal_transition=bool(
-                                  warm_context.get("personal_continuity"))))
-        if (not warm_context.get("personal_continuity") and
-                re.search(r"\bLuoke\b|洛可化工",subject+"\n"+body,re.I)):
-            # Historical CRM access does not prove a personal relationship.
-            # The model may not claim a prior-employer association in a
-            # genuine Lanjing cold first-touch without verified continuity.
-            violations.append("unverified_legacy_brand_relationship")
-        violations.extend("copy_policy:"+str(e)[:75]
-                          for e in FIRST.copy_errors(subject,body))
-        if violations:
-            if rejection_info is not None:
-                rejection_info["reasons"]=violations[:12]
-            if guard_active:
-                EFFICIENCY.mark(conn,customer["id"],copy_digest,
-                    "provider_copy_rejected",reason=",".join(violations[:9]),
-                    task_name=shared_task)
-            return None,None,"provider_copy_rejected"
-        # Actual provider output may correctly supersede a tie in the
-        # pre-model ranking. Freeze the true drafted product and a clearly
-        # attributed (not yet independently verified) source explanation.
-        # Freeze the actual drafted SELLER code even when it was absent from
-        # the advisory prescreened shortlist. Otherwise the UI misleadingly
-        # reports "no specific grade" for a real catalogue product the model
-        # legitimately introduced.
-        audit_products=list(offerable_products)
-        seen_audit={str(x.get("code") or "").upper() for x in audit_products}
-        try:
-            live=LBC.allowed_products(conn) if guard_active else list(catalog.values())
-            code_index=LBC._product_index(live)
-            mentioned={
-                code_index[public] for public in
-                LBC.product_mentions(subject+" "+body) if public in code_index}
-            for x in live:
-                code=str(x.get("code") or "").upper()
-                if code in mentioned and code not in seen_audit:
-                    audit_products.append(x)
-                    seen_audit.add(code)
-            normalized=dict(proposal)
-            normalized["focus_products"]=[
-                code_index.get(str(code or "").strip().upper().replace(" ","-"),
-                               str(code or "").strip().upper())
-                for code in proposal.get("focus_products") or []]
-        except Exception:
-            audit_products=list(offerable_products)
-            normalized=proposal
-        final_product_decision=BUYER_DECISION.reconcile_model_choice(
-            product_decision,normalized,subject=subject,body=body,
-            allowed_products=audit_products)
-        # Style observations aid subsequent human review, but are NOT extra
-        # barriers that permanently stall otherwise safe first-touch drafts.
-        if rejection_info is not None:
-            rejection_info["commercial_writing_review"]={
-                "version":COMMERCIAL.VERSION,
-                "recipient_role":commercial_brief["recipient_role"],
-                "single_commercial_goal":commercial_brief["single_commercial_goal"],
-                "advisories":COMMERCIAL.quality_advisories(
-                    subject,body,role=commercial_brief["recipient_role"])
-            }
-        if rejection_info is not None:
-            rejection_info["provider_research"] = proposal.get("research")
-            rejection_info["provider_audit"] = proposal.get("_provider_audit")
-            rejection_info["buyer_product_decision"] = final_product_decision
-            rejection_info["buyer_product_provider_strategy"] = str(
-                proposal.get("draft_strategy") or "")[:700]
-            rejection_info["grounded_copy_evidence"]={
-                "official_application_terms":context.get("official_application_terms") or [],
-                "seller_offer_candidates":[x["code"] for x in
-                    preselected_offers+portfolio_offers+application_options+technical_hypothesis_offers],
-                "supplier_catalog_portfolio_policy":(PORTFOLIO.VERSION
-                    if portfolio_offers else None),
-                "supplier_catalog_portfolio_codes":[x["public_grade"]
-                    for x in portfolio_offers],
-                "preselected_offer_policy":"owner_intake_tentative_supplier_offer_v1",
-                "preselected_offer_codes":[x["code"] for x in preselected_offers],
-                "technical_hypothesis_offer_codes":[
-                    x["code"] for x in technical_hypothesis_offers],
-                "source_quality":context.get("research_evidence_quality"),
-                "quality_gate":"business_integrity_without_application_keyword_gate",
-                "buyer_purchase_confirmed":False,
-                "evidence_confidence_policy":(
-                    GRADE_CONF.VERSION if trial_inquiry_mode else None),
-                "minimum_grade_confidence":(
-                    GRADE_CONF.MIN_GRADE_CONFIDENCE if trial_inquiry_mode else None),
-                "grade_decisions":grade_decisions[:12],
-                "offered_grade_codes":[x["code"] for x in
-                    preselected_offers+portfolio_offers+application_options+technical_hypothesis_offers],
-                "recipient_grade_role_verified":recipient_grade_verified,
-                "recipient_route":("named_direct_commercial"
-                    if contact.get("name") else "company_gateway_referral"),
-                "category_only_families":category_only_families,
-                "business_scope_quality_revision":(
-                    "business_scope_quality_redraft_v2"
-                    if warm_context.get("business_scope_quality_redraft")
-                    else None),
-            }
-        if guard_active:
-            EFFICIENCY.mark(conn,customer["id"],copy_digest,
-                "accepted",reason="copy_gate_passed_pending_crm_approval_checks",
-                task_name=shared_task)
-        return subject,body,"ai_provider"
+        return review_copy_proposal(conn,customer,contact,proposal,prepared,historical=historical,
+            warm_context=warm_context,trial_inquiry_mode=trial_inquiry_mode,rejection_info=rejection_info,copy_digest=copy_digest)
     except Exception as exc:
         # A Provider outage is not permission to bypass evidence/approval.
         # Durable receipt is a PAID-CALL uncertainty, not a copy-policy

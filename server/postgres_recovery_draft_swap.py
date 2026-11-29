@@ -19,7 +19,7 @@ import services as AUDIT
 import agent_work_service as AWS
 import prospect_first_touch_qev as QDEP
 import customer_lifecycle_service as CLS
-from postgres_commercial_context import READS as CONTEXT_READS,ContextPort,prepare_recovery_writer,prepare_recovery_writer_isolated
+from postgres_commercial_context import READS as CONTEXT_READS,ContextPort,prepare_copy_writer,prepare_copy_writer_isolated
 import ai_writing_first_touch_adapter as ADAPTER
 import ai_sales_draft_service as SALES
 import postgres_recovery_final_review as FINAL
@@ -83,17 +83,17 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
         with writer.transaction(read_only=True) as c:
             claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
             if not claim or claim[0]!=token or claim[1]!=_stable(before):raise RuntimeError("recovery_generation_claim_mismatch")
-        context,signals,history=prepare_recovery_writer_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
+        context,signals,history,legacy,copy_digest,prepared,copy_customer,copy_person,copy_model=prepare_copy_writer_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
                                  contact=before["selected_contact_id"],as_of=before["job_updated_at"],knowledge=knowledge)
-        # Only a synthetic compatibility payload here; the full legacy
-        # COPY context and actual Provider ledger still need integration.
+        # Original non-trial COPY strategy and fingerprint, with the
+        # same active three-layer projection as the SQLite entrypoint.
         trace={}
         def provider(payload):
             if provider_fixture is None:return writer_result
             from postgres_recovery_provider import generate
-            return generate(provider_fixture,reader,writer,before,token,payload)
+            return generate(provider_fixture,reader,writer,before,token,payload,copy_digest=copy_digest)
         try:
-            proposal=ADAPTER.generate_prepared(context,{"as_of":before["job_updated_at"],**history},
+            proposal=ADAPTER.generate_prepared(context,legacy,
                 legacy_provider=provider,engagement=lambda:signals,trace=trace)
         except SALES.WriterError as exc:
             if provider_fixture is not None and trace.get("three_layer_result_received"):
@@ -110,9 +110,16 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
         if _stable(before)!=_stable(after) or claim[1]!=_stable(after):
             raise RuntimeError("recovery_generation_snapshot_changed")
         if proposal is not None:
-            current_context,current_signals,current_history=prepare_recovery_writer(c,ContextPort(c,base=port),after["customer_id"],owner=after["owner_user_id"],
-                contact=after["selected_contact_id"],as_of=after["job_updated_at"],knowledge=knowledge)
-            if current_context.context_hash!=proposal["three_layer_context_hash"] or current_signals!=signals or current_history!=history:raise RuntimeError("recovery_writer_context_changed")
+            current_context,current_signals,current_history,current_legacy,current_digest,current_prepared,current_customer,current_person,_=prepare_copy_writer(c,ContextPort(c,base=port),after["customer_id"],owner=after["owner_user_id"],
+                contact=after["selected_contact_id"],as_of=after["job_updated_at"],knowledge=knowledge,model=copy_model)
+            if current_context.context_hash!=proposal["three_layer_context_hash"] or current_signals!=signals or current_history!=history or current_legacy!=legacy or current_digest!=copy_digest:raise RuntimeError("recovery_writer_context_changed")
+            import lanjing_verified_research_outreach_service as COPY
+            subject,body,origin=COPY.review_copy_proposal(c,current_customer,current_person,proposal,current_prepared,
+                historical=current_history["full_historical_relationship"],warm_context={},rejection_info=trace,
+                record_yield=False,repository=ContextPort(c,base=port))
+            if origin!="ai_provider" or not subject or not body:
+                raise FINAL.Rejected(trace.get("reasons") or [origin],outcome="provider_copy_rejected")
+            proposal={**proposal,"suggested_subject":subject,"suggested_body":body}
         old=dict(port.parent(after["old_email_id"])) if after["old_email_id"] else None
         purpose=after["verification_reason"]==P.REASON
         job=dict(port.job(job_id))
@@ -160,6 +167,9 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
             ai["metadata"]["three_layer_context_hash"]=proposal["three_layer_context_hash"]
             ai["metadata"]["writing_decision"]=proposal["writing_decision"]
             ai["metadata"]["three_layer_model_input_bytes"]=trace["three_layer_model_input_bytes"]
+            ai["metadata"]["copy_context_digest"]=copy_digest
+            for field in ("commercial_writing_review","buyer_product_decision","grounded_copy_evidence","subject_review"):
+                if field in trace:ai["metadata"][field]=trace[field]
             if provider_fixture is not None:
                 audit=proposal.get("_provider_audit") or {}
                 ai["metadata"]["synthetic_provider_receipt"]={k:audit.get(k) for k in ("audit_id","result_receipt_id","provider_profile_id","result_delivery_source","synthetic_fixture")}

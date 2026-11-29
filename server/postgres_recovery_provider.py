@@ -132,19 +132,7 @@ def verified_completed(fixture,job_id,token,customer_id):
                 raise RuntimeError("recovery_provider_cached_audit_unverified")
     return receipt
 
-def rejection_digest(context):
-    import email_ai_provider as A
-    import provider_skill_retrieval as SKILLS
-    import provider_efficiency_guard as EFF
-    # Ignore only the per-snapshot hash and clock; keep actual facts,
-    # history, seller catalogue, sender, policy and configured model route.
-    payload={k:v for k,v in context.items() if k not in ("commercial_context_hash","as_of")}
-    _,routes=A._priority_routes(TASK)
-    models=[(pid,(profile or {}).get("model") or A.MODEL) for pid,profile,_,_ in routes]
-    return EFF.evidence_digest({}, {}, payload,prompt_version=A.INITIAL_OUTREACH_PROMPT_VERSION,
-        model=models,skill_source_revision=SKILLS.source_revision(A.LBC.SKILL_PATHS))
-
-def generate(fixture,reader,writer,snapshot,token,context):
+def generate(fixture,reader,writer,snapshot,token,context,*,copy_digest):
     import email_ai_provider as A
     if type(fixture) is not Fixture or current() is not None:raise PermissionError("Explicit isolated Provider required")
     scope=Scope(fixture,reader,writer,snapshot,token)
@@ -152,7 +140,8 @@ def generate(fixture,reader,writer,snapshot,token,context):
     # Bind one durable generation claim to exactly one logical input.
     # Unknown output remains quarantined, even if the caller changes prompts.
     key=claim_receipt(fixture,snapshot["job_id"],token).name
-    rejection=rejection_digest(context)
+    rejection=copy_digest
+    if not isinstance(rejection,str) or len(rejection)!=64:raise ValueError("Original COPY fingerprint required")
     from provider_audit_repository import ProviderAuditRepository
     import provider_efficiency_guard as EFF
     digest=hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()

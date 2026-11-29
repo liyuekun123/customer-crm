@@ -31,17 +31,17 @@ TECHNICAL_RETRY_HOURS=6
 MAX_TECHNICAL_APPROVAL_FAILURES=2
 
 
-def seller_catalogue_revision(conn):
+def seller_catalogue_revision(conn,*,repository=None):
     """Live supplier-master fingerprint; only genuine catalogue mutations
     unlock a previously rejected Provider-copy input, not elapsed time or a
     cosmetic scheduler status. Stable across equivalent SQL row ordering.
     """
-    if not isinstance(conn,sqlite3.Connection):
+    if repository is None and not isinstance(conn,sqlite3.Connection):
         # Older mock-driven unit fixtures expose execute() but return no
         # iterable SQL cursor. Do not mistake them for live seller evidence.
         return None
     import luoke_business_context as CATALOGUE
-    rows=CATALOGUE.allowed_products(conn)
+    rows=CATALOGUE.allowed_products(conn,**({"repository":repository} if repository is not None else {}))
     compact=[{k:row.get(k) for k in
         ('code','name','cas','category','aliases','applications','source')}
         for row in rows]

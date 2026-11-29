@@ -757,6 +757,31 @@ def run(admin,root,source):
                             assert actual==expected
                             return actual
                         initial_history=compare_history();checks+=1
+                        # Exact original non-trial COPY preparation and central
+                        # fingerprint parity, not a second PG-specific policy.
+                        from postgres_commercial_context import prepare_copy_writer_isolated
+                        import lanjing_verified_research_outreach_service as COPY
+                        with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                            customer=dict(local.execute("SELECT * FROM customers WHERE id='ready'").fetchone())
+                            person=dict(local.execute("SELECT * FROM contacts WHERE id='ready-alt'").fetchone())
+                            historical=initial_history["full_historical_relationship"]
+                            prepared=COPY.prepare_copy_context(local,customer,person,historical=historical,warm_context={},parallel_recipient=True)
+                            actual=prepare_copy_writer_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP,knowledge=knowledge)
+                            assert actual[3]==prepared[0];checks+=1
+                            assert actual[4]==COPY.copy_context_digest(local,customer,person,historical,prepared);checks+=1
+                            assert actual[3]["business_relation_state"]=="new_named_recipient_existing_company_outbound";checks+=1
+                            both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,name,domain,status,customer_id,created_at,updated_at,products_json) VALUES('copy-intake','usr_recovery_fixture','external_agent','copy-fixture','Fixture','ready.example.invalid','created_hold','ready',?,?,?)",(STAMP,STAMP,'["AO-1010"]'))
+                            both("INSERT INTO prospect_candidates(id,company_name,domain,crm_customer_id,discovery_status) VALUES('copy-candidate','Fixture','ready.example.invalid','ready','promoted_to_crm')")
+                            both("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,metadata_json,observed_at,created_at) VALUES('copy-trade','copy-candidate','manual_trade_public','https://trade.example.invalid/fixture','AO-1010',?,?,?)",('{"relation":"buyer","product_code":"AO-1010","shipment_date":"2026-01-01"}',STAMP,STAMP))
+                            updated=COPY.prepare_copy_context(local,customer,person,historical=historical,warm_context={},parallel_recipient=True)
+                            pgcopy=prepare_copy_writer_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP,knowledge=knowledge)
+                            assert pgcopy[3]==updated[0];checks+=1
+                            assert pgcopy[4]==COPY.copy_context_digest(local,customer,person,historical,updated) and pgcopy[4]!=actual[4];checks+=1
+                            assert pgcopy[3]["preselected_supplier_offer_hints"][0]["code"]=="AO-1010";checks+=1
+                            assert "historical_trade" in json.dumps(pgcopy[3]["buyer_product_decision"]);checks+=1
+                            both("DELETE FROM prospect_evidence WHERE id='copy-trade'")
+                            both("DELETE FROM prospect_candidates WHERE id='copy-candidate'")
+                            both("DELETE FROM crm_customer_intake WHERE id='copy-intake'")
                         assert initial_history["full_historical_relationship"]["archived_company_background"]=="Historical fixture profile";checks+=1
                         digest=DIRECTORY._digest(DIRECTORY._contacts(local,"ready"))
                         both("INSERT INTO unified_customer_relationships(customer_id,snapshot_revision,contact_digest,synced_at) VALUES('ready','fixture',?,?)",(digest,STAMP))
@@ -1333,14 +1358,13 @@ def run(admin,root,source):
                                     elif label in ("provider-final-reject","provider-layer-reject"):
                                         import postgres_recovery_draft_swap as SWAP
                                         from contextlib import nullcontext
-                                        original=SWAP.ADAPTER.generate_prepared
+                                        original=COPY.review_copy_proposal
                                         def forbidden_copy(*args,**kwargs):
                                             result=original(*args,**kwargs)
                                             # Simulate a defect in the upstream semantic reviewer;
                                             # the independent original final gate must still reject.
-                                            result["suggested_body"]="We previously supplied your company as Luoke."
-                                            return result
-                                        override=patch.object(SWAP.ADAPTER,"generate_prepared",side_effect=forbidden_copy) if label=="provider-final-reject" else nullcontext()
+                                            return result[0],"We previously supplied your company as Luoke.",result[2]
+                                        override=patch.object(COPY,"review_copy_proposal",side_effect=forbidden_copy) if label=="provider-final-reject" else nullcontext()
                                         with override:
                                             with patch.object(R,"_transition",side_effect=RuntimeError("fixture rejection state write failed")):
                                                 try:invoke(fixture)
@@ -1368,7 +1392,7 @@ def run(admin,root,source):
                                         with admin.transaction():
                                             assert admin.execute("SELECT rejected_count,attempt_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(label,)).fetchone()[:]==(1,1);checks+=1
                                             # New real customer evidence invalidates the old rejection.
-                                            admin.execute("UPDATE p3_prospect.customers SET notes='New verified customer evidence' WHERE id=%s",(label,))
+                                            admin.execute("UPDATE p3_prospect.customers SET customer_type='Polymer compound manufacturer' WHERE id=%s",(label,))
                                             admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET state='ready_for_draft',last_draft_date='2020-01-01' WHERE id=%s",(ids[label],))
                                         response_mode[0]="ok"
                                         permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)

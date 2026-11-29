@@ -30,7 +30,11 @@ READS={"email_engagement_observations":"event_id,email_id,contact_id,kind,observ
        "quotes":QUOTE+",customer_id,event_id","crm_intake_research_jobs":"id,customer_id,result_json,status,updated_at",
        "prospect_product_matches":"id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at","prospect_candidates":CANDIDATE,"prospect_evidence":"id,candidate_id,source_url,evidence_type,source_title,raw_text,confidence,provenance,created_at,metadata_json,observed_at"}
 
-for table,cols in HISTORY.READS.items():
+COPY_READS={"discovery_source_registry":"id,source_type,source_name,entry_url,country,provider_type,is_enabled,is_public,source_only,priority",
+    "change_log":"entity,entity_id,actor,field,evidence_json,id",
+    "crm_customer_intake":"customer_id,source,status,products_json,created_at",
+    "contacts":"source,email_mx","prospect_candidates":"id,crm_customer_id"}
+for table,cols in list(HISTORY.READS.items())+list(COPY_READS.items()):
     READS[table]=",".join(dict.fromkeys((READS.get(table,"")+","+cols).strip(",").split(",")))
 
 def norm(sql):return " ".join(sql.split())
@@ -60,6 +64,26 @@ class ContextPort:
         self.identity_store=self.base.identity_store
         self.score=ProspectScoreRepository(conn,dialect="postgresql")
         for t in READS:self.base._relation(t)
+    @property
+    def shared(self):
+        from prospect_promotion_repository import PromotionRepository
+        return PromotionRepository(self.conn,dialect="postgresql")
+    def intake_offer_rows(self,cid):
+        return self.base._read("""SELECT products_json FROM crm_customer_intake
+            WHERE customer_id=%s AND source IN ('external_agent','manual_quick')
+            AND status IN ('created_hold','existing') ORDER BY created_at DESC NULLS LAST LIMIT 5""",cid).fetchall()
+    def prior_company_outbound(self,cid,addr):
+        return self.base._read("""SELECT to_addr,subject,sent_at FROM email_outbox
+            WHERE customer_id=%s AND status IN ('sent','sent_archive_failed')
+            AND sent_at IS NOT NULL AND lower(trim(to_addr))<>%s
+            ORDER BY sent_at DESC NULLS LAST LIMIT 5""",cid,addr).fetchall()
+    def trade_evidence(self,customer):
+        ids=[r[0] for r in self.base._read("SELECT id FROM prospect_candidates WHERE crm_customer_id=%s OR id=%s LIMIT 5",customer.get("id"),customer.get("source_ref"))]
+        if not ids:return []
+        return self.base._read("""SELECT evidence_type,source_url,raw_text,metadata_json,observed_at
+            FROM prospect_evidence WHERE candidate_id=ANY(%s) AND evidence_type IN
+            ('manual_trade_public','importyeti_trade','purchase_signal')
+            ORDER BY created_at DESC NULLS LAST LIMIT 50""",ids).fetchall()
     def cursor(self,sql,args=()):
         if norm(sql) not in QUERIES:raise PermissionError("Unknown commercial context statement")
         return self.base._read(QUERIES[norm(sql)],*args)
@@ -124,3 +148,28 @@ def prepare_recovery_writer_isolated(pool,cid,*,owner,contact,as_of,knowledge):
         from postgres_worker_preflight import missing_prerequisites
         if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
         return prepare_recovery_writer(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge)
+
+
+_CURRENT_MODEL=object()
+
+def prepare_copy_writer(conn,port,cid,*,owner,contact,as_of,knowledge,model=_CURRENT_MODEL):
+    """The same original non-trial COPY preparation and central fingerprint."""
+    import lanjing_verified_research_outreach_service as COPY
+    context,signals,history=prepare_recovery_writer(conn,port,cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge)
+    customer=dict(port.cursor("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
+    person=dict(port.base.writing_contact({"customer_id":cid,"selected_contact_id":contact}))
+    historical=history["full_historical_relationship"]
+    prepared=COPY.prepare_copy_context(conn,customer,person,historical=historical,
+        warm_context={},parallel_recipient=True,repository=port)
+    if prepared is None or not prepared[1] or prepared[1]["user_id"]!=owner:
+        raise PermissionError("Original COPY sender not ready")
+    if model is _CURRENT_MODEL:model=COPY.AIP.current_model()
+    digest=COPY.copy_context_digest(conn,customer,person,historical,prepared,repository=port,model=model)
+    return context,signals,history,prepared[0],digest,prepared,customer,person,model
+
+def prepare_copy_writer_isolated(pool,cid,*,owner,contact,as_of,knowledge):
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer only")
+    with pool.transaction(read_only=True) as c:
+        from postgres_worker_preflight import missing_prerequisites
+        if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
+        return prepare_copy_writer(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge)

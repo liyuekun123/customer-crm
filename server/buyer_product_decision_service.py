@@ -170,25 +170,29 @@ def _evidence_id(kind, url, code, text):
     return "BPE-" + hashlib.sha256(blob.encode()).hexdigest()[:14]
 
 
-def _trade(conn, customer):
+def _trade(conn, customer,*,repository=None):
     if not callable(getattr(conn, "execute", None)):
         return []
-    try:
-        matches = conn.execute(
-            "SELECT id FROM prospect_candidates WHERE crm_customer_id=? OR id=? LIMIT 5",
-            (customer.get("id"),customer.get("source_ref"))).fetchall()
-        ids = [r[0] for r in matches]
-        if not ids:
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Trade evidence connection mismatch")
+        rows=repository.trade_evidence(customer)
+    else:
+        try:
+            matches = conn.execute(
+                "SELECT id FROM prospect_candidates WHERE crm_customer_id=? OR id=? LIMIT 5",
+                (customer.get("id"),customer.get("source_ref"))).fetchall()
+            ids = [r[0] for r in matches]
+            if not ids:
+                return []
+            rows = conn.execute(
+                "SELECT evidence_type,source_url,raw_text,metadata_json,observed_at "
+                "FROM prospect_evidence WHERE candidate_id IN (" +
+                ",".join("?" for _ in ids) + ") AND evidence_type IN "
+                "('manual_trade_public','importyeti_trade','purchase_signal') "
+                "ORDER BY created_at DESC LIMIT 50", ids).fetchall()
+        except Exception:
+            # Existing CRM deployments or synthetic tests may not have Discovery.
             return []
-        rows = conn.execute(
-            "SELECT evidence_type,source_url,raw_text,metadata_json,observed_at "
-            "FROM prospect_evidence WHERE candidate_id IN (" +
-            ",".join("?" for _ in ids) + ") AND evidence_type IN "
-            "('manual_trade_public','importyeti_trade','purchase_signal') "
-            "ORDER BY created_at DESC LIMIT 50", ids).fetchall()
-    except Exception:
-        # Existing CRM deployments or synthetic tests may not have Discovery.
-        return []
     found = []
     for row in rows:
         r = dict(row)
@@ -212,12 +216,12 @@ def _trade(conn, customer):
 
 def decide(conn, customer, allowed_products, *, official_evidence=None,
            application_fit_options=None, preselected=None, as_of=None,
-           stage="first_touch", buyer_messages=None, include_unoffered=True):
+           stage="first_touch", buyer_messages=None, include_unoffered=True,repository=None):
     """Produce an auditable advisory; only authorized allowed_products can win."""
     today = _date(as_of) or dt.datetime.now(dt.timezone.utc).date()
     seller = {str(x.get("code") or "").upper():x for x in allowed_products or []
               if isinstance(x,dict) and x.get("code")}
-    signals = _trade(conn, customer)
+    signals = _trade(conn, customer,**({"repository":repository} if repository is not None else {}))
     for ev in (official_evidence or [])[:25]:
         if not isinstance(ev,dict):
             continue

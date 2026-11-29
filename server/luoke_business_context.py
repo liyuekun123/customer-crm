@@ -503,8 +503,8 @@ def require_codex_skills(*, technical: bool = False) -> None:
         raise RuntimeError("required Luoke Codex skill(s) unavailable: " + ", ".join(missing))
 
 
-def provider_context(conn, *, technical: bool = False) -> dict[str, Any]:
-    products = allowed_products(conn)
+def provider_context(conn, *, technical: bool = False, repository=None) -> dict[str, Any]:
+    products = allowed_products(conn,**({"repository":repository} if repository is not None else {}))
     exceptions = [
         {
             "code": p.get("code"),
