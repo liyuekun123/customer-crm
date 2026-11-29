@@ -311,10 +311,13 @@ def save_provider_enabled(enabled: bool) -> dict[str, Any]:
 
 def require_provider_enabled() -> None:
     from database_engine_config import selected_engine
-    # The isolated PG audit sink does not yet authorize a paid invocation.
-    # Until the full admission/receipt path is ported, fail before transport.
+    # PG may only execute the explicit private mock-transport rehearsal.
+    # Production paid invocations remain disabled before transport.
     if selected_engine()=="postgresql":
-        raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        from postgres_recovery_provider import current
+        scope=current()
+        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        scope.check()
     if not provider_enabled():
         raise ProviderPausedError("Provider 已暂停：CRM 当前禁止任何 AI Provider 调用")
 
@@ -1206,7 +1209,14 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
     meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     import ai_mail_validation_log as VALIDATION_LOG
     VALIDATION_LOG.note_provider(meta)
-    persisted = _persist_provider_call_audit(meta, status=meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,meta.get("receipt_source")), error=error)
+    from database_engine_config import selected_engine
+    synthetic=False
+    if selected_engine()=="postgresql":
+        from postgres_recovery_provider import current
+        synthetic=current() is not None
+    persisted = _persist_provider_call_audit(
+        {**meta,"receipt_source":"synthetic_fixture"} if synthetic else meta,
+        status=meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,meta.get("receipt_source")), error=error)
     public = {
         "audit_id": meta["audit_id"],
         "provider_mode":meta.get("provider_mode"),"model":meta.get("model"),
@@ -1220,6 +1230,7 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
         "skill_manifests": meta.get("skill_manifests") or [],
         "jev_routing": (meta.get("skill_routing") or {}).get("jev_routing") or {},
         "audit_persisted": persisted,
+        **({"synthetic_fixture":True} if synthetic else {}),
         "research_policy": (meta.get("skill_routing") or {}).get("research_policy"),
         "research": research,
         "research_activity": meta.get("research_activity"),
@@ -1372,6 +1383,12 @@ class CompatiblePreflightError(EmailAIError):
 
 def _compatible_chat(profile,messages):
     """Only trusted administrator-configured HTTPS endpoint; never echo vendor error bodies."""
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_recovery_provider import current
+        scope=current()
+        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        return scope.compatible(profile,messages)
     try:addresses=PROFILES.check_public_host(profile["base_url"])
     except ValueError as exc:raise CompatiblePreflightError(str(exc)) from None
     if not profile.get("api_key"):raise EmailAIError("API Key 未配置")
@@ -2307,6 +2324,13 @@ def _codex_request_admitted(task_name: str, prompt_version: str, context: dict[s
         RECEIPTS.quota_refused(receipt_dir,"local_circuit_no_call")
         raise ProviderQuotaError("Codex usage limit: circuit paused before execution")
     audit_meta["receipt_source"]="new_codex_execution"
+    run_cli=subprocess.run
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_recovery_provider import current
+        scope=current()
+        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        run_cli=scope.native
     env = os.environ.copy()
     env["CODEX_HOME"] = CODEX_HOME
     try:
@@ -2336,13 +2360,13 @@ def _codex_request_admitted(task_name: str, prompt_version: str, context: dict[s
                 events_path = receipt_dir / "tool_events.jsonl"
                 fd = os.open(events_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as events:
-                    completed = subprocess.run(
+                    completed = run_cli(
                         args, cwd=CODEX_CWD, env=env, input=prompt,
                         stdout=events, stderr=subprocess.PIPE, text=True, check=False,
                     )
                 audit_meta["research_activity"] = RESEARCH_POLICY.activity(events_path)
             else:
-                completed = subprocess.run(
+                completed = run_cli(
                     args, cwd=CODEX_CWD, env=env, input=prompt,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                     check=False,

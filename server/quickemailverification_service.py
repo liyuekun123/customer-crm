@@ -523,6 +523,13 @@ def require_provider_context(task_name, context):
     The provider never sees an unverified recipient; invalid/missing context
     fails closed instead of substituting a generic company email.
     """
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_recovery_provider import current
+        scope=current()
+        if scope is not None:
+            scope.recipient(task_name,context)
+            return
     if not required() or task_name not in (
             "generate_initial_outreach_v1","generate_customer_followup_v1"):
         return

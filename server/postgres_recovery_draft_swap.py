@@ -43,7 +43,7 @@ GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}
 GRANTS["change_log"]["INSERT"]=",".join(AUDIT_COLUMNS)
 
-def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None):
+def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None,provider_fixture=None):
     # Fixed synthetic content, no caller-supplied AI evidence or arbitrary
     # creator. The canonical writer remains a separate integration blocker.
     if new_id is not None and (not isinstance(new_id,str) or not new_id.startswith("EML-fixture-swap-")):
@@ -55,7 +55,8 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
         RecoverySwapEvidence(c)
         if missing_prerequisites(c,"qev_draft_swap"):raise PermissionError("Missing recovery swap privileges")
     proposal=None
-    if writer_result is not None:
+    if writer_result is not None or provider_fixture is not None:
+        if writer_result is not None and provider_fixture is not None:raise ValueError("Choose one synthetic writer source")
         # Check the durable permit before running the synthetic model adapter.
         with writer.transaction(read_only=True) as c:
             claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
@@ -65,9 +66,13 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
         # Only a synthetic compatibility payload here; the full legacy
         # COPY context and actual Provider ledger still need integration.
         trace={}
+        def provider(payload):
+            if provider_fixture is None:return writer_result
+            from postgres_recovery_provider import generate
+            return generate(provider_fixture,reader,writer,before,token,payload)
         try:
             proposal=ADAPTER.generate_prepared(context,{"as_of":before["job_updated_at"],**history},
-                legacy_provider=lambda _:writer_result,engagement=lambda:signals,trace=trace)
+                legacy_provider=provider,engagement=lambda:signals,trace=trace)
         except SALES.WriterError as exc:
             raise RuntimeError("recovery_three_layer_fact_review_rejected") from exc
     with writer.transaction() as c:
@@ -131,6 +136,9 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
             ai["metadata"]["three_layer_context_hash"]=proposal["three_layer_context_hash"]
             ai["metadata"]["writing_decision"]=proposal["writing_decision"]
             ai["metadata"]["three_layer_model_input_bytes"]=trace["three_layer_model_input_bytes"]
+            if provider_fixture is not None:
+                audit=proposal.get("_provider_audit") or {}
+                ai["metadata"]["synthetic_provider_receipt"]={k:audit.get(k) for k in ("audit_id","result_receipt_id","provider_profile_id","result_delivery_source","synthetic_fixture")}
         timing=AWS._safe_send_time(customer,"email")
         text,html=AWS._canonical_email_copy(ai["body"].strip())
         fields=AWS._canonical_email_fields(person,ai,timing,text,html)

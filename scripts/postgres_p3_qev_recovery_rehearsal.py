@@ -1198,7 +1198,7 @@ def run(admin,root,source):
                         # Two additional clean synthetic customers, one with a
                         # real original QEV dependency, one with no task.
                         with admin.transaction():
-                            for label in ("reuse-fixture","new-fixture","failed-fixture"):
+                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure"):
                                 admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,owner_user_id,tz) VALUES(%s,%s,%s,'usr_recovery_fixture','Asia/Shanghai')",(label,label,label+".example.invalid"))
                                 admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES(%s,%s,%s,'Fixture Buyer','Purchasing Manager','fixture','通过',1,%s)",(label+"-alt",label,addr(label,True),STAMP))
                                 admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(%s,'passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(addr(label,True),STAMP,STAMP))
@@ -1277,6 +1277,84 @@ def run(admin,root,source):
                             try:claim_isolated(draft_pool,claim_pool,failed_id,transport=transport,key=key)
                             except RuntimeError as exc:assert str(exc)=="one_generation_attempt_per_day";checks+=1
                             else:raise AssertionError("Same-day generation retry")
+                            from postgres_recovery_provider import Fixture
+                            import provider_profiles as PROFILES
+                            import provider_efficiency_guard as EFF
+                            from contextlib import ExitStack
+                            settings=root/"fixture_provider_settings.json"
+                            external=PROFILES.save(settings,{"name":"Fixture external","model":"fixture-model","base_url":"https://example.invalid/v1","api_key":"synthetic-key"})
+                            PROFILES.configure_task_routes(settings,{"simple":[external],"reasoning":["codex",external]},True)
+                            mock_calls=[]
+                            response_mode=["ok"]
+                            def model_response(request):
+                                mock_calls.append(request.url.path)
+                                if response_mode[0]=="unknown":return httpx.Response(503)
+                                if response_mode[0]=="quota" and request.url.path=="/codex":return httpx.Response(429)
+                                result={"summary":"Synthetic","draft_strategy":"direct","personalization_basis":[],"focus_products":[],
+                                    "suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives.",
+                                    "suggested_message":"","confidence":0.9,"risk_flags":[]}
+                                if AIP.RESEARCH_POLICY.enabled("generate_initial_outreach_v1"):
+                                    result["research"]={"status":"not_needed","strategy":"fixture","sources":[],"conflicts":[],"limitations":[],
+                                        "writing_decision":{"objective":"introduction","selected_products":[],"evidence_basis":[],"actual_risks":[]}}
+                                return httpx.Response(200,json=result)
+                            @contextmanager
+                            def model_fixture():
+                                with open_runtime(postgres_root=root,postgres_role=AUDIT_ROLE,postgres_password=audit_password,postgres_schema_contract=contract,max_size=1) as ap,ExitStack() as stack:
+                                    for k,v in (("RUNTIME_SETTINGS_PATH",settings),("MODE","codex"),("MODEL","fixture-model"),("CODEX_CWD",str(root))):
+                                        stack.enter_context(patch.object(AIP,k,v))
+                                    stack.enter_context(patch.object(AIP,"resolve_codex_bin",return_value="/nonexistent/fixture-codex"))
+                                    stack.enter_context(patch.object(db,"get_conn",side_effect=AssertionError("SQLite Provider fallback")))
+                                    stack.enter_context(patch.object(PRODUCT_ID,"PATH",identity_fixture))
+                                    stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
+                                    yield Fixture(root,ap,httpx.MockTransport(model_response))
+                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure"):
+                                permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
+                                response_mode[0]="unknown" if label=="provider-unknown" else "quota" if label=="provider-quota" else "ok"
+                                def invoke(fixture):
+                                    return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id="EML-fixture-swap-"+label,new_task_id="TSK-fixture-recovery-"+label,transport=transport,key=key,knowledge=knowledge,provider_fixture=fixture)
+                                start=len(mock_calls)
+                                with model_fixture() as fixture:
+                                    if label=="provider-unknown":
+                                        for attempt in range(2):
+                                            try:invoke(fixture)
+                                            except (AIP.EmailAIError,AIP.RECEIPTS.OutcomeUncertain,AIP.RECEIPTS.DuplicatePending):checks+=1
+                                            else:raise AssertionError("Unknown Provider output persisted")
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                    elif label=="provider-audit-failure":
+                                        from provider_audit_repository import ProviderAuditRepository
+                                        with patch.object(ProviderAuditRepository,"save_audit",side_effect=RuntimeError("fixture audit commit unavailable")):
+                                            try:invoke(fixture)
+                                            except RuntimeError as exc:assert str(exc)=="fixture audit commit unavailable";checks+=1
+                                            else:raise AssertionError("Missing audit accepted")
+                                        try:invoke(fixture)
+                                        except (AIP.RECEIPTS.OutcomeUncertain,AIP.RECEIPTS.DuplicatePending):checks+=1
+                                        else:raise AssertionError("Unsettled audit replayed")
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                    elif label=="provider-paused":
+                                        EFF.trip(settings,"quota exhausted")
+                                        external_settings=PROFILES.quota_settings(settings,PROFILES.find(PROFILES.read(settings),external))
+                                        EFF.trip(external_settings,"quota exhausted")
+                                        try:invoke(fixture)
+                                        except AIP.ProviderQuotaError:checks+=1
+                                        else:raise AssertionError("Paused Provider invoked")
+                                        assert mock_calls[start:]==[];checks+=1
+                                        assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                        EFF.state_path(settings).unlink(missing_ok=True)
+                                        EFF.state_path(external_settings).unlink(missing_ok=True)
+                                        assert invoke(fixture)["created"];checks+=1
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                    else:
+                                        assert invoke(fixture)["created"];checks+=1
+                                        assert mock_calls[start:]==["/codex","/"+external];checks+=1
+                                        with admin.transaction():
+                                            row=admin.execute("SELECT ai_metadata_json FROM p3_prospect.email_outbox WHERE id=%s",("EML-fixture-swap-"+label,)).fetchone()
+                                            proof=json.loads(row[0])["synthetic_provider_receipt"]
+                                            assert proof["synthetic_fixture"] and proof["provider_profile_id"]==external;checks+=1
+                                            assert admin.execute("SELECT receipt_source FROM p3_prospect.provider_call_audit WHERE id=%s",(proof["audit_id"],)).fetchone()[0]=="synthetic_fixture";checks+=1
+                                EFF.state_path(settings).unlink(missing_ok=True)
+                            response_mode[0]="ok"
                             for label in ("reuse-fixture","new-fixture"):
                                 n=len(calls)
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
@@ -1336,7 +1414,31 @@ def run(admin,root,source):
                                     outcome=inspect_fixture_outcome(swap_pool,ids[label])
                                     assert outcome=={"outcome":"draft_committed","new_email_id":eid,"retry_allowed":False};checks+=1
                                 else:
-                                    result=finish({"suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives."});assert result["created"] and not result["sent"] and result["old_email_id"] is None and len(calls)==n;checks+=1
+                                    with model_fixture() as fixture:
+                                        def routed_finish():
+                                            return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,knowledge=knowledge,provider_fixture=fixture)
+                                        start=len(mock_calls)
+                                        with patch.object(R,"_transition",side_effect=RuntimeError("fixture routed write failure")):
+                                            try:routed_finish()
+                                            except RuntimeError as exc:assert str(exc)=="fixture routed write failure";checks+=1
+                                            else:raise AssertionError("Partial routed write")
+                                        # A route change or missing audit must not silently reuse
+                                        # a completed result, and must never buy another result.
+                                        PROFILES.configure_task_routes(settings,{"simple":[external],"reasoning":[external]},True)
+                                        try:routed_finish()
+                                        except RuntimeError as exc:assert str(exc)=="recovery_provider_cached_route_changed";checks+=1
+                                        else:raise AssertionError("Disallowed cached route reused")
+                                        PROFILES.configure_task_routes(settings,{"simple":[external],"reasoning":["codex",external]},True)
+                                        with admin.transaction():
+                                            audit_id=admin.execute("SELECT id FROM p3_prospect.provider_call_audit WHERE customer_id='reuse-fixture' AND receipt_source='synthetic_fixture' AND status='completed' AND receipt_id IS NOT NULL").fetchone()[0]
+                                            admin.execute("UPDATE p3_prospect.provider_call_audit SET receipt_source='fixture_unverified' WHERE id=%s",(audit_id,))
+                                        try:routed_finish()
+                                        except RuntimeError as exc:assert str(exc)=="recovery_provider_cached_audit_unverified";checks+=1
+                                        else:raise AssertionError("Missing cached audit accepted")
+                                        with admin.transaction():admin.execute("UPDATE p3_prospect.provider_call_audit SET receipt_source='synthetic_fixture' WHERE id=%s",(audit_id,))
+                                        result=routed_finish()
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                    assert result["created"] and not result["sent"] and result["old_email_id"] is None and len(calls)==n;checks+=1
                                 with admin.transaction():
                                     row=dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id=%s",(eid,)).fetchone())
                                     assert row["task_id"]==(tid or "reuse-original") and row["ai_provider"]=="fixture" and row["send_at_beijing"] and compute_content_hash(row)==row["content_hash"];checks+=1
