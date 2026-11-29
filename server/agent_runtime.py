@@ -17,10 +17,12 @@ class AdapterResponse:
     usage: dict | None = None
 
 class AgentRuntime:
-    def __init__(self, *, adapter: Callable[[AgentRequest], AdapterResponse],
+    def __init__(self, *, adapter: Callable[[AgentRequest], AdapterResponse] | None = None,
+                 research_loop=None,
                  isolated_test_enabled: bool = False,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         self._adapter = adapter
+        self._research_loop = research_loop
         self._enabled = isolated_test_enabled
         self._clock = clock
 
@@ -37,7 +39,21 @@ class AgentRuntime:
             return refused(Status.REJECTED, "capability_not_verified")
         if self._clock() >= request.deadline:
             return refused(Status.BUDGET_EXHAUSTED, "deadline_expired")
-        # AG-02 supplies adapters; AG-05 the loop; AG-09 durable admission.
+        # Explicit isolated AG-05 gateway loop. Existing single-call
+        # adapters/native behavior are unchanged; AG-09 owns live admission.
+        if self._research_loop is not None:
+            try:
+                result=self._research_loop.run(request)
+                if not isinstance(result,AgentResult) or result.provider_actual!=request.provider_route:
+                    return refused(Status.REJECTED,"invalid_loop_response")
+                if result.status==Status.COMPLETED:
+                    _validate(result.business_result,request.business_schema)
+                elif result.business_result is not None:
+                    return refused(Status.REJECTED,"unexpected_partial_business_result")
+                return result
+            except Exception:
+                return refused(Status.RESULT_UNCERTAIN,"loop_outcome_unknown")
+        # AG-02 supplies adapters; AG-09 durable admission.
         # Never retry an uncertain outcome in the foundational runtime.
         try:
             response = self._adapter(request)
