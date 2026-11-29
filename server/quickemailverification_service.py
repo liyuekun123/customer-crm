@@ -796,7 +796,7 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         for _ in range(max(0,min(int(limit),10))):
             now=_now()
             stamp=now.strftime("%Y-%m-%d %H:%M:%S")
-            conn.execute("BEGIN IMMEDIATE")
+            repo.admission_lock()
             # A crashed DNS-only claim can be safely rechecked. Unlike an
             # in-flight QEV request, this state has NOT spent a provider
             # credit, and can never have submitted a network API call.
@@ -838,7 +838,7 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
 
             # Budget is checked and reserved only AFTER successful MX.
             # A skipped invalid/uncertain DNS lookup cannot consume quota.
-            conn.execute("BEGIN IMMEDIATE")
+            repo.admission_lock()
             # Recheck under the same write lock as the reservation. Even
             # a stale DNS claim cannot reserve a second paid attempt.
             claim=repo.query('verification',*(addr,)).fetchone()

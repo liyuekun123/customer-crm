@@ -1663,6 +1663,71 @@ def run(admin,root,source):
         assert INTENTS._commit_and_remove(reconcile_committed,[path])==1;file_checks+=1
         assert not path.exists();file_checks+=1
         print(json.dumps({"qev_intent_file_transaction_checks":file_checks}),flush=True)
+        # Only isolated database claims; no QEV transport, gate bypass,
+        # or new role. The same transaction lock must serialize both the
+        # DNS claim and the subsequent daily ledger reservation.
+        from qev_repository import QEV_ADMISSION_LOCK
+        admission_checks=0
+        stamp="2026-12-24 10:00:00"
+        stale="2026-12-24 09:45:00"
+        day=stamp[:10]+" 00:00:00"
+        addresses=("admission-a@example.invalid","admission-b@example.invalid")
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            for addr in addresses:
+                admin.execute("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(%s,'queued',%s)",(addr,stale))
+            # Existing synthetic audit rows consume all but one slot.
+            used=QEVRepository(admin,dialect="postgresql").query("daily_used",day).fetchone()[0]
+            assert used==0
+            admin.execute("""INSERT INTO crm_qev_api_audit(email,requested_at,result)
+                SELECT 'fixture-existing@example.invalid',%s,'passed' FROM generate_series(1,%s)""",(stamp,QEV.MAX_CALLS_PER_DAY-1))
+        def claim_dns(addr):
+            with closing(PG.connect(root)) as c,c.transaction():
+                c.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                r=QEVRepository(c,dialect="postgresql")
+                r.admission_lock()
+                candidate=QEV._select_due(c,stamp,stale,addr,repository=r)
+                if candidate is None:return False
+                r.query("mx_claim",stamp,addr)
+                return True
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert list(ex.map(claim_dns,(addresses[0],addresses[0]))).count(True)==1;admission_checks+=1
+        assert claim_dns(addresses[1]);admission_checks+=1
+        def reserve_fixture(addr):
+            with closing(PG.connect(root)) as c,c.transaction():
+                c.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                r=QEVRepository(c,dialect="postgresql")
+                r.admission_lock()
+                row=r.query("verification",addr).fetchone()
+                if row["status"]!="mx_checking" or row["updated_at"]!=stamp:return "stale"
+                if r.query("daily_used",day).fetchone()[0]>=QEV.MAX_CALLS_PER_DAY:
+                    r.query("budget_queue","2026-12-25 00:05:00",stamp,addr)
+                    return "budget"
+                QEV._persist_api_reservation(c,addr,stamp,repository=r)
+                return "reserved"
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert sorted(ex.map(reserve_fixture,addresses))==["budget","reserved"];admission_checks+=1
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            assert repo.query("daily_used",day).fetchone()[0]==QEV.MAX_CALLS_PER_DAY;admission_checks+=1
+            rows=[repo.query("verification",a).fetchone() for a in addresses]
+            assert sorted(r["status"] for r in rows)==["queued","verifying"];admission_checks+=1
+            assert sum(r["attempts"] for r in rows)==1;admission_checks+=1
+            assert admin.execute("SELECT count(*) FROM crm_qev_api_audit WHERE email IN (%s,%s)",addresses).fetchone()[0]==1;admission_checks+=1
+        assert all(reserve_fixture(a)=="stale" for a in addresses);admission_checks+=1
+        with admin.transaction():
+            admin.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            try:QEVRepository(admin,dialect="postgresql").admission_lock()
+            except RuntimeError:admission_checks+=1
+            else:raise AssertionError("Read-only admission lock accepted")
+        with admin.transaction(force_rollback=True):
+            QEVRepository(admin,dialect="postgresql").admission_lock()
+            with closing(PG.connect(root)) as competitor:
+                assert not competitor.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];admission_checks+=1
+        with closing(PG.connect(root)) as competitor:
+            assert competitor.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];admission_checks+=1
+        print(json.dumps({"qev_admission_transaction_checks":admission_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

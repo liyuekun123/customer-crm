@@ -179,6 +179,9 @@ QUERIES.update({
 })
 
 
+QEV_ADMISSION_LOCK=76431007
+
+
 class QEVRepository:
     def __init__(self,conn,*,dialect="sqlite"):
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")
@@ -190,6 +193,20 @@ class QEVRepository:
 
     def query(self,key,*args):
         return self.conn.execute(QUERIES[key][self.index],args)
+
+    def admission_lock(self):
+        """Original SQLite writer serialization, scoped to a PG transaction.
+
+        Caller owns the transaction; no network call inside the lock.
+        """
+        if not self.index:
+            self.conn.execute("BEGIN IMMEDIATE")
+            return
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(self.conn)
+        if tuple(self.conn.execute("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')").fetchone())!=("read committed","off"):
+            raise RuntimeError("QEV admission requires a read-write READ COMMITTED transaction")
+        self.conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,))
 
     def recovery_due(self,now,limit,customer_ids=None):
         if customer_ids is not None and not customer_ids:return []
