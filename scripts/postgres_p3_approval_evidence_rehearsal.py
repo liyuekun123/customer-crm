@@ -554,6 +554,27 @@ def run(s,pool,admin,archive):
             assert (b[0]["allowed"] if b[0] is not None else None)==expected,(name,b)
             gate_existing_checks+=1
         print(json.dumps({"qev_gate_existing_evidence_checks":gate_existing_checks}),flush=True)
+        # Exercise the original last-chance check on the existing read-only
+        # evidence role. This does not enable a Provider transport.
+        committed_recipient_checks=0
+        for name,expected in (("good",True),("bad",False),("uncertain",False),
+                ("history",True),("reply",True),("later",False),("missing",False),
+                ("namedcard",True),("ledgerwrongowner",False),("cool",False)):
+            addr=name+"@example.invalid"
+            ctx=dict(customer_id="ca",contact_id="con-"+name,now=STAMP)
+            def check(conn,repository):
+                try:
+                    Q._require_committed_recipient(conn,addr,repository=repository,**ctx)
+                except Q.VerificationBlocked as exc:
+                    assert str(exc)=="qev_provider_verification_not_passed"
+                    return False
+                return True
+            assert check(s,EvidenceRepository(s))==check(p,store)==expected,name
+            committed_recipient_checks+=1
+        try:Q._require_committed_recipient(p,"good@example.invalid",repository=EvidenceRepository(s))
+        except ValueError:committed_recipient_checks+=1
+        else:raise AssertionError("Cross-connection recipient evidence accepted")
+        print(json.dumps({"qev_committed_recipient_checks":committed_recipient_checks}),flush=True)
         for name in ("cool","oldcool"):
             for at in (STAMP,"2026-12-10 06:00:00"):
                 assert T.cooldown(s,name+"@example.invalid",at)==T.cooldown(p,name+"@example.invalid",at,repository=store)

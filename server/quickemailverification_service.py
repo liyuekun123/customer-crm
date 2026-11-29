@@ -549,19 +549,29 @@ def require_provider_context(task_name, context):
     conn.row_factory=sqlite3.Row
     try:
         conn.execute("PRAGMA query_only=ON")
-        row=conn.execute(
-            "SELECT * FROM crm_qev_verifications WHERE email=?",
-            (normalize(recipient),)).fetchone()
-        now=_now().strftime("%Y-%m-%d %H:%M:%S")
-        assessment=assess_cached(conn,row,recipient,
+        _require_committed_recipient(conn,recipient,
             customer_id=customer.get("id") or data.get("customer_id"),
-            contact_id=person.get("id") or data.get("contact_id"),now=now)
-        if not assessment["allowed"]:
-            raise VerificationBlocked("qev_provider_verification_not_passed")
+            contact_id=person.get("id") or data.get("contact_id"))
     except sqlite3.Error as exc:
         raise VerificationBlocked("qev_provider_database_unavailable") from None
     finally:
         conn.close()
+
+
+def _require_committed_recipient(conn,recipient,*,customer_id=None,contact_id=None,now=None,repository=None):
+    """Original final read-only QEV check; not a Provider authorization.
+
+    The caller owns the committed read snapshot and all other gates.
+    """
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if store.conn is not conn:
+        raise ValueError("QEV evidence repository connection mismatch")
+    row=store.qev(normalize(recipient))
+    assessment=assess_cached(conn,row,recipient,customer_id=customer_id,
+        contact_id=contact_id,now=now or _now().strftime("%Y-%m-%d %H:%M:%S"),repository=store)
+    if not assessment["allowed"]:
+        raise VerificationBlocked("qev_provider_verification_not_passed")
 
 
 def _default_transport(email,key):

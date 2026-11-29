@@ -657,3 +657,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原公司启动检查、Email/WhatsApp就绪检查、QEV调用Provider前独立只读连接、Lanjing workspace读写及offline draft连接使用同一require_legacy_sqlite。未就绪PG或非法配置拒绝访问旧业务库；原QEV保留VerificationBlocked语义，原传输就绪返回false，不改变SQLite业务规则，不修改历史归档、独立控制及私有队列存储。
 - [x] 新增直接业务入口负面测试，两个非法/未就绪引擎场景均无连接或文件创建。目标SQLite回归73/73、隔离PG专项939/939，154张映射表、0生产业务行、0真实外部调用，临时集群清理。首次扩大SQLite回归76/77，原test_lanjing_batch_import.test_hold_preview预期历史excluded直接阻断，与未改动的现行country-only _hold逻辑不一致；保留失败及原业务规则，不修改该测试预期。原ResourceWarning保留。
 - [ ] 仅完成所列独立业务入口配置保护，其他直接SQLite入口（含邮件控制/归档恢复等）仍需逐类核对。正式PG连接工厂、独立Worker角色、完整入口及S1/D10验收均未完成；主分支最新Agent提交待同步。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 原Provider调用前已提交QEV证据检查
+- [x] 原require_provider_context的最后只读核验提取为_require_committed_recipient，SQLite和PG证据角色共用原EvidenceRepository与assess_cached，保持精确地址、冷却、历史证据、缓存有效期、名片来源和失败分类；拒绝跨连接证据仓库。原SQLite连接与引擎保护不变，未授权新角色、未启用PG外部调用入口。
+- [x] 真实隔离PG证据角色新增11/11，覆盖有效、Invalid、不确定、历史可达、实际回复、后续负面证据、缺失、名片、错误归属、冷却及跨连接拒绝；原审批证据及授权专项通过，SQLite QEV及数据库安全62/62。154张映射表、0生产业务行、0生产审批写入，临时集群清理。既有Starlette弃用警告保留；939项潜客/采购/QEV账本专项为上轮基线，本轮未重跑。
+- [ ] 本轮仅原Provider入口的只读证据子流程，不代表独立QEV写入角色、采购完整Worker或D10整体验收完成。正式连接工厂及运行配置注入仍待接通；主分支c6e0a36尚待同步。仅数据库适配，不部署、不切换、不双写。
