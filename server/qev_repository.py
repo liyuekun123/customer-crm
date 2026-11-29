@@ -73,7 +73,7 @@ QUERIES.update({
         """SELECT * FROM contacts WHERE customer_id=? AND
                coalesce(is_do_not_send,0)=0 AND email IS NOT NULL
                AND trim(email)<>''""",
-        """SELECT * FROM contacts WHERE customer_id=%s AND
+        """SELECT id,customer_id,name,role,role_class,email,email_type,is_do_not_send,source,verified_at,email_mx,verify_result,verify_note,notes FROM contacts WHERE customer_id=%s AND
                coalesce(is_do_not_send,0)=0 AND email IS NOT NULL
                AND trim(email)<>''"""),
     "recovery_existing_thread":(
@@ -127,7 +127,7 @@ QUERIES.update({
 QUERIES.update({
     "recovery_pause":("SELECT 1 FROM tasks WHERE customer_id=? AND status='open' AND note LIKE ? LIMIT 1","SELECT 1 FROM tasks WHERE customer_id=%s AND status='open' AND note LIKE %s LIMIT 1"),
     "recovery_current":("SELECT * FROM crm_contact_recovery_jobs WHERE id=?","SELECT * FROM crm_contact_recovery_jobs WHERE id=%s"),
-    "recovery_customer":("SELECT * FROM customers WHERE id=?","SELECT * FROM customers WHERE id=%s"),
+    "recovery_customer":("SELECT * FROM customers WHERE id=?","SELECT id,owner_user_id,excluded,merged_into FROM customers WHERE id=%s"),
     "recovery_original":(
         "SELECT status,verdict,safe_to_send,accept_all,disposable,valid_until FROM crm_qev_verifications WHERE email=?",
         "SELECT status,verdict,safe_to_send,accept_all,disposable,valid_until FROM crm_qev_verifications WHERE translate(email,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=translate(%s,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"),

@@ -50,6 +50,10 @@ def missing_prerequisites(conn,worker):
             ("crm_qev_api_evidence","SELECT",("audit_id","provider_verdict","technical_error","completed_at")),
             *((table,"SELECT",tuple(cols.split(","))) for table,cols in READS.items()),
         )
+    elif worker=="qev_recovery":
+        from postgres_qev_recovery import GRANTS
+        requirements=tuple((table,operation,tuple(cols.split(",")) if cols else None)
+            for table,ops in GRANTS.items() for operation,cols in ops.items())
     elif worker=="qev_worker":
         # Additional columns used by the original paid-result and MX paths.
         requirements=REQUIREMENTS["qev"]+(

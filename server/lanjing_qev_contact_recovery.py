@@ -312,14 +312,14 @@ def _advance_one(conn,job,*,repo,evidence,admit,paused,queue):
         return transition(conn,job,"needs_human","consecutive_mailbox_full_research_paused")
     import lanjing_recipient_purpose_recovery as PURPOSE
     purpose=job["verification_reason"]==PURPOSE.REASON
-    if repo.index and (purpose or job["verification_reason"]==RECOVERY_REASON):
+    if repo.index and purpose:
         raise PermissionError("Non-QEV recovery source not yet ported")
     if purpose and not PURPOSE.current(conn,job):
         return transition(conn,job,"needs_human","recipient_purpose_source_or_customer_changed")
     temporary=job["verification_reason"]==RECOVERY_REASON
     original=repo.query("recovery_original",job["failed_email"]).fetchone()
     if temporary:
-        if not cooldown(conn,job["failed_email"]):
+        if not cooldown(conn,job["failed_email"],repository=evidence):
             return transition(conn,job,"needs_human","mailbox_full_cooldown_ended_review_before_contact")
     elif not purpose and (not original or not (
             original["status"]=="blocked" and original["verdict"]=="invalid")):

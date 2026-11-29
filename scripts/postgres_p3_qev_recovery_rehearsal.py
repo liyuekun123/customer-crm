@@ -13,29 +13,13 @@ from postgres_p3_qev_role_rehearsal import cluster, PG, verify_shape, source_cat
 from postgres_qev_gate import READS, RecoveryEvidence, ROLE as WORKER_ROLE
 from postgres_p3_qev_role_rehearsal import GRANTS as LEDGER_GRANTS
 from postgres_qev_worker import run_isolated
-from postgres_qev_recovery import reconcile_invalid
+from postgres_qev_recovery import reconcile_invalid, reconcile_recorded, GRANTS
 from qev_repository import QEVRepository
 import lanjing_qev_contact_recovery as R
 import quickemailverification_service as Q
 import db
 
 ROLE=RecoveryEvidence.role
-GRANTS={t:{"SELECT":cols} for t,cols in READS.items()}
-GRANTS.update({
-    "contacts":{"SELECT":None},
-    "customers":{"SELECT":None},
-    "crm_qev_verifications":{"SELECT":None,"INSERT":"email,status,next_due_at,updated_at,reason,checked_at","UPDATE":"status,next_due_at,updated_at,reason,checked_at"},
-    "crm_qev_api_audit":{"SELECT":"id,email,requested_at,result,reason,status_code"},
-    "crm_qev_api_evidence":{"SELECT":"audit_id,provider_verdict,technical_error,completed_at"},
-    "crm_contact_recovery_jobs":{"SELECT":None,"INSERT":"customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,last_reason,next_worker_at,created_at,updated_at","UPDATE":"state,last_reason,next_worker_at,updated_at,selected_contact_id,new_email_id,candidates_checked,research_calls,research_attempts_at_start"},
-    "crm_contact_recovery_events":{"SELECT":"id,recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor","INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"},
-    "crm_procurement_research":{"SELECT":"customer_id,status,attempt_count,next_due_at,updated_at","INSERT":"customer_id,version,status,attempt_count,next_due_at,created_at,updated_at","UPDATE":"version,status,next_due_at,updated_at"},
-    "crm_notifications":{"SELECT":None,"INSERT":"id,kind,severity,title,body,customer_id,outbox_id,bounce_id,dedupe_key,is_read,read_at,is_resolved,resolved_at,occurrence_count,last_occurred_at,created_at,updated_at","UPDATE":"kind,severity,title,body,customer_id,outbox_id,bounce_id,is_read,read_at,is_resolved,resolved_at,occurrence_count,last_occurred_at,updated_at"},
-    "tasks":{"SELECT":"customer_id,status,note"},
-    "events":{"SELECT":"customer_id,direction,event_type"},
-})
-GRANTS["email_outbox"]["SELECT"]+=",approval_status,approved_at,scheduled_at,email_mcp_msgid,content_hash,contact_id,created_at"
-GRANTS["email_bounces"]["SELECT"]+=",status_code,diagnostic"
 
 def run(admin,root,source):
     from psycopg import errors
@@ -126,7 +110,7 @@ def run(admin,root,source):
             with pool.transaction(read_only=True) as c:
                 before=R.customer_snapshot(c,"ready",repository=QEVRepository(c,dialect="postgresql"))
             try:reconcile_invalid(pool,configured_path=folder)
-            except errors.InsufficientPrivilege:checks+=1
+            except PermissionError:checks+=1
             else:raise AssertionError("Missing state privilege swallowed")
             with pool.transaction(read_only=True) as c:
                 assert R.customer_snapshot(c,"ready",repository=QEVRepository(c,dialect="postgresql"))==before;checks+=1
@@ -159,6 +143,112 @@ def run(admin,root,source):
             with admin.transaction():
                 assert admin.execute("SELECT status FROM p3_prospect.email_outbox WHERE id='protected-draft'").fetchone()[0]=="approved";checks+=1
                 assert admin.execute("SELECT count(*) FROM p3_prospect.crm_contact_recovery_jobs").fetchone()[0]==len(labels)+2;checks+=1
+            # Existing DSN jobs, recorded by the separate DSN owner. No
+            # Invalid verdict or DNC is manufactured from a temporary failure.
+            import temporary_delivery_policy as T
+            labels2=("full-ready","full-research","full-expired","full-reply","full-paused","full-wait","row-failure","row-success","concurrent")
+            def seed_recorded(c,m):
+                def ins(t,d):c.execute("INSERT INTO "+t+" ("+",".join(d)+") VALUES ("+",".join([m]*len(d))+")",tuple(d.values()))
+                for label in labels2:
+                    ins("customers",dict(id=label,name=label,domain=label+".example.invalid",owner_user_id="usr_recovery_fixture"))
+                    ins("contacts",dict(id=label+"-old",customer_id=label,email=addr(label),name="Old Buyer",source="fixture",verify_result="通过",email_mx=1,verified_at=STAMP))
+                    ins("email_outbox",dict(id=label+"-sent",customer_id=label,to_addr=addr(label),status="sent",sent_at="2026-11-20 10:00:00",created_at="2026-11-20 10:00:00"))
+                    at="2026-11-20 11:00:00" if label=="full-expired" else "2026-11-29 11:00:00"
+                    ins("email_temporary_delivery_failures",dict(id=label+"-dsn",recipient=addr(label),outbox_id=label+"-sent",status_code="4.2.2",occurred_at=at,imap_folder="INBOX",imap_uid=label,created_at=at))
+                    ins("crm_contact_recovery_jobs",dict(customer_id=label,owner_user_id="usr_recovery_fixture",failed_contact_id=label+"-old",failed_email=addr(label),verification_at=at,verification_reason=T.RECOVERY_REASON,state="pending",next_worker_at=STAMP,last_reason="mailbox_full_alternative_contact",created_at=STAMP,updated_at=STAMP))
+                    if label in ("full-ready","full-wait"):
+                        ins("contacts",dict(id=label+"-alt",customer_id=label,email=addr(label,True),name="New Buyer",role="Purchasing Manager",source="fixture",verify_result="通过",email_mx=1,verified_at=STAMP))
+                        if label=="full-ready":
+                            ins("crm_qev_verifications",dict(email=addr(label,True),status="passed",verdict="valid",safe_to_send=1,accept_all=0,disposable=0,checked_at=STAMP,updated_at=STAMP,valid_until="2026-12-14 00:00:00"))
+                    if label=="full-paused":
+                        ins("tasks",dict(id=label+"-task",customer_id=label,status="open",note=T.PAUSE_MARKER+"fixture"))
+                    if label=="full-reply":
+                        ins("email_inbound",dict(id=label+"-reply",imap_folder="INBOX",imap_uid="999",customer_id=label,from_addr=addr(label),kind="reply",match_status="applied",received_at_bj="2026-11-29 12:00:00"))
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                admin.execute("UPDATE crm_contact_recovery_jobs SET next_worker_at='2027-01-01 00:00:00' WHERE state NOT IN ('completed','needs_human','closed','awaiting_approval')")
+                seed_recorded(admin,"%s")
+                admin.execute("UPDATE crm_contact_recovery_jobs SET next_worker_at='2027-01-01 00:00:00' WHERE customer_id IN ('row-failure','row-success','concurrent')")
+            local.execute("UPDATE crm_contact_recovery_jobs SET next_worker_at='2027-01-01 00:00:00' WHERE state NOT IN ('completed','needs_human','closed','awaiting_approval')")
+            seed_recorded(local,"?")
+            local.execute("UPDATE crm_contact_recovery_jobs SET next_worker_at='2027-01-01 00:00:00' WHERE customer_id IN ('row-failure','row-success','concurrent')");local.commit()
+            with patch.object(T,"now_str",return_value=STAMP):
+                out=reconcile_recorded(pool,configured_path=folder,seed=False)
+                expected=R.reconcile(local,seed=False);local.commit()
+            assert out["processed"]==expected["processed"]==6;checks+=1
+            states2={"full-ready":"needs_human","full-research":"researching","full-expired":"needs_human","full-reply":"needs_human","full-paused":"needs_human","full-wait":"verifying_email"}
+            with pool.transaction(read_only=True) as c:
+                repo=QEVRepository(c,dialect="postgresql")
+                for label,state in states2.items():
+                    pg=R.customer_snapshot(c,label,repository=repo)[0];sq=R.customer_snapshot(local,label)[0]
+                    assert pg["state"]==sq["state"]==state,(label,pg,sq)
+                    assert pg["last_reason"]==sq["last_reason"] and pg["selected_contact_id"]==sq["selected_contact_id"] and pg["candidates_checked"]==sq["candidates_checked"],(label,pg,sq)
+                    assert repo.query("verification",addr(label)).fetchone() is None;checks+=3
+            with admin.transaction():
+                assert admin.execute("SELECT count(*) FROM p3_prospect.contacts WHERE customer_id LIKE 'full-%%' AND is_do_not_send<>0").fetchone()[0]==0;checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE customer_id LIKE 'full-%%' AND status='sent'").fetchone()[0]==6;checks+=1
+                admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET next_worker_at=%s WHERE customer_id IN ('row-failure','row-success')",(STAMP,))
+            original=R._advance_one
+            def fail_one(c,job,**kwargs):
+                result=original(c,job,**kwargs)
+                if job["customer_id"]=="row-failure":
+                    c.execute("UPDATE crm_contact_recovery_jobs SET state=NULL WHERE id=%s",(job["id"],))
+                return result
+            with patch.object(T,"now_str",return_value=STAMP),patch.object(R,"_advance_one",side_effect=fail_one):
+                out=reconcile_recorded(pool,configured_path=folder,seed=False)
+            assert out["processed"]==2;checks+=1
+            with pool.transaction(read_only=True) as c:
+                repo=QEVRepository(c,dialect="postgresql")
+                failed=R.customer_snapshot(c,"row-failure",repository=repo)[0]
+                assert failed["state"]=="retry_wait" and failed["last_reason"]=="worker_NotNullViolation";checks+=1
+                assert len(failed["history"])==1 and failed["history"][0]["old_state"]=="pending";checks+=1
+                assert repo.query("recovery_research_state","row-failure").fetchone() is None;checks+=1
+                assert R.customer_snapshot(c,"row-success",repository=repo)[0]["state"]=="researching";checks+=1
+            # A permission failure after an actual transition must roll
+            # back the batch, not become a row-local retry. Then retry only
+            # the known rolled-back row-local failure with the original path.
+            with admin.transaction():
+                admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET next_worker_at=%s WHERE customer_id='row-failure'",(STAMP,))
+            with pool.transaction(read_only=True) as c:
+                before=R.customer_snapshot(c,"row-failure",repository=QEVRepository(c,dialect="postgresql"))
+            def denied(c,job,**kwargs):
+                original(c,job,**kwargs)
+                c.execute("UPDATE contacts SET is_do_not_send=1 WHERE customer_id=%s",(job["customer_id"],))
+            with patch.object(T,"now_str",return_value=STAMP),patch.object(R,"_advance_one",side_effect=denied):
+                try:reconcile_recorded(pool,configured_path=folder,seed=False)
+                except errors.InsufficientPrivilege:checks+=1
+                else:raise AssertionError("System permission failure swallowed")
+            with pool.transaction(read_only=True) as c:
+                assert R.customer_snapshot(c,"row-failure",repository=QEVRepository(c,dialect="postgresql"))==before;checks+=1
+            with patch.object(T,"now_str",return_value=STAMP):
+                reconcile_recorded(pool,configured_path=folder,seed=False)
+            with pool.transaction(read_only=True) as c:
+                repo=QEVRepository(c,dialect="postgresql")
+                assert R.customer_snapshot(c,"row-failure",repository=repo)[0]["state"]=="researching";checks+=1
+                assert repo.query("recovery_research_state","row-failure").fetchone()["status"]=="deferred";checks+=1
+            # Two independently leased PG sessions race for one due job.
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+            with admin.transaction():
+                admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET next_worker_at=%s WHERE customer_id='concurrent'",(STAMP,))
+            barrier=Barrier(2)
+            with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=contract,max_size=1) as other:
+                def race(p):
+                    barrier.wait(timeout=5)
+                    return reconcile_recorded(p,configured_path=folder,seed=False)
+                with patch.object(T,"now_str",return_value=STAMP),ThreadPoolExecutor(max_workers=2) as executor:
+                    f1=executor.submit(race,pool);f2=executor.submit(race,other)
+                    results=[f1.result(timeout=25),f2.result(timeout=25)]
+            assert sum(r["processed"] for r in results)==1;checks+=1
+            with pool.transaction(read_only=True) as c:
+                repo=QEVRepository(c,dialect="postgresql")
+                job=R.customer_snapshot(c,"concurrent",repository=repo)[0]
+                assert job["state"]=="researching" and job["research_calls"]==0 and len(job["history"])==3;checks+=1
+            for sql in ("SELECT phone FROM contacts","SELECT profile_md FROM customers"):
+                try:
+                    with pool.transaction(read_only=True) as c:c.execute(sql)
+                except errors.InsufficientPrivilege:checks+=1
+                else:raise AssertionError("Excess read privilege "+sql)
     print(json.dumps({"qev_recovery_role_checks":checks,"ordinary_tables":report["ordinary_tables"],"production_rows_loaded":0,"real_external_calls":0,"full_recovery_ready":False}),flush=True)
 
 if __name__=="__main__":
