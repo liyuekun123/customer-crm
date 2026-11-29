@@ -584,6 +584,11 @@ def prospect_summaries(conn,uid,*,limit:int=200,ids:str="",q:str="",
 
 
 HUMAN_ACTION_WHERE = """t.status='open' AND t.is_send=0
+       AND EXISTS (SELECT 1 FROM customers active_customer
+           WHERE active_customer.id=t.customer_id
+             AND IFNULL(active_customer.status,'') NOT IN ('不再开发','无效联系人','终止开发')
+             AND IFNULL(active_customer.excluded,0)=0
+             AND IFNULL(active_customer.merged_into,'')='')
        AND t.kind='action'
        AND IFNULL(t.note,'') NOT LIKE '【客户新回复待处理】%'
        AND IFNULL(t.processing_state,'') NOT IN (
@@ -616,7 +621,9 @@ def _manual_action_items(conn,uid):
        WHERE c.owner_user_id=? AND (t.assigned_user_id IS NULL OR t.assigned_user_id=?)
        AND """+HUMAN_ACTION_WHERE+
        " ORDER BY t.due_date ASC,t.id DESC LIMIT 250",(uid,uid))]
+    import retained_human_stop_reason as STOP
     for t in items:
+        t.update(STOP.presentation(t))
         t.update(primary_email=None,fallback_email=None,
                  is_p1_attention=False,p1_latest_conclusion=None,
                  p1_latest_checked_at=None,p1_latest_checked_by=None,

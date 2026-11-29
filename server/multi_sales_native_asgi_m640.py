@@ -210,6 +210,12 @@ class NativeEmployeeGate:
                          scope.get("path", "")) is not None)
         if website_attachment:
             scope["state"] = dict(scope.get("state") or {}, crm_user_id=person["id"])
+        # These two exact GET routes expose only immutable Luoke history,
+        # shared by all authenticated CRM employees. No other legacy route
+        # or write authority is granted by this exception.
+        archive_read = (scope["method"].upper()=="GET" and
+            re.fullmatch(r"/api/lanjing/accounts/CUS-[0-9]+/(?:historical-context|luoke-archive)",
+                         scope.get("path","")) is not None)
         # Alex retains global legacy business APIs, but his newer 4193
         # owner-bound email operations MUST use the scoped implementation.
         # Otherwise the old admin router returns 404 (or, worse, could
@@ -224,9 +230,11 @@ class NativeEmployeeGate:
                 crm_native_admin_personal_mail=(choice=="scoped"))
             selected=self.employee if choice=="scoped" else self.legacy
         elif AUTH.scoped_sales_login(self.identity_db,person):
-            selected=self.legacy if website_attachment else self.employee
+            selected=self.legacy if (website_attachment or archive_read) else self.employee
         else:
             return await _reject(scope,receive,send,403,"Employee role not provisioned")
+        if archive_read:
+            scope["state"]=dict(scope.get("state") or {},crm_native_archive_reader=True)
         delivered=False
         async def replay():
             nonlocal delivered

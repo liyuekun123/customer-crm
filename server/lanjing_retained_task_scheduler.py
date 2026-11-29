@@ -95,7 +95,7 @@ def choose(conn,*,now,limit=2,history_signals=None,owner_user_id=None,
              AND t.processing_state IN ('research_due','research_retry')
              AND IFNULL(t.worker_state,'')<>'needs_human'
              AND IFNULL(t.claimed_by,'')=''
-             AND c.status NOT IN ('暂停','停止联系','不再开发','排除','禁联')
+             AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
              AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
              """+owner_filter+"""
              AND t.due_date<=?

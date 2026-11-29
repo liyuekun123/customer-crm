@@ -2783,6 +2783,9 @@ def _human_attention_category(task: dict, classification: dict) -> str | None:
 
 def _human_work_presentation(task: dict, classification: dict, category: str) -> dict:
     """Translate internal human gates into a concrete operator checklist."""
+    import retained_human_stop_reason as STOP
+    saved_reason=STOP.presentation(task)
+    if saved_reason:return saved_reason
     action = str(task.get("action") or "").strip()
     note = str(task.get("note") or "").strip()
     text = " ".join([action, note, str(classification.get("inference_reason") or "")])

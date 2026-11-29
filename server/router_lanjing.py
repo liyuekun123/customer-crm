@@ -25,6 +25,18 @@ def _require_gateway(request: Request) -> None:
         raise HTTPException(status_code=403,detail="请通过已登录的 CRM HTTPS 网关访问")
 
 
+def _require_archive_reader(request: Request) -> None:
+    # NativeEmployeeGate sets this server-side flag only after verifying the
+    # active employee's signed request. Proxy client IP is not identity.
+    if getattr(request.state,"crm_native_archive_reader",False) is True:
+        return
+    import multi_sales_native_asgi_m640 as NATIVE
+    if NATIVE.native_ready():
+        raise HTTPException(status_code=403,detail="请登录 CRM 后查看历史资料")
+    # Preserve local legacy-mode tooling, not a public or unsigned native route.
+    _require_gateway(request)
+
+
 def _error(exc: Exception) -> HTTPException:
     if isinstance(exc, (KNOWLEDGE.KnowledgeQueryError, LANJING.WorkspaceError)):
         return HTTPException(status_code=409,detail=str(exc))
@@ -78,7 +90,7 @@ def _archive_merge_context(legacy_customer_id: str):
 @router.get("/lanjing/accounts/{customer_id}/historical-context")
 def lanjing_account_historical_context(request: Request, customer_id: str):
     """Original CRM customer detail may reference Luoke history, never old progress."""
-    _require_gateway(request)
+    _require_archive_reader(request)
     import re
     if not re.fullmatch(r"CUS-[0-9]+", customer_id or ""):
         raise HTTPException(status_code=400, detail="Invalid Lanjing customer ID")
@@ -141,7 +153,7 @@ def lanjing_account_historical_context(request: Request, customer_id: str):
 @router.get("/lanjing/accounts/{customer_id}/luoke-archive")
 def lanjing_customer_luoke_archive(request: Request, customer_id: str, full: bool=False):
     """Exact linked Luoke read-only detail via the existing CRM gateway session."""
-    _require_gateway(request)
+    _require_archive_reader(request)
     import re
     if not re.fullmatch(r"CUS-[0-9]+",customer_id or ""):
         raise HTTPException(400, "Invalid Lanjing customer ID")

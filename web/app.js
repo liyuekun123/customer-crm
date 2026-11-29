@@ -8157,7 +8157,7 @@ function humanWorkCardHtml(x, source = "task") {
   const isAiQuestion = source === "task" && x.task_id && (x.action === "回答 AI 邮件起草所需业务问题" || String(x.note || "").includes("【AI人工澄清】"));
   const title = isAiQuestion ? "AI 起草等待回答" : (p.work_title || "需要人工处理");
   const instruction = isAiQuestion ? "点击「回答 AI」，确认客户报价与认证等业务事实。无需返回客户页寻找输入框。" : (p.work_instruction || x.action || x.next_action || "打开客户查看并处理。");
-  const stopReason = isAiQuestion ? "AI 已暂停该邮件编写；收到明确回答后将自动续写，仍需人工审批。" : (p.stop_reason || "系统已到达自动处理边界。");
+  const stopReason = isAiQuestion ? "AI 已暂停该邮件编写；收到明确回答后将自动续写，仍需人工审批。" : (p.stop_reason || "历史任务未保存具体停止原因，请查看任务记录。");
   const channels = (p.channel_options || []).map(v => `<span class="pill">${esc(v)}</span>`).join("");
   const linkedinUrl = p.linkedin_url || x.linkedin_url || "";
   const websiteUrl = p.website_url || x.website_url || "";
@@ -8180,13 +8180,22 @@ function humanWorkCardHtml(x, source = "task") {
     action = `<button class="mini primary" data-agent-open="${esc(x.customer_id)}"${x.opportunity_context?.opportunity_id ? ` data-agent-opportunity="${esc(x.opportunity_context.opportunity_id)}"` : ""}>${esc(x.opportunity_context?.opportunity_id ? "打开商机" : (p.action_label || "打开客户处理"))}</button>`;
   }
   const technical = source === "task"
-    ? `${x.task_id || ""} · ${x.category || ""} · ${x.action || ""}`
+    ? `${x.task_id || x.id || ""} · ${x.category || ""} · ${x.action || ""}`
     : `${x.source_ref || ""} · ${x.next_action || ""}`;
   return `<div class="human-work-card ${esc(isAiQuestion ? "ai_clarification" : workType)}">
     <div class="human-work-top"><span class="human-work-type">${esc(title)}</span><b>${esc(customer)}</b><span class="spacer"></span>${action}</div>
     ${opportunityContextHtml(x)}
     <div class="human-work-now"><b>现在做：</b>${esc(instruction)}</div>
     <div class="human-work-why"><b>为什么停下：</b>${esc(stopReason)}</div>
+    ${p.stop_details ? `<div class="human-work-why">
+      ${p.stop_details.ai_reason ? '<div><b>AI 判断理由：</b>'+esc(p.stop_details.ai_reason)+'</div>' : ""}
+      ${p.stop_details.reviewed_at ? '<div class="faint">研究时间：'+esc(p.stop_details.reviewed_at)+'</div>' : ""}
+      ${p.stop_details.legacy_record && !p.stop_details.ai_reason ? '<div class="faint">历史记录未完整保存 AI 理由，以下为已保存证据。</div>' : ""}
+      <details class="human-work-tech"><summary>查看停止依据</summary>
+        ${[["AI 引用证据",p.stop_details.ai_evidence],["官网研究记录",p.stop_details.official_evidence]].map(([label,rows])=>(rows||[]).map(e=>'<div><b>'+esc(label)+'</b> · '+esc(e.source_url)+'<div>'+esc(e.excerpt)+'</div></div>').join("")).join("") || '<div class="faint">没有保存可展示的完整证据。</div>'}
+      </details>
+    </div>` : ""}
+
     ${resources ? `<div class="human-work-resources">${resources}</div>` : ""}
     ${workType === "manual_linkedin" && connectionNote ? `<div class="human-work-message"><div class="human-work-message-head"><b>未连接：连接邀请备注：</b>${messageSource ? `<span class="human-work-ai-source">AI · ${esc(messageSource)}</span>` : ""}</div><span>${esc(connectionNote)}</span></div>` : ""}
     ${workType === "manual_linkedin_check" && postAcceptMessage ? `<div class="human-work-message"><div class="human-work-message-head"><b>若已接受：发送此消息：</b>${messageSource ? `<span class="human-work-ai-source">AI · ${esc(messageSource)}</span>` : ""}</div><span>${esc(postAcceptMessage)}</span></div>` : ""}
