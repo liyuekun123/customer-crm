@@ -9,7 +9,7 @@ import secrets
 from unittest.mock import patch
 
 from postgres_isolated_rehearsal import cluster,PG
-from postgres_catalog_shape import verify_shape
+from postgres_catalog_shape import verify_shape,source_catalog
 from postgres_runtime_pool import RuntimePool
 from postgres_prospect_score import PrivateProspectScore
 import prospect_score_service as S
@@ -68,25 +68,76 @@ def run(admin,root,source):
         fixtures(admin,"%s")
     checks=0
     from database_runtime_factory import open_runtime
+    from postgres_schema_preflight import verify_schema_shape
+    from copy import deepcopy
+    schema_contract,_,_=source_catalog(source_path=source)
+    # The reviewed PG trigger mapping adds one target-only reservation table.
+    schema_contract["active_task_reservations"]=[
+        {"name":"task_id","type":"text","pk":1,"notnull":True},
+        {"name":"channel","type":"text","pk":0,"notnull":True},
+        {"name":"outbox_id","type":"text","pk":0,"notnull":True},
+    ]
     factory_checks=0
     # Exercise the engine-bound factory with the existing authenticated
     # score role. This is not a production connection or Worker identity.
     with patch.dict(os.environ,{"CRM_DB_ENGINE":"postgresql"}),patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
-        with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,max_size=1) as factory_pool:
+        with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=schema_contract,max_size=1) as factory_pool:
             service=PrivateProspectScore(factory_pool)
             assert service.calculate("valid")["contact_score"]>0;factory_checks+=1
             with factory_pool.transaction(read_only=True) as c:
                 assert tuple(c.execute("SELECT session_user,current_user,current_setting('transaction_read_only')").fetchone())==(ROLE,ROLE,"on");factory_checks+=1
         assert factory_pool._pool.closed;factory_checks+=1
         try:
-            with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,max_size=1) as failed_pool:
+            with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=schema_contract,max_size=1) as failed_pool:
                 raise ValueError("fixture exit")
         except ValueError:pass
         assert failed_pool._pool.closed;factory_checks+=1
         try:
-            with open_runtime(postgres_root=root,postgres_role="unknown",postgres_password=password):pass
+            with open_runtime(postgres_root=root,postgres_role="unknown",postgres_password=password,postgres_schema_contract=schema_contract):pass
         except ValueError:factory_checks+=1
         else:raise AssertionError("Unknown role accepted")
+        schema_checks=0
+        def start_with(contract):
+            return open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,
+                postgres_schema_contract=contract,max_size=1)
+        try:
+            with start_with(None):raise AssertionError("Missing contract accepted")
+        except ValueError:schema_checks+=1
+        with start_with(schema_contract) as pool:
+            with pool.transaction(read_only=True) as c:
+                assert verify_schema_shape(c,schema=pool.schema,role=ROLE,expected=schema_contract)["tables"]==report["ordinary_tables"]+1;schema_checks+=1
+                try:verify_schema_shape(c,schema=pool.schema,role="wrong_role",expected=schema_contract)
+                except RuntimeError:schema_checks+=1
+                else:raise AssertionError("Wrong preflight role accepted")
+            with pool.transaction() as c:
+                try:verify_schema_shape(c,schema=pool.schema,role=ROLE,expected=schema_contract)
+                except RuntimeError:schema_checks+=1
+                else:raise AssertionError("Read-write preflight accepted")
+        missing=deepcopy(schema_contract)
+        del missing["prospect_scores"]
+        wrong_type=deepcopy(schema_contract)
+        wrong_type["prospect_scores"][0]["type"]="bytea"
+        wrong_pk=deepcopy(schema_contract)
+        next(x for x in wrong_pk["prospect_scores"] if x["pk"])["notnull"]=True
+        next(x for x in wrong_pk["prospect_scores"] if x["pk"])["pk"]=0
+        for contract,reason in ((missing,"table contract"),(wrong_type,"column contract"),(wrong_pk,"primary key contract")):
+            try:
+                with start_with(contract):raise AssertionError("Incompatible contract accepted")
+            except RuntimeError as exc:
+                assert reason in str(exc);schema_checks+=1
+        with admin.transaction():
+            admin.execute("ALTER TABLE p3_prospect.prospect_scores ADD COLUMN fixture_schema_drift text")
+        try:
+            try:
+                with start_with(schema_contract):raise AssertionError("Actual schema drift accepted")
+            except RuntimeError as exc:
+                assert "column contract" in str(exc);schema_checks+=1
+        finally:
+            with admin.transaction():
+                admin.execute("ALTER TABLE p3_prospect.prospect_scores DROP COLUMN fixture_schema_drift")
+        with start_with(schema_contract) as pool:
+            assert PrivateProspectScore(pool).calculate("valid")["contact_score"]>0;schema_checks+=1
+    print(json.dumps({"engine_schema_preflight_checks":schema_checks}),flush=True)
     print(json.dumps({"engine_runtime_factory_checks":factory_checks}),flush=True)
     with closing(db.get_conn(str(root/"score-fixture.sqlite"))) as local:
         db.init_db(local);fixtures(local,"?");local.commit()
