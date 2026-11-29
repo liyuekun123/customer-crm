@@ -521,6 +521,28 @@ def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None,repository=None
     return old
 
 
+def _recovery_draft_payload(job,person,old,sender,subject,body,provider,diagnostics,*,purpose,synthetic=False):
+    """Original recovery metadata, shared by isolated PostgreSQL construction."""
+    return {
+        "subject":subject,"body":body,
+        "sender_binding":diagnostics.get("sender_binding") or {
+            k:sender[k] for k in ("user_id","mailbox_account_id",
+                                  "signature_hash")},
+        "provider":{"mode":provider.get("mode") if not synthetic else "codex",
+                    "effective_model":provider.get("effective_model")},
+        "prompt_version":VERSION,
+        "audit_reason":("原联系人商务用途不适合主动开发；" if purpose else "原联系人邮箱经 QEV 判 Invalid；")+"独立核验备用收件人后，"
+                       "新建澜晶待审批首封，不继承旧批准或线程",
+        "metadata":{"company_id":"LANJING","workflow":VERSION,
+                    ("recipient_purpose_recovery" if purpose else "qev_contact_recovery"):{
+                        "job_id":job["id"],"failed_email":job["failed_email"],
+                        "old_email_id":old["id"] if old else None,
+                        "selected_contact_id":person["id"]},
+                    "copy_origin":"ai_provider","new_recipient_new_thread":True,
+                    "human_approval_required":True,
+                    "cadence_days_after_actual_send":[7,15,30]}}
+
+
 def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
     """P0-4/5: generate a human-review-only fresh thread or roll back all.
 
@@ -666,24 +688,7 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
                  "QEV 无效收件人恢复；由原有三层 AI Writer 起草；"
                  "新联系人独立首封，需要本人审核，严禁自动发送",stamp,stamp))
         provider=AIP.provider_status()
-        draft={
-            "subject":subject,"body":body,
-            "sender_binding":diagnostics.get("sender_binding") or {
-                k:sender[k] for k in ("user_id","mailbox_account_id",
-                                      "signature_hash")},
-            "provider":{"mode":provider.get("mode") if author is None else "codex",
-                        "effective_model":provider.get("effective_model")},
-            "prompt_version":VERSION,
-            "audit_reason":("原联系人商务用途不适合主动开发；" if purpose else "原联系人邮箱经 QEV 判 Invalid；")+"独立核验备用收件人后，"
-                           "新建澜晶待审批首封，不继承旧批准或线程",
-            "metadata":{"company_id":"LANJING","workflow":VERSION,
-                        ("recipient_purpose_recovery" if purpose else "qev_contact_recovery"):{
-                            "job_id":job["id"],"failed_email":job["failed_email"],
-                            "old_email_id":old["id"] if old else None,
-                            "selected_contact_id":person["id"]},
-                        "copy_origin":"ai_provider","new_recipient_new_thread":True,
-                        "human_approval_required":True,
-                        "cadence_days_after_actual_send":[7,15,30]}}
+        draft=_recovery_draft_payload(job,person,old,sender,subject,body,provider,diagnostics,purpose=purpose,synthetic=author is not None)
         created=(create_fn(conn,customer,person,task_id,draft)
                  if create_fn else AWS._create_email_draft(
                      conn,customer,person,task_id,person["id"],

@@ -2388,6 +2388,37 @@ def _approval_reserve_check(
     }
 
 
+def _email_draft_metadata(ai_draft,timing):
+    metadata=ai_draft.get("metadata") or {}
+    schedule_pending=not bool(timing.get("send_at_beijing"))
+    metadata=dict(metadata)
+    if schedule_pending:
+        metadata["send_schedule_pending_timezone"]=True
+        metadata["send_schedule_note"]=str(timing.get("note") or "")[:160]
+    if ai_draft.get("sender_binding"):
+        metadata["sender_binding"]=dict(ai_draft["sender_binding"])
+    return metadata
+
+
+def _canonical_email_copy(authored):
+    body=LBC.ensure_email_signature(authored)
+    return body,LBC.ensure_email_html_signature(body)
+
+
+def _canonical_email_fields(contact,ai_draft,timing,body,html):
+    draft={
+        "to_addr":contact.get("email") or "",
+        "cc":"",
+        "subject":str(ai_draft.get("subject") or "").strip(),
+        "body_text":body,
+        "body_html":html,
+        "attachments_json":"[]",
+        "send_at_beijing":timing["send_at_beijing"],
+    }
+    draft["content_hash"]=EOS.compute_content_hash(draft)
+    return draft
+
+
 from ai_mail_validation_log import audited as _audit_ai_mail
 @_audit_ai_mail("canonical_outbox", persist=True)
 def _create_email_draft(
@@ -2497,7 +2528,6 @@ def _create_email_draft(
     # The local-hours approval and physical dispatch gates still require
     # a verified IANA zone and a fresh valid recipient-local workday slot.
     timing = _safe_send_time(customer, "email")
-    schedule_pending=not bool(timing.get("send_at_beijing"))
 
     # Native multi-employee drafts use the SAME approval cap per customer
     # owner, never a shared global pool where Alex's backlog starves Iris.
@@ -2549,14 +2579,8 @@ def _create_email_draft(
         }
 
     provider = ai_draft.get("provider") or {}
-    metadata = ai_draft.get("metadata") or {}
     # One canonical renderer for first-touch and subsequent AI drafts.  The
-    metadata=dict(metadata)
-    if schedule_pending:
-        metadata["send_schedule_pending_timezone"]=True
-        metadata["send_schedule_note"]=str(timing.get("note") or "")[:160]
-    if ai_draft.get("sender_binding"):
-        metadata["sender_binding"]=dict(ai_draft["sender_binding"])
+    metadata=_email_draft_metadata(ai_draft,timing)
     # previous raw signature concatenation created text/HTML variants with
     # different visible closings when the provider omitted 'Best regards'.
     authored=str(ai_draft.get("body") or "").strip()
@@ -2579,18 +2603,8 @@ def _create_email_draft(
         html=LBC.ensure_email_html_signature(
             authored,personal["signature_text"],personal["signature_html"])
     else:
-        body=LBC.ensure_email_signature(authored)
-        html=LBC.ensure_email_html_signature(body)
-    draft = {
-        "to_addr": contact.get("email") or "",
-        "cc": "",
-        "subject": str(ai_draft.get("subject") or "").strip(),
-        "body_text": body,
-        "body_html": html,
-        "attachments_json": "[]",
-        "send_at_beijing": timing["send_at_beijing"],
-    }
-    draft["content_hash"] = EOS.compute_content_hash(draft)
+        body,html=_canonical_email_copy(authored)
+    draft=_canonical_email_fields(contact,ai_draft,timing,body,html)
     if reuse_review_id:
         # Exact authorized quality test: same EML ID, full old content
         # preserved in immutable change_log, new copy requires fresh review.

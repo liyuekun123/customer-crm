@@ -544,7 +544,7 @@ def run(admin,root,source):
                 claim_role=RecoveryClaimEvidence.role
                 claim_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,claim_password,role=claim_role,grants=CLAIM_GRANTS)
-                from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture
+                from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
                 from postgres_qev_gate import RecoverySwapEvidence
                 swap_role=RecoverySwapEvidence.role
                 swap_password=secrets.token_urlsafe(32)
@@ -917,10 +917,17 @@ def run(admin,root,source):
                                 def transaction(self,*,read_only=False):
                                     with claim_pool.transaction(read_only=read_only) as c:yield c
                                     if not read_only:raise OutcomeUnknown("fixture lost commit acknowledgement")
-                            try:claim_isolated(draft_pool,LostAck(),ids["ready"],transport=transport,key=key)
+                            with admin.transaction():
+                                admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,owner_user_id) VALUES('unknown-claim','Unknown fixture','unknown.example.invalid','usr_recovery_fixture')")
+                                admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES('unknown-alt','unknown-claim','buyer@unknown.example.invalid','Fixture Buyer','Purchasing Manager','fixture','通过',1,%s)",(STAMP,))
+                                admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES('buyer@unknown.example.invalid','passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(STAMP,STAMP))
+                                admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name) VALUES('unknown-old','unknown-claim','old@unknown.example.invalid','Old fixture')")
+                                unknown_id=admin.execute("""INSERT INTO p3_prospect.crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,selected_contact_id,created_at,updated_at)
+                                    VALUES('unknown-claim','usr_recovery_fixture','unknown-old','old@unknown.example.invalid',%s,'fixture_invalid','ready_for_draft','unknown-alt',%s,%s) RETURNING id""",(STAMP,STAMP,STAMP)).fetchone()[0]
+                            try:claim_isolated(draft_pool,LostAck(),unknown_id,transport=transport,key=key)
                             except OutcomeUnknown:checks+=1
                             else:raise AssertionError("Unknown commit returned a permit")
-                            claim_reject("recovery_generation_claim_exists",ids["ready"]);checks+=1
+                            claim_reject("recovery_generation_claim_exists",unknown_id);checks+=1
                             with claim_pool.transaction(read_only=True) as c:
                                 assert c.execute("SELECT count(*) FROM recovery_draft_claims").fetchone()[0]==2;checks+=1
                             for sql in ("DELETE FROM recovery_draft_claims","UPDATE recovery_draft_claims SET claim_token='forged'","UPDATE email_outbox SET status='cancelled'","UPDATE crm_contact_recovery_jobs SET state='completed'","UPDATE approval_runtime_config SET configured=false","UPDATE tasks SET is_send=1"):
@@ -1008,6 +1015,87 @@ def run(admin,root,source):
                         assert not safe_compare();checks+=1
                         reject("original_first_touch_dependency_not_ready",ids["ready"]);checks+=1
                         # Preserve the synthetic inbound event and attribution until cluster teardown.
+                        # Two additional clean synthetic customers, one with a
+                        # real original QEV dependency, one with no task.
+                        with admin.transaction():
+                            for label in ("reuse-fixture","new-fixture","failed-fixture"):
+                                admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,owner_user_id,tz) VALUES(%s,%s,%s,'usr_recovery_fixture','Asia/Shanghai')",(label,label,label+".example.invalid"))
+                                admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES(%s,%s,%s,'Fixture Buyer','Purchasing Manager','fixture','通过',1,%s)",(label+"-alt",label,addr(label,True),STAMP))
+                                admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(%s,'passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(addr(label,True),STAMP,STAMP))
+                                admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name) VALUES(%s,%s,%s,'Old fixture')",(label+"-old",label,addr(label)))
+                                ids[label]=admin.execute("""INSERT INTO p3_prospect.crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,selected_contact_id,created_at,updated_at)
+                                    VALUES(%s,'usr_recovery_fixture',%s,%s,%s,'fixture_invalid','ready_for_draft',%s,%s,%s) RETURNING id""",(label,label+"-old",addr(label),STAMP,label+"-alt",STAMP,STAMP)).fetchone()[0]
+                            reuse_note=note.replace(addr("ready"),addr("reuse-fixture")).replace("ready-old","reuse-fixture-old")
+                            admin.execute("INSERT INTO p3_prospect.tasks(id,customer_id,status,task_type,is_send,processing_state,note) VALUES('reuse-original','reuse-fixture','open','first_touch',0,'deferred',%s)",(reuse_note,))
+                        with open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=1) as claim_pool,open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as swap_pool:
+                            assert inspect_fixture_outcome(swap_pool,unknown_id)=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
+                            failed_id=ids["failed-fixture"]
+                            failed_permit=claim_isolated(draft_pool,claim_pool,failed_id,transport=transport,key=key)
+                            def fail(reason="recovery_ai_copy_invalid",token=failed_permit["claim_token"]):
+                                return record_fixture_generation_failure(swap_pool,failed_id,token=token,reason=reason)
+                            try:fail("provider_timeout")
+                            except PermissionError:checks+=1
+                            else:raise AssertionError("Unknown outcome released")
+                            try:fail(token="wrong")
+                            except RuntimeError as exc:assert str(exc)=="recovery_generation_claim_mismatch";checks+=1
+                            else:raise AssertionError("Wrong token released")
+                            with patch.object(R,"_transition",side_effect=RuntimeError("fixture failure audit unavailable")):
+                                try:fail()
+                                except RuntimeError as exc:assert str(exc)=="fixture failure audit unavailable";checks+=1
+                                else:raise AssertionError("Partial failure release")
+                            with admin.transaction():
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(failed_id,)).fetchone()[0]==1;checks+=1
+                                assert admin.execute("SELECT state,draft_attempts FROM p3_prospect.crm_contact_recovery_jobs WHERE id=%s",(failed_id,)).fetchone()[:]==("ready_for_draft",0);checks+=1
+                            assert fail()["claim_released"];checks+=1
+                            with admin.transaction():
+                                assert admin.execute("SELECT state,draft_attempts,last_draft_date FROM p3_prospect.crm_contact_recovery_jobs WHERE id=%s",(failed_id,)).fetchone()[:]==("retry_wait",1,R.nowstr()[:10]);checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(failed_id,)).fetchone();checks+=1
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE customer_id='failed-fixture'").fetchone()[0]==0;checks+=1
+                                admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET state='ready_for_draft' WHERE id=%s",(failed_id,))
+                            try:claim_isolated(draft_pool,claim_pool,failed_id,transport=transport,key=key)
+                            except RuntimeError as exc:assert str(exc)=="one_generation_attempt_per_day";checks+=1
+                            else:raise AssertionError("Same-day generation retry")
+                            for label in ("reuse-fixture","new-fixture"):
+                                n=len(calls)
+                                permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
+                                assert permit["original_task_id"]==("reuse-original" if label=="reuse-fixture" else None);checks+=1
+                                eid="EML-fixture-swap-"+label
+                                tid="TSK-fixture-recovery-"+label if label=="new-fixture" else None
+                                def finish():
+                                    return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,new_task_id=tid)
+                                with patch.object(R,"_transition",side_effect=RuntimeError("fixture late write failure")):
+                                    try:finish()
+                                    except RuntimeError as exc:assert str(exc)=="fixture late write failure";checks+=1
+                                    else:raise AssertionError("Partial no-old transaction accepted")
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE id=%s",(eid,)).fetchone();checks+=1
+                                    if tid:assert not admin.execute("SELECT 1 FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone();checks+=1
+                                    else:assert admin.execute("SELECT note FROM p3_prospect.tasks WHERE id='reuse-original'").fetchone()[0]==reuse_note;checks+=1
+                                if label=="new-fixture":
+                                    class LostSwapAck:
+                                        @contextmanager
+                                        def transaction(self,*,read_only=False):
+                                            with swap_pool.transaction(read_only=read_only) as c:yield c
+                                            if not read_only:raise OutcomeUnknown("fixture swap acknowledgement lost")
+                                    try:swap_fixture(draft_pool,LostSwapAck(),ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,new_task_id=tid)
+                                    except OutcomeUnknown:checks+=1
+                                    else:raise AssertionError("Unknown swap returned success")
+                                    outcome=inspect_fixture_outcome(swap_pool,ids[label])
+                                    assert outcome=={"outcome":"draft_committed","new_email_id":eid,"retry_allowed":False};checks+=1
+                                else:
+                                    result=finish();assert result["created"] and not result["sent"] and result["old_email_id"] is None and len(calls)==n;checks+=1
+                                with admin.transaction():
+                                    row=dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id=%s",(eid,)).fetchone())
+                                    assert row["task_id"]==(tid or "reuse-original") and row["ai_provider"]=="fixture" and row["send_at_beijing"] and compute_content_hash(row)==row["content_hash"];checks+=1
+                                    assert "Fixture signature" in row["body_text"] and "<p>Fixture signature</p>" in row["body_html"];checks+=1
+                                    metadata=json.loads(row["ai_metadata_json"])
+                                    assert metadata["copy_origin"]=="synthetic_fixture" and metadata["qev_contact_recovery"]["job_id"]==ids[label] and metadata["human_approval_required"];checks+=1
+                                    task=dict(admin.execute("SELECT * FROM p3_prospect.tasks WHERE id=%s",(row["task_id"],)).fetchone())
+                                    assert task["processing_state"]=="awaiting_email_approval" and not task["is_send"] and task["requires_approval"];checks+=1
+                                    if not tid:assert QDEP.dependency(task)["state"]=="draft_created" and QDEP.dependency(task)["contact_id"]==label+"-alt";checks+=1
+                                    else:assert task["task_type"]=="first_touch";checks+=1
+                                    assert admin.execute("SELECT outbox_id FROM p3_prospect.active_task_reservations WHERE task_id=%s",(row["task_id"],)).fetchone()[0]==eid;checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(ids[label],)).fetchone();checks+=1
                     for sql in ("UPDATE email_outbox SET status='cancelled'","UPDATE contacts SET email='other@example.invalid'","UPDATE crm_contact_recovery_jobs SET state='completed'","SELECT credential_ref FROM mailbox_transport_profiles","SELECT credential_ref FROM crm_users","SELECT email FROM crm_qev_api_audit","UPDATE approval_runtime_config SET configured=false","UPDATE email_account_signatures SET signature_text='changed'","SELECT phone FROM prospect_contacts"):
                         try:
                             with draft_pool.transaction() as c:c.execute(sql)

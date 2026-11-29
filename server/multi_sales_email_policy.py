@@ -92,17 +92,9 @@ def ai_sender_context(conn: sqlite3.Connection, customer_id: str,*,repository=No
             "signature": signature}
 
 
-def _personalize_safe_legacy_draft(conn, data: dict, account_id: str) -> dict:
-    """Only re-render the exact original company-signature template.
-
-    Never flatten a rich HTML reply, alter quotes/attachments, or rewrite an
-    already approved/scheduled item. Nonmatching drafts stay human-review only.
-    """
+def _personalized_legacy_copy(data,personal):
+    """Pure original canonical signature conversion, shared by draft stores."""
     import luoke_business_context as LBC
-    try:
-        personal = MAIL.signature_snapshot(conn, account_id)
-    except MAIL.MailboxIdentityError:
-        return data
     if data.get("reply_to_inbound_id") or data.get("in_reply_to"):
         return data
     old_signature = str(LBC.EMAIL_SIGNATURE_TEXT or "").strip()
@@ -122,6 +114,23 @@ def _personalize_safe_legacy_draft(conn, data: dict, account_id: str) -> dict:
     html = LBC.ensure_email_html_signature(
         authored, personal["signature_text"], personal["signature_html"]
     )
+    return {**data,"body_text":text,"body_html":html}
+
+
+def _personalize_safe_legacy_draft(conn, data: dict, account_id: str) -> dict:
+    """Only re-render the exact original company-signature template.
+
+    Never flatten a rich HTML reply, alter quotes/attachments, or rewrite an
+    already approved/scheduled item. Nonmatching drafts stay human-review only.
+    """
+    import luoke_business_context as LBC
+    try:
+        personal = MAIL.signature_snapshot(conn, account_id)
+    except MAIL.MailboxIdentityError:
+        return data
+    after=_personalized_legacy_copy(data,personal)
+    if after is data:return data
+    text,html=after["body_text"],after["body_html"]
     conn.execute(
         """UPDATE email_outbox SET body_text=?,body_html=? WHERE id=?
            AND status IN ('draft','awaiting_approval') AND approved_at IS NULL""",

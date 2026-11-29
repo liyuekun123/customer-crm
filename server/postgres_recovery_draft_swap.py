@@ -1,5 +1,6 @@
-"""Private synthetic purpose-recovery atomic swap; NOT canonical AI creation."""
+"""Private recovery transaction using original canonical rendering, synthetic copy only."""
 import json
+import os
 from copy import deepcopy
 from postgres_recovery_draft_claim import GRANTS as CLAIM_GRANTS, read_admission, _stable
 from postgres_recovery_draft_preflight import RecoverySwapPort, inspect_port
@@ -15,30 +16,34 @@ import email_outbox_service as EOS
 import multi_sales_email_policy as SENDER
 import multi_sales_mailbox as MAIL
 import services as AUDIT
+import agent_work_service as AWS
+import prospect_first_touch_qev as QDEP
+import customer_lifecycle_service as CLS
 
 FIELDS=tuple("""id customer_id contact_id task_id to_addr cc subject body_text body_html
- attachments_json references_json status approval_status content_hash created_at updated_at
- sales_owner_user_id mailbox_account_id sender_identity_hash signature_snapshot_hash ai_metadata_json""".split())
+ attachments_json references_json send_at_beijing status approval_status content_hash created_at updated_at
+ sales_owner_user_id mailbox_account_id sender_identity_hash signature_snapshot_hash ai_provider ai_model ai_prompt_version ai_context_hash ai_metadata_json""".split())
 INSERT=_insert_statement("email_outbox",FIELDS)
 GRANTS=deepcopy(CLAIM_GRANTS)
 GRANTS["recovery_draft_claims"].pop("INSERT")
 GRANTS["recovery_draft_claims"]["DELETE"]=None
 GRANTS["email_outbox"]["UPDATE"]="status,approval_status,approved_content_hash,approved_at,approved_by,updated_at"
 GRANTS["email_outbox"]["INSERT"]=",".join(FIELDS)
-GRANTS["tasks"]["UPDATE"]="processing_state,kind,is_send,requires_approval,next_worker_at,updated_at"
+GRANTS["tasks"]["UPDATE"]="processing_state,kind,is_send,requires_approval,next_worker_at,updated_at,note"
+GRANTS["tasks"]["INSERT"]="id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,note,created_at,updated_at"
 GRANTS["crm_intake_trial_jobs"]["UPDATE"]="contact_id,outbox_id,last_error,updated_at"
-GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,updated_at,selected_contact_id,new_email_id"
+GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,updated_at,selected_contact_id,new_email_id,draft_attempts,last_draft_date"
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}
 GRANTS["change_log"]["INSERT"]=",".join(AUDIT_COLUMNS)
 
-def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key):
+def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=None):
     # Fixed synthetic content, no caller-supplied AI evidence or arbitrary
     # creator. The canonical writer remains a separate integration blocker.
     if not isinstance(new_id,str) or not new_id.startswith("EML-fixture-swap-"):
         raise PermissionError("Synthetic draft ID required")
     before,receipts=read_admission(reader,job_id,transport=transport,key=key)
-    if before["verification_reason"]!=P.REASON or not before["old_email_id"]:
-        raise NotImplementedError("Only existing purpose draft swap fixture")
+    if new_task_id is not None and not new_task_id.startswith("TSK-fixture-recovery-"):
+        raise PermissionError("Synthetic task ID required")
     with writer.transaction(read_only=True) as c:
         RecoverySwapEvidence(c)
         if missing_prerequisites(c,"qev_draft_swap"):raise PermissionError("Missing recovery swap privileges")
@@ -52,27 +57,62 @@ def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key):
         after=inspect_port(port,job_id,admission=True,approval=approval,receipt_fn=lambda conn,uid,eid:receipts[(uid,eid)])
         if _stable(before)!=_stable(after) or claim[1]!=_stable(after):
             raise RuntimeError("recovery_generation_snapshot_changed")
-        old=dict(port.parent(after["old_email_id"]))
+        old=dict(port.parent(after["old_email_id"])) if after["old_email_id"] else None
+        purpose=after["verification_reason"]==P.REASON
         job=dict(port.job(job_id))
         person=R._revalidated_writing_contact(c,job,repository=port)
+        customer=dict(port._read("SELECT "+port.customer_fields+" FROM customers WHERE id=%s",job["customer_id"]).fetchone())
         stamp=R.nowstr()
-        n=c.execute("""UPDATE email_outbox SET status='cancelled',approval_status='revoked',
-            approved_content_hash=NULL,approved_at=NULL,approved_by=NULL,updated_at=%s
-            WHERE id=%s AND status=%s AND content_hash=%s AND updated_at=%s
-            AND approved_at IS NULL AND scheduled_at IS NULL AND sent_at IS NULL
-            AND smtp_message_id IS NULL AND email_mcp_msgid IS NULL""",
-            (stamp,old["id"],old["status"],old["content_hash"],old["updated_at"])).rowcount
-        if n!=1:raise RuntimeError("recovery_original_cas_failed")
+        if old:
+            n=c.execute("""UPDATE email_outbox SET status='cancelled',approval_status='revoked',
+                approved_content_hash=NULL,approved_at=NULL,approved_by=NULL,updated_at=%s
+                WHERE id=%s AND status=%s AND content_hash=%s AND updated_at=%s
+                AND approved_at IS NULL AND scheduled_at IS NULL AND sent_at IS NULL
+                AND smtp_message_id IS NULL AND email_mcp_msgid IS NULL""",
+                (stamp,old["id"],old["status"],old["content_hash"],old["updated_at"])).rowcount
+            if n!=1:raise RuntimeError("recovery_original_cas_failed")
+            task_id=old["task_id"]
+        elif after["original_task_id"]:
+            task_id=after["original_task_id"]
+        else:
+            if not new_task_id:raise RuntimeError("recovery_new_task_id_required")
+            task_id=new_task_id
+            c.execute("""INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,
+                task_type,processing_state,requires_approval,note,created_at,updated_at)
+                VALUES(%s,%s,%s,%s,'waiting','B','open',0,'first_touch','awaiting_email_approval',1,%s,%s,%s)""",
+                (task_id,job["customer_id"],"审核已验证的新采购联系人开发信",stamp,
+                "QEV 无效收件人恢复；由原有三层 AI Writer 起草；新联系人独立首封，需要本人审核，严禁自动发送（隔离合成测试）",stamp,stamp))
+        # Reuse the canonical writer's final lifecycle and generic-recipient
+        # guards, after cancelling the old draft, just as the SQLite path.
+        if not CLS.automatic_outreach_guard(c,job["customer_id"],repository=port.lifecycle)["allowed"]:
+            raise RuntimeError("recovery_canonical_lifecycle_blocked")
+        if not any(m["status"] in ("sent","sent_archive_failed") for m in port.recent_mail(job["customer_id"])):
+            from lanjing_generic_recipient_review import before_new_cold_draft
+            if not before_new_cold_draft(c,job["customer_id"],person["email"],repository=port)["allowed"]:
+                raise RuntimeError("recovery_canonical_generic_blocked")
         sender=SENDER.ai_sender_context(c,job["customer_id"],repository=port.identity_store)
         subject="Synthetic recovery fixture"
         body="Synthetic test only; never send."
         if FIRST.copy_errors(subject,body):raise RuntimeError("fixture_copy_invalid")
-        row=dict(id=new_id,customer_id=job["customer_id"],contact_id=person["id"],task_id=old["task_id"],
-            to_addr=person["email"],cc="",subject=subject,body_text=body,body_html="<p>"+body+"</p>",
-            attachments_json="[]",references_json="[]",status="awaiting_approval",approval_status="awaiting_approval",
+        ai=R._recovery_draft_payload(job,person,old,sender,subject,body,
+            {"mode":"fixture","effective_model":"fixture"}, {},purpose=purpose)
+        # Do not forge a real provider result or receipt in test data.
+        ai["metadata"].update(synthetic_fixture=True,copy_origin="synthetic_fixture")
+        timing=AWS._safe_send_time(customer,"email")
+        text,html=AWS._canonical_email_copy(ai["body"].strip())
+        fields=AWS._canonical_email_fields(person,ai,timing,text,html)
+        fields=SENDER._personalized_legacy_copy(fields,sender["signature"])
+        if sender["signature"]["signature_text"] not in fields["body_text"] or sender["signature"]["signature_html"] not in fields["body_html"]:
+            raise RuntimeError("recovery_canonical_signature_missing")
+        if sender["user_id"]!="usr_alex" and ("Alex Li" in fields["subject"] or "Alex Li" in fields["body_text"]):
+            raise RuntimeError("recovery_canonical_wrong_sender")
+        row=dict(fields,id=new_id,customer_id=job["customer_id"],contact_id=person["id"],task_id=task_id,
+            references_json="[]",status="awaiting_approval",approval_status="awaiting_approval",
             created_at=stamp,updated_at=stamp,sales_owner_user_id=sender["user_id"],mailbox_account_id=sender["mailbox_account_id"],
             sender_identity_hash=MAIL.sender_snapshot_hash({"id":sender["mailbox_account_id"],"address_normalized":sender["sender_email"]}),
-            signature_snapshot_hash=sender["signature_hash"],ai_metadata_json=json.dumps({"synthetic_fixture":True,"job_id":job_id,"old_email_id":old["id"]}))
+            signature_snapshot_hash=sender["signature_hash"],ai_provider="fixture",ai_model="fixture",
+            ai_prompt_version=ai["prompt_version"],ai_context_hash=None,
+            ai_metadata_json=json.dumps(AWS._email_draft_metadata(ai,timing),ensure_ascii=False))
         row["content_hash"]=EOS.compute_content_hash(row)
         sql,args=INSERT.bind(row,dialect="postgresql")
         c.execute(sql,args)
@@ -87,22 +127,90 @@ def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key):
             def write(record):
                 c.execute("INSERT INTO change_log ("+",".join(AUDIT_COLUMNS)+") VALUES ("+",".join(["%s"]*len(AUDIT_COLUMNS))+")",tuple(record[k] for k in AUDIT_COLUMNS))
             AUDIT.log_change(c,entity,eid,field,oldvalue,newvalue,reason=reason,actor=actor,write_row=write)
-        trial=port.trial(job["customer_id"])
-        if trial:
-            n=c.execute("""UPDATE crm_intake_trial_jobs SET contact_id=%s,outbox_id=%s,last_error='',updated_at=%s
-                WHERE customer_id=%s AND stage='awaiting_approval' AND outbox_id=%s""",
-                (person["id"],new_id,stamp,job["customer_id"],old["id"])).rowcount
-            if n!=1:raise RuntimeError("recipient_purpose_intake_pointer_changed")
-            audit("crm_intake_trial_jobs",job["customer_id"],"recipient_purpose_replacement",old["id"],new_id,P.REASON,P.ACTOR)
-        n=c.execute("""UPDATE tasks SET processing_state='awaiting_email_approval',kind='waiting',
-            is_send=0,requires_approval=1,next_worker_at=NULL,updated_at=%s
-            WHERE id=%s AND customer_id=%s AND status='open' AND is_send=0""",(stamp,old["task_id"],job["customer_id"])).rowcount
-        if n!=1:raise RuntimeError("recipient_purpose_task_changed")
+        if purpose:
+            trial=port.trial(job["customer_id"])
+            if trial:
+                n=c.execute("""UPDATE crm_intake_trial_jobs SET contact_id=%s,outbox_id=%s,last_error='',updated_at=%s
+                    WHERE customer_id=%s AND stage='awaiting_approval' AND outbox_id=%s""",
+                    (person["id"],new_id,stamp,job["customer_id"],old["id"])).rowcount
+                if n!=1:raise RuntimeError("recipient_purpose_intake_pointer_changed")
+                audit("crm_intake_trial_jobs",job["customer_id"],"recipient_purpose_replacement",old["id"],new_id,P.REASON,P.ACTOR)
+            n=c.execute("""UPDATE tasks SET processing_state='awaiting_email_approval',kind='waiting',
+                is_send=0,requires_approval=1,next_worker_at=NULL,updated_at=%s
+                WHERE id=%s AND customer_id=%s AND status='open' AND is_send=0""",(stamp,task_id,job["customer_id"])).rowcount
+            if n!=1:raise RuntimeError("recipient_purpose_task_changed")
+        elif after["original_task_id"]:
+            dep=QDEP.active({"note":after["original_task_note"]})
+            payload={**dep,"state":"draft_created","reason":"verified_alternative_draft","contact_id":person["id"],"email":R.QEV.normalize(person["email"])}
+            n=c.execute("""UPDATE tasks SET processing_state='awaiting_email_approval',kind='waiting',is_send=0,
+                requires_approval=1,next_worker_at=NULL,note=note||chr(10)||%s,updated_at=%s
+                WHERE id=%s AND customer_id=%s AND status='open' AND is_send=0 AND note=%s""",
+                (QDEP.PREFIX+json.dumps(payload,ensure_ascii=False,sort_keys=True),stamp,task_id,job["customer_id"],after["original_task_note"])).rowcount
+            if n!=1:raise RuntimeError("recovery_original_task_changed")
         R._transition(c,job,"awaiting_approval","new_independent_verified_contact_awaits_human",
                       contact=person["id"],email_id=new_id,repository=port.qev_repo)
-        audit("email_outbox",old["id"],"status",old["status"],"cancelled","synthetic atomic replacement","qev_contact_recovery_worker")
+        if old:audit("email_outbox",old["id"],"status",old["status"],"cancelled","synthetic atomic replacement","qev_contact_recovery_worker")
         audit("email_outbox",new_id,"created",None,"awaiting_approval","synthetic atomic replacement","qev_contact_recovery_worker")
         if c.execute("DELETE FROM recovery_draft_claims WHERE job_id=%s AND claim_token=%s",(job_id,token)).rowcount!=1:
             raise RuntimeError("recovery_generation_claim_mismatch")
-    return {"created":True,"new_email_id":new_id,"old_email_id":old["id"],"synthetic_fixture":True,
+    return {"created":True,"new_email_id":new_id,"old_email_id":old["id"] if old else None,"task_id":task_id,"synthetic_fixture":True,
             "approved":False,"scheduled":False,"sent":False}
+
+def record_fixture_generation_failure(writer,job_id,*,token,reason):
+    """Only a known synthetic generation failure, never an unknown outcome.
+
+    No timeout/connection error is accepted as evidence of a failed Provider
+    call. The production receipt reconciliation path is not implemented.
+    """
+    if os.environ.get("CRM_TEST_MODE")!="1" or reason not in ("recovery_ai_copy_provider_unavailable","recovery_ai_copy_invalid"):
+        raise PermissionError("Confirmed synthetic failure required")
+    with writer.transaction(read_only=True) as c:
+        RecoverySwapEvidence(c)
+        if missing_prerequisites(c,"qev_draft_swap"):raise PermissionError("Missing recovery swap privileges")
+    with writer.transaction() as c:
+        port=RecoverySwapPort(c)
+        PostgresApprovalRepository(c).lock()
+        port.qev_repo.admission_lock()
+        claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
+        if not claim or claim[0]!=token:raise RuntimeError("recovery_generation_claim_mismatch")
+        job=port.job(job_id)
+        snapshot=claim[1]
+        if not job or job["new_email_id"] or any(job[k]!=snapshot[v] for k,v in (
+            ("state","job_state"),("updated_at","job_updated_at"),("selected_contact_id","selected_contact_id"),
+            ("owner_user_id","owner_user_id"),("draft_attempts","draft_attempts"),("last_draft_date","last_draft_date"))):
+            raise RuntimeError("recovery_generation_snapshot_changed")
+        if any(m["status"] not in ("cancelled","failed","sent","sent_archive_failed") and m["id"]!=snapshot["old_email_id"]
+               for m in port.recent_mail(job["customer_id"])):
+            raise RuntimeError("recovery_generation_unexpected_draft")
+        R._transition(c,dict(job),"retry_wait",reason,next_due=R.later(24*60),repository=port.qev_repo)
+        n=c.execute("""UPDATE crm_contact_recovery_jobs SET draft_attempts=draft_attempts+1,last_draft_date=%s
+            WHERE id=%s AND state='retry_wait' AND new_email_id IS NULL""",(R.nowstr()[:10],job_id)).rowcount
+        if n!=1:raise RuntimeError("recovery_generation_failure_cas")
+        if c.execute("DELETE FROM recovery_draft_claims WHERE job_id=%s AND claim_token=%s",(job_id,token)).rowcount!=1:
+            raise RuntimeError("recovery_generation_claim_mismatch")
+    return {"created":False,"state":"retry_wait","claim_released":True,"synthetic_fixture":True,"sent":False}
+
+
+def inspect_fixture_outcome(pool,job_id):
+    """Read-only outcome reconciliation. Never returns a claim token or retries."""
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated reconciliation only")
+    with pool.transaction(read_only=True) as c:
+        evidence=RecoverySwapEvidence(c)
+        if missing_prerequisites(c,"qev_draft_swap"):raise PermissionError("Missing recovery swap privileges")
+        evidence._check()
+        job=c.execute("SELECT id,customer_id,state,selected_contact_id,new_email_id,owner_user_id FROM crm_contact_recovery_jobs WHERE id=%s",(job_id,)).fetchone()
+        claim=c.execute("SELECT 1 FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
+        if not job:return {"outcome":"missing_job","retry_allowed":False}
+        if claim:return {"outcome":"claim_present_requires_reconciliation","retry_allowed":False}
+        if job["new_email_id"]:
+            from postgres_recovery_draft_preflight import MAIL_FIELDS
+            row=c.execute("SELECT "+MAIL_FIELDS+" FROM email_outbox WHERE id=%s",(job["new_email_id"],)).fetchone()
+            if row:
+                row=dict(row)
+                if (job["state"]=="awaiting_approval" and row["customer_id"]==job["customer_id"]
+                    and row["contact_id"]==job["selected_contact_id"] and row["sales_owner_user_id"]==job["owner_user_id"]
+                    and row["status"]==row["approval_status"]=="awaiting_approval"
+                    and EOS.compute_content_hash(row)==row["content_hash"]):
+                    return {"outcome":"draft_committed","new_email_id":row["id"],"retry_allowed":False}
+            return {"outcome":"draft_state_requires_reconciliation","retry_allowed":False}
+        return {"outcome":"no_claim_or_draft","state":job["state"],"retry_allowed":False}

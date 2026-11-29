@@ -29,7 +29,7 @@ for t,cols in READS.items():
     if t not in GRANTS:GRANTS[t]=cols
     elif GRANTS[t] is not None:GRANTS[t]=",".join(dict.fromkeys((GRANTS[t]+","+cols).split(",")))
 GRANTS["email_outbox"]=",".join(dict.fromkeys((GRANTS["email_outbox"]+","+MAIL_FIELDS).split(",")))
-GRANTS["customers"]+=",country,source_ref,exclude_reason,stop_reason,stop_note,notes,last_touch_at"
+GRANTS["customers"]+=",tz,country,source_ref,exclude_reason,stop_reason,stop_note,notes,last_touch_at"
 GRANTS["contacts"]+=",email_status"
 GRANTS["tasks"]+=",processing_state,next_worker_at,note,created_at,inferred_task_type,trigger_at,updated_at,due_date"
 GRANTS["whatsapp_outbox"]+=",id,approval_status,updated_at"
@@ -208,6 +208,7 @@ class RecoveryClaimPort(RecoveryDraftPort):
 
 class RecoverySwapPort(RecoveryClaimPort):
     evidence_type=RecoverySwapEvidence
+    customer_fields=GRANTS["customers"]
 
 
 def prepare_generic_isolated(pool,job_id,*,today=None):

@@ -760,3 +760,10 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 独立p3_qev_draft_swap角色验证已有用途恢复旧稿的合成原子替换：再次取得签名mock not_found、匹配持久token及快照、共享容量锁/QEV锁、旧稿CAS撤回、合成新EML及内容哈希、原任务占位触发器转移、Intake指针、原恢复状态/事件、原审计、删除占位同事务提交。真实数据库晚期故障注入回滚全部写入并保留占位；错误token、容量变化、远端已排程、DNC、签名变化、重复替换及越权写入拒绝。夹具成功后恢复原合成测试状态供既有撤回证据失效测试继续，保留合成新稿/审计直至集群清理。
 - [x] 恢复专项317/317（新增45）；原PG专项987、QEV账本30、gate53、Worker27，合计1414/1414；SQLite核心280/280（既有测试连接ResourceWarning未阻断）。初次夹具错误暴露恢复任务ID实际bigint，修正技术表类型及外键。0生产业务行、0真实外部调用；私有集群清理。既有8项物理投递失败未重验。
 - [ ] 当前合成替换仅已有用途恢复旧稿分支，尚非原AWS._create_email_draft/真实AI Writer；合成ID/正文不可作为生产写稿路径。原无旧稿Invalid、首封任务复用/新任务编号、真实Provider回执与写稿次数、生成失败及未知结果的人工对账/释放占位、其他业务写者锁域/生产RLS与认证、统一schema迁移和主分支同步仍待完成。下一阶段集中接入原canonical写稿构造和Provider边界，完成两类原任务分支及故障恢复，不重复增加只读子阶段。不部署、不切换、不双写。
+
+#### P3-3D-10 原写稿构造复用、无旧稿两分支与结果对账（隔离阶段）
+- [x] 从原AWS._create_email_draft提取并由SQLite原入口及PG隔离入口共同调用的正文/HTML渲染、草稿字段/哈希、时区待排程元数据；原SENDER安全签名转换提取纯函数，原SQLite更新语义保留；原R.write_ready_one恢复元数据共用。PG合成稿使用真实原签名/发送者哈希/客户当地时间建议/独立首封元数据，不伪造真实Provider结果（ai_provider/ai_model=fixture、copy_origin=synthetic_fixture），不批准、不排程、不发送。
+- [x] 无旧稿Invalid两分支：原first_touch依赖任务复用原ID，原QDEP依赖标记追加draft_created及新联系人；无任务则创建首封任务，任务/新稿/active_task_reservations/恢复状态及审计/占位删除同事务。复用原生命周期和最终通用邮箱准入；原用途旧稿替换继续通过。新增两分支真实PG晚期故障回滚测试，保留原任务note或不产生新任务；新稿哈希、签名、元数据、任务指针及占位转移验证。合成ID仍仅隔离使用，未完成正式EML/TSK分配器。
+- [x] 明确已知合成生成失败且持有效token时，同事务记录原retry_wait、draft_attempts/last_draft_date、事件并释放占位；当日重试阻止，错误token/未知超时/事务异常不释放。提交确认丢失：只读对账可识别持久占位待人工核实、已提交新稿及其内容哈希，不返回token、不自动重试；模拟新稿实际提交后丢失确认成功识别。未知Provider结果仍须原真实回执对账，不能用此合成失败入口代替。
+- [x] 恢复专项353/353（新增36）；原PG专项987、QEV账本30、gate53、Worker27，合计1450/1450；SQLite核心280/280（原ResourceWarning未阻断）。新增合成夹具首次暴露failed_contact_id非空及QEV明确安全标志要求，补全真实形状的合成证据，不修改约束。154张业务映射表、0生产业务行、0真实外部调用，集群清理。
+- [ ] 仍未接入原COPY._ai_first_touch_copy的完整历史/商品/证据上下文与真实Provider执行及审计、原AWS完整最终业务校验（FIRST.approval_errors/EOS.outbound_closing_errors/mandatory_ai_source_errors）、正式编号分配、原Invalid旧稿各状态边界、真实未知Provider回执/人工对账、其他Writer共享占位与锁域、生产角色/DDL、主分支同步。8项既有Step3/4物理投递失败未重验。不得把合成稿链路标为正式Writer完成。后续集中接入真实原Writer依赖，不增加新的只读子阶段。不部署、不切换、不双写。
