@@ -1449,6 +1449,45 @@ def run(admin,root,source):
                 assert repo.row("procurement_row",cid)["status"]=="running";worker_chain_checks+=1
             local.commit()
             # Simulate interruption after durable claim, before any paid call.
+            reserve_id="CHAIN-STARTUP-RESERVE"
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",(reserve_id,reserve_id,MS.ALEX_ID))
+                both("""INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",(reserve_id,PCR.VERSION,"deferred",1,tomorrow,"manual_budget_reserved",start,start))
+            local.commit()
+            startup_checks=0
+            def recover_startup(pgrepo):
+                with patch("db.now_str",return_value=now):
+                    a=PCR._recover_worker_startup(admin,now,repository=pgrepo,budget_for_owner=lambda o:get_budget(admin,pgrepo,o))
+                    with patch.object(PCR,"_provider_research_budget",side_effect=lambda c,t,owner_user_id=None:get_budget(c,sqrepo,owner_user_id)):
+                        b=PCR._recover_worker_startup(local,now)
+                assert sorted(a[0],key=lambda x:x["customer_id"])==sorted(b[0],key=lambda x:x["customer_id"])
+                assert a[1]==b[1]==1
+                assert {"customer_id":cid,"reason":"interrupted_requeued","next_due_at":now} in a[0]
+                assert pgrepo.row("procurement_row",cid)["status"]=="deferred"
+                assert pgrepo.row("procurement_row",reserve_id)["last_error"]=="manual_reservation_removed"
+                for target in (cid,reserve_id):
+                    assert dict(pgrepo.row("procurement_row",target))==dict(sqrepo.row("procurement_row",target))
+                return a
+            # Both recovery and release must roll back together, including
+            # their audit rows, when the caller cannot commit.
+            local.execute("SAVEPOINT startup_fixture")
+            with admin.transaction(force_rollback=True):
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=ProviderAuditRepository(admin,dialect="postgresql")
+                recover_startup(repo);startup_checks+=4
+            local.execute("ROLLBACK TO startup_fixture")
+            local.execute("RELEASE startup_fixture")
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=ProviderAuditRepository(admin,dialect="postgresql")
+                for target,status,reason in ((cid,"running",None),(reserve_id,"deferred","manual_budget_reserved")):
+                    row=repo.row("procurement_row",target)
+                    assert row["status"]==status and dict(row)==dict(sqrepo.row("procurement_row",target));startup_checks+=1
+                    if reason is not None:assert row["last_error"]==reason
+                assert admin.execute("SELECT count(*) FROM change_log WHERE entity_id=%s",(reserve_id,)).fetchone()[0]==0;startup_checks+=1
+                assert local.execute("SELECT count(*) FROM change_log WHERE entity_id=?",(reserve_id,)).fetchone()[0]==0;startup_checks+=1
             with admin.transaction():
                 admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
                 repo=ProviderAuditRepository(admin,dialect="postgresql")
@@ -1457,13 +1496,22 @@ def run(admin,root,source):
                 calls=EFF.audit_rows(admin,since=now,task_name="discover_procurement_contacts_v1",repository=repo)
                 decision=SCHED._interrupted_decision(pgrow,calls,now,budget=lambda:get_budget(admin,repo,MS.ALEX_ID))
                 assert decision==SCHED._interrupted_decision(sqrow,EFF.audit_rows(local,since=now,task_name="discover_procurement_contacts_v1"),now,budget=lambda:get_budget(local,sqrepo,MS.ALEX_ID))==("interrupted_requeued",now,None);worker_chain_checks+=1
-                with patch("db.now_str",return_value=now):
-                    assert SCHED._persist_interrupted(admin,pgrow,decision,now,repository=repo)==SCHED._persist_interrupted(local,sqrow,decision,now,repository=sqrepo);worker_chain_checks+=1
+                recover_startup(repo);startup_checks+=4
+                worker_chain_checks+=1
                 assert dict(repo.row("procurement_row",cid))==dict(sqrepo.row("procurement_row",cid));worker_chain_checks+=1
                 assert repo.row("procurement_row",cid)["attempt_count"]==2;worker_chain_checks+=1
                 assert admin.execute("SELECT count(*) FROM provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;worker_chain_checks+=1
                 assert admin.execute("SELECT count(*) FROM email_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;worker_chain_checks+=1
             local.commit()
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                repo=ProviderAuditRepository(admin,dialect="postgresql")
+                assert PCR._recover_worker_startup(admin,now,repository=repo,budget_for_owner=lambda o:get_budget(admin,repo,o))==([],0);startup_checks+=1
+                with patch.object(PCR,"_provider_research_budget",side_effect=lambda c,t,owner_user_id=None:get_budget(c,sqrepo,owner_user_id)):
+                    assert PCR._recover_worker_startup(local,now)==([],0);startup_checks+=1
+                assert repo.row("procurement_row",reserve_id)["last_error"]=="manual_reservation_removed";startup_checks+=1
+            local.commit()
+            print(json.dumps({"procurement_startup_recovery_checks":startup_checks}),flush=True)
         finally:
             assert admin.execute("SELECT pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
         print(json.dumps({"procurement_worker_database_chain_checks":worker_chain_checks}),flush=True)

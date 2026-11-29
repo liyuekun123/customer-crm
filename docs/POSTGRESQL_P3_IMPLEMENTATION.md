@@ -667,3 +667,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 合并主分支bd8eeff及其3个前序Agent提交；两处冲突保留原数据库仓库及事务边界，同时接入主分支实际观测活动审计和provider_result_uncertain状态，不改变业务规则、不在持久化子函数内提交。
 - [x] SQLite Agent、采购、调度、潜客及回执回归127/127；隔离PG新增7/7，专项累计946/946。验证实际观测计数白名单（未知计数保留NULL，不持久化额外原文）以及原采购认领/结果保存事务在不确定结果时双库均为result_review、provider_result_uncertain、无next_due_at且保留attempt_count。首次新增测试误将未知计数预期为0，依据主分支既有语义修正为None后通过。154张映射表，0生产业务行、0真实外部调用，临时集群清理。既有SQLite资源警告保留。
 - [ ] 本轮优先同步直接影响Worker恢复的最新主分支修复，未完成原采购启动恢复同一事务入口、独立正式运行角色或完整PG Worker，不能视为D10验收通过。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 原采购Worker启动恢复同一事务接入（部分验收）
+- [x] 原run_batch在现有Worker锁和schema检查后调用_recover_worker_startup；SQLite沿用原recover_interrupted及release_old_reservations顺序和调用者提交，PG事务子流程共用原恢复循环、原Provider审计、预算计算与旧预留释放接口。PG要求同连接仓库、有效事务及显式预算契约；不新增Worker或授权、不改变原恢复规则。
+- [x] 隔离PG新增15/15，专项累计961/961；SQLite原采购、调度及Intake依赖回归37/37。验证中断认领恢复与旧预留释放同事务、双库状态一致、提交前共同回滚（含释放审计）、重复启动不再改动；154张映射表、0生产业务行、0真实外部调用，临时集群清理。既有SQLite ResourceWarning及测试弃用警告保留。
+- [ ] PG子流程仍使用隔离合成数据库及已有测试预算配置，不是正式运行角色或完整采购Worker端到端验证；独立角色、真实配置注入、完整QEV/采购入口、D10退出验收仍待完成，主分支新增提交尚待同步。仅数据库适配，不部署、不切换、不双写。

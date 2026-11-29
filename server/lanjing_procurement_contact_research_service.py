@@ -1693,6 +1693,26 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
             "research_only":True,"sent":False,"email_mutations":0}
 
 
+def _recover_worker_startup(conn,current=None,*,repository=None,budget_for_owner=None):
+    """Original startup recovery; caller owns Worker lock and transaction.
+
+    A PG caller must supply its same-transaction budget contract. This
+    helper neither acquires a Worker identity nor authorizes execution.
+    """
+    import procurement_schedule_policy as SCHED
+    import lanjing_intake_dependency_recovery as DEP
+    if repository is None:
+        recovered=SCHED.recover_interrupted(conn,current)
+        released=DEP.release_old_reservations(conn,current)
+    else:
+        if repository.conn is not conn:raise ValueError("Startup repository connection mismatch")
+        if budget_for_owner is None:raise ValueError("Explicit startup budget contract required")
+        stamp=current or now_str()
+        recovered=SCHED.recover_interrupted(conn,stamp,repository=repository,budget_for_owner=budget_for_owner)
+        released=DEP._release_old_reservations(conn,stamp,repository=repository,budget_for_owner=budget_for_owner)
+    return recovered,released
+
+
 def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
               provider_fn=None,current=None):
     from db import get_conn
@@ -1718,9 +1738,7 @@ def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
         with SCHED.worker_lock(conn) as acquired:
             if not acquired:return {"ok":True,"action":"worker_busy","researched":0,"sent":False}
             ensure_schema(conn)
-            recovered=SCHED.recover_interrupted(conn,current)
-            import lanjing_intake_dependency_recovery as DEP
-            DEP.release_old_reservations(conn,current)
+            _recover_worker_startup(conn,current)
             conn.commit()
             items=[]
             for _ in range(max(1,min(int(limit),2))):

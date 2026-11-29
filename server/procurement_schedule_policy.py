@@ -72,21 +72,28 @@ def defer(conn,cid,now,reason,due,*,repository=None):
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     repo._lookup("schedule_defer",cid,VERSION,due,reason,now,now)
 
-def recover_interrupted(conn,now=None):
+def recover_interrupted(conn,now=None,*,repository=None,budget_for_owner=None):
     """Caller owns global research worker lock; no live worker can be reclaimed.
     Keep attempts and provider audits intact. Any actual/ambiguous paid attempt
     waits at least until next day; never replay an ambiguous provider receipt."""
     import lanjing_procurement_contact_research_service as P
     import provider_efficiency_guard as E
     from prospect_promotion_repository import PromotionRepository
-    repo=PromotionRepository(conn,dialect="sqlite")
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Recovery repository connection mismatch")
     now=now or now_str()
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        if budget_for_owner is None:
+            raise RuntimeError("PostgreSQL recovery requires the worker budget contract")
+    budget_for_owner=budget_for_owner or (lambda owner:P._provider_research_budget(conn,now,owner_user_id=owner))
     if not table(conn,"crm_procurement_research",repository=repo):return []
     rows=repo.rows("schedule_interrupted")
     recovered=[]
     for r in rows:
         calls=E.audit_rows(conn,since=r["updated_at"],task_name="discover_procurement_contacts_v1",repository=repo)
-        decision=_interrupted_decision(r,calls,now,budget=lambda:P._provider_research_budget(conn,now,owner_user_id=r["owner_user_id"]))
+        decision=_interrupted_decision(r,calls,now,budget=lambda:budget_for_owner(r["owner_user_id"]))
         recovered.append(_persist_interrupted(conn,r,decision,now,repository=repo))
     return recovered
 
