@@ -28,6 +28,12 @@ def _is_explicit_no_draft_followup(result):
     return not any(str(result.get(k) or '').strip() for k in
                    ('suggested_body','suggested_reply','reply_body','draft_body'))
 
+def _reply_copy(result):
+    """Read the canonical Provider schema, retaining old adapter aliases."""
+    subject=result.get("suggested_reply_subject") or result.get("reply_subject")
+    body=result.get("suggested_reply_body") or result.get("reply_body") or result.get("suggested_reply")
+    return str(subject or "").strip(),str(body or "").strip()
+
 def generate(conn,customer_id,contact_id,legacy_context,*,lane,
              legacy_provider,analysis=False,trace=None,thread_subject=None):
     if lane not in {"followup","reply"}:raise ValueError("invalid lane")
@@ -126,17 +132,17 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
                 raise _ExplicitNoDraftDecision()
             # Reply analysis also returns intent, requirements, risks and
             # blocking_questions. Writer uses a reversible projection only.
-            if not out.get("reply_body") and not out.get("suggested_reply"):
+            subject,body=_reply_copy(out)
+            if not body:
                 return {
-                    **out,"suggested_subject":str(out.get("reply_subject") or
+                    **out,"suggested_subject":str(subject or
                         thread_subject or "Re: Customer inquiry"),
                     "suggested_body":"No reply draft: awaiting business clarification.",
                 }
             return {**out,
-                "suggested_subject":str(out.get("reply_subject") or
+                "suggested_subject":str(subject or
                     thread_subject or "Re: Customer inquiry"),
-                "suggested_body":str(out.get("reply_body") or
-                                     out.get("suggested_reply"))}
+                "suggested_body":body}
         return out
     try:
         draft=SALES.write(c,provider=provider)
@@ -145,8 +151,7 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
         return raw
     # When AI requires clarification, old analysis workflow owns the
     # needs_human check. Don't invent or approve a reply on its behalf.
-    if analysis and (raw.get("blocking_questions") or not (
-                 raw.get("reply_body") or raw.get("suggested_reply"))):
+    if analysis and (raw.get("blocking_questions") or not _reply_copy(raw)[1]):
         trace["three_layer_awaiting_human"]="provider_clarification"
         return raw
     integrity=REVIEW.review(c,draft)
@@ -199,7 +204,8 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
         # Preserve ALL analysis fields: intent, requested items, quote
         # blocking questions, risk flags and revision history.
         return {**raw,"reply_subject":draft.subject,
-                "reply_body":draft.body}
+                "reply_body":draft.body,"suggested_reply_subject":draft.subject,
+                "suggested_reply_body":draft.body}
     return {**raw,"suggested_subject":draft.subject,
             "suggested_body":draft.body,
             "focus_products":draft.selected_products}

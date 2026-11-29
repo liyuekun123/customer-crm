@@ -1230,6 +1230,9 @@ def _http_request(task_name: str, prompt_version: str, context: dict[str, Any]) 
     QEV.require_provider_context(task_name,context)
     profile=active_profile()
     if profile:return _compatible_request(task_name,prompt_version,context,profile)
+    import agent_writing_entrypoints as AGENT_WRITING
+    if AGENT_WRITING.active():
+        raise EmailAIError("isolated writing route changed; no HTTP fallback")
     require_provider_enabled()
     _require_customer_copy_policy(task_name, context)
     PUP.require_task(task_name)
@@ -1693,6 +1696,16 @@ def _http_context(value):
 
 def _compatible_request(task_name,prompt_version,context,profile):
     require_provider_enabled()
+    # AG-07: explicit test-scoped gateway plan at the existing selected
+    # external-profile boundary. Default production behavior is unchanged.
+    import agent_writing_entrypoints as AGENT_WRITING
+    if AGENT_WRITING.active():
+        _require_customer_copy_policy(task_name,context)
+        PUP.require_task(task_name)
+        try:
+            return AGENT_WRITING.invoke(task_name,prompt_version,context,profile,_codex_schema(task_name))
+        except AGENT_WRITING.WritingAdapterError as exc:
+            raise EmailAIError(str(exc)) from None
     token=_PINNED_PROFILE.set(profile)
     quota_path=PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,profile)
     try:
@@ -2026,6 +2039,9 @@ def load_completed_followup_decision_receipt(receipt_id: str) -> dict[str, Any]:
 
 def _invoke_profile(profile,task_name,prompt_version,context):
     if profile:return _compatible_request(task_name,prompt_version,context,profile)
+    import agent_writing_entrypoints as AGENT_WRITING
+    if AGENT_WRITING.active():
+        raise EmailAIError("isolated writing route changed; no native fallback")
     token=_PINNED_PROFILE.set(None)
     try:return _native_codex_request(task_name,prompt_version,context)
     finally:_PINNED_PROFILE.reset(token)
@@ -2050,19 +2066,35 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         # worker's separately budgeted prefetch. On quota refusal the next
         # natural round selects the external path and prepares it properly.
         eligible=[x for x in eligible if x[1] is None]
+    import agent_writing_entrypoints as AGENT_WRITING
+    try:
+        agent_plan=AGENT_WRITING.parent_plan(task_name,prompt_version,context,_codex_schema(task_name)) if AGENT_WRITING.active() else None
+    except AGENT_WRITING.WritingAdapterError as exc:
+        raise EmailAIError(str(exc)) from None
+    if agent_plan:
+        eligible=[x for x in eligible if agent_plan.matches_profile(x[1])]
+        if not eligible:raise EmailAIError("isolated writing route unavailable; no fallback")
     # Shared logical request receipt across models. The underlying receipts
     # still validate each model's schema and preserve its real call audit.
     logical=RECEIPTS.digest_request(prompt=json.dumps(context,ensure_ascii=False,sort_keys=True,default=str),
         task=task_name,prompt_version=prompt_version,model="priority-route-v1",
-        effort="logical",schema=_codex_schema(task_name))
+        effort=("isolated-agent:"+agent_plan.request.logical_request_id if agent_plan else "logical"),schema=_codex_schema(task_name))
     try:
-        path,cached,source=RECEIPTS.reserve(RUNTIME_SETTINGS_PATH.parent/"provider_priority_receipts",
+        path,cached,source=RECEIPTS.reserve(AGENT_WRITING.parent_receipt_root(agent_plan) if agent_plan else RUNTIME_SETTINGS_PATH.parent/"provider_priority_receipts",
             logical,schema={"type":"object"},max_bytes=CODEX_MAX_OUTPUT,allow_new=bool(eligible))
     except RECEIPTS.CircuitPausedNoCall as exc:
         raise ProviderQuotaError("全部优先级模型暂不可用或需重新准备研究证据") from exc
     except (RECEIPTS.DuplicatePending,RECEIPTS.OutcomeUncertain) as exc:
         raise EmailAIError("跨模型请求已有未确认结果，禁止自动重复执行") from exc
     if cached is not None:
+        if agent_plan:
+            try:
+                checked=agent_plan.execute(task_name,prompt_version,context,eligible[0][1],_codex_schema(task_name),cached_only=True)
+                if {k:v for k,v in checked.items() if k!="_provider_audit"}!={k:v for k,v in cached.items() if k!="_provider_audit"}:
+                    raise AGENT_WRITING.WritingAdapterError("writing_parent_child_mismatch")
+                cached=checked
+            except AGENT_WRITING.WritingAdapterError as exc:
+                raise EmailAIError(str(exc)) from None
         audit=dict(cached.get("_provider_audit") or {})
         audit["original_result_delivery_source"]=audit.get("result_delivery_source")
         audit["result_delivery_source"]="cached"

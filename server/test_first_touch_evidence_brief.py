@@ -388,8 +388,14 @@ class ResearchToWritingTests(unittest.TestCase):
 
 class FirstTouchProviderQualityGateTests(unittest.TestCase):
     def test_independent_angle_not_blocked_by_old_crm_terms_and_grade_guards_remain(self):
+        class EmptyContactCursor(list):
+            def fetchall(self):
+                return list(self)
+
         class DB:
             def execute(self,*a,**kw):
+                if a and "SELECT * FROM contacts WHERE customer_id=" in a[0]:
+                    return EmptyContactCursor()
                 return None
         customer={"id":"CUS-SYNTHETIC","name":"Synthetic Poly Pipes Ltd",
                   "country":"Fictional","domain":"fictionalpipes.example",
@@ -513,10 +519,19 @@ class FirstTouchProviderQualityGateTests(unittest.TestCase):
                 self.assertEqual(
                     captured[-1]["strategy"]["first_contact_mode"],
                     "named_business_contact_unconfirmed_buyer_role")
-            # A real sellable grade may be introduced tentatively to an
-            # export contact; job title changes the CTA, not grade authority.
-            sales={"role_class":"销售","role":"EXPORT",
-                   "email":"sales@fictionalpipes.example"}
+            # The later owner rule prohibits proactive sales inboxes.
+            # Check that rule independently, then exercise the original
+            # product/family assertions on an eligible generic gateway.
+            prohibited={"role_class":"销售","role":"EXPORT",
+                        "email":"sales@fictionalpipes.example"}
+            with patch.object(OUT.AIP,"generate_initial_outreach",side_effect=provider) as blocked_provider, \
+                 patch("sales_recipient_policy.log_pre_provider"):
+                blocked=OUT._ai_first_touch_copy(DB(),customer,prohibited,
+                    warm_context=warm,trial_inquiry_mode=True)
+                self.assertNotEqual(blocked[2],"ai_provider",blocked)
+                blocked_provider.assert_not_called()
+            sales={"role_class":"其他","role":"General company inbox",
+                   "email":"info@fictionalpipes.example"}
             with patch.object(OUT.AIP,"generate_initial_outreach",
                               side_effect=provider):
                 tentative=OUT._ai_first_touch_copy(DB(),customer,sales,
