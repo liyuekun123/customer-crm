@@ -11290,6 +11290,8 @@ async function loadToolAIProvider() {
   const model = settings.native_model || settings.saved_model || settings.model || provider.effective_model || "";
   const profileSet = settings.profiles || {active_id:"codex",profiles:[]};
   const initialPriority=[...(profileSet.priority_order||[profileSet.active_id||"codex"])];
+  const splitEnabled=!!profileSet.task_routes;
+  const boundProfiles=new Set(profileSet.routed_ids||initialPriority);
   let priorityOrder=[...initialPriority];
   const profiles=[...(profileSet.profiles||[])].sort((a,b)=>{
     const rank=x=>priorityOrder.includes(x.id)?priorityOrder.indexOf(x.id):999;
@@ -11335,7 +11337,7 @@ async function loadToolAIProvider() {
         <div class="row-flex" style="gap:6px;align-items:center;flex-shrink:0"><b data-profile-rank="${i}" style="min-width:64px"></b>
           <button type="button" class="ghost" data-profile-up="${i}" aria-label="${esc(p.name)}上移" title="上移一位" style="min-width:36px;font-size:18px;padding:5px 9px">↑</button>
           <button type="button" class="ghost" data-profile-down="${i}" aria-label="${esc(p.name)}下移" title="下移一位" style="min-width:36px;font-size:18px;padding:5px 9px">↓</button></div>
-        <div style="flex:1 1 200px;min-width:0;overflow-wrap:anywhere"><div class="crow"><b>${esc(p.name)}</b><span class="pill ${p.id===profileSet.active_id?"ok":"info"}">${p.id===profileSet.active_id?"使用中":p.configured?"已配置":"待配置"}</span></div>
+        <div style="flex:1 1 200px;min-width:0;overflow-wrap:anywhere"><div class="crow"><b>${esc(p.name)}</b><span class="pill ${(!splitEnabled&&p.id===profileSet.active_id)?"ok":"info"}">${splitEnabled?(Object.values(profileSet.task_routes||{}).some(order=>order.includes(p.id))?"参与分流":p.configured?"已配置":"待配置"):p.id===profileSet.active_id?"使用中":p.configured?"已配置":"待配置"}</span></div>
         <div class="faint">${esc(p.model||"未指定模型")}${p.base_url?" · "+esc(p.base_url):" · 共享 Codex 订阅额度"}${p.quota?.paused?" · 额度等待":p.quota?.phase==="half_open"?" · 等待恢复探测":""}</div></div>
         <div class="row-flex" style="gap:6px;align-items:center;flex-wrap:wrap">
         ${p.id!==profileSet.active_id?`<button type="button" class="primary" data-profile-enable="${i}" ${p.configured?"":"disabled title='请先完成模型配置'"}>启用</button>`:""}
@@ -11401,6 +11403,29 @@ async function loadToolAIProvider() {
     '<div class="faint" style="margin-top:8px">两项推理强度仅作用于 CRM 后续的 Codex 请求，不修改全局 Codex 设置；普通任务包含客户询盘分析。强度越高通常越慢，额度消耗可能越大。</div>' +
     '<div class="faint" style="margin-top:6px">连通性测试固定使用 low，只验证模型能否调用，不验证所选推理强度。测试不读取客户数据或发送消息。</div>';
   $("#providerSave").closest(".row-flex").insertAdjacentHTML("afterend", effortRow);
+  if(profileSet.task_groups){
+    const routeValues=profileSet.task_routes||profileSet.suggested_task_routes||{};
+    const routeOptions=(selected,optional)=> (optional?'<option value="">不设置（等待主模型恢复）</option>':'')+profiles.filter(p=>p.configured).map(p=>'<option value="'+esc(p.id)+'"'+(p.id===selected?' selected':'')+'>'+esc(p.name)+' · '+esc(p.model||'')+'</option>').join('');
+    const rows=Object.entries(profileSet.task_groups).map(([key,group])=>{
+      const order=routeValues[key]||["codex"];
+      const st=profileSet.task_route_status?.[key];
+      const selected=profiles.find(p=>p.id===st?.selected_id);
+      return '<div class="contact" style="padding:12px"><div class="crow"><b>'+esc(group.label)+'</b><span class="pill '+(st?.available?'ok':'info')+'">'+esc(!splitEnabled?'待启用':st?.available?(selected?.name||'可用'):'等待模型恢复')+'</span></div><div class="faint" style="margin:6px 0">'+Object.values(group.tasks||{}).map(esc).join(' · ')+(key==='reasoning'?' · 所有未登记的新任务':'')+'</div><div class="row-flex" style="flex-wrap:wrap;gap:12px"><label style="flex:1;min-width:180px">主模型<select data-task-route="'+esc(key)+'" data-rank="0">'+routeOptions(order[0],false)+'</select></label><label style="flex:1;min-width:180px">备用模型<select data-task-route="'+esc(key)+'" data-rank="1">'+routeOptions(order[1]||'',true)+'</select></label></div></div>';
+    }).join('');
+    $("#profilePriorityList").insertAdjacentHTML("beforebegin",'<div class="card" id="taskRoutePanel"><div class="crow"><h3>按任务分流</h3><span class="pill '+(splitEnabled?'ok':'info')+'">'+(splitEnabled?'已启用':'未启用')+'</span></div><div class="faint">分流启用后优先于下方全局队列。仅同组备用模型可在明确未执行或额度不足时接替；结果不确定不重试。</div>'+rows+'<div class="row-flex" style="margin-top:10px"><button class="primary" id="saveTaskRoutes">保存并启用分流</button><button class="ghost" id="resetTaskRoutes">填入建议默认</button>'+(splitEnabled?'<button class="ghost" id="disableTaskRoutes">关闭分流</button>':'')+'</div></div>');
+    $("#resetTaskRoutes").onclick=()=>{for(const [key,order] of Object.entries(profileSet.suggested_task_routes||{})){body.querySelector('[data-task-route="'+key+'"][data-rank="0"]').value=order[0];body.querySelector('[data-task-route="'+key+'"][data-rank="1"]').value=order[1]||'';}};
+    $("#saveTaskRoutes").onclick=async()=>{
+      const routes={};for(const key of Object.keys(profileSet.task_groups)){routes[key]=[...body.querySelectorAll('[data-task-route="'+key+'"]')].map(x=>x.value).filter(Boolean);if(new Set(routes[key]).size!==routes[key].length){toast('同组主模型和备用模型不能重复','bad');return;}}
+      if(!confirm('确认保存任务分流？各组仅使用所选模型。外部 API 可能接收对应业务上下文并产生费用；重要任务请使用可靠推理模型。'))return;
+      const out=await guard(()=>post('/api/email-ai/provider-profiles',{action:'set_task_routes',routes,confirm_external:true}),'任务分流已保存');if(out)await loadToolAIProvider();
+    };
+    if($("#disableTaskRoutes"))$("#disableTaskRoutes").onclick=async()=>{if(!confirm('关闭后所有任务重新按全局优先级路由，重要任务也可能使用外部模型。确定关闭？'))return;const out=await guard(()=>post('/api/email-ai/provider-profiles',{action:'set_task_routes',routes:null}),'已关闭任务分流');if(out)await loadToolAIProvider();};
+    if(splitEnabled){
+      $("#profilePriorityList").insertAdjacentHTML('beforebegin','<div class="faint">以下是旧全局备用队列，分流开启时不参与任务选路。</div>');
+      body.querySelectorAll('[data-profile-enable]').forEach(b=>{b.hidden=true;});
+    }
+    body.querySelectorAll('[data-profile-edit],[data-profile-delete]').forEach(b=>{const p=profiles[Number(b.dataset.profileEdit??b.dataset.profileDelete)];if(boundProfiles.has(p.id)){b.disabled=true;b.title='先从任务分流及全局队列移除并保存';}});
+  }
   $("#profileAdd").onclick=()=>editProviderProfile();
   await loadAccountLimitPanel();
   body.querySelectorAll("[data-profile-test]").forEach(btn=>btn.onclick=async()=>{
@@ -11423,7 +11448,7 @@ async function loadToolAIProvider() {
   });
   body.querySelectorAll("[data-profile-edit]").forEach(btn=>btn.onclick=()=>{
     const p=profiles[Number(btn.dataset.profileEdit)];
-    if(initialPriority.includes(p.id)){toast("请先移出队列并保存", "bad");return;}
+    if(boundProfiles.has(p.id)){toast("请先移出任务分流和队列并保存", "bad");return;}
     editProviderProfile(p);
   });
   const syncPriority=()=>{

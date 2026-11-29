@@ -65,6 +65,60 @@ class PriorityFailover(unittest.TestCase):
             with self.assertRaises(A.ProviderPausedError):A._codex_request(self.task,"test-v1",{})
             first.assert_not_called();second.assert_not_called()
 
+    def test_task_split_routes_and_wait_independently(self):
+        P.configure_task_routes(self.settings,{"simple":[self.ext],"reasoning":["codex"]},True)
+        simple="classify_inbound_inquiry_v1"
+        self.assertEqual(A.active_profile(simple)["id"],self.ext)
+        self.assertIsNone(A.active_profile(self.task))
+        self.assertIsNone(A.active_profile("future_business_task_v1"))
+        with patch.object(A,"_native_codex_request",return_value={"result":"native"}) as native,patch.object(A,"_compatible_request",return_value={"result":"external"}) as external:
+            self.assertEqual(A._codex_request(simple,"split-v1",{"company":"fake"})["result"],"external")
+            self.assertEqual(A._codex_request(self.task,"split-v1",{"company":"fake"})["result"],"native")
+            G.trip(self.settings,"quota exhausted")
+            self.assertIsNone(A.quota_wait_state(simple))
+            self.assertTrue(A.quota_wait_state(self.task)["paused"])
+            self.assertIsNone(A.quota_wait_state())
+            with self.assertRaises(A.ProviderQuotaError):A._codex_request(self.task,"split-v1",{"company":"fake2"})
+            native.assert_called_once();external.assert_called_once()
+            self.assertTrue(A.profile_status()["task_route_status"]["simple"]["available"])
+            self.assertFalse(A.profile_status()["task_route_status"]["reasoning"]["available"])
+
+    def test_split_never_reuses_disallowed_cached_result_or_replays(self):
+        P.configure_priority(self.settings,[self.ext,"codex"])
+        with patch.object(A,"_compatible_request",return_value={"result":"old","_provider_audit":{"provider_mode":"http","provider_profile_id":self.ext}}) as external,patch.object(A,"_native_codex_request") as native:
+            A._codex_request(self.task,"split-v2",{"company":"fake"})
+            P.configure_task_routes(self.settings,{"simple":[self.ext],"reasoning":["codex"]},True)
+            with self.assertRaises(A.ProviderResultUncertain):A._codex_request(self.task,"split-v2",{"company":"fake"})
+            external.assert_called_once();native.assert_not_called()
+
+    def test_split_pin_cannot_override_policy(self):
+        P.configure_task_routes(self.settings,{"simple":[self.ext],"reasoning":["codex"]},True)
+        pin=A._PINNED_PROFILE.set(P.find(P.read(self.settings),self.ext))
+        try:
+            with patch.object(A,"_compatible_request") as external,patch.object(A,"_native_codex_request") as native:
+                with self.assertRaises(A.ProviderQuotaError):A._codex_request(self.task,"split-v3",{"company":"fake"})
+                external.assert_not_called();native.assert_not_called()
+        finally:A._PINNED_PROFILE.reset(pin)
+
+    def test_split_validation_and_config_guard(self):
+        routes={"simple":[self.ext],"reasoning":["codex"]}
+        with self.assertRaises(ValueError):P.configure_task_routes(self.settings,routes)
+        P.configure_task_routes(self.settings,routes,True)
+        P.configure_priority(self.settings,["codex"])
+        with self.assertRaises(ValueError):P.delete(self.settings,self.ext)
+        with self.assertRaises(ValueError):P.configure_task_routes(self.settings,{"simple":[self.ext],"reasoning":[]},True)
+        self.assertEqual(P.read(self.settings)["task_routes"],routes)
+        P.configure_task_routes(self.settings,None)
+        P.delete(self.settings,self.ext)
+
+    def test_split_explicit_fallback_only_on_definitive_refusal(self):
+        P.configure_task_routes(self.settings,{"simple":[self.ext,"codex"],"reasoning":["codex"]},True)
+        def refused(*args):
+            raise A.ProviderQuotaError("quota exhausted",fallback_safe=True)
+        with patch.object(A,"_compatible_request",side_effect=refused) as external,patch.object(A,"_native_codex_request",return_value={"result":"native"}) as native:
+            self.assertEqual(A._codex_request("classify_inbound_inquiry_v1","split-v4",{"company":"fake"})["result"],"native")
+            external.assert_called_once();native.assert_called_once()
+
     def test_terminal_quota_proof_requires_no_inference_or_tool_progress(self):
         import json
         import provider_research_policy as R

@@ -327,7 +327,11 @@ _PINNED_PROFILE=contextvars.ContextVar("crm_provider_profile",default=_UNPINNED)
 def _priority_routes(task_name=None):
     data=PROFILES.read(RUNTIME_SETTINGS_PATH)
     routes=[]
-    for pid,profile in PROFILES.ordered(RUNTIME_SETTINGS_PATH,data):
+    ordered=PROFILES.ordered(RUNTIME_SETTINGS_PATH,data,task_name)
+    if task_name is None and data.get("task_routes"):
+        ids={pid for pid,_ in ordered}
+        ordered += [(pid,p) for pid,p in PROFILES.ordered(RUNTIME_SETTINGS_PATH,data,"classify_inbound_inquiry_v1") if pid not in ids]
+    for pid,profile in ordered:
         q=EFFICIENCY.circuit_state(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,profile) if profile else RUNTIME_SETTINGS_PATH)
         configured=bool(profile.get("api_key")) if profile else bool(resolve_codex_bin())
         ready=configured and not q.get("paused") and (not task_name or EFFICIENCY.recovery_allows(q,task_name))
@@ -340,22 +344,22 @@ def _priority_selected(task_name=None):
     return next((x for x in routes if x[3]),routes[0])
 
 
-def active_profile():
+def active_profile(task_name=None):
     pinned=_PINNED_PROFILE.get()
     if pinned is not _UNPINNED:return pinned
     if MODE not in ("codex","http"):return None
     try:
         data=PROFILES.read(RUNTIME_SETTINGS_PATH)
-        if MODE=="codex" and data.get("priority_order") is not None:return _priority_selected()[1]
+        if MODE=="codex" and (data.get("priority_order") is not None or data.get("task_routes")):return _priority_selected(task_name)[1]
         return PROFILES.active(RUNTIME_SETTINGS_PATH)
     except (OSError,ValueError,KeyError,TypeError):
         raise EmailAIError("AI Provider 配置异常，已停止模型调用") from None
 
-def current_mode():
-    return "http" if active_profile() else MODE
+def current_mode(task_name=None):
+    return "http" if active_profile(task_name) else MODE
 
-def current_model() -> str | None:
-    profile=active_profile()
+def current_model(task_name=None) -> str | None:
+    profile=active_profile(task_name)
     return profile["model"] if profile else native_model()
 
 def native_model() -> str | None:
@@ -392,12 +396,19 @@ def resolve_codex_bin() -> str | None:
 def profile_status():
     try:
         result=PROFILES.public(RUNTIME_SETTINGS_PATH,native_model(),EFFICIENCY.circuit_state)
-        if MODE=="codex" and result["automatic_failover"]:
+        if MODE=="codex" and (result["automatic_failover"] or result.get("task_routes")):
             data,routes=_priority_routes()
             selected=next((x for x in routes if x[3]),None)
             result["active_id"]=selected[0] if selected else None
             result["all_unavailable"]=selected is None
-            result["preferred_id"]=data["priority_order"][0]
+            result["preferred_id"]=routes[0][0]
+            if result.get("task_routes"):
+                result["task_route_status"]={}
+                for group,task in (("simple","classify_inbound_inquiry_v1"),("reasoning","generate_initial_outreach_v1")):
+                    _,group_routes=_priority_routes(task)
+                    result["task_route_status"][group]={"available":any(x[3] for x in group_routes),
+                        "selected_id":next((x[0] for x in group_routes if x[3]),None),
+                        "providers":[{"id":x[0],"ready":x[3],"quota":x[2]} for x in group_routes]}
         return result
     except (OSError,ValueError,KeyError,TypeError):raise EmailAIError("Provider 配置文件异常") from None
 
@@ -544,8 +555,13 @@ def _test_connectivity_admitted(model: str, timeout_seconds: float | None = None
         }
 
 
+def _routed_mode():
+    if MODE!="codex":return False
+    data=PROFILES.read(RUNTIME_SETTINGS_PATH)
+    return data.get("priority_order") is not None or bool(data.get("task_routes"))
+
 def active_quota_state():
-    if MODE=="codex" and _PINNED_PROFILE.get() is _UNPINNED and PROFILES.read(RUNTIME_SETTINGS_PATH).get("priority_order") is not None:
+    if _PINNED_PROFILE.get() is _UNPINNED and _routed_mode():
         wait=quota_wait_state()
         if wait:return wait
     profile=active_profile()
@@ -555,7 +571,7 @@ def active_quota_state():
     return EFFICIENCY.circuit_state(RUNTIME_SETTINGS_PATH) if MODE=="codex" else {"paused":False,"until":None,"phase":"available"}
 
 def quota_wait_state(task_name=None):
-    if MODE=="codex" and _PINNED_PROFILE.get() is _UNPINNED and PROFILES.read(RUNTIME_SETTINGS_PATH).get("priority_order") is not None:
+    if _PINNED_PROFILE.get() is _UNPINNED and _routed_mode():
         _,routes=_priority_routes(task_name)
         if any(x[3] for x in routes):return None
         waits=[x[2].get("probe_after") for x in routes if x[2].get("probe_after")]
@@ -641,7 +657,7 @@ def provider_status() -> dict[str, Any]:
             knowledge_input_mode="shared_expert_original_excerpts",
             http_configured=True,remote_allowed=True,http_host=urllib.parse.urlsplit(profile["base_url"]).hostname,
             codex_bin=None,configured_codex_bin=None,codex_cwd=None)
-    if MODE=="codex" and _PINNED_PROFILE.get() is _UNPINNED and PROFILES.read(RUNTIME_SETTINGS_PATH).get("priority_order") is not None:
+    if _PINNED_PROFILE.get() is _UNPINNED and _routed_mode():
         q=quota_wait_state()
         result["automatic_failover"]=True
         result["all_providers_unavailable"]=bool(q)
@@ -1198,6 +1214,8 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
     public = {
         "audit_id": meta["audit_id"],
         "provider_mode":meta.get("provider_mode"),"model":meta.get("model"),
+        "provider_profile_id":(meta.get("skill_routing") or {}).get("provider_profile_id") or
+            ("codex" if meta.get("provider_mode")=="codex" else None),
         "result_receipt_id":meta.get("receipt_id"),
         "result_delivery_source":meta.get("receipt_source"),
         "skill_routing_version": (meta.get("skill_routing") or {}).get("version"),
@@ -2076,7 +2094,7 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
     import quickemailverification_service as QEV
     QEV.require_provider_context(task_name,context)
     require_provider_enabled()
-    if MODE!="codex" or PROFILES.read(RUNTIME_SETTINGS_PATH).get("priority_order") is None:
+    if not _routed_mode():
         return _invoke_profile(active_profile(),task_name,prompt_version,context)
     data,routes=_priority_routes(task_name)
     pinned=_PINNED_PROFILE.get()
@@ -2084,6 +2102,8 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
     # Keep that choice first while eligible, never replace its input in flight.
     if pinned is not _UNPINNED:
         pid=pinned["id"] if pinned else "codex"
+        if data.get("task_routes") and not any(x[0]==pid for x in routes):
+            raise ProviderQuotaError("任务分流配置已变化，原预备模型不再允许；等待重新准备")
         routes.sort(key=lambda x:x[0]!=pid)
     eligible=[x for x in routes if x[3]]
     import agent_writing_entrypoints as AGENT_WRITING
@@ -2113,6 +2133,12 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
     except (RECEIPTS.DuplicatePending,RECEIPTS.OutcomeUncertain) as exc:
         raise EmailAIError("跨模型请求已有未确认结果，禁止自动重复执行") from exc
     if cached is not None:
+        if data.get("task_routes"):
+            audit=cached.get("_provider_audit") or {}
+            cached_id=audit.get("provider_profile_id")
+            if not cached_id and audit.get("provider_mode")=="codex":cached_id="codex"
+            if cached_id not in {x[0] for x in routes}:
+                raise ProviderResultUncertain("历史已接收结果不属于当前任务分流，需人工核查，禁止重复调用")
         if agent_plan:
             try:
                 checked=agent_plan.execute(task_name,prompt_version,context,eligible[0][1],_codex_schema(task_name),cached_only=True)
@@ -2140,6 +2166,9 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
                 last=exc
                 continue
             if not isinstance(result,dict):raise EmailAIError("Provider returned non-object")
+            if data.get("task_routes"):
+                result["_provider_audit"]={**(result.get("_provider_audit") or {}),
+                    "provider_profile_id":pid,"task_route_group":PROFILES.task_group(task_name)}
             RECEIPTS.commit(path,result)
             return result
         RECEIPTS.quota_refused(path,"all_priority_providers_definitively_refused_or_not_called")

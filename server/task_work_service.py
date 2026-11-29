@@ -8242,7 +8242,7 @@ def process_batch(
     if draft_scope not in {"all", "existing_customer"}:
         raise ValueError("draft_scope must be all or existing_customer")
     import email_ai_provider as AIP
-    if effective_mode=="draft" and AIP.quota_wait_state():
+    if effective_mode=="draft" and AIP.quota_wait_state("generate_customer_followup_v1"):
         return {"ok":True,"mode":"draft","selected":0,"items":[],
                 "action":"provider_quota_wait","summary":{"drafts_prepared":0,"draft_candidates":0,
                 "would_approve":0,"would_schedule":0,"would_send":0}}
