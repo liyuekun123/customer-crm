@@ -1198,7 +1198,7 @@ def run(admin,root,source):
                         # Two additional clean synthetic customers, one with a
                         # real original QEV dependency, one with no task.
                         with admin.transaction():
-                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure"):
+                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject"):
                                 admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,owner_user_id,tz) VALUES(%s,%s,%s,'usr_recovery_fixture','Asia/Shanghai')",(label,label,label+".example.invalid"))
                                 admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES(%s,%s,%s,'Fixture Buyer','Purchasing Manager','fixture','通过',1,%s)",(label+"-alt",label,addr(label,True),STAMP))
                                 admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(%s,'passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(addr(label,True),STAMP,STAMP))
@@ -1293,6 +1293,9 @@ def run(admin,root,source):
                                 result={"summary":"Synthetic","draft_strategy":"direct","personalization_basis":[],"focus_products":[],
                                     "suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives.",
                                     "suggested_message":"","confidence":0.9,"risk_flags":[]}
+                                if response_mode[0]=="layer_reject":
+                                    result["suggested_body"]="We supply AO-999999."
+                                    result["focus_products"]=["AO-999999"]
                                 if AIP.RESEARCH_POLICY.enabled("generate_initial_outreach_v1"):
                                     result["research"]={"status":"not_needed","strategy":"fixture","sources":[],"conflicts":[],"limitations":[],
                                         "writing_decision":{"objective":"introduction","selected_products":[],"evidence_basis":[],"actual_risks":[]}}
@@ -1307,9 +1310,9 @@ def run(admin,root,source):
                                     stack.enter_context(patch.object(PRODUCT_ID,"PATH",identity_fixture))
                                     stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
                                     yield Fixture(root,ap,httpx.MockTransport(model_response))
-                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure"):
+                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject"):
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
-                                response_mode[0]="unknown" if label=="provider-unknown" else "quota" if label=="provider-quota" else "ok"
+                                response_mode[0]="unknown" if label=="provider-unknown" else "quota" if label=="provider-quota" else "layer_reject" if label=="provider-layer-reject" else "ok"
                                 def invoke(fixture):
                                     return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id="EML-fixture-swap-"+label,new_task_id="TSK-fixture-recovery-"+label,transport=transport,key=key,knowledge=knowledge,provider_fixture=fixture)
                                 start=len(mock_calls)
@@ -1321,6 +1324,56 @@ def run(admin,root,source):
                                             else:raise AssertionError("Unknown Provider output persisted")
                                         assert mock_calls[start:]==["/codex"];checks+=1
                                         assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                        with patch.object(EFF,"can_attempt",return_value=False):
+                                            try:invoke(fixture)
+                                            except (AIP.RECEIPTS.OutcomeUncertain,AIP.RECEIPTS.DuplicatePending):checks+=1
+                                            else:raise AssertionError("Rejection cache released uncertain call")
+                                        assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                    elif label in ("provider-final-reject","provider-layer-reject"):
+                                        import postgres_recovery_draft_swap as SWAP
+                                        from contextlib import nullcontext
+                                        original=SWAP.ADAPTER.generate_prepared
+                                        def forbidden_copy(*args,**kwargs):
+                                            result=original(*args,**kwargs)
+                                            # Simulate a defect in the upstream semantic reviewer;
+                                            # the independent original final gate must still reject.
+                                            result["suggested_body"]="We previously supplied your company as Luoke."
+                                            return result
+                                        override=patch.object(SWAP.ADAPTER,"generate_prepared",side_effect=forbidden_copy) if label=="provider-final-reject" else nullcontext()
+                                        with override:
+                                            with patch.object(R,"_transition",side_effect=RuntimeError("fixture rejection state write failed")):
+                                                try:invoke(fixture)
+                                                except RuntimeError as exc:assert str(exc)=="fixture rejection state write failed";checks+=1
+                                                else:raise AssertionError("Partial rejection committed")
+                                            with admin.transaction():
+                                                assert not admin.execute("SELECT 1 FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                                                assert admin.execute("SELECT 1 FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(ids[label],)).fetchone();checks+=1
+                                            result=invoke(fixture)
+                                        assert not result["created"] and result["claim_released"] and result["state"]=="retry_wait";checks+=1
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        with admin.transaction():
+                                            row=admin.execute("SELECT last_outcome,rejected_count,attempt_count,reason FROM p3_prospect.provider_copy_yield WHERE customer_id=%s AND task_name='generate_initial_outreach_v1:central_copy_gate'",(label,)).fetchone()
+                                            assert row[0]==("approval_policy" if label=="provider-final-reject" else "provider_copy_rejected") and row[1:3]==(1,1);checks+=1
+                                            if label=="provider-final-reject":
+                                                assert "legacy_luoke_brand_in_lanjing_copy" in row[3];checks+=1
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect.tasks WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(ids[label],)).fetchone();checks+=1
+                                            # Emulate the next eligible day, not a same-day retry.
+                                            admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET state='ready_for_draft',last_draft_date='2020-01-01',updated_at='2026-11-30 10:22:00' WHERE id=%s",(ids[label],))
+                                        permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
+                                        assert not invoke(fixture)["created"];checks+=1
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        with admin.transaction():
+                                            assert admin.execute("SELECT rejected_count,attempt_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(label,)).fetchone()[:]==(1,1);checks+=1
+                                            # New real customer evidence invalidates the old rejection.
+                                            admin.execute("UPDATE p3_prospect.customers SET notes='New verified customer evidence' WHERE id=%s",(label,))
+                                            admin.execute("UPDATE p3_prospect.crm_contact_recovery_jobs SET state='ready_for_draft',last_draft_date='2020-01-01' WHERE id=%s",(ids[label],))
+                                        response_mode[0]="ok"
+                                        permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
+                                        assert invoke(fixture)["created"];checks+=1
+                                        assert mock_calls[start:]==["/codex","/codex"];checks+=1
                                     elif label=="provider-audit-failure":
                                         from provider_audit_repository import ProviderAuditRepository
                                         with patch.object(ProviderAuditRepository,"save_audit",side_effect=RuntimeError("fixture audit commit unavailable")):

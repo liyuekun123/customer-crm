@@ -314,7 +314,7 @@ def require_provider_enabled() -> None:
     # PG may only execute the explicit private mock-transport rehearsal.
     # Production paid invocations remain disabled before transport.
     if selected_engine()=="postgresql":
-        from postgres_recovery_provider import current
+        from postgres_provider_scope import current
         scope=current()
         if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
         scope.check()
@@ -1212,7 +1212,7 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
     from database_engine_config import selected_engine
     synthetic=False
     if selected_engine()=="postgresql":
-        from postgres_recovery_provider import current
+        from postgres_provider_scope import current
         synthetic=current() is not None
     persisted = _persist_provider_call_audit(
         {**meta,"receipt_source":"synthetic_fixture"} if synthetic else meta,
@@ -1385,7 +1385,7 @@ def _compatible_chat(profile,messages):
     """Only trusted administrator-configured HTTPS endpoint; never echo vendor error bodies."""
     from database_engine_config import selected_engine
     if selected_engine()=="postgresql":
-        from postgres_recovery_provider import current
+        from postgres_provider_scope import current
         scope=current()
         if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
         return scope.compatible(profile,messages)
@@ -2327,7 +2327,7 @@ def _codex_request_admitted(task_name: str, prompt_version: str, context: dict[s
     run_cli=subprocess.run
     from database_engine_config import selected_engine
     if selected_engine()=="postgresql":
-        from postgres_recovery_provider import current
+        from postgres_provider_scope import current
         scope=current()
         if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
         run_cli=scope.native

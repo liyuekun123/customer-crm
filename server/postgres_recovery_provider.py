@@ -2,7 +2,7 @@
 No live subprocess or HTTP transport is permitted in this scope.
 """
 from contextlib import contextmanager
-from contextvars import ContextVar
+from postgres_provider_scope import _SCOPE,current
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
@@ -17,10 +17,6 @@ import lanjing_qev_contact_recovery as R
 import provider_result_receipt as RECEIPTS
 
 TASK="generate_initial_outreach_v1"
-_SCOPE=ContextVar("isolated_recovery_provider",default=None)
-
-def current():
-    return _SCOPE.get()
 
 class Fixture:
     def __init__(self,root,audit_pool,transport):
@@ -101,6 +97,53 @@ class Scope:
         if response.status_code!=200:raise A.EmailAIError("synthetic transport failure")
         return response.text
 
+YIELD_TASK=TASK+":central_copy_gate"
+YIELD_FIELDS="customer_id,task_name,evidence_hash,guard_version,last_outcome,reason,rejected_count,attempt_count,accepted_count,drafted_count,last_attempt_at,next_retry_at"
+
+class CachedRejection(RuntimeError):
+    def __init__(self,digest):
+        self.digest=digest
+        super().__init__("identical_source_rejected_by_central_gate")
+
+def claim_receipt(fixture,job_id,token):
+    key=hashlib.sha256(("recovery:"+str(job_id)+":"+token).encode()).hexdigest()
+    return fixture.root/"recovery_provider_claim_receipts"/key
+
+def verified_completed(fixture,job_id,token,customer_id):
+    # Inspection only: never reserve or recover an uncertain result here.
+    if type(fixture) is not Fixture or os.environ.get("CRM_TEST_MODE")!="1":
+        raise PermissionError("Explicit isolated Provider required")
+    path=claim_receipt(fixture,job_id,token)
+    meta=RECEIPTS._read_json(path/"state.json")
+    raw=(path/"receipt.json").read_bytes()
+    if (meta.get("status")!="completed" or meta.get("key")!=path.name
+        or hashlib.sha256(raw).hexdigest()!=meta.get("receipt_sha256")):
+        raise RuntimeError("recovery_provider_receipt_unverified")
+    receipt=json.loads(raw)
+    if receipt.get("input_hash")!=path.with_name(path.name+".input").read_text():
+        raise RuntimeError("recovery_provider_input_changed")
+    audit=receipt["result"].get("_provider_audit") or {}
+    if not audit.get("synthetic_fixture") or not audit.get("audit_persisted"):
+        raise RuntimeError("recovery_provider_receipt_unverified")
+    with audit_scope(fixture.audit_pool):
+        with fixture.audit_pool.transaction(read_only=True) as c:
+            proof=c.execute("SELECT receipt_source,receipt_id,status,customer_id FROM provider_call_audit WHERE id=%s",(audit.get("audit_id"),)).fetchone()
+            if not proof or tuple(proof)!=("synthetic_fixture",audit.get("result_receipt_id"),"completed",customer_id):
+                raise RuntimeError("recovery_provider_cached_audit_unverified")
+    return receipt
+
+def rejection_digest(context):
+    import email_ai_provider as A
+    import provider_skill_retrieval as SKILLS
+    import provider_efficiency_guard as EFF
+    # Ignore only the per-snapshot hash and clock; keep actual facts,
+    # history, seller catalogue, sender, policy and configured model route.
+    payload={k:v for k,v in context.items() if k not in ("commercial_context_hash","as_of")}
+    _,routes=A._priority_routes(TASK)
+    models=[(pid,(profile or {}).get("model") or A.MODEL) for pid,profile,_,_ in routes]
+    return EFF.evidence_digest({}, {}, payload,prompt_version=A.INITIAL_OUTREACH_PROMPT_VERSION,
+        model=models,skill_source_revision=SKILLS.source_revision(A.LBC.SKILL_PATHS))
+
 def generate(fixture,reader,writer,snapshot,token,context):
     import email_ai_provider as A
     if type(fixture) is not Fixture or current() is not None:raise PermissionError("Explicit isolated Provider required")
@@ -108,7 +151,10 @@ def generate(fixture,reader,writer,snapshot,token,context):
     scope.recipient(TASK,context)
     # Bind one durable generation claim to exactly one logical input.
     # Unknown output remains quarantined, even if the caller changes prompts.
-    key=hashlib.sha256(("recovery:"+str(snapshot["job_id"])+":"+token).encode()).hexdigest()
+    key=claim_receipt(fixture,snapshot["job_id"],token).name
+    rejection=rejection_digest(context)
+    from provider_audit_repository import ProviderAuditRepository
+    import provider_efficiency_guard as EFF
     digest=hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
     base=fixture.root/"recovery_provider_claim_receipts"
     base.mkdir(mode=0o700,exist_ok=True)
@@ -122,6 +168,8 @@ def generate(fixture,reader,writer,snapshot,token,context):
     path,cached,_=RECEIPTS.reserve(base,key,schema={"type":"object"},max_bytes=A.CODEX_MAX_OUTPUT,allow_new=True)
     if cached is not None:
         if cached.get("input_hash")!=digest:raise RuntimeError("recovery_provider_input_changed")
+        if cached.get("cached_rejection")==rejection:
+            raise CachedRejection(rejection)
         result=cached["result"]
         audit=result.get("_provider_audit") or {}
         _,routes=A._priority_routes(TASK)
@@ -133,6 +181,19 @@ def generate(fixture,reader,writer,snapshot,token,context):
                 if not proof or tuple(proof)!=("synthetic_fixture",audit.get("result_receipt_id"),"completed",snapshot["customer_id"]):
                     raise RuntimeError("recovery_provider_cached_audit_unverified")
         return result
+    # Only a newly reserved request can become a no-call rejection.
+    # An earlier uncertain receipt must win over any later cache entry.
+    try:
+        with writer.transaction(read_only=True) as c:
+            allowed=EFF.can_attempt(c,snapshot["customer_id"],rejection,task_name=YIELD_TASK,
+                repository=ProviderAuditRepository(c,dialect="postgresql"))
+        if not allowed:
+            RECEIPTS.commit(path,{"input_hash":digest,"cached_rejection":rejection},kind="rejected_without_provider_call")
+            raise CachedRejection(rejection)
+    except CachedRejection:raise
+    except Exception:
+        RECEIPTS.uncertain(path,"recovery_rejection_cache_unsettled")
+        raise
     mark=_SCOPE.set(scope)
     try:
         with audit_scope(fixture.audit_pool):
@@ -140,7 +201,7 @@ def generate(fixture,reader,writer,snapshot,token,context):
             audit=result.get("_provider_audit") or {}
             if not audit.get("audit_persisted") or not audit.get("result_receipt_id") or not audit.get("synthetic_fixture"):
                 raise RuntimeError("recovery_provider_receipt_unverified")
-            RECEIPTS.commit(path,{"input_hash":digest,"result":result})
+            RECEIPTS.commit(path,{"input_hash":digest,"rejection_digest":rejection,"result":result})
         return result
     except A.ProviderQuotaError as exc:
         if exc.fallback_safe and all(status==429 for status in scope.responses):

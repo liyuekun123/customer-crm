@@ -22,13 +22,14 @@ import customer_lifecycle_service as CLS
 from postgres_commercial_context import READS as CONTEXT_READS,ContextPort,prepare_recovery_writer,prepare_recovery_writer_isolated
 import ai_writing_first_touch_adapter as ADAPTER
 import ai_sales_draft_service as SALES
+import postgres_recovery_final_review as FINAL
 
 FIELDS=tuple("""id customer_id contact_id task_id to_addr cc subject body_text body_html
  attachments_json references_json send_at_beijing status approval_status content_hash created_at updated_at
  sales_owner_user_id mailbox_account_id sender_identity_hash signature_snapshot_hash ai_provider ai_model ai_prompt_version ai_context_hash ai_metadata_json""".split())
 INSERT=_insert_statement("email_outbox",FIELDS)
 GRANTS=deepcopy(CLAIM_GRANTS)
-for table,cols in CONTEXT_READS.items():
+for table,cols in list(CONTEXT_READS.items())+list(FINAL.READS.items()):
     ops=GRANTS.setdefault(table,{})
     if "SELECT" not in ops:ops["SELECT"]=cols
     elif ops["SELECT"] is not None:ops["SELECT"]=",".join(dict.fromkeys((ops["SELECT"]+","+cols).split(",")))
@@ -43,7 +44,28 @@ GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}
 GRANTS["change_log"]["INSERT"]=",".join(AUDIT_COLUMNS)
 
+from postgres_recovery_provider import YIELD_FIELDS,YIELD_TASK
+GRANTS["provider_copy_yield"]={"SELECT":YIELD_FIELDS,"INSERT":YIELD_FIELDS,
+    "UPDATE":",".join(YIELD_FIELDS.split(",")[2:])}
+
 def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None,provider_fixture=None):
+    from postgres_recovery_provider import CachedRejection,verified_completed
+    try:
+        return _swap_fixture(reader,writer,job_id,token=token,new_id=new_id,transport=transport,key=key,new_task_id=new_task_id,writer_result=writer_result,knowledge=knowledge,provider_fixture=provider_fixture)
+    except (FINAL.Rejected,CachedRejection) as exc:
+        if provider_fixture is None:raise
+        if isinstance(exc,CachedRejection):
+            return record_fixture_generation_failure(writer,job_id,token=token,reason="recovery_ai_copy_invalid",cached_digest=exc.digest)
+        # Only a completed, audited result can release a paid-generation
+        # claim. Uncertain transport or database errors are not rejections.
+        with writer.transaction(read_only=True) as c:
+            claim=c.execute("SELECT snapshot FROM recovery_draft_claims WHERE job_id=%s AND claim_token=%s",(job_id,token)).fetchone()
+            if not claim:raise RuntimeError("recovery_generation_claim_mismatch")
+        proof=verified_completed(provider_fixture,job_id,token,claim[0]["customer_id"])
+        return record_fixture_generation_failure(writer,job_id,token=token,reason="recovery_ai_copy_invalid",
+            rejection=(proof["rejection_digest"],exc.outcome,"; ".join(exc.reasons)))
+
+def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None,provider_fixture=None):
     # Fixed synthetic content, no caller-supplied AI evidence or arbitrary
     # creator. The canonical writer remains a separate integration blocker.
     if new_id is not None and (not isinstance(new_id,str) or not new_id.startswith("EML-fixture-swap-")):
@@ -74,6 +96,8 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
             proposal=ADAPTER.generate_prepared(context,{"as_of":before["job_updated_at"],**history},
                 legacy_provider=provider,engagement=lambda:signals,trace=trace)
         except SALES.WriterError as exc:
+            if provider_fixture is not None and trace.get("three_layer_result_received"):
+                raise FINAL.Rejected(trace.get("three_layer_hard_errors") or [str(exc)],outcome="provider_copy_rejected") from exc
             raise RuntimeError("recovery_three_layer_fact_review_rejected") from exc
     with writer.transaction() as c:
         port=RecoverySwapPort(c)
@@ -166,6 +190,14 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
             or any(mail.get(k) for k in ("approved_at","scheduled_at","sent_at","in_reply_to","reply_to_inbound_id","smtp_message_id","email_mcp_msgid"))
             or mail["references_json"] not in (None,"","[]") or EOS.compute_content_hash(mail)!=mail["content_hash"]):
             raise RuntimeError("recovery_new_draft_integrity_failed")
+        if proposal is not None:
+            # Review the persisted canonical draft, not raw model text.
+            # Any rejection rolls back the new EML, task, old cancellation
+            # and counters together. Synthetic fixed-copy fixtures are not
+            # evidence of the original business-review path.
+            reviewed={**row,**mail}
+            FINAL.review(port,reviewed,knowledge=knowledge,
+                provider_mode=(proposal.get("_provider_audit") or {}).get("provider_mode") or "codex")
         def audit(entity,eid,field,oldvalue,newvalue,reason,actor):
             def write(record):
                 c.execute("INSERT INTO change_log ("+",".join(AUDIT_COLUMNS)+") VALUES ("+",".join(["%s"]*len(AUDIT_COLUMNS))+")",tuple(record[k] for k in AUDIT_COLUMNS))
@@ -199,7 +231,7 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
     return {"created":True,"new_email_id":new_id,"old_email_id":old["id"] if old else None,"task_id":task_id,"synthetic_fixture":True,
             "approved":False,"scheduled":False,"sent":False}
 
-def record_fixture_generation_failure(writer,job_id,*,token,reason):
+def record_fixture_generation_failure(writer,job_id,*,token,reason,rejection=None,cached_digest=None):
     """Only a known synthetic generation failure, never an unknown outcome.
 
     No timeout/connection error is accepted as evidence of a failed Provider
@@ -225,6 +257,15 @@ def record_fixture_generation_failure(writer,job_id,*,token,reason):
         if any(m["status"] not in ("cancelled","failed","sent","sent_archive_failed") and m["id"]!=snapshot["old_email_id"]
                for m in port.recent_mail(job["customer_id"])):
             raise RuntimeError("recovery_generation_unexpected_draft")
+        if rejection is not None or cached_digest is not None:
+            import provider_efficiency_guard as EFF
+            from provider_audit_repository import ProviderAuditRepository
+            repo=ProviderAuditRepository(c,dialect="postgresql")
+            if rejection is not None:
+                digest,outcome,detail=rejection
+                EFF.mark(c,job["customer_id"],digest,outcome,reason=detail,task_name=YIELD_TASK,repository=repo)
+            elif EFF.can_attempt(c,job["customer_id"],cached_digest,task_name=YIELD_TASK,repository=repo):
+                raise RuntimeError("recovery_rejection_cache_changed")
         R._transition(c,dict(job),"retry_wait",reason,next_due=R.later(24*60),repository=port.qev_repo)
         n=c.execute("""UPDATE crm_contact_recovery_jobs SET draft_attempts=draft_attempts+1,last_draft_date=%s
             WHERE id=%s AND state='retry_wait' AND new_email_id IS NULL""",(R.nowstr()[:10],job_id)).rowcount
