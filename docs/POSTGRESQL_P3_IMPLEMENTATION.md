@@ -612,3 +612,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原run_background调用的_mx_before_api共用_mx_phase与_persist_mx_observation，保留原缓存、DNS判断、异常分类、TTL及审计语义；隔离PG租约入口将缓存读取置于短只读事务，DNS置于无事务区间，缓存及审计置于独立短写事务。不新增业务Worker、不改变原SQLite提交顺序或核验/额度规则。
 - [x] PG新增13/13、潜客/采购/QEV/Provider累计907/907，SQLite QEV及首封依赖70/70；验证模拟DNS期间连接空闲、缓存命中不重复解析、同backend、审计一致、缓存/审计写入异常共同回滚、无新增付费API记录。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] PG MX使用隔离管理员连接验证，未接入正式运行角色及原run_background完整入口，付费认领/结果事务、gate/drain及采购Worker仍待整合；主分支已新增AG-05/06及b647d75联系人用途修复，须同步后重新回归，不回退其业务规则。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 主分支联系人用途修复及Agent基线同步
+- [x] 合并主分支截至513cf75的5项提交（AG-05/06/09、b647d75联系人用途及f8729fd撤回首封恢复），两处冲突按原最新业务规则与既有数据库仓库接口合并：QEV恢复保留PURPOSE.seed及原repository分页；sales_recipient_policy保留sales_department/unsuitable双分类及EvidenceRepository。不扩展业务规则或权限。
+- [x] 合并后潜客/采购/QEV/Provider专项907/907；PG审批及证据完整专项通过；SQLite联系人用途、恢复、QEV、Agent等133/133。首次PG审批回归发现新manual_resume_allowed用途检查未透传原证据仓库，补齐同一事务repository后重跑通过。不移除门禁、不调整测试预期。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 新联系人用途恢复与Agent新账本的完整PG运行适配尚未验收，原采购/QEV完整入口及正式运行角色仍待完成。本轮主要完成基线同步，未新增付费认领/结果事务适配。仅数据库适配，不部署、不切换、不双写。

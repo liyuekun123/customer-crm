@@ -1217,14 +1217,20 @@ def _contact_commercial_route_rank(c):
     """
     import lanjing_contact_priority as PRIORITY
     kind=PRIORITY.classification(c)
+    # A source-bound personal lead has already passed the existing
+    # identity/route checks in _candidate. Preserve that priority even
+    # when its precise role remains unknown. Anonymous unknown inboxes
+    # never inherit this exception.
+    if kind=="uncategorized" and c.get("_personal_priority"):
+        kind="named_business"
     # Never promote a department's outbound product-sales inquiry inbox into
     # purchasing because its MX is good, or because it is the only official
     # mailbox in the company contact page.
     return {
         "named_procurement":0,"procurement_department":0,
         "named_technical":1,"technical_department":1,
-        "named_management":2,"named_business":2,"uncategorized":2,
-        "other_department":3,"general_inquiry":3,
+        "named_management":2,"named_business":2,"general_inquiry":3,
+        "other_department":4,"uncategorized":5,
         "sales_department":4,"unsuitable":9,
     }[kind]
 
@@ -1365,6 +1371,9 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
     if not contact:
         blockers.append("official_company_contact_missing")
     else:
+        import lanjing_contact_priority as PRIORITY
+        if not PRIORITY.cold_referral_eligible(contact):
+            blockers.append("recipient_business_purpose_ineligible")
         if (contact.get("verify_result")!="通过" or contact.get("email_mx")!=1
                 or not contact.get("verified_at") or contact.get("is_do_not_send")):
             blockers.append("official_email_mx_not_verified")

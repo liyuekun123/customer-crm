@@ -28,7 +28,52 @@ BUYER_ALIAS = re.compile(
 TECH_ALIAS = re.compile(
     r"(?:technical|technology|engineering|rnd|r[._-]?d|lab|"
     r"research|development|quality)(?:[._-].*)?\Z",re.I)
-UNSUITABLE = re.compile(r"human.resources|recruit|reception|press|legal|media|hr.department|招聘", re.I)
+UNSUITABLE = re.compile(r"\b(?:human.resources|recruit(?:ment|er|ing)?|reception|press|legal.department|legal.counsel|media|hr.department)\b|招聘", re.I)
+# Exact functional aliases and literal mailbox-bound source labels are
+# objective purpose evidence, not semantic email-copy quality gates.
+NONBUYER_ALIAS = re.compile(
+    r"(?:investors?|investor[._-]?relations|shareholders?|securities|finance|"
+    r"accounts|accounting|billing|payroll|hr|careers|recruitment|jobs|"
+    r"legal|privacy|complaints|grievance|press|media)(?:[._-][a-z0-9]+)?", re.I)
+NONBUYER_ROLE = re.compile(
+    r"\b(?:investors?\s+(?:relations|quer(?:y|ies)|inquir(?:y|ies))|"
+    r"shareholder\s+(?:relations|services)|finance(?:\s+department)?|"
+    r"accounting|payroll|recruitment|human resources|legal department|"
+    r"privacy officer|securities department)\b|投资者关系|股东咨询|财务部|招聘",re.I)
+# Require a purpose heading immediately followed by its literal mailbox
+# list. Never attribute a nearby unrelated page heading to every address.
+PURPOSE_LABEL = re.compile(
+    r"(?:for\s+)?(?:investors?\s+(?:relations|quer(?:y|ies)|inquir(?:y|ies))|"
+    r"shareholder\s+(?:relations|queries|inquiries)|finance\s+department|"
+    r"recruitment|careers|legal\s+department|privacy\s+inquiries)"
+    r"\s*(?:(?:please\s+)?(?:mail|email|write|contact)\s*(?:to)?\s*)?[:–-]\s*",
+    re.I)
+MAIL = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}",re.I)
+
+def nonbuyer_purpose(contact: dict) -> str | None:
+    email=str(contact.get("email") or "").strip().lower()
+    if not email:return None
+    local=email.partition("@")[0]
+    role=" ".join(str(contact.get(k) or "") for k in ("role","job_title","department","role_class"))
+    if NONBUYER_ALIAS.fullmatch(local):return "explicit_nonbuyer_mailbox_alias"
+    if contact.get("role_class")=="非采购用途":return "documented_nonbuyer_role"
+    # A statutory legal representative may be a genuine managing owner;
+    # mixed purchasing/finance responsibilities need commercial review.
+    if (NONBUYER_ROLE.search(role) or UNSUITABLE.search(role)) and not re.search(r"\b(?:procurement|purchasing|purchase|sourcing|buyer|buying|supply.chain)\b|采购|購買",role,re.I):
+        return "explicit_nonbuyer_role"
+    for key in ("source_text","excerpt","notes"):
+        raw=str(contact.get(key) or "")[:5000]
+        for label in PURPOSE_LABEL.finditer(raw):
+            rest=raw[label.end():label.end()+500]
+            # Only a contiguous list of literal addresses; stop at any
+            # unrelated words or next heading.
+            while True:
+                m=MAIL.match(rest)
+                if not m:break
+                if m.group(0).lower()==email:return "literal_nonbuyer_source_label"
+                rest=re.sub(r"^[\s,;/&]+","",rest[m.end():])
+    return None
+
 SALES_ROLE = re.compile(
     r"\b(?:product\s+sales(?:\s+inquiries)?|sales|export\s+sales|"
     r"sales\s+(?:inquiry|enquiry|inquiries|department|team))\b|销售",re.I)
@@ -48,7 +93,7 @@ def classification(contact: dict) -> str:
     kind=str(contact.get("email_type") or "").lower()
     note=" ".join(str(contact.get(k) or "")[:2200] for k in ("notes","source_text","gateway_reason","role_reason"))
     role_type=str(contact.get("role_type") or "").lower()
-    if UNSUITABLE.search(role):return "unsuitable"
+    if nonbuyer_purpose(contact) or (not email and UNSUITABLE.search(role)):return "unsuitable"
     departmental_name=bool(re.search(
         r"\b(?:team|department|desk|inquiries|contact|enquiries)\b|部门|团队",
         name,re.I))
@@ -59,7 +104,7 @@ def classification(contact: dict) -> str:
         return "sales_department"
     if local in GENERIC_INFO:return "general_inquiry"
     if local in OTHER_GENERIC:return "other_department"
-    named=bool(name and email and kind not in {"general","department","unknown"} and "@" not in name and not departmental_name)
+    named=bool(name and email and kind not in {"general","department"} and "@" not in name and not departmental_name)
     # Explicit functional mailbox alias supports a departmental ROUTE,
     # never a named purchasing employee or a proven demand signal.
     if BUYER_ALIAS.fullmatch(local):return "procurement_department"
@@ -79,8 +124,8 @@ def priority(contact: dict) -> tuple[int, str]:
         "named_procurement":0,"procurement_department":2,
         "named_technical":3,"technical_department":5,
         "named_management":6,"named_business":8,
-        "uncategorized":12,"other_department":18,
-        "general_inquiry":20,"sales_department":30,
+        "general_inquiry":12,"other_department":18,
+        "uncategorized":20,"sales_department":30,
         "unsuitable":90,
     }
     return (ranks[classification(contact)],email)
@@ -112,7 +157,7 @@ def is_shared_mailbox(email) -> bool:
     local=str(email or "").strip().lower().partition("@")[0]
     return bool(local in GENERIC_INFO|GENERIC_SALES|OTHER_GENERIC
                 or SALES_MAILBOX_ALIAS.fullmatch(local) or BUYER_ALIAS.fullmatch(local)
-                or TECH_ALIAS.fullmatch(local))
+                or TECH_ALIAS.fullmatch(local) or NONBUYER_ALIAS.fullmatch(local))
 
 def original_card_route(conn, customer_id, contact,*,repository=None):
     """Exact source-row match, not merely the text 'card' in a note."""

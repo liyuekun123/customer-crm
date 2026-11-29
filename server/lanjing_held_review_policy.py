@@ -28,6 +28,9 @@ def manual_resume_allowed(conn: sqlite3.Connection, email_id: str,*,repository=N
     from approval_evidence_repository import EvidenceRepository
     store=repository or EvidenceRepository(conn)
     if recipient_replacement_active(conn,email_id,repository=store):return False
+    import sales_recipient_policy as PURPOSE
+    mail=store.outbox(email_id)
+    if mail and PURPOSE.errors(conn,dict(mail),repository=store):return False
     from qev_delivery_policy import invalid_addresses
     if store.available("crm_qev_verifications"):
         row=store.outbox(email_id)

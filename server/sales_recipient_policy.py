@@ -10,19 +10,19 @@ import sqlite3
 import lanjing_contact_priority as PRIORITY
 
 REASON="sales_referral_prohibited"
-MESSAGE="销售/出口/营销及 Product Sales Inquiries 公共邮箱禁止主动开发或无回复跟进；请研究合适采购/技术联系人"
+MESSAGE="销售/出口/营销及明确非采购用途（投资者关系、财务、招聘等）邮箱禁止主动开发或无回复跟进；请研究合适采购/技术联系人"
 
 def sales_address(conn,customer_id,address,contact=None,*,repository=None):
     address=str(address or "").strip().casefold()
     if not address:return False
-    if PRIORITY.classification({"email":address})=="sales_department":return True
+    if PRIORITY.classification({"email":address})in ("sales_department","unsuitable"):return True
     if contact and str(contact.get("email") or "").strip().casefold()==address:
-        if PRIORITY.classification(contact)=="sales_department":return True
+        if PRIORITY.classification(contact)in ("sales_department","unsuitable"):return True
     if conn is not None and customer_id:
         try:
             from approval_evidence_repository import EvidenceRepository
             store=repository or EvidenceRepository(conn)
-            return any(PRIORITY.classification(dict(r))=="sales_department"
+            return any(PRIORITY.classification(dict(r)) in ("sales_department","unsuitable")
                        for r in store.recipient_contacts(customer_id,address))
         except sqlite3.OperationalError:
             return False
