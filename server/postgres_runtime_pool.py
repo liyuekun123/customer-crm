@@ -55,7 +55,7 @@ def _transaction_on(conn,*,read_only=False):
         raise
 
 
-class _ProcurementWorkerSession:
+class _WorkerSession:
     """Isolated connection lease; never changes backend or retries work."""
     def __init__(self,conn):
         self._conn=conn
@@ -65,11 +65,16 @@ class _ProcurementWorkerSession:
     def transaction(self,*,read_only=False):
         from psycopg.pq import TransactionStatus
         if not self._active or self._conn.closed or self._conn.broken:
-            raise RuntimeError("Procurement worker session unavailable")
+            raise RuntimeError("Worker session unavailable")
         if self._conn.info.transaction_status!=TransactionStatus.IDLE:
-            raise RuntimeError("Procurement worker transaction already active")
-        with _transaction_on(self._conn,read_only=read_only) as conn:
-            yield conn
+            raise RuntimeError("Worker transaction already active")
+        try:
+            with _transaction_on(self._conn,read_only=read_only) as conn:
+                yield conn
+        except BaseException as exc:
+            if isinstance(exc,OutcomeUnknown) or self._conn.broken or self._conn.closed:
+                self._active=False
+            raise
 
 
 def error_kind(exc):
@@ -153,6 +158,21 @@ class RuntimePool:
         finally:self._pool.putconn(conn)
 
     @contextmanager
+    def worker_session(self):
+        """Lease one backend across explicit short transactions.
+
+        Rehearsal only. No business authorization, automatic transaction
+        replay, replacement connection or session-wide mutex.
+        """
+        conn=self._pool.getconn()
+        session=_WorkerSession(conn)
+        try:
+            yield session
+        finally:
+            session._active=False
+            self._pool.putconn(conn)
+
+    @contextmanager
     def procurement_worker_session(self):
         """Candidate cross-transaction mutex for original procurement Worker.
 
@@ -165,7 +185,7 @@ class RuntimePool:
         held=False
         try:
             held=bool(conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0])
-            if held:session=_ProcurementWorkerSession(conn)
+            if held:session=_WorkerSession(conn)
             yield session
         finally:
             if session is not None:session._active=False

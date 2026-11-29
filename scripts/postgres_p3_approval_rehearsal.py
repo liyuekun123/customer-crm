@@ -233,6 +233,55 @@ def run(root,admin,s,bin_dir,*,source_path=None):
             with next_run.transaction() as p:
                 assert p.execute("SELECT pg_backend_pid()").fetchone()[0]!=lost_pid
             worker_session_checks+=1
+        # The general multi-transaction lease shares the procurement
+        # transaction contract, without introducing a session-wide lock.
+        from postgres_runtime_pool import OutcomeUnknown
+        from qev_repository import QEVRepository,QEV_ADMISSION_LOCK
+        generic_session_checks=0
+        with pool.worker_session() as lease:
+            with lease.transaction() as p:
+                pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+                assert p.execute("SHOW transaction_isolation").fetchone()[0]=="read committed";generic_session_checks+=1
+                QEVRepository(p,dialect="postgresql").admission_lock()
+                with pool.worker_session() as other:
+                    with other.transaction() as q:
+                        assert q.execute("SELECT pg_backend_pid()").fetchone()[0]!=pid;generic_session_checks+=1
+                        assert not q.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];generic_session_checks+=1
+                try:
+                    with lease.transaction():pass
+                except RuntimeError:generic_session_checks+=1
+                else:raise AssertionError("Nested generic worker transaction accepted")
+            assert admin.execute("SELECT state FROM pg_stat_activity WHERE pid=%s",(pid,)).fetchone()[0]=="idle";generic_session_checks+=1
+            with pool.worker_session() as other:
+                with other.transaction() as q:
+                    assert q.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];generic_session_checks+=1
+            with lease.transaction(read_only=True) as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;generic_session_checks+=1
+                assert tuple(p.execute("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')").fetchone())==("repeatable read","on");generic_session_checks+=1
+            try:
+                with lease.transaction():raise ValueError("fixture rollback")
+            except ValueError:generic_session_checks+=1
+            with lease.transaction() as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;generic_session_checks+=1
+            # Terminate before commit to trigger the existing unknown-commit
+            # classifier; the lease cannot continue on any backend.
+            try:
+                with lease.transaction() as p:
+                    assert admin.execute("SELECT pg_terminate_backend(%s,5000)",(pid,)).fetchone()[0]
+            except OutcomeUnknown:generic_session_checks+=1
+            else:raise AssertionError("Lost commit did not fail closed")
+            try:
+                with lease.transaction():pass
+            except RuntimeError:generic_session_checks+=1
+            else:raise AssertionError("Invalid worker lease reused")
+        try:
+            with lease.transaction():pass
+        except RuntimeError:generic_session_checks+=1
+        else:raise AssertionError("Released worker lease reused")
+        with pool.worker_session() as lease:
+            with lease.transaction() as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]!=pid;generic_session_checks+=1
+        print(json.dumps({"generic_worker_session_checks":generic_session_checks}),flush=True)
         import lanjing_procurement_contact_research_service as RESEARCH
         import prospect_research_continuity as CONT
         procurement_config_checks=0
