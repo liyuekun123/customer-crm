@@ -1412,6 +1412,57 @@ def run(admin,root,source):
         finally:
             assert admin.execute("SELECT pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
         print(json.dumps({"procurement_worker_database_chain_checks":worker_chain_checks}),flush=True)
+        # Exercise the same transaction-boundary helpers now used by
+        # the original SQLite _run_one, using only a disposable PG session.
+        from postgres_runtime_pool import _WorkerSession
+        from dispatch_dependency_state import worker_write_transaction
+        from functools import partial
+        from contextlib import contextmanager
+        boundary_checks=0
+        cid="TX-BOUNDARY-SYN"
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            both("INSERT INTO customers(id,name,domain,owner_user_id) VALUES(?,?,?,?)",(cid,cid,"boundary.example.invalid",MS.ALEX_ID))
+            customer=dict(PromotionRepository(admin,dialect="postgresql").row("post_customer",cid))
+        local.commit()
+        assert admin.execute("SELECT pg_try_advisory_lock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
+        session=_WorkerSession(admin)
+        @contextmanager
+        def pg_write():
+            with session.transaction() as conn:
+                conn.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                yield conn
+        sq_write=partial(worker_write_transaction,local)
+        try:
+            stale_customer={**customer,"domain":"changed.example.invalid"}
+            assert PCR._claim_research_transaction(pg_write,stale_customer,cid,now,dialect="postgresql") is None;boundary_checks+=1
+            assert PCR._claim_research_transaction(sq_write,stale_customer,cid,now) is None;boundary_checks+=1
+            assert not local.in_transaction;boundary_checks+=1
+            assert admin.execute("SELECT count(*) FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(cid,)).fetchone()[0]==0;boundary_checks+=1
+            a=PCR._claim_research_transaction(pg_write,customer,cid,now,dialect="postgresql")
+            b=PCR._claim_research_transaction(sq_write,customer,cid,now)
+            assert a==b==0;boundary_checks+=1
+            assert not local.in_transaction;boundary_checks+=1
+            with closing(PG.connect(root)) as observer:
+                row=observer.execute("SELECT status,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(cid,)).fetchone()
+                assert tuple(row)==("running",1);boundary_checks+=1
+            result={"findings":[],"coverage":[],"ai_fallback_status":"completed"}
+            args=(customer,cid,result,a,now,False,{"reason":"daily_budget_exhausted"},{})
+            with patch.object(PCR,"now_str",return_value=now):
+                x=PCR._save_research_transaction(pg_write,*args,dialect="postgresql",
+                    repository_factory=lambda c:PromotionRepository(c,dialect="postgresql",id_allocator=lambda t:c.execute("UPDATE business_id_counters SET n=n+1 WHERE entity=%s RETURNING n",(t,)).fetchone()[0]))
+                y=PCR._save_research_transaction(sq_write,*args)
+            assert x==y and x["action"]=="retry";boundary_checks+=1
+            assert not local.in_transaction;boundary_checks+=1
+            with closing(PG.connect(root)) as observer:
+                row=observer.execute("SELECT * FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(cid,)).fetchone()
+                assert dict(row)==dict(local.execute("SELECT * FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone());boundary_checks+=1
+                assert observer.execute("SELECT count(*) FROM p3_prospect.provider_call_audit WHERE customer_id=%s",(cid,)).fetchone()[0]==0;boundary_checks+=1
+                assert observer.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone()[0]==0;boundary_checks+=1
+        finally:
+            session._active=False
+            assert admin.execute("SELECT pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]
+        print(json.dumps({"original_procurement_transaction_boundary_checks":boundary_checks}),flush=True)
         precheck_checks=0
         with admin.transaction():
             admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")

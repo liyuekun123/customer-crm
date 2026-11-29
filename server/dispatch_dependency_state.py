@@ -154,6 +154,20 @@ def begin_immediate(conn,*,retries=1,sleep=time.sleep):
             if conn.in_transaction or i>=retries or not any(x in str(exc).lower() for x in ("database is locked","database table is locked","database is busy")):raise
             sleep(.25*(i+1))
 
+
+from contextlib import contextmanager
+
+@contextmanager
+def worker_write_transaction(conn):
+    """Original SQLite Worker write boundary; retry only the failed BEGIN."""
+    begin_immediate(conn)
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
 def repeat_incidents(conn,*,root=None,now=None,threshold=6):
     """Recent genuine attempts, not nested log rows. One stable incident key."""
     import ai_mail_validation_log as L
