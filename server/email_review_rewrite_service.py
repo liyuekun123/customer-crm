@@ -567,7 +567,7 @@ def rewrite(conn, old_id, *, actor, expected_hash, request_id,
             raise RewriteError(SALES_ROUTE.MESSAGE+"；未调用 AI")
         if provider is None:
             ps=AIP.provider_status()
-            if AIP.quota_wait_state():
+            if AIP.quota_wait_state("generate_initial_outreach_v1"):
                 raise AIP.ProviderQuotaError("AI Provider 额度等待，旧草稿未改变")
             if not ps.get("callable") or ps.get("mode") in (
                     "fake","disabled","off","none"):

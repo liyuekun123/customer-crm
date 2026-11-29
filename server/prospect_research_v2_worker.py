@@ -725,7 +725,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                     continue
                 phase='provider'
                 prefetch=None; cached_pages={}
-                selected_profile=AI.active_profile() if provider is None else None
+                selected_profile=AI.active_profile("research_prospect_business_v2") if provider is None else None
                 from agent_research_entrypoints import worker_plan
                 agent_plan=worker_plan("research_prospect_business_v2",context,selected_profile,
                     owner=owner_user_id,task_id=item["task_id"]) if provider is None else None

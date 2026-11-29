@@ -92,6 +92,20 @@ def ai_sender_context(conn: sqlite3.Connection, customer_id: str,*,repository=No
             "signature": signature}
 
 
+def writer_identity(sender):
+    """Original first-touch prompt identity, never a coworker's contact details."""
+    import luoke_business_context as LBC
+    company=dict(LBC.COMPANY)
+    if sender:
+        company.update(sender_name=sender["sender_display_name"],
+                       sender_email=sender["sender_email"],
+                       sender_tel="",sender_whatsapp="")
+    return {"company_id":"LANJING","company_identity":company,
+            "sender_identity":({"name":sender["sender_display_name"],
+                                "email":sender["sender_email"],
+                                "verified_owner_user_id":sender["user_id"]} if sender else {})}
+
+
 def _personalized_legacy_copy(data,personal):
     """Pure original canonical signature conversion, shared by draft stores."""
     import luoke_business_context as LBC

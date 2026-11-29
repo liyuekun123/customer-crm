@@ -46,7 +46,8 @@ class WritingAdapterError(ValueError):
 
 
 def policy_version():
-    return VERSION+":"+WRITING.VERSION
+    from provider_research_policy import GATEWAY_VERSION
+    return VERSION+":"+WRITING.VERSION+":"+GATEWAY_VERSION
 
 
 def writing_context(request,snapshot):

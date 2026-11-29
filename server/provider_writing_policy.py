@@ -3,13 +3,15 @@
 Role, product rankings and legacy Skill text are data/advice; facts, explicit
 customer commitments, safety and recipient authorization remain binding.
 """
-VERSION="commercial-conversion-positioning-v10-flexible-greeting"
+import polymer_application_knowledge as APPLICATION
+
+VERSION="commercial-conversion-positioning-v11:"+APPLICATION.VERSION
 EMAIL_TASKS=frozenset({"analyze_customer_reply_v1",
                        "generate_customer_followup_v1",
                        "generate_initial_outreach_v1"})
 
 def instructions(task_name):
-    if task_name not in EMAIL_TASKS:return ""
+    if task_name not in EMAIL_TASKS:return APPLICATION.instructions(task_name)
     return f"""
 OWNER SALES WRITING POLICY ({VERSION}) — SOLE AUTHORITY FOR CUSTOMER EMAIL VOICE.
 
@@ -208,7 +210,7 @@ selected_products (real seller codes), evidence_basis (up to three source IDs
 or links), and actual_risks (material verified concerns; otherwise []).
 No extra planning call or lengthy internal report. Human approval and actual
 sending remain separate CRM controls.
-"""
+"""+APPLICATION.instructions(task_name)
 
 def decision_schema():
     arrays={"selected_products","evidence_basis","actual_risks"}

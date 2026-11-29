@@ -19,7 +19,7 @@ import services as AUDIT
 import agent_work_service as AWS
 import prospect_first_touch_qev as QDEP
 import customer_lifecycle_service as CLS
-from postgres_commercial_context import READS as CONTEXT_READS,ContextPort,prepare_first_touch,prepare_first_touch_isolated
+from postgres_commercial_context import READS as CONTEXT_READS,ContextPort,prepare_recovery_writer,prepare_recovery_writer_isolated
 import ai_writing_first_touch_adapter as ADAPTER
 import ai_sales_draft_service as SALES
 
@@ -43,7 +43,7 @@ GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}
 GRANTS["change_log"]["INSERT"]=",".join(AUDIT_COLUMNS)
 
-def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None):
+def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None):
     # Fixed synthetic content, no caller-supplied AI evidence or arbitrary
     # creator. The canonical writer remains a separate integration blocker.
     if new_id is not None and (not isinstance(new_id,str) or not new_id.startswith("EML-fixture-swap-")):
@@ -60,13 +60,13 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
         with writer.transaction(read_only=True) as c:
             claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
             if not claim or claim[0]!=token or claim[1]!=_stable(before):raise RuntimeError("recovery_generation_claim_mismatch")
-        context,signals=prepare_first_touch_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
-                                 contact=before["selected_contact_id"],as_of=before["job_updated_at"])
+        context,signals,history=prepare_recovery_writer_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
+                                 contact=before["selected_contact_id"],as_of=before["job_updated_at"],knowledge=knowledge)
         # Only a synthetic compatibility payload here; the full legacy
         # COPY context and actual Provider ledger still need integration.
         trace={}
         try:
-            proposal=ADAPTER.generate_prepared(context,{"as_of":before["job_updated_at"]},
+            proposal=ADAPTER.generate_prepared(context,{"as_of":before["job_updated_at"],**history},
                 legacy_provider=lambda _:writer_result,engagement=lambda:signals,trace=trace)
         except SALES.WriterError as exc:
             raise RuntimeError("recovery_three_layer_fact_review_rejected") from exc
@@ -81,9 +81,9 @@ def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task
         if _stable(before)!=_stable(after) or claim[1]!=_stable(after):
             raise RuntimeError("recovery_generation_snapshot_changed")
         if proposal is not None:
-            current_context,current_signals=prepare_first_touch(c,ContextPort(c,base=port),after["customer_id"],owner=after["owner_user_id"],
-                contact=after["selected_contact_id"],as_of=after["job_updated_at"])
-            if current_context.context_hash!=proposal["three_layer_context_hash"] or current_signals!=signals:raise RuntimeError("recovery_writer_context_changed")
+            current_context,current_signals,current_history=prepare_recovery_writer(c,ContextPort(c,base=port),after["customer_id"],owner=after["owner_user_id"],
+                contact=after["selected_contact_id"],as_of=after["job_updated_at"],knowledge=knowledge)
+            if current_context.context_hash!=proposal["three_layer_context_hash"] or current_signals!=signals or current_history!=history:raise RuntimeError("recovery_writer_context_changed")
         old=dict(port.parent(after["old_email_id"])) if after["old_email_id"] else None
         purpose=after["verification_reason"]==P.REASON
         job=dict(port.job(job_id))

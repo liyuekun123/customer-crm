@@ -793,14 +793,7 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
     families=_intro_product_families(
         (company_policy.get("product_policy") or {}).get(
             "sellable_product_catalog") or [])
-    company_identity=dict(LBC.COMPANY)
-    if sender:
-        company_identity.update({
-            "sender_name":sender["sender_display_name"],
-            "sender_email":sender["sender_email"],
-            # Never reuse Alex's personal phone/WhatsApp for a colleague.
-            "sender_tel":"","sender_whatsapp":"",
-        })
+    writer_identity=PERSONAL_SENDER.writer_identity(sender)
     # A human B2B email needs a commercial goal before technical detail.
     # Style is advisory; all independent evidence/contact/send hard gates stay.
     import first_touch_commercial_writing as COMMERCIAL
@@ -830,12 +823,7 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
         except Exception:
             prior_company_outbound=[]
     context={
-        "company_id":"LANJING","company_identity":company_identity,
-        "sender_identity":({
-            "name":sender["sender_display_name"],
-            "email":sender["sender_email"],
-            "verified_owner_user_id":sender["user_id"],
-        } if sender else {}),
+        **writer_identity,
         "customer_id":customer["id"],
         "crm_customer_reference":{
             "profile_md":str(customer.get("profile_md") or ""),

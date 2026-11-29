@@ -8,6 +8,7 @@ import ai_draft_integrity_service as REVIEW
 import ai_writing_first_touch_adapter as ADAPTER
 import email_engagement_service as ENG
 import sales_recipient_policy as ROUTE
+import postgres_recovery_history as HISTORY
 
 CUSTOMER="id,name,domain,aliases,country,customer_type,status,owner_user_id,updated_at,notes,profile_md,excluded,exclude_reason,stop_reason,source_primary,source_ref"
 CONTACT="id,customer_id,name,role,role_class,email,email_type,whatsapp,wechat,verify_result,verified_at,is_do_not_send,is_primary"
@@ -28,6 +29,9 @@ READS={"email_engagement_observations":"event_id,email_id,contact_id,kind,observ
        "products":PRODUCT,"discovery_products":DISCOVERY,"sales_opportunities":OPP+",customer_id",
        "quotes":QUOTE+",customer_id,event_id","crm_intake_research_jobs":"id,customer_id,result_json,status,updated_at",
        "prospect_product_matches":"id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at","prospect_candidates":CANDIDATE,"prospect_evidence":"id,candidate_id,source_url,evidence_type,source_title,raw_text,confidence,provenance,created_at,metadata_json,observed_at"}
+
+for table,cols in HISTORY.READS.items():
+    READS[table]=",".join(dict.fromkeys((READS.get(table,"")+","+cols).strip(",").split(",")))
 
 def norm(sql):return " ".join(sql.split())
 
@@ -105,3 +109,18 @@ def prepare_first_touch_isolated(pool,cid,*,owner,contact,as_of):
         from postgres_worker_preflight import missing_prerequisites
         if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
         return prepare_first_touch(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of)
+
+def prepare_recovery_writer(conn,port,cid,*,owner,contact,as_of,knowledge):
+    context,signals=prepare_first_touch(conn,port,cid,owner=owner,contact=contact,as_of=as_of)
+    history=HISTORY.prepare(conn,cid,context.recipient["email"],repository=HISTORY.HistoryPort(port.base),knowledge=knowledge)
+    import multi_sales_email_policy as SENDER
+    sender=SENDER.ai_sender_context(conn,cid,repository=port.identity_store)
+    if not sender or sender["user_id"]!=owner:raise PermissionError("Writer sender changed")
+    return context,signals,{**history,**SENDER.writer_identity(sender)}
+
+def prepare_recovery_writer_isolated(pool,cid,*,owner,contact,as_of,knowledge):
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer only")
+    with pool.transaction(read_only=True) as c:
+        from postgres_worker_preflight import missing_prerequisites
+        if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
+        return prepare_recovery_writer(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge)

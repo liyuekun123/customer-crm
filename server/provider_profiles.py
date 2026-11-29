@@ -21,6 +21,45 @@ PRESET={"id":PRESET_ID,"name":"Agnes 2.5 Flash","model":"agnes-2.5-flash",
         "base_url":"https://apihub.agnes-ai.com/v1","api_key":"","kind":"openai_compatible"}
 ID_RE=re.compile(r"^[a-z0-9-]{1,80}$")
 MODEL_RE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$")
+TASK_GROUPS={
+    "simple":{"label":"基础提取与分类","tasks":{
+        "classify_inbound_inquiry_v1":"入站邮件 / 询盘初筛",
+        "extract_bounce_replacement_contacts_v1":"退信原文联系人提取"}},
+    "reasoning":{"label":"重要推理与商务决策","tasks":{
+        "classify_prospect_relevance_v1":"潜客价值 / 买家相关性判断",
+        "research_prospect_business_v2":"企业业务深度背调及选品",
+        "discover_procurement_contacts_v1":"采购关键人物研究",
+        "generate_initial_outreach_v1":"首封开发信 / AI 重写 / 自主选品",
+        "generate_customer_followup_v1":"客户跟进 / 重写 / 质量审查",
+        "analyze_customer_reply_v1":"客户回复分析与商务决策",
+        "generate_linkedin_outreach_v1":"LinkedIn 开发文案",
+        "generate_whatsapp_reply_assist_v1":"WhatsApp 回复",
+        "generate_bounce_recovery_whatsapp_v1":"退信后 WhatsApp 开发",
+        "generate_opportunity_whatsapp_v1":"商机 WhatsApp 沟通"}}}
+
+def task_group(task_name):
+    return "simple" if task_name in TASK_GROUPS["simple"]["tasks"] else "reasoning"
+
+def _validate_task_routes(data,routes):
+    ids={DEFAULT_ID,*[x["id"] for x in data["profiles"] if x.get("api_key")]}
+    if not isinstance(routes,dict) or set(routes)!=set(TASK_GROUPS):
+        raise ValueError("必须配置基础及重要任务两个分流组")
+    for order in routes.values():
+        if (not isinstance(order,list) or not 1<=len(order)<=2
+            or any(not isinstance(x,str) or x not in ids for x in order)
+            or len(order)!=len(set(order))):
+            raise ValueError("每组须选择已配置且不重复的主模型及可选备用模型")
+
+def routed_ids(data):
+    return set(data.get("priority_order") or [data["active_id"]]) | {
+        pid for group in (data.get("task_routes") or {}).values() for pid in group}
+
+def suggested_task_routes(data):
+    # Only the suggested configuration identifies the currently installed
+    # Agnes profile; runtime routing always uses saved profile IDs.
+    agnes=next((p["id"] for p in data["profiles"]
+                if p.get("api_key") and p.get("model")=="agnes-3.0-flash"),DEFAULT_ID)
+    return {"simple":[agnes],"reasoning":[DEFAULT_ID]}
 
 def path(settings):
     return Path(settings).parent/"ai_provider_profiles.json"
@@ -39,6 +78,8 @@ def read(settings):
         ids={DEFAULT_ID,*[x["id"] for x in data["profiles"] if x.get("api_key")]}
         if not isinstance(order,list) or not order or len(order)!=len(set(order)) or any(x not in ids for x in order):
             raise ValueError("Provider 优先级配置异常")
+    if "task_routes" in data:
+        _validate_task_routes(data,data["task_routes"])
     return data
 
 @contextlib.contextmanager
@@ -177,10 +218,25 @@ def validate(fields,old=None):
 def find(data,pid):
     return next((x for x in data["profiles"] if x["id"]==pid),None)
 
-def ordered(settings,data=None):
+def ordered(settings,data=None,task_name=None):
     data=read(settings) if data is None else data
-    ids=data.get("priority_order") or [data["active_id"]]
+    ids=(data["task_routes"][task_group(task_name)] if "task_routes" in data
+         else data.get("priority_order") or [data["active_id"]])
     return [(pid,None if pid==DEFAULT_ID else dict(find(data,pid))) for pid in ids]
+
+def configure_task_routes(settings,routes,confirm_external=False):
+    with locked(settings) as data:
+        if routes is None:
+            data.pop("task_routes",None)
+        else:
+            _validate_task_routes(data,routes)
+            old=data.get("task_routes") or {}
+            if any(set(order)-{DEFAULT_ID}-set(old.get(group,[]))
+                   for group,order in routes.items()) and not confirm_external:
+                raise ValueError("请确认分流中的外部 API 将接收对应 CRM 业务上下文")
+            data["task_routes"]={key:list(order) for key,order in routes.items()}
+        write(settings,data)
+    return routes
 
 
 def configure_priority(settings,order,confirm_external=False):
@@ -215,7 +271,9 @@ def public(settings,codex_model,quota):
                    {"configured":bool(x.get("api_key")),"has_api_key":bool(x.get("api_key")),
                     "quota":quota(quota_settings(settings,x))})
     return {"active_id":data["active_id"],"priority_order":data.get("priority_order") or [data["active_id"]],
-            "automatic_failover":data.get("priority_order") is not None,"profiles":out}
+            "automatic_failover":data.get("priority_order") is not None,"profiles":out,
+            "task_routes":data.get("task_routes"),"task_groups":TASK_GROUPS,
+            "suggested_task_routes":suggested_task_routes(data),"routed_ids":sorted(routed_ids(data))}
 
 def save(settings,fields):
     with locked(settings) as data:
@@ -225,7 +283,7 @@ def save(settings,fields):
         profile=validate(fields,old)
         if not profile["api_key"]:raise ValueError("请填写 API Key")
         # Do not change live configuration silently; switch away before editing.
-        if old and pid in (data.get("priority_order") or [data["active_id"]]):raise ValueError("请先将该模型移出优先级队列，再编辑配置")
+        if old and pid in routed_ids(data):raise ValueError("请先将该模型移出优先级队列和任务分流，再编辑配置")
         if old:data["profiles"]=[profile if x["id"]==pid else x for x in data["profiles"]]
         else:data["profiles"].append(profile)
         write(settings,data)
@@ -242,7 +300,7 @@ def activate(settings,pid,confirm_external=False):
 
 def delete(settings,pid):
     with locked(settings) as data:
-        if pid==DEFAULT_ID or pid in (data.get("priority_order") or [data["active_id"]]):raise ValueError("不能删除原生或参与队列的配置")
+        if pid==DEFAULT_ID or pid in routed_ids(data):raise ValueError("不能删除原生或参与队列及任务分流的配置")
         if not find(data,pid):raise ValueError("配置不存在")
         data["profiles"]=[x for x in data["profiles"] if x["id"]!=pid]
         write(settings,data)

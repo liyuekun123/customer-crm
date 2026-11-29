@@ -263,6 +263,18 @@ class BetterResearchBenchmark(unittest.TestCase):
         self.assertEqual(len(names),1,lead)
         self.assertIsNone(names[0]["email"])
 
+    def test_ineligible_or_malformed_proposed_mail_preserves_sourced_person(self):
+        customer={"name":"Synthetic Buyer","domain":"example.org"}
+        url="https://example.org/team"
+        source="Synthetic Buyer. Dana Person Procurement Manager. HR hr@example.org."
+        for email in ("hr@example.org","malformed-address","sales@example.org"):
+            with self.subTest(email=email):
+                person=P._independently_supported_ai_person(source,customer,url,
+                    {"name":"Dana Person","job_title":"Procurement Manager","email":email})
+                self.assertIsNotNone(person)
+                self.assertEqual(person["name"],"Dana Person")
+                self.assertIsNone(person["email"])
+
     def test_urgent_review_gets_next_day_quota_before_afternoon_retry(self):
         import lanjing_generic_recipient_review as G
         P.ensure_schema(self.conn)

@@ -147,7 +147,7 @@ def process_one(conn, inbound_id, *, classifier=None, researcher=None):
         _state(conn, inbound_id, 'not_inquiry', '内部邮箱来信')
         conn.commit()
         return {'state': 'not_inquiry'}
-    if classifier is None and not (previous and previous['classification_json']) and AIP.quota_wait_state():
+    if classifier is None and not (previous and previous['classification_json']) and AIP.quota_wait_state("classify_inbound_inquiry_v1"):
         return {'inbound_id':inbound_id,'state':'provider_quota_wait'}
     _state(conn, inbound_id, 'processing', '识别询盘 / 初步背调进行中')
     conn.execute('UPDATE email_inquiry_intake SET attempts=attempts+1 WHERE inbound_id=?', (inbound_id,))
@@ -276,7 +276,7 @@ def process_one(conn, inbound_id, *, classifier=None, researcher=None):
 
 
 def sync_once(get_conn, *, limit=3):
-    if AIP.quota_wait_state():return {'checked':0,'results':[],'paused':'provider_quota_wait'}
+    if AIP.quota_wait_state("classify_inbound_inquiry_v1"):return {'checked':0,'results':[],'paused':'provider_quota_wait'}
     with closing(get_conn()) as conn:
         _scope(conn)
         conn.execute('''UPDATE email_inquiry_intake SET state='needs_review',

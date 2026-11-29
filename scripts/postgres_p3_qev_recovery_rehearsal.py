@@ -728,6 +728,81 @@ def run(admin,root,source):
                             assert pg.context_hash==sq.context_hash,(pg,sq)
                             return pg,sq
                         pg,sq=compare_context();checks+=1
+                        import sqlite3
+                        import customer_knowledge_projection as KP
+                        import lanjing_unified_contact_directory as DIRECTORY
+                        import lanjing_historical_referral_intelligence as REFERRAL
+                        import postgres_recovery_history as HISTORY
+                        import lanjing_initial_outreach_service as FIRST
+                        archive_path=root/"fixture_knowledge.sqlite"
+                        with closing(sqlite3.connect(archive_path)) as archive:
+                            archive.executescript(KP.SCHEMA)
+                            archive.execute("INSERT INTO customer_identity(identity_id,legacy_customer_id,name,normalized_name,domain) VALUES('KID:CUS-99999','CUS-99999','Fixture ready','fixtureready','ready.example.invalid')")
+                            archive.execute("INSERT INTO knowledge_evidence(evidence_id,customer_identity_id,legacy_record_type,legacy_record_id,evidence_kind,observed_at,summary) VALUES('fixture-profile','KID:CUS-99999','customer','CUS-99999','company_profile',?,'Historical fixture profile')",(STAMP,))
+                            archive.commit()
+                        knowledge=HISTORY.IsolatedKnowledge(archive_path,root=root)
+                        DIRECTORY.ensure_schema(local)
+                        local.execute("CREATE TABLE IF NOT EXISTS lanjing_company_configuration(company_id TEXT PRIMARY KEY,legal_name TEXT,display_name TEXT,sender_email TEXT,signature_brand TEXT,old_history_company TEXT,operational_status TEXT,created_at TEXT)")
+                        local.execute("CREATE TABLE IF NOT EXISTS lanjing_history_links(lanjing_customer_id TEXT PRIMARY KEY,legacy_customer_id TEXT,shared_identity_id TEXT,verified_by TEXT,linked_at TEXT)")
+                        local.execute("CREATE TABLE IF NOT EXISTS lanjing_country_release_audit(customer_id TEXT PRIMARY KEY,release_policy TEXT)")
+                        local.commit()
+                        both("INSERT INTO lanjing_company_configuration(company_id,legal_name,display_name,sender_email,signature_brand,old_history_company,operational_status,created_at) VALUES('LANJING','Fixture','Fixture','alex@lanjingchemical.com','Fixture','LUOKE','active',?)",(STAMP,))
+                        from postgres_commercial_context import prepare_recovery_writer_isolated
+                        def compare_history():
+                            with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                                actual=prepare_recovery_writer_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP,knowledge=knowledge)[2]
+                                expected=HISTORY.prepare(local,"ready",addr("ready",True),knowledge=knowledge)
+                                import multi_sales_email_policy as SENDER
+                                expected.update(SENDER.writer_identity(SENDER.ai_sender_context(local,"ready")))
+                            assert actual==expected
+                            return actual
+                        initial_history=compare_history();checks+=1
+                        assert initial_history["full_historical_relationship"]["archived_company_background"]=="Historical fixture profile";checks+=1
+                        digest=DIRECTORY._digest(DIRECTORY._contacts(local,"ready"))
+                        both("INSERT INTO unified_customer_relationships(customer_id,snapshot_revision,contact_digest,synced_at) VALUES('ready','fixture',?,?)",(digest,STAMP))
+                        both("INSERT INTO unified_contact_records(customer_id,email,person_identity_id,email_aliases_json,name,role,role_score,contact_kind,provenance_json,current_contact_id,luoke_contact_ids_json,explicit_referral_refs_json,effective_do_not_send,eligible_for_lanjing,updated_at) VALUES('ready',?,'fixture-person','[]','Fixture Buyer','Purchasing Manager',100,'named','[]','ready-alt','[]','[]',0,1,?)",(addr("ready",True),STAMP))
+                        directory_history=compare_history();checks+=1
+                        assert directory_history["history_digest"]!=initial_history["history_digest"];checks+=1
+                        both("UPDATE contacts SET name='Updated Fixture Buyer' WHERE id='ready-alt'")
+                        stale=compare_history();checks+=1
+                        assert stale["history_digest"]!=directory_history["history_digest"];checks+=1
+                        both("UPDATE contacts SET name='Fixture Buyer' WHERE id='ready-alt'")
+                        both("DELETE FROM unified_contact_records WHERE customer_id='ready'")
+                        both("DELETE FROM unified_customer_relationships WHERE customer_id='ready'")
+                        # Hard suppression is independent of historical review status.
+                        with closing(sqlite3.connect(archive_path)) as archive:
+                            archive.execute("INSERT INTO contact_restrictions(restriction_id,customer_identity_id,channel,address,category,severity,evidence_ref) VALUES('fixture-hard','KID:CUS-99999','email',?,'bounce','hard_block','fixture-evidence')",(addr("ready",True),));archive.commit()
+                        for engine in ("pg","sqlite"):
+                            try:
+                                with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                                    if engine=="pg":prepare_recovery_writer_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP,knowledge=knowledge)
+                                    else:HISTORY.prepare(local,"ready",addr("ready",True),knowledge=knowledge)
+                            except FIRST.WorkspaceError as exc:assert "historical_restriction" in str(exc);checks+=1
+                            else:raise AssertionError("Archived hard restriction ignored")
+                        with closing(sqlite3.connect(archive_path)) as archive:
+                            archive.execute("UPDATE contact_restrictions SET severity='manual_review_hold'");archive.commit()
+                        compare_history();checks+=1
+                        with closing(sqlite3.connect(archive_path)) as archive:
+                            archive.execute("INSERT INTO customer_identity(identity_id,legacy_customer_id,name,normalized_name,domain) VALUES('KID:CUS-99998','CUS-99998','Ambiguous fixture','ambiguousfixture','ready.example.invalid')");archive.commit()
+                        with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                            try:prepare_recovery_writer_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP,knowledge=knowledge)
+                            except FIRST.WorkspaceError:checks+=1
+                            else:raise AssertionError("Ambiguous archive identity accepted")
+                        with closing(sqlite3.connect(archive_path)) as archive:
+                            archive.execute("DELETE FROM customer_identity WHERE legacy_customer_id='CUS-99998'");archive.commit()
+                        both("INSERT INTO lanjing_history_links(lanjing_customer_id,legacy_customer_id,shared_identity_id,verified_by,linked_at) VALUES('ready','CUS-99999','KID:CUS-99999','fixture',?)",(STAMP,))
+                        compare_history();checks+=1
+                        archive_path.rename(root/"fixture_knowledge.missing")
+                        try:
+                            with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                                try:prepare_recovery_writer_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP,knowledge=knowledge)
+                                except FIRST.WorkspaceError:checks+=1
+                                else:raise AssertionError("Linked archive outage ignored")
+                                both("DELETE FROM lanjing_history_links WHERE lanjing_customer_id='ready'")
+                                unavailable=compare_history()
+                                assert unavailable["full_historical_relationship"]["full_source_ledger"]["history_lookup_unavailable"];checks+=1
+                        finally:(root/"fixture_knowledge.missing").rename(archive_path)
+
                         from postgres_commercial_context import prepare_first_touch_isolated
                         import email_engagement_service as ENG
                         ENG.migrate_empty_schema(local);local.commit()
@@ -1209,8 +1284,8 @@ def run(admin,root,source):
                                 eid="EML-10011" if label=="new-fixture" else "EML-fixture-swap-"+label
                                 tid="TSK-10020" if label=="new-fixture" else None
                                 def finish(writer_result=None):
-                                    with patch.object(PRODUCT_ID,"PATH",identity_fixture):
-                                        return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=None if tid else eid,transport=transport,key=key,new_task_id=None,writer_result=writer_result)
+                                    with patch.object(PRODUCT_ID,"PATH",identity_fixture),patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"):
+                                        return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=None if tid else eid,transport=transport,key=key,new_task_id=None,writer_result=writer_result,knowledge=knowledge)
                                 if label=="reuse-fixture":
                                     try:finish({"suggested_subject":"Unknown grade","suggested_body":"We supply AO-999999.","focus_products":["AO-999999"]})
                                     except RuntimeError as exc:assert str(exc)=="recovery_three_layer_fact_review_rejected";checks+=1
@@ -1227,6 +1302,17 @@ def run(admin,root,source):
                                         except RuntimeError as exc:assert str(exc)=="recovery_writer_context_changed";checks+=1
                                         else:raise AssertionError("Stale model context persisted")
                                     with admin.transaction():admin.execute("UPDATE p3_prospect.customers SET notes=NULL WHERE id='reuse-fixture'")
+                                    def changed_archive(*args,**kwargs):
+                                        result=original_exercise(*args,**kwargs)
+                                        with closing(sqlite3.connect(archive_path)) as archive:
+                                            archive.execute("INSERT INTO customer_identity(identity_id,legacy_customer_id,name,normalized_name,domain) VALUES('KID:CUS-99997','CUS-99997','Fixture reuse','fixturereuse','reuse-fixture.example.invalid')");archive.commit()
+                                        return result
+                                    with patch.object(SWAP.ADAPTER,"generate_prepared",side_effect=changed_archive):
+                                        try:finish({"suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives."})
+                                        except RuntimeError as exc:assert str(exc)=="recovery_writer_context_changed";checks+=1
+                                        else:raise AssertionError("Changed archive persisted")
+                                    with closing(sqlite3.connect(archive_path)) as archive:
+                                        archive.execute("DELETE FROM customer_identity WHERE legacy_customer_id='CUS-99997'");archive.commit()
                                 with patch.object(R,"_transition",side_effect=RuntimeError("fixture late write failure")):
                                     try:finish()
                                     except RuntimeError as exc:assert str(exc)=="fixture late write failure";checks+=1

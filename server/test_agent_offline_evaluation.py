@@ -40,6 +40,46 @@ class OfflineEvaluationTests(unittest.TestCase):
             self.assertNotIn("expected_behavior",canonical(b))
         self.assertFalse(E.experiment_manifest()["actual_models_evaluated"])
 
+    def test_extensible_four_protocol_cohort(self):
+        from agent_provider_adapter import FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT
+        import polymer_application_knowledge as K
+        import provider_writing_policy as W
+        profiles={"mock-original":FUNCTION,"mock-new-a":STRUCTURED_SCHEMA,"mock-new-b":STRUCTURED_OBJECT,
+                  "mock-new-c":STRUCTURED_DIRECT}
+        chosen=[next(c for c in self.samples if c["lane"]==lane) for lane in EXPECTED]
+        results=[E.run_case(c,p,t,self.root,"multi-model",profiles=profiles)
+                 for c in chosen for p in profiles for t in ("A","B")]
+        self.assertEqual(len(results),48)
+        self.assertTrue(all(r["status"]=="completed" for r in results))
+        packets,mapping=E.blind_pairs(results,nonce="multi-test",profiles=profiles)
+        self.assertEqual(len(packets),12)
+        self.assertTrue(all(len(p["candidates"])==4 for p in packets))
+        scored=E.score(mapping,[self.make_review(k) for k in mapping])
+        report=E.report(mapping,scored,profiles=profiles,baseline="mock-original")
+        self.assertEqual(len(report["comparisons"]),6)
+        self.assertTrue(all(x["reviewed_pairs"]==6 for x in report["comparisons"]))
+        self.assertFalse(report["real_quality_verified"])
+        self.assertNotEqual(E.experiment_manifest()["provider_profiles"],E.experiment_manifest(profiles)["provider_profiles"])
+        self.assertIn(K.VERSION,W.VERSION)
+        for task in K.TASKS:
+            self.assertIn(K.GUIDANCE,W.instructions(task))
+        self.assertEqual(K.instructions("discover_procurement_contacts_v1"),"")
+        self.assertEqual(K.instructions("classify_inbound_inquiry_v1"),"")
+        with self.assertRaises(ValueError):
+            E.cohort({"real-production-model":FUNCTION,"mock-other":STRUCTURED_SCHEMA})
+
+    def test_representative_facts_and_private_correspondence_separation(self):
+        by={c["id"]:c for c in self.samples}
+        for cid in ("first_touch-02","procurement-01"):
+            c=by[cid];b=E.frozen_input(c,"B")
+            self.assertTrue(b["context"]["official_domain"])
+            self.assertTrue(b["context"]["evidence_gaps"])
+            self.assertNotIn(c["pages"][0]["text"],canonical(b))
+        c=by["reply-03"];b=E.frozen_input(c,"B")
+        self.assertIn("CIF Gdansk",b["context"]["inbound"]["body"])
+        self.assertEqual(c["reference"]["required_evidence"],[])
+        self.assertNotIn(b["context"]["inbound"]["body"],canonical(c["pages"]))
+
     def test_all_160_runs_use_schema_and_shared_fixture(self):
         self.assertEqual(len(self.results),160)
         for r in self.results:

@@ -330,7 +330,9 @@ def _independently_supported_ai_person(original, customer, url, proposed):
         return None
     if email and (not PWR.EMAIL_RE.fullmatch(email)
                   or BAD_LOCAL.match(email.partition("@")[0])):
-        return None
+        # An unusable mailbox is not evidence against an independently
+        # sourced name and literal role. Preserve the person as name-only.
+        email=None
     # On a shared third-party directory, another company's name elsewhere on
     # the same page MUST NOT make this person belong to our target company.
     for match in re.finditer(re.escape(name),text,re.I):

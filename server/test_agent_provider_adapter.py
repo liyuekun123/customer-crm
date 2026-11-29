@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from agent_contracts import Capability, Mode, TASK_TOOLS, ToolResult
 from agent_provider_adapter import (
-    ECHO, FINAL, FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_OBJECT, MAX_RESPONSE,
+    ECHO, FINAL, FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_OBJECT, STRUCTURED_DIRECT, MAX_RESPONSE,
     MockProbeRunner, ProtocolAdapter, ProtocolError, TransportFailure,
     bind_route, strict_json, validate_value,
 )
@@ -35,6 +35,11 @@ def tool(id,slot,name="echo_token",args=None):
 def emit_calls(protocol,calls):
     if protocol == FUNCTION:
         return envelope({"content":None,"tool_calls":calls},"tool_calls")
+    if protocol == STRUCTURED_DIRECT:
+        return envelope({"content":json.dumps({"action":"tool_requests",
+            "tool_requests":[{"id":c["id"],"name":c["function"]["name"],
+                              "arguments":strict_json(c["function"]["arguments"])} for c in calls],
+            "final_result":None})})
     return envelope({"content":json.dumps({"action":"tool_requests",
         "tool_requests":[{"id":c["id"],"name":c["function"]["name"],
                          "arguments_json":c["function"]["arguments"]} for c in calls],
@@ -43,7 +48,9 @@ def emit_calls(protocol,calls):
 
 def emit_final(protocol,value,usage=True):
     content = json.dumps(value)
-    if protocol != FUNCTION:
+    if protocol == STRUCTURED_DIRECT:
+        content=json.dumps({"action":"final","tool_requests":[],"final_result":value})
+    elif protocol != FUNCTION:
         content = json.dumps({"action":"final","tool_requests":[],"final_json":content})
     return envelope({"content":content},usage=usage)
 
@@ -84,7 +91,7 @@ class EchoMock:
         if self.protocol==FUNCTION:
             assert payload["tools"][0]["function"]["name"]=="echo_token"
             assert payload["tool_choice"]=="auto"
-        elif self.protocol==STRUCTURED_SCHEMA:
+        elif self.protocol in (STRUCTURED_SCHEMA,STRUCTURED_DIRECT):
             fmt=payload["response_format"]
             assert fmt["type"]=="json_schema" and fmt["json_schema"]["strict"] is True
             assert "action" in fmt["json_schema"]["schema"]["properties"]
@@ -99,7 +106,7 @@ class AdapterTests(unittest.TestCase):
         return ProtocolAdapter(route(protocol),[ECHO],FINAL)
 
     def test_multiround_multi_tool_all_protocols(self):
-        for protocol in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT):
+        for protocol in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT):
             with self.subTest(protocol=protocol):
                 mock=EchoMock(protocol)
                 runner=MockProbeRunner(mock_transport=mock,isolated_test_enabled=True)
@@ -205,10 +212,42 @@ class AdapterTests(unittest.TestCase):
         for task in sorted(TASK_TOOLS):
             schema=_codex_schema(task)
             value=fixture(schema)
-            for protocol in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT):
+            for protocol in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT):
                 with self.subTest(task=task,protocol=protocol):
                     adapter=ProtocolAdapter(route(protocol),[],schema)
                     self.assertEqual(adapter.decode(emit_final(protocol,value)).final,value)
+
+    def test_direct_schema_embeds_business_and_arguments_and_rejects_mixed_actions(self):
+        adapter=self.adapter(STRUCTURED_DIRECT)
+        schema=adapter.payload([])["response_format"]["json_schema"]["schema"]
+        self.assertEqual(schema["properties"]["final_result"]["anyOf"],[FINAL,{"type":"null"}])
+        self.assertEqual(schema["properties"]["tool_requests"]["items"]["properties"]["arguments"]["anyOf"],[ECHO.parameters])
+        self.assertNotIn("final_json",schema["properties"])
+        good={"action":"final","tool_requests":[],"final_result":{"tokens":["a","b","c"]}}
+        call={"id":"x","name":"echo_token","arguments":{"slot":"a"}}
+        invalid=[
+            {**good,"final_result":json.dumps(good["final_result"])},
+            {**good,"tool_requests":[call]},
+            {**good,"final_result":None},
+            {**good,"final_result":{"tokens":["a","b","c"],"extra":True}},
+            {**good,"extra":True},
+            {"action":"tool_requests","tool_requests":[call],"final_result":{}},
+            {"action":"tool_requests","tool_requests":[],"final_result":None},
+            {"action":"tool_requests","tool_requests":[{**call,"arguments":"{}"}],"final_result":None},
+            {"action":"tool_requests","tool_requests":[{**call,"arguments":{"slot":"z"}}],"final_result":None},
+            {"action":"tool_requests","tool_requests":[{**call,"name":"send_email"}],"final_result":None},
+            {"action":"tool_requests","tool_requests":[call,call],"final_result":None},
+        ]
+        for obj in invalid:
+            with self.assertRaises(ProtocolError):
+                adapter.decode(envelope({"content":json.dumps(obj)}))
+            self.assertEqual(adapter.seen_ids,set())
+        duplicate='{"action":"final","tool_requests":[],"final_result":{"tokens":["a","b","c"],"tokens":["x","y","z"]}}'
+        with self.assertRaisesRegex(ProtocolError,"duplicate_json_key"):
+            adapter.decode(envelope({"content":duplicate}))
+        self.assertEqual(adapter.decode(envelope({"content":json.dumps(good)})).final,good["final_result"])
+        with self.assertRaises(ProtocolError):
+            self.adapter(STRUCTURED_SCHEMA).decode(emit_final(STRUCTURED_DIRECT,good["final_result"]))
 
     def test_strict_json_and_schema_types(self):
         for text in ('{"a":1,"a":2}','{"a":NaN}','{"a":Infinity}','```json\n{}\n```'):

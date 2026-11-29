@@ -218,7 +218,7 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
         summary["resumed_drafts"]=0
         summary["resume_errors"]=[]
         for item in resumes:
-            if AIP.quota_wait_state():
+            if AIP.quota_wait_state("analyze_customer_reply_v1"):
                 summary['skipped']='provider_quota_wait';break
             conn=get_conn()
             try:
@@ -315,7 +315,7 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
             finally:
                 conn.close()
         for row in rows:
-            if AIP.quota_wait_state():
+            if AIP.quota_wait_state("analyze_customer_reply_v1"):
                 summary['skipped']='provider_quota_wait';break
             conn = get_conn()
             proof=None

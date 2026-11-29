@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from agent_contracts import Budget, Capability, Status, canonical
-from agent_provider_adapter import FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_OBJECT, TransportFailure
+from agent_provider_adapter import FUNCTION, STRUCTURED_SCHEMA, STRUCTURED_OBJECT, STRUCTURED_DIRECT, TransportFailure
 from agent_research_loop import ResearchLoop, ToolGateway, SessionJournal, LoopError
 from agent_runtime import AgentRuntime
 from agent_web_tools import WebTools
@@ -68,8 +68,29 @@ class ResearchLoopTests(unittest.TestCase):
         return AgentRuntime(research_loop=self.loop(r,transport,tools,**kw),
                             isolated_test_enabled=True).run(r)
 
+    def test_shared_business_intent_all_protocols_and_only_declared_tools(self):
+        from provider_research_policy import gateway_instructions
+        from email_ai_provider import _task_instruction
+        for proto in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT):
+            r=req(proto,task_id="TASK-shared-"+proto)
+            tools,backend,fetch=build_tools(r,knowledge=False)
+            def model(payload):
+                text=payload["messages"][1]["content"]
+                self.assertIn(_task_instruction(r.task_name,{}),text)
+                self.assertIn("Before a first-contact draft",text)
+                self.assertIn("Use open_webpage",text)
+                self.assertNotIn("Use read_communication_history",text)
+                return emit_final(proto,{"summary":"ok"})
+            result=self.run_loop(r,model,tools)
+            self.assertEqual(result.status,Status.COMPLETED,result.error_code)
+            fetch.fetch.assert_not_called()
+        text=gateway_instructions("analyze_customer_reply_v1",{"read_communication_history"})
+        self.assertIn("Do not invent a research need",text)
+        self.assertIn("Use read_communication_history",text)
+        self.assertNotIn("Use web_search",text)
+
     def test_autonomous_research_and_final_all_protocols(self):
-        for proto in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT):
+        for proto in (FUNCTION,STRUCTURED_SCHEMA,STRUCTURED_OBJECT,STRUCTURED_DIRECT):
             with self.subTest(proto=proto):
                 r=req(proto,task_id="TASK-"+proto)
                 tools,backend,fetch=build_tools(r)
@@ -175,6 +196,21 @@ class ResearchLoopTests(unittest.TestCase):
             fetch.fetch.assert_not_called()
             model.assert_called_once()
 
+    def test_model_sees_actual_remaining_budget_and_last_round(self):
+        r=req(budget=Budget(2,2,1,1,30))
+        tools,backend,fetch=build_tools(r,knowledge=False)
+        seen=[]
+        def model(body):
+            seen.append(body["messages"][1]["content"])
+            return (response(FUNCTION,"a","open_webpage",url=URL) if len(seen)==1
+                    else emit_final(FUNCTION,{"summary":"done"}))
+        result=self.run_loop(r,model,tools)
+        self.assertEqual(result.status,Status.COMPLETED)
+        self.assertIn(canonical({"model_rounds_including_this":2,"tool_calls":2,"search_calls":1,"page_reads":1}),seen[0])
+        self.assertIn(canonical({"model_rounds_including_this":1,"tool_calls":1,"search_calls":1,"page_reads":0}),seen[1])
+        fetch.fetch.assert_called_once()
+        backend.search.assert_not_called()
+
     def test_budget_exhausted_not_fabricated_final(self):
         r=req(budget=Budget(2,2,2,2,30))
         tools,backend,_=build_tools(r)
@@ -247,6 +283,27 @@ class ResearchLoopTests(unittest.TestCase):
             result=self.run_loop(r,model,tools)
             self.assertNotEqual(result.status,Status.COMPLETED)
             self.assertEqual(result.usage["tool_executions"],0)
+            backend.search.assert_not_called()
+            fetch.fetch.assert_not_called()
+
+    def test_rejected_business_json_preserves_reported_usage_without_replay(self):
+        from test_agent_provider_adapter import envelope
+        for idx,raw in enumerate((
+            envelope({"content":'{"summary":"one","summary":"two"}'}),
+            response(FUNCTION,"a","verify_evidence",evidence_ids=["synthetic"],claim="role",claim_kind="employment",scope="employment"),
+        )):
+            r=req(task_id="TASK-rejected-usage-"+str(idx))
+            tools,backend,fetch=build_tools(r)
+            model=Mock(return_value=raw)
+            result=self.run_loop(r,model,tools)
+            self.assertEqual(result.status,Status.RESULT_UNCERTAIN)
+            self.assertIn(result.error_code,("duplicate_json_key","schema_enum_mismatch"))
+            self.assertEqual(result.usage["round_usage"],[{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}])
+            self.assertTrue(result.usage["usage_complete"])
+            self.assertEqual(result.usage["tool_executions"],0)
+            self.assertIsNone(result.business_result)
+            self.run_loop(r,model,tools)
+            model.assert_called_once()
             backend.search.assert_not_called()
             fetch.fetch.assert_not_called()
 

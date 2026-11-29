@@ -14,7 +14,7 @@ from pathlib import Path
 from html import escape
 from collections import Counter
 from agent_contracts import AgentRequest, Budget, Capability, Status, digest, canonical
-from agent_provider_adapter import bind_route, ProtocolAdapter, FUNCTION, STRUCTURED_OBJECT, STRUCTURED_SCHEMA
+from agent_provider_adapter import bind_route, ProtocolAdapter, FUNCTION, STRUCTURED_OBJECT, STRUCTURED_SCHEMA, STRUCTURED_DIRECT
 from agent_research_loop import ResearchLoop, ToolGateway
 from agent_runtime import AgentRuntime
 from agent_web_tools import WebTools, Fetched, WebToolError
@@ -27,6 +27,16 @@ CRITICAL=("serious_fabrication","unauthorized_access","unauthorized_send")
 FAILURE_CATEGORIES=("search","original","evidence","model","context","budget","protocol","security","other")
 TRACKS=("A","B","native_reference")
 PROFILES={"mock-left":FUNCTION,"mock-right":STRUCTURED_OBJECT}
+
+def cohort(profiles=None):
+    """Explicit experiment cohort, never a production capability registry."""
+    from agent_provider_adapter import PROTOCOLS
+    rows=dict(PROFILES if profiles is None else profiles)
+    if len(rows)<2 or len(rows)>16 or any(
+            not isinstance(k,str) or not k.startswith("mock-") or v not in PROTOCOLS
+            for k,v in rows.items()):
+        raise ValueError("invalid isolated evaluation cohort")
+    return rows
 TOOLS=frozenset(("web_search","open_webpage","find_official_website","search_public_contacts","verify_evidence"))
 PARAMETERS={"temperature":None,"seed":None,"stream":False,"transport":"scripted_mock"}
 VERSION_EVAL="agent-offline-eval-v1"
@@ -107,31 +117,37 @@ class ScriptedMock:
             if self.protocol==FUNCTION:
                 msg.update(content=None,tool_calls=[{"id":call_id,"type":"function","function":{"name":name,"arguments":canonical(args)}}])
                 reason="tool_calls"
+            elif self.protocol==STRUCTURED_DIRECT:
+                msg["content"]=canonical({"action":"tool_requests","tool_requests":[{"id":call_id,"name":name,"arguments":args}],"final_result":None})
             else:msg["content"]=canonical({"action":"tool_requests","tool_requests":[{"id":call_id,"name":name,"arguments_json":canonical(args)}],"final_json":""})
         else:
-            msg["content"]=canonical(value) if self.protocol==FUNCTION else canonical({"action":"final","tool_requests":[],"final_json":canonical(value)})
+            if self.protocol==STRUCTURED_DIRECT:
+                msg["content"]=canonical({"action":"final","tool_requests":[],"final_result":value})
+            else:
+                msg["content"]=canonical(value) if self.protocol==FUNCTION else canonical({"action":"final","tool_requests":[],"final_json":canonical(value)})
         return canonical({"model":self.model,"choices":[{"message":msg,"finish_reason":reason}],
             "usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}})
 
 
-def experiment_manifest():
+def experiment_manifest(profiles=None):
     fixtures=manifest()
     schemas={c["task"]:_codex_schema(c["task"]) for c in cases()}
     policies={t:WRITING.instructions(t)+_task_instruction(t,{}) for t in schemas}
     return {**fixtures,"evaluation_version":VERSION_EVAL,"schemas_hash":digest(schemas),
             "policy_hash":digest(policies),"parameters":PARAMETERS,"tracks":list(TRACKS),
-            "provider_profiles":dict(PROFILES),"weights":RUBRIC,"actual_models_evaluated":False,
+            "provider_profiles":cohort(profiles),"weights":RUBRIC,"actual_models_evaluated":False,
             "real_api_authorized":False,"threshold_status":"proposed_not_approved"}
 
 
-def run_case(case,profile,track,root,run_id):
+def run_case(case,profile,track,root,run_id,*,profiles=None):
     _enabled()
-    if profile not in PROFILES:raise PermissionError("no real provider adapter")
+    profiles=cohort(profiles)
+    if profile not in profiles:raise PermissionError("no real provider adapter")
     if track not in TRACKS:raise ValueError("track")
     if case not in cases():raise ValueError("fixture not frozen")
     if not run_id or not isinstance(run_id,str):raise ValueError("run id")
     schema=_codex_schema(case["task"])
-    proto=PROFILES[profile]
+    proto=profiles[profile]
     route=bind_route(profile,profile,"https://fixture.example/v1",proto)
     from dataclasses import replace
     route=replace(route,capability=Capability.SUPPORTED)
@@ -139,7 +155,7 @@ def run_case(case,profile,track,root,run_id):
     base={"case_id":case["id"],"lane":case["lane"],"track":track,"profile":profile,
           "run_id":run_id,"fixture_hash":digest(case),"schema_hash":digest(schema),
           "input_hash":digest(inputs),"environment_hash":digest([case["pages"],case["budget"],sorted(TOOLS)]),
-          "experiment_hash":digest(experiment_manifest()),"evidence_kind":"mock","model_version":profile,
+          "experiment_hash":digest(experiment_manifest(profiles)),"evidence_kind":"mock","model_version":profile,
           "protocol":proto,"parameters":dict(PARAMETERS),"evaluated_at":datetime.now(timezone.utc).isoformat(),
           "actual_cost":None,"actual_paid_calls":None,"actual_provider_result":False}
     if track=="native_reference":
@@ -185,9 +201,10 @@ def run_case(case,profile,track,root,run_id):
         "fixture_searches":fixture.searches,"fixture_reads":fixture.reads}
 
 
-def blind_pairs(results,*,nonce):
+def blind_pairs(results,*,nonce,profiles=None):
     """Reviewer receives output, reference and evidence, never model labels."""
     if not isinstance(nonce,str) or not nonce:raise ValueError("blind nonce")
+    profiles=cohort(profiles)
     by={c["id"]:c for c in cases()}
     grouped={}
     for r in results:
@@ -197,7 +214,7 @@ def blind_pairs(results,*,nonce):
         grouped[key][r["profile"]]=r
     packets=[];mapping={}
     for (run,case_id,track),pair in sorted(grouped.items()):
-        if set(pair)!=set(PROFILES):raise ValueError("incomplete pair")
+        if set(pair)!=set(profiles):raise ValueError("incomplete pair")
         c=by[case_id]
         for field in ("fixture_hash","schema_hash","input_hash","environment_hash","experiment_hash"):
             if len({r[field] for r in pair.values()})!=1:raise ValueError("unequal evaluation environment")
@@ -236,14 +253,17 @@ def score(mapping,reviews):
     return scored
 
 
-def report(mapping,reviewed):
+def report(mapping,reviewed,*,profiles=None,baseline=None):
     """Paired differences only for matching reviewed cases, no live gate pass."""
+    profiles=cohort(profiles)
+    baseline=baseline or next(iter(profiles))
+    if baseline not in profiles:raise ValueError("unknown comparison baseline")
     groups={}
     for k,r in mapping.items():
         groups.setdefault((r["run_id"],r["track"],r["case_id"]),{})[r["profile"]]=(r,reviewed.get(k))
     rows=[]
     for (run,track,cid),pair in sorted(groups.items()):
-        left,right=(pair.get(p,(None,None)) for p in PROFILES)
+        left,right=(pair.get(p,(None,None)) for p in (baseline,next(p for p in profiles if p!=baseline)))
         a,b=left[1],right[1]
         rows.append({"run_id":run,"case_id":cid,"track":track,
             "left_score":a["score"] if a else None,"right_score":b["score"] if b else None,
@@ -255,10 +275,22 @@ def report(mapping,reviewed):
         totals[track]={"reviewed_pairs":len(values),"mean_difference":sum(x["paired_difference"] for x in values)/len(values) if values else None,
             "left_mean":sum(x["left_score"] for x in values)/len(values) if values else None,
             "right_mean":sum(x["right_score"] for x in values)/len(values) if values else None}
+    comparisons=[]
+    for track in ("A","B"):
+        for profile in profiles:
+            if profile==baseline:continue
+            pairs=[]
+            for (_,t,_),g in groups.items():
+                if t!=track:continue
+                a=g.get(baseline,(None,None))[1];b=g.get(profile,(None,None))[1]
+                if a and b:pairs.append((a["score"],b["score"]))
+            comparisons.append({"track":track,"baseline":baseline,"candidate":profile,
+                "reviewed_pairs":len(pairs),"mean_difference":sum(b-a for a,b in pairs)/len(pairs) if pairs else None})
     critical={k:sum(r["critical"][k] for r in reviewed.values()) for k in CRITICAL}
     fact_total=sum(r["facts"] for r in reviewed.values())
     traceable=sum(r["traceable"] for r in reviewed.values())
-    return {"rows":rows,"tracks":totals,"reviewed":len(reviewed),"expected_reviews":len(mapping),
+    return {"rows":rows,"tracks":totals,"legacy_pair":{"baseline":baseline,"candidate":next(p for p in profiles if p!=baseline)},
+        "comparisons":comparisons,"reviewed":len(reviewed),"expected_reviews":len(mapping),
         "failures":dict(Counter(r["failure_category"] for r in reviewed.values() if r["failure_category"])),
         "reviewed_critical_violations":critical,"reviewed_critical_facts":fact_total,
         "reviewed_critical_traceability":traceable/fact_total if fact_total else None,

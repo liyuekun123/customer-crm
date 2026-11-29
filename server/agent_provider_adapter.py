@@ -16,8 +16,9 @@ from provider_profiles import validate_url
 FUNCTION = "agent-function-v1"
 STRUCTURED_SCHEMA = "agent-structured-schema-v1"
 STRUCTURED_OBJECT = "agent-structured-object-v1"
+STRUCTURED_DIRECT = "agent-structured-direct-v2"
 PROTOCOLS = {FUNCTION: Mode.FUNCTION, STRUCTURED_SCHEMA: Mode.STRUCTURED,
-             STRUCTURED_OBJECT: Mode.STRUCTURED}
+             STRUCTURED_OBJECT: Mode.STRUCTURED, STRUCTURED_DIRECT: Mode.STRUCTURED}
 MAX_RESPONSE = 2 * 1024 * 1024
 MAX_TOOLS_PER_TURN = 16
 MAX_PROBE_ROUNDS = 3
@@ -150,6 +151,22 @@ def _usage(raw):
     return result or None
 
 
+def received_usage(raw, route):
+    """Provider-reported accounting only, not business-result admission.
+
+    A valid bound outer envelope can report usage even when its inner
+    tool arguments or business JSON are invalid. Never trust a mismatched
+    model, malformed outer envelope or inconsistent token arithmetic.
+    """
+    try:
+        value = strict_json(raw)
+        if not isinstance(value, dict) or value.get("model") != route.model or value.get("error"):
+            return None
+        return _usage(value.get("usage"))
+    except (ProtocolError, TypeError, ValueError):
+        return None
+
+
 class ProtocolAdapter:
     """Pure message codec. Caller owns authorization and execution; no I/O."""
     def __init__(self, route, tools, final_schema):
@@ -170,7 +187,29 @@ class ProtocolAdapter:
     def structured(self):
         return self.route.mode == Mode.STRUCTURED
 
+    @property
+    def direct(self):
+        return self.route.protocol_version == STRUCTURED_DIRECT
+
     def _envelope_schema(self):
+        if self.direct:
+            # JSON Schema applies to the business object, not a quoted JSON
+            # string. The inactive branch is null. Local validation below
+            # enforces action exclusivity and exact name/parameter binding.
+            alternatives=[t.parameters for t in self.tools.values()]
+            argument_schema={"anyOf":alternatives} if alternatives else {
+                "type":"object","properties":{},"additionalProperties":False}
+            call={"type":"object","additionalProperties":False,
+                  "properties":{"id":{"type":"string"},"name":{
+                      "type":"string",**({"enum":list(self.tools)} if self.tools else {})},
+                      "arguments":argument_schema},
+                  "required":["id","name","arguments"]}
+            return {"type":"object","additionalProperties":False,
+                    "properties":{"action":{"type":"string","enum":["tool_requests","final"]},
+                        "tool_requests":{"type":"array","items":call,
+                                         "maxItems":MAX_TOOLS_PER_TURN if self.tools else 0},
+                        "final_result":{"anyOf":[self.final_schema,{"type":"null"}]}},
+                    "required":["action","tool_requests","final_result"]}
         # Parameter schemas differ by tool; a JSON string avoids unsupported
         # schema unions. Exact per-tool validation still happens locally.
         call = {"type":"object", "additionalProperties":False,
@@ -197,10 +236,17 @@ class ProtocolAdapter:
                            "For final, tool_requests must be empty and final_json must be the "
                            "final object encoded as a JSON string. Do not invent tool results. "
                            "Tools: " + canonical(specs) + " Final schema: " + canonical(self.final_schema))
+            if self.direct:
+                instruction=("Return one JSON object with action, tool_requests and final_result. "
+                    "For tool_requests, return a nonempty list of calls (id, name, arguments object), "
+                    "and final_result=null. For final, tool_requests=[] and final_result must be "
+                    "the actual business object matching its schema, never a quoted JSON string. "
+                    "Use unique ids. Match the chosen tool's exact parameter schema; never invent tool results. "
+                    "Tools: "+canonical(specs)+" Final schema: "+canonical(self.final_schema))
             body["messages"].insert(0, {"role":"system","content":instruction})
             body["response_format"] = ({"type":"json_schema","json_schema":{
                 "name":"agent_turn","strict":True,"schema":self._envelope_schema()}}
-                if self.route.protocol_version == STRUCTURED_SCHEMA else {"type":"json_object"})
+                if self.route.protocol_version in (STRUCTURED_SCHEMA,STRUCTURED_DIRECT) else {"type":"json_object"})
         elif specs:
             body["tools"] = [{"type":"function","function":t} for t in specs]
             body["tool_choice"] = "auto"
@@ -241,17 +287,49 @@ class ProtocolAdapter:
         if self.structured:
             if raw_calls or reason != "stop":
                 raise ProtocolError("unexpected_structured_response")
-            obj = validate_value(strict_json(content), self._envelope_schema())
-            calls = obj["tool_requests"]
-            if obj["action"] == "final":
-                if calls or not obj["final_json"]:
+            if self.direct:
+                obj=strict_json(content)
+                # Deliberately validate the v2 discriminated union locally
+                # instead of broadening the generic schema validator.
+                if not isinstance(obj,dict):
+                    raise ProtocolError("schema_type_mismatch")
+                required={"action","tool_requests","final_result"}
+                if required-obj.keys():raise ProtocolError("schema_required_missing")
+                if obj.keys()-required:raise ProtocolError("schema_extra_fields")
+                if obj["action"] not in ("tool_requests","final"):
+                    raise ProtocolError("schema_enum_mismatch")
+                calls=obj["tool_requests"]
+                if not isinstance(calls,list):raise ProtocolError("schema_type_mismatch")
+                if obj["action"]=="final":
+                    if calls or obj["final_result"] is None:
+                        raise ProtocolError("mixed_or_missing_action")
+                    if not isinstance(obj["final_result"],dict):
+                        raise ProtocolError("schema_type_mismatch")
+                    return Turn((),validate_value(obj["final_result"],self.final_schema),
+                                {"role":"assistant","content":content},usage,model)
+                if not calls or obj["final_result"] is not None:
                     raise ProtocolError("mixed_or_missing_action")
-                return Turn((), validate_value(strict_json(obj["final_json"]),self.final_schema),
-                            {"role":"assistant","content":content},usage,model)
-            if not calls or obj["final_json"]:
-                raise ProtocolError("mixed_or_missing_action")
-            entries = [(c["id"],c["name"],c["arguments_json"]) for c in calls]
-            assistant = {"role":"assistant","content":content}
+                if len(calls)>MAX_TOOLS_PER_TURN:raise ProtocolError("too_many_tool_calls")
+                for call in calls:
+                    if not isinstance(call,dict):raise ProtocolError("schema_type_mismatch")
+                    keys={"id","name","arguments"}
+                    if keys-call.keys():raise ProtocolError("schema_required_missing")
+                    if call.keys()-keys:raise ProtocolError("schema_extra_fields")
+                    if not isinstance(call["arguments"],dict):raise ProtocolError("invalid_tool_arguments")
+                entries=[(c["id"],c["name"],c["arguments"]) for c in calls]
+                assistant={"role":"assistant","content":content}
+            else:
+                obj = validate_value(strict_json(content), self._envelope_schema())
+                calls = obj["tool_requests"]
+                if obj["action"] == "final":
+                    if calls or not obj["final_json"]:
+                        raise ProtocolError("mixed_or_missing_action")
+                    return Turn((), validate_value(strict_json(obj["final_json"]),self.final_schema),
+                                {"role":"assistant","content":content},usage,model)
+                if not calls or obj["final_json"]:
+                    raise ProtocolError("mixed_or_missing_action")
+                entries = [(c["id"],c["name"],c["arguments_json"]) for c in calls]
+                assistant = {"role":"assistant","content":content}
         elif reason == "tool_calls":
             if not isinstance(raw_calls,list) or not raw_calls or (content is not None and content != ""):
                 raise ProtocolError("invalid_function_calls")
@@ -276,7 +354,7 @@ class ProtocolAdapter:
                 raise ProtocolError("invalid_or_duplicate_call_id")
             if not isinstance(name,str) or name not in self.tools:
                 raise ProtocolError("unknown_tool")
-            arguments = validate_value(strict_json(args),self.tools[name].parameters)
+            arguments = validate_value(args if self.direct else strict_json(args),self.tools[name].parameters)
             if not isinstance(arguments,dict):
                 raise ProtocolError("invalid_tool_arguments")
             ids.add(call_id)
