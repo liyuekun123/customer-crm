@@ -334,21 +334,14 @@ def historical_reachability(conn,email,*,customer_id=None,repository=None):
         return None
 
 
-def _mark_historical(conn,addr,proof):
+def _mark_historical(conn,addr,proof,*,repository=None):
     # Preserve paid result and immutable audit; the historic status is only
     # used for a never-paid address. No fabricated safe_to_send/verdict.
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute("""INSERT INTO crm_qev_verifications(email,status,reason,checked_at,updated_at)
-        VALUES(?,'historical_reachable',?,?,?)
-        ON CONFLICT(email) DO UPDATE SET status='historical_reachable',
-        reason=excluded.reason,checked_at=excluded.checked_at,next_due_at=NULL,
-        updated_at=excluded.updated_at
-        WHERE crm_qev_verifications.verdict IS NULL
-        AND crm_qev_verifications.status<>'verifying'
-        AND NOT EXISTS(SELECT 1 FROM crm_qev_api_audit WHERE email=excluded.email)
-        AND (crm_qev_verifications.status<>'historical_reachable'
-             OR IFNULL(crm_qev_verifications.reason,'')<>excluded.reason)""",
-        (addr,proof["evidence"]+":"+proof["evidence_id"],proof["checked_at"],now))
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("QEV repository connection mismatch")
+    repo.query("mark_historical",addr,proof["evidence"]+":"+proof["evidence_id"],proof["checked_at"],now)
 
 
 def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,repository=None):
@@ -399,8 +392,9 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
     if wait:return {"allowed":False,"provider_called":False,**wait}
     ensure_schema(conn)
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
-    row=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",
-                     (addr,)).fetchone()
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
+    row=repo.query("verification",addr).fetchone()
     if row and row["verdict"]=="invalid":
         return {"allowed":False,"reason":"qev_blocked","provider_called":False}
     proof=historical_reachability(conn,addr,customer_id=customer_id)
@@ -444,13 +438,9 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
     import qev_durable_intents as INTENTS
     INTENTS.remember(conn,addr,customer_id,contact_id)
     if row:
-        conn.execute("""UPDATE crm_qev_verifications
-            SET status='queued',next_due_at=?,updated_at=?
-            WHERE email=?""",(now,now,addr))
+        repo.query("gate_queue_existing",now,now,addr)
     else:
-        conn.execute("""INSERT INTO crm_qev_verifications
-            (email,status,next_due_at,updated_at)
-            VALUES(?,'queued',?,?)""",(addr,now,now))
+        repo.query("gate_queue_new",addr,now,now)
     # No do-not-contact flag and no guessed deliverability status.
     return {"allowed":False,
             "reason":"qev_api_key_missing" if not configured()

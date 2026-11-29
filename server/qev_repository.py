@@ -137,6 +137,48 @@ QUERIES.update({
 })
 
 
+QUERIES.update({
+    "mark_historical":(
+        """INSERT INTO crm_qev_verifications(email,status,reason,checked_at,updated_at)
+        VALUES(?,'historical_reachable',?,?,?)
+        ON CONFLICT(email) DO UPDATE SET status='historical_reachable',
+        reason=excluded.reason,checked_at=excluded.checked_at,next_due_at=NULL,updated_at=excluded.updated_at
+        WHERE crm_qev_verifications.verdict IS NULL AND crm_qev_verifications.status<>'verifying'
+        AND NOT EXISTS(SELECT 1 FROM crm_qev_api_audit WHERE email=excluded.email)
+        AND (crm_qev_verifications.status<>'historical_reachable' OR IFNULL(crm_qev_verifications.reason,'')<>excluded.reason)""",
+        """INSERT INTO crm_qev_verifications(email,status,reason,checked_at,updated_at)
+        VALUES(%s,'historical_reachable',%s,%s,%s)
+        ON CONFLICT(email) DO UPDATE SET status='historical_reachable',
+        reason=excluded.reason,checked_at=excluded.checked_at,next_due_at=NULL,updated_at=excluded.updated_at
+        WHERE crm_qev_verifications.verdict IS NULL AND crm_qev_verifications.status<>'verifying'
+        AND NOT EXISTS(SELECT 1 FROM crm_qev_api_audit WHERE email=excluded.email)
+        AND (crm_qev_verifications.status<>'historical_reachable' OR COALESCE(crm_qev_verifications.reason,'')<>excluded.reason)"""),
+    "gate_queue_new":(
+        "INSERT INTO crm_qev_verifications(email,status,next_due_at,updated_at) VALUES(?,'queued',?,?)",
+        "INSERT INTO crm_qev_verifications(email,status,next_due_at,updated_at) VALUES(%s,'queued',%s,%s)"),
+    "gate_queue_existing":(
+        "UPDATE crm_qev_verifications SET status='queued',next_due_at=?,updated_at=? WHERE email=?",
+        "UPDATE crm_qev_verifications SET status='queued',next_due_at=%s,updated_at=%s WHERE translate(email,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=%s"),
+})
+
+
+QUERIES.update({
+    "intent_contacts_table":(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contacts'",
+        "SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass('contacts') AND relkind='r'"),
+    "intent_contact":(
+        """SELECT co.email,co.is_do_not_send,co.verify_result,c.excluded,c.merged_into,c.source_primary,c.status,c.exclude_reason
+        FROM contacts co JOIN customers c ON c.id=co.customer_id WHERE co.id=? AND co.customer_id=?""",
+        """SELECT co.email,co.is_do_not_send,co.verify_result,c.excluded,c.merged_into,c.source_primary,c.status,c.exclude_reason
+        FROM contacts co JOIN customers c ON c.id=co.customer_id WHERE co.id=%s AND co.customer_id=%s"""),
+    "intent_intake_hold":(
+        """SELECT 1 FROM crm_intake_trial_jobs WHERE customer_id=? AND contact_id=?
+        AND outbox_id IS NULL AND (stage='qev_wait' OR (stage='needs_human' AND last_error LIKE 'copy_generation:qev_%'))""",
+        """SELECT 1 FROM crm_intake_trial_jobs WHERE customer_id=%s AND contact_id=%s
+        AND outbox_id IS NULL AND (stage='qev_wait' OR (stage='needs_human' AND last_error LIKE 'copy_generation:qev_%%'))"""),
+})
+
+
 class QEVRepository:
     def __init__(self,conn,*,dialect="sqlite"):
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")

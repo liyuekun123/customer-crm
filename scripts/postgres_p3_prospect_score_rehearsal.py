@@ -1552,6 +1552,58 @@ def run(admin,root,source):
             assert normalize_jobs(repo.recovery_due(stamp,100,["QCHAIN-NEW"]))==normalize_jobs(sqrepo.recovery_due(stamp,100,["QCHAIN-NEW"]));protection_checks+=1
         local.commit()
         print(json.dumps({"qev_recovery_entry_sql_checks":protection_checks}),flush=True)
+        import qev_durable_intents as INTENTS
+        from customer_intake import HOLD
+        intent_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            stamp="2026-12-22 09:00:00"
+            proof={"evidence":"fixture","evidence_id":"fixture-proof","checked_at":stamp}
+            for label,status,verdict,paid in (
+                ("new",None,None,False),("queued","queued",None,False),
+                ("paid","retry",None,True),("verifying","verifying",None,False),
+                ("invalid","blocked","invalid",True),("valid","passed","valid",True),
+            ):
+                addr="intent-"+label+"@example.invalid"
+                if status:
+                    both("INSERT INTO crm_qev_verifications(email,status,verdict,updated_at) VALUES(?,?,?,?)",(addr,status,verdict,stamp))
+                if paid:
+                    both("INSERT INTO crm_qev_api_audit(email,requested_at,result,charged_candidate) VALUES(?,?,?,?)",(addr,stamp,"fixture",1))
+                with patch.object(QEV,"_now",return_value=datetime.fromisoformat(stamp)):
+                    QEV._mark_historical(admin,addr,proof,repository=repo)
+                    QEV._mark_historical(local,addr,proof)
+                    a=repo.query("verification",addr).fetchone()
+                    assert dict(a)==dict(sqrepo.query("verification",addr).fetchone());intent_checks+=1
+                    assert a["status"]==("historical_reachable" if label in ("new","queued") else status) and a["verdict"]==verdict;intent_checks+=1
+                    QEV._mark_historical(admin,addr,proof,repository=repo)
+                    assert dict(a)==dict(repo.query("verification",addr).fetchone());intent_checks+=1
+            for r in (repo,sqrepo):
+                r.query("gate_queue_new","intent-gate@example.invalid",stamp,stamp)
+                r.query("gate_queue_existing","2026-12-23 09:00:00",stamp,"intent-gate@example.invalid")
+            assert dict(repo.query("verification","intent-gate@example.invalid").fetchone())==dict(sqrepo.query("verification","intent-gate@example.invalid").fetchone());intent_checks+=1
+            assert repo.query("intent_contacts_table").fetchone() and sqrepo.query("intent_contacts_table").fetchone();intent_checks+=1
+            for label,excluded,dnc,verify,stage,expected in (
+                ("ordinary",0,0,"通过",None,True),
+                ("dnc",0,1,"通过",None,False),
+                ("invalid",0,0,"退信",None,False),
+                ("excluded",1,0,"通过",None,False),
+                ("intake",1,0,"通过","qev_wait",True),
+                ("intake-done",1,0,"通过","done",False),
+            ):
+                cid="INTENT-"+label
+                addr=label+"@intent.example"
+                both("INSERT INTO customers(id,name,owner_user_id,excluded,source_primary,status,exclude_reason) VALUES(?,?,?,?,?,?,?)",(cid,cid,MS.ALEX_ID,excluded,"Customer Intake" if stage else "fixture","待背调",HOLD if stage else None))
+                both("INSERT INTO contacts(id,customer_id,email,is_do_not_send,verify_result) VALUES(?,?,?,?,?)",("CON-"+cid,cid,addr,dnc,verify))
+                if stage:
+                    both("INSERT INTO crm_intake_trial_jobs(customer_id,contact_id,stage,next_attempt_at,updated_at) VALUES(?,?,?,?,?)",(cid,"CON-"+cid,stage,stamp,stamp))
+                d={"email":addr,"customer_id":cid,"contact_id":"CON-"+cid}
+                assert INTENTS._current_intent_address(admin,d,repository=repo)==INTENTS._current_intent_address(local,d,repository=sqrepo)==(addr if expected else None);intent_checks+=1
+                assert INTENTS._current_intent_address(admin,{**d,"email":"changed@intent.example"},repository=repo) is None;intent_checks+=1
+            assert INTENTS._current_intent_address(admin,{"email":"ordinary@intent.example","customer_id":"INTENT-absent","contact_id":"CON-INTENT-ordinary"},repository=repo) is None;intent_checks+=1
+        local.commit()
+        print(json.dumps({"qev_gate_intent_sql_checks":intent_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 

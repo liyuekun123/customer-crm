@@ -30,28 +30,35 @@ def remember(conn,addr,cid,contact_id):
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
 
+def _current_intent_address(conn,d,*,repository):
+    """Original current-contact check; read-only, not replay authorization."""
+    import quickemailverification_service as Q
+    if repository.conn is not conn:raise ValueError("Intent repository connection mismatch")
+    addr=Q.normalize(d["email"])
+    row=repository.query("intent_contact",d["contact_id"],d["customer_id"]).fetchone()
+    soft=False
+    if row and row["excluded"] and row["source_primary"]=="Customer Intake" and row["status"]=="待背调":
+        from customer_intake import HOLD
+        soft=(row["exclude_reason"]==HOLD and bool(repository.query("intent_intake_hold",d["customer_id"],d["contact_id"]).fetchone()))
+    if row and addr and Q.normalize(row["email"])==addr and not row["is_do_not_send"] and (not row["excluded"] or soft) and not row["merged_into"] and row["verify_result"] not in ("退信","封禁","无MX","语法非法"):
+        return addr
+    return None
+
+
 def drain(conn,limit=200):
     import quickemailverification_service as Q
+    from qev_repository import QEVRepository
     root=directory(conn)
     if root is None or not root.exists():return 0
     done=[]
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='contacts'").fetchone():return 0
+    repo=QEVRepository(conn)
+    if not repo.query("intent_contacts_table").fetchone():return 0
     for path in sorted(root.glob("*.json"))[:limit]:
         if path.is_symlink():continue
         try:
             d=json.loads(path.read_text())
-            addr=Q.normalize(d["email"])
-            row=conn.execute("""SELECT co.email,co.is_do_not_send,co.verify_result,
-                c.excluded,c.merged_into,c.source_primary,c.status,c.exclude_reason FROM contacts co JOIN customers c ON c.id=co.customer_id
-                WHERE co.id=? AND co.customer_id=?""",(d["contact_id"],d["customer_id"])).fetchone()
-            soft=False
-            if row and row["excluded"] and row["source_primary"]=="Customer Intake" and row["status"]=="待背调":
-                from customer_intake import HOLD
-                soft=(row["exclude_reason"]==HOLD and bool(conn.execute(
-                    """SELECT 1 FROM crm_intake_trial_jobs WHERE customer_id=? AND contact_id=?
-                    AND outbox_id IS NULL AND (stage='qev_wait' OR (stage='needs_human' AND last_error LIKE 'copy_generation:qev_%'))""",
-                    (d["customer_id"],d["contact_id"])).fetchone()))
-            if row and addr and Q.normalize(row["email"])==addr and not row["is_do_not_send"] and (not row["excluded"] or soft) and not row["merged_into"] and row["verify_result"] not in ("退信","封禁","无MX","语法非法"):
+            addr=_current_intent_address(conn,d,repository=repo)
+            if addr:
                 Q.gate(conn,addr,customer_id=d["customer_id"],contact_id=d["contact_id"],lane="durable_intent_replay")
             done.append(path)
         except (ValueError,KeyError,TypeError,OSError):
