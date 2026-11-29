@@ -169,6 +169,9 @@ def evaluate_contact(contact: dict, company_domain: str | None = None,
         if is_general_email(email):
             signals.append("general_mailbox")
     role = classify_role(c.get("job_title"), c.get("department"), email)
+    purpose=PURPOSE.nonbuyer_purpose(c)
+    if purpose:
+        role={"role_type":"unknown","priority":None,"reason":"nonbuyer purpose: "+purpose,"signals":[purpose]}
     gateway = assess_gateway(c, company_domain)
     if role["role_type"] in {"procurement", "supply_chain", "rd", "technical"}:
         score += .15; signals.append("explicit_priority_role")
@@ -241,10 +244,14 @@ def find_duplicate(conn, candidate_id: str, contact: dict):
 def upsert_contact(conn, candidate_id: str, contact: dict) -> dict:
     c = normalized_contact(contact)
     role = classify_role(c.get("job_title"), c.get("department"), c.get("email"))
+    if PURPOSE.nonbuyer_purpose(c):
+        c.update(role_type="unknown",is_gateway=False,
+                 role_reason="nonbuyer purpose: "+PURPOSE.nonbuyer_purpose(c),
+                 gateway_reason="documented nonbuyer channel")
     if not PURPOSE.prospect_referral_eligible(c) and PURPOSE.classification(c)=="sales_department":
         c["role_type"]="sales_referral"; c["is_gateway"]=False
         c["gateway_reason"]="sales mailbox is not a buyer referral"
-    if not c.get("role_type") or c.get("role_type") == "unknown":
+    if not PURPOSE.nonbuyer_purpose(c) and (not c.get("role_type") or c.get("role_type") == "unknown"):
         c["role_type"] = role["role_type"]
     c.setdefault("role_reason", role["reason"])
     c.setdefault("role_signals_json", json.dumps(role["signals"], ensure_ascii=False))
@@ -254,6 +261,10 @@ def upsert_contact(conn, candidate_id: str, contact: dict) -> dict:
         # Preserve stronger/earlier identity data; fill missing channels. Source evidence is never silently
         # replaced by a weaker source. Multiple source evidence is retained separately by website research.
         updates = {}
+        if PURPOSE.nonbuyer_purpose(c):
+            updates.update(role_type="unknown",is_gateway=0,
+                           role_reason=c["role_reason"],gateway_reason=c["gateway_reason"],
+                           source_text=c.get("source_text") or existing.get("source_text"))
         for field in ("name", "job_title", "department", "email", "phone", "whatsapp", "linkedin"):
             if not existing.get(field) and c.get(field):
                 updates[field] = c[field]

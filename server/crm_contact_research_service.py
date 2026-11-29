@@ -523,6 +523,10 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
             from prospect_contact_service import classify_role
             assessment=classify_role(candidate.get("job_title"),email=candidate.get("email"))
             candidate.update(role_type=assessment["role_type"],role_reason=assessment["reason"])
+        purpose=PURPOSE.nonbuyer_purpose(candidate)
+        if purpose:
+            candidate.update(role_type="unknown",is_gateway=False,
+                             role_reason="nonbuyer purpose: "+purpose)
         official_referral = bool(allow_official_referral and _email(candidate.get("email")))
         if not _is_actionable_candidate(candidate) and not str(candidate.get("name") or "").strip() and not official_referral:
             skipped.append({"reason": "non_actionable_generic_channel", "source_url": source_url})
@@ -586,7 +590,20 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                     provenance_recovered.append(prospect_source)
                 if email and len(same_customer)==1:
                     fresh=dict(conn.execute("SELECT * FROM contacts WHERE id=?",(old["id"],)).fetchone())
-                    _fill_official_identity(conn,fresh,candidate,source_url)
+                    if purpose:
+                        from services import log_changes
+                        note=_candidate_note(candidate)
+                        changes={"role_class":"非采购用途","email_type":"department",
+                                 "notes":(str(fresh.get("notes") or "")+"\n"+note)[-5000:] if note not in str(fresh.get("notes") or "") else fresh.get("notes")}
+                        if not fresh.get("role"):
+                            changes["role"]="Non-procurement contact"
+                        if any(fresh.get(k)!=v for k,v in changes.items()):
+                            conn.execute("UPDATE contacts SET "+",".join(k+"=?" for k in changes)+" WHERE id=? AND customer_id=?",
+                                         (*changes.values(),fresh["id"],customer["id"]))
+                            log_changes(conn,"contacts",fresh["id"],fresh,changes,
+                                        reason="官网明确邮箱用途；保留投递核验及禁联状态",actor="crm_contact_research")
+                    else:
+                        _fill_official_identity(conn,fresh,candidate,source_url)
             existing.append({
                 "contact_id": same_customer[0]["id"],
                 "email": email,
@@ -597,7 +614,9 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
 
         name = IDENTITY.person_name(candidate.get("name"))
         role = str(candidate.get("job_title") or "").strip() or None
-        role_class = IC.role_class_of(role)
+        if purpose and not role:
+            role="Non-procurement contact"
+        role_class = "非采购用途" if purpose else IC.role_class_of(role)
         contact_id = idgen.next()
         source = f"{SOURCE_PREFIX}:{source_url}"
         note = _candidate_note(candidate)
@@ -613,7 +632,7 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                )""",
             (
                 contact_id, customer["id"], name, role, role_class, None,
-                email, IDENTITY.mailbox_kind(email,name),
+                email, "department" if purpose else IDENTITY.mailbox_kind(email,name),
                 phone, whatsapp, source, PENDING_VERIFY_NOTE, note,
             ),
         )
