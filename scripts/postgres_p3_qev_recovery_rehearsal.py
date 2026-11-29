@@ -577,6 +577,9 @@ def run(admin,root,source):
                     from postgres_display_ids import install,CONTRACT as ID_CONTRACT
                     install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks')})
                     contract["display_id_counters"]=ID_CONTRACT
+                    admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
+                    from postgres_writer_consistency import install as install_fence
+                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role)
                     admin.execute("CREATE POLICY fixture_swap_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK((id LIKE 'EML-fixture-swap-%' OR id ~ '^EML-[0-9]+$') AND ai_provider='fixture' AND "+eligible+")")
                     for table in ("email_outbox","whatsapp_outbox","customers","crm_users"):
                         admin.execute("CREATE TRIGGER budget_lock BEFORE INSERT OR UPDATE OR DELETE ON p3_prospect."+table+" FOR EACH STATEMENT EXECUTE FUNCTION p3_prospect.serialize_occupancy()")
@@ -1183,7 +1186,73 @@ def run(admin,root,source):
                                 assert dict(admin.execute("SELECT * FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id='purpose'").fetchone())==oldtrial;checks+=1
                                 assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE id='EML-fixture-swap-new'").fetchone();checks+=1
                                 assert admin.execute("SELECT claim_token FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(jid,)).fetchone()[0]==win["claim_token"];checks+=1
-                            result=swap();assert result["created"] and not result["approved"] and not result["sent"];checks+=1
+                            # An independent writer, even one that does not use
+                            # the application advisory locks, must win or lose
+                            # the final fact fence atomically.
+                            from postgres_writer_consistency import relations,acquire
+                            with closing(PG.connect(root)) as other:
+                                with other.transaction():
+                                    other.execute("UPDATE p3_prospect.contacts SET name=name WHERE id='purpose-buyer'")
+                                    try:swap()
+                                    except errors.LockNotAvailable:checks+=1
+                                    else:raise AssertionError("Uncommitted contact writer bypassed fence")
+                                    assert other.execute("SELECT claim_token FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(jid,)).fetchone()[0]==win["claim_token"];checks+=1
+                                    assert not other.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE id='EML-fixture-swap-new'").fetchone();checks+=1
+                                # A failed multi-table lock releases even the
+                                # locks obtained before the conflicting table.
+                                with other.transaction():
+                                    other.execute("LOCK TABLE p3_prospect.active_task_reservations IN ACCESS EXCLUSIVE MODE NOWAIT");checks+=1
+                                with admin.transaction():
+                                    admin.execute("REVOKE EXECUTE ON FUNCTION p3_prospect.lock_recovery_writer_facts() FROM "+swap_role)
+                                try:swap()
+                                except PermissionError:checks+=1
+                                else:raise AssertionError("Missing fence privilege accepted")
+                                with admin.transaction():
+                                    admin.execute("GRANT EXECUTE ON FUNCTION p3_prospect.lock_recovery_writer_facts() TO "+swap_role)
+                                # A read-only role cannot invoke the definer or
+                                # acquire a broad lock directly.
+                                for sql in ("SELECT p3_prospect.lock_recovery_writer_facts()","LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT"):
+                                    try:
+                                        with draft_pool.transaction(read_only=True) as c:c.execute(sql)
+                                    except (errors.InsufficientPrivilege,errors.ReadOnlySqlTransaction):checks+=1
+                                    else:raise AssertionError("Read role obtained writer fence")
+                                try:
+                                    with swap_pool.transaction() as c:c.execute("UPDATE contacts SET name=name WHERE id='purpose-buyer'")
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Definer lock privilege leaked to application")
+                                original_transition=R._transition
+                                def verify_fence(conn,*args,**kwargs):
+                                    nonlocal checks
+                                    locked={r[0] for r in conn.execute("""SELECT c.relname FROM pg_catalog.pg_locks l
+                                        JOIN pg_catalog.pg_class c ON c.oid=l.relation
+                                        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                                        WHERE l.pid=pg_backend_pid() AND l.granted AND l.mode='ExclusiveLock' AND n.nspname=%s""",(SCHEMA,))}
+                                    assert set(relations(conn,SCHEMA))<=locked;checks+=1
+                                    with other.transaction():
+                                        # Ordinary readers still see the prior
+                                        # committed draft, not partial writes.
+                                        assert other.execute("SELECT status FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone()[0]==oldmail["status"];checks+=1
+                                    for sql in (
+                                        "UPDATE p3_prospect.contacts SET name=name WHERE id='purpose-buyer'",
+                                        "INSERT INTO p3_prospect.email_inbound(id,customer_id) VALUES('fence-inbound','purpose')",
+                                        "UPDATE p3_prospect.products SET name=name",
+                                        "UPDATE p3_prospect.unified_contact_records SET name=name",
+                                        "UPDATE p3_prospect.tasks SET note=note WHERE id='purpose-task'",
+                                        "UPDATE p3_prospect.email_account_signatures SET signature_text=signature_text",
+                                        "UPDATE p3_prospect.approval_runtime_config SET configured=configured",
+                                        "UPDATE p3_prospect.display_id_counters SET n=n"):
+                                        try:
+                                            with other.transaction():
+                                                other.execute("SET LOCAL lock_timeout='50ms'")
+                                                other.execute(sql)
+                                        except errors.LockNotAvailable:checks+=1
+                                        else:raise AssertionError("Concurrent fact mutation bypassed fence: "+sql)
+                                    return original_transition(conn,*args,**kwargs)
+                                with patch.object(R,"_transition",side_effect=verify_fence):
+                                    result=swap()
+                                assert result["created"] and not result["approved"] and not result["sent"];checks+=1
+                                with other.transaction():
+                                    other.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT");checks+=1
                             with admin.transaction():
                                 assert admin.execute("SELECT status,approval_status,body_text FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone()[:]==("cancelled","revoked",oldmail["body_text"]);checks+=1
                                 new=dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id='EML-fixture-swap-new'").fetchone())
@@ -1223,7 +1292,7 @@ def run(admin,root,source):
                         # Two additional clean synthetic customers, one with a
                         # real original QEV dependency, one with no task.
                         with admin.transaction():
-                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject"):
+                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy"):
                                 admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,owner_user_id,tz) VALUES(%s,%s,%s,'usr_recovery_fixture','Asia/Shanghai')",(label,label,label+".example.invalid"))
                                 admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES(%s,%s,%s,'Fixture Buyer','Purchasing Manager','fixture','通过',1,%s)",(label+"-alt",label,addr(label,True),STAMP))
                                 admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(%s,'passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(addr(label,True),STAMP,STAMP))
@@ -1313,6 +1382,9 @@ def run(admin,root,source):
                             response_mode=["ok"]
                             def model_response(request):
                                 mock_calls.append(request.url.path)
+                                with closing(PG.connect(root)) as observer:
+                                    with observer.transaction():
+                                        observer.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT")
                                 if response_mode[0]=="unknown":return httpx.Response(503)
                                 if response_mode[0]=="quota" and request.url.path=="/codex":return httpx.Response(429)
                                 result={"summary":"Synthetic","draft_strategy":"direct","personalization_basis":[],"focus_products":[],
@@ -1335,7 +1407,7 @@ def run(admin,root,source):
                                     stack.enter_context(patch.object(PRODUCT_ID,"PATH",identity_fixture))
                                     stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
                                     yield Fixture(root,ap,httpx.MockTransport(model_response))
-                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject"):
+                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy"):
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                 response_mode[0]="unknown" if label=="provider-unknown" else "quota" if label=="provider-quota" else "layer_reject" if label=="provider-layer-reject" else "ok"
                                 def invoke(fixture):
@@ -1398,6 +1470,24 @@ def run(admin,root,source):
                                         permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                         assert invoke(fixture)["created"];checks+=1
                                         assert mock_calls[start:]==["/codex","/codex"];checks+=1
+                                    elif label=="provider-fence-busy":
+                                        import postgres_writer_consistency as FENCE
+                                        original_acquire=FENCE.acquire
+                                        def competing_writer(conn):
+                                            with closing(PG.connect(root)) as other,other.transaction():
+                                                other.execute("UPDATE p3_prospect.contacts SET name=name WHERE id=%s",(label+"-alt",))
+                                                return original_acquire(conn)
+                                        with patch.object(FENCE,"acquire",side_effect=competing_writer):
+                                            try:invoke(fixture)
+                                            except errors.LockNotAvailable:checks+=1
+                                            else:raise AssertionError("Paid result bypassed concurrent writer")
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                        with admin.transaction():
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                                        # Replay the completed receipt, not the paid call.
+                                        assert invoke(fixture)["created"];checks+=1
+                                        assert mock_calls[start:]==["/codex"];checks+=1
                                     elif label=="provider-audit-failure":
                                         from provider_audit_repository import ProviderAuditRepository
                                         with patch.object(ProviderAuditRepository,"save_audit",side_effect=RuntimeError("fixture audit commit unavailable")):

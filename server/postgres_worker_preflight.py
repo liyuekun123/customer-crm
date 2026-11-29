@@ -74,6 +74,8 @@ def missing_prerequisites(conn,worker):
             return [("lock_approval_runtime","EXECUTE",None)]
         if worker=="qev_draft_swap" and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.allocate_display_id(text)')::oid,'EXECUTE'),false)").fetchone()[0]:
             return [("allocate_display_id","EXECUTE",None)]
+        if worker=="qev_draft_swap" and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.lock_recovery_writer_facts()')::oid,'EXECUTE'),false)").fetchone()[0]:
+            return [("lock_recovery_writer_facts","EXECUTE",None)]
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
     elif worker=="provider_audit":

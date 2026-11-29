@@ -101,9 +101,14 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
             raise RuntimeError("recovery_three_layer_fact_review_rejected") from exc
     with writer.transaction() as c:
         port=RecoverySwapPort(c)
+        # Bound waits on the existing locks; the final fact fence itself is
+        # NOWAIT. Any contention aborts this transaction, retaining the claim.
+        c.execute("SET LOCAL lock_timeout='500ms'")
         approval=PostgresApprovalRepository(c)
         approval.lock()
         port.qev_repo.admission_lock()
+        from postgres_writer_consistency import acquire
+        acquire(c)
         claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
         if not claim or claim[0]!=token:raise RuntimeError("recovery_generation_claim_mismatch")
         after=inspect_port(port,job_id,admission=True,approval=approval,receipt_fn=lambda conn,uid,eid:receipts[(uid,eid)])
@@ -254,8 +259,11 @@ def record_fixture_generation_failure(writer,job_id,*,token,reason,rejection=Non
         if missing_prerequisites(c,"qev_draft_swap"):raise PermissionError("Missing recovery swap privileges")
     with writer.transaction() as c:
         port=RecoverySwapPort(c)
+        c.execute("SET LOCAL lock_timeout='500ms'")
         PostgresApprovalRepository(c).lock()
         port.qev_repo.admission_lock()
+        from postgres_writer_consistency import acquire
+        acquire(c)
         claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
         if not claim or claim[0]!=token:raise RuntimeError("recovery_generation_claim_mismatch")
         job=port.job(job_id)
