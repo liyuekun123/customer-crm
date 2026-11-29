@@ -68,6 +68,18 @@ class OfflineEvaluationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             E.cohort({"real-production-model":FUNCTION,"mock-other":STRUCTURED_SCHEMA})
 
+    def test_representative_facts_and_private_correspondence_separation(self):
+        by={c["id"]:c for c in self.samples}
+        for cid in ("first_touch-02","procurement-01"):
+            c=by[cid];b=E.frozen_input(c,"B")
+            self.assertTrue(b["context"]["official_domain"])
+            self.assertTrue(b["context"]["evidence_gaps"])
+            self.assertNotIn(c["pages"][0]["text"],canonical(b))
+        c=by["reply-03"];b=E.frozen_input(c,"B")
+        self.assertIn("CIF Gdansk",b["context"]["inbound"]["body"])
+        self.assertEqual(c["reference"]["required_evidence"],[])
+        self.assertNotIn(b["context"]["inbound"]["body"],canonical(c["pages"]))
+
     def test_all_160_runs_use_schema_and_shared_fixture(self):
         self.assertEqual(len(self.results),160)
         for r in self.results:

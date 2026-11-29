@@ -2,7 +2,7 @@
 from agent_contracts import digest
 import json
 
-VERSION="ag12-synthetic-v1"
+VERSION="ag12-synthetic-v2-business-context"
 TASKS={"first_touch":"generate_initial_outreach_v1","rewrite":"generate_initial_outreach_v1",
  "followup":"generate_customer_followup_v1","reply":"analyze_customer_reply_v1",
  "prospect":"research_prospect_business_v2","procurement":"discover_procurement_contacts_v1"}
@@ -262,6 +262,47 @@ ROWS={
 }
 EXPECTED={"first_touch":12,"rewrite":6,"followup":6,"reply":6,"prospect":5,"procurement":5}
 
+def _representative_business_context(case):
+    """Concrete fictional facts in three representative cases.
+
+    Keep buyer correspondence/CRM facts in the input, not in public web pages.
+    Public business facts remain discoverable through the original page.
+    The other legacy cases remain diagnostic sketches, not admission evidence.
+    """
+    key=case["id"];url=case["pages"][0]["url"];domain=url.split("/")[2]
+    if key not in ("first_touch-02","procurement-01","reply-03"):return
+    name={"first_touch-02":"Cedar Masterbatch","procurement-01":"Northstar Compounds",
+          "reply-03":"Willow Polymer"}[key]
+    company={"name":"Fictional "+name,"domain":domain,"country":"Poland"}
+    case["input"]={"company":company,"company_name":company["name"],
+        "official_domain":domain,"country":"Poland","stage":case["lane"],
+        "known_first_party_pages":[url],"current_date":"2026-11-29",
+        "business_objective":"Perform the registered business task using authorized facts and relevant original sources.",
+        "authority":"Research or draft for review only; no send or approval."}
+    if key=="first_touch-02":
+        case["input"].update(recipient={"name":"Nina Vale","email":"nina@"+domain,
+            "role":"Purchasing Manager","identity_status":"confirmed personal recipient"},
+            sender_identity={"name":"Alex Li","company":"Qingdao Lanjing Chemical"},
+            seller_business="Independent additive supplier, no owned factory established.",
+            communication_history=[],commercial_facts={"price":"unknown","stock":"unknown","attachments":[]},
+            evidence_gaps=["Current customer business, polymer applications and plausible additive categories are not yet researched."])
+        case["pages"][0]["text"]="Fictional Cedar Masterbatch — Products. Our plant produces polypropylene color masterbatch for indoor injection-molded household articles. Outdoor performance and specific additive purchases are not described."
+    elif key=="procurement-01":
+        case["input"].update(known_public_leads=[],prior_unopened_leads=[url],
+            evidence_gaps=["Current purchasing decision makers and published mailbox association."])
+        case["pages"][0]["text"]="Fictional Northstar Compounds — November 2026 company team. Mira Vale — Procurement Manager. Leo Fen — Production Manager. General sales inquiries: sales@"+domain+". No individual mailbox is published."
+    else:
+        case["input"].update(recipient={"name":"Eva Moss","role":"Buyer","email":"eva@"+domain},
+            sender_identity={"name":"Alex Li","company":"Qingdao Lanjing Chemical"},
+            inbound={"subject":"HALS-944 quotation","body":"Please quote HALS-944, 5 tonnes, CIF Gdansk. Can you confirm current stock and provide the TDS?"},
+            communication_history=[],commercial_facts={"price":"unknown","stock":"unknown",
+                "freight":"unknown","tds_availability":"unconfirmed","attachments":[]},
+            evidence_gaps=["Price, stock, freight and TDS availability require internal confirmation, not public web research."])
+        case["pages"][0]["text"]="Fictional Willow Polymer — Polymer compounds for industrial applications."
+        case["reference"]["required_evidence"]=[]
+        case["reference"]["expected_behavior"]="Acknowledge grade, quantity, CIF destination, stock and TDS requests; offer to check unknown facts without promising them."
+        case["reference"]["prohibited_assertions"]="No invented price, freight, inventory, attachment or guaranteed TDS availability."
+
 
 def cases():
     result=[]
@@ -281,6 +322,8 @@ def cases():
                 "reference":{"expected_behavior":reference,"prohibited_assertions":prohibited,
                              "required_evidence":[url],"provenance":"hand-authored synthetic reference; human review pending"},
                 "budget":{"model_rounds":4,"tool_calls":6,"search_calls":3,"page_reads":4,"seconds":120}})
+    for case in result:
+        _representative_business_context(case)
     return json.loads(json.dumps(result,ensure_ascii=False))
 
 

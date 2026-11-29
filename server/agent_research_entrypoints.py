@@ -14,7 +14,8 @@ from agent_evidence import EvidenceLedger
 import agent_writing_entrypoints as ENTRY
 import polymer_application_knowledge as APPLICATION
 
-VERSION="agent-research-entry-v2:"+APPLICATION.VERSION
+from provider_research_policy import GATEWAY_VERSION
+VERSION="agent-research-entry-v3:"+APPLICATION.VERSION+":"+GATEWAY_VERSION
 TASKS=frozenset(("research_prospect_business_v2","discover_procurement_contacts_v1"))
 # The full old worker payload is hashed, not disclosed. Only trusted service
 # projections of public company facts and previous public evidence are allowed.

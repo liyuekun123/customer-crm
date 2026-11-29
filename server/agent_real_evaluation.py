@@ -29,9 +29,10 @@ from agent_budget import BudgetPolicy
 from provider_result_receipt import _write_atomic
 from email_ai_provider import _codex_schema, _task_instruction, resolve_codex_bin, _semantic_only_cli_args
 import provider_writing_policy as WRITING
+from provider_research_policy import GATEWAY_VERSION
 from polymer_application_knowledge import VERSION as KNOWLEDGE_VERSION
 
-VERSION="real-synthetic-eval-v2"
+VERSION="real-synthetic-eval-v3-business-intent"
 HASH=re.compile(r"[a-f0-9]{64}")
 ID=re.compile(r"[A-Za-z0-9_.:-]{1,96}")
 MAX_OUTPUT=3000
@@ -92,7 +93,9 @@ def experiment(candidates,case_ids,tracks,*,run_id):
     if not isinstance(run_id,str) or not ID.fullmatch(run_id):raise EvalError("run_id_required")
     return {"version":VERSION,"run_id":run_id,"fixture_manifest":manifest(),"fixture_ids":list(case_ids),"tracks":list(tracks),
         "candidates":[asdict(c) for c in candidates],"knowledge_version":KNOWLEDGE_VERSION,
-        "policy_version":WRITING.VERSION,"schemas":{k:digest(_codex_schema(by[k]["task"])) for k in case_ids},
+        "policy_version":WRITING.VERSION,
+        "gateway_policy_version":GATEWAY_VERSION,
+        "schemas":{k:digest(_codex_schema(by[k]["task"])) for k in case_ids},
         "prompts":{k:digest(_prompt(by[k])) for k in case_ids},"max_output_tokens":MAX_OUTPUT,
         "reference_review":"pending_human","admission_grade":False}
 
