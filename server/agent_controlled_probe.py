@@ -1,9 +1,11 @@
 """Controlled synthetic protocol probe. No CRM context or automatic rollout.
 
-The operator must supply a current, independently verified spending bound and
-an explicit authorization/reservation callback. No production caller is wired.
-The ledger reserves the worst-case amount BEFORE the POST. It never refunds
-an uncertain attempt and cannot prove what a vendor actually charged.
+The operator must supply a current, independently verified spending bound or
+explicit owner approval of unpriced, count-limited synthetic testing, and an
+authorization/reservation callback. No production caller is wired.
+The ledger reserves the attempt BEFORE the POST, including its worst-case
+amount if known. It never refunds an uncertain attempt and cannot prove what
+a vendor actually charged.
 """
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
@@ -21,7 +23,7 @@ import provider_profiles as PROFILES
 from provider_result_receipt import _write_atomic
 from agent_contracts import Capability, ToolResult, canonical, digest
 from agent_provider_adapter import (ECHO, FINAL, MAX_RESPONSE, PROTOCOLS, ProtocolAdapter,
-    ProtocolError, TransportFailure, bind_route)
+    ProtocolError, TransportFailure, bind_route, strict_json, _usage)
 from agent_security import private_spool_guard
 
 VERSION="ag13-synthetic-probe-v1"
@@ -32,6 +34,27 @@ MAX_REQUEST_BYTES=24000
 MAX_OUTPUT_TOKENS=512
 MAX_CALLS=9
 
+def observed_metadata(raw):
+    """Keep only bounded response metadata, never vendor text or credentials."""
+    result={"reported_model":None,"usage":None,"finish_reason":None,"tool_calls":None}
+    try:
+        d=strict_json(raw)
+        if not isinstance(d,dict):return result
+        model=d.get("model")
+        if isinstance(model,str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}",model) and not re.search(r"(?i)(sk-|ghp_|bearer|password|secret|token)",model):
+            result["reported_model"]=model
+        result["usage"]=_usage(d.get("usage"))
+        choices=d.get("choices")
+        if isinstance(choices,list) and len(choices)==1 and isinstance(choices[0],dict):
+            choice=choices[0];reason=choice.get("finish_reason")
+            if reason in ("stop","tool_calls","length","content_filter","function_call"):
+                result["finish_reason"]=reason
+            msg=choice.get("message")
+            if isinstance(msg,dict) and isinstance(msg.get("tool_calls"),list):
+                result["tool_calls"]=len(msg["tool_calls"])
+    except (ProtocolError,TypeError,ValueError):pass
+    return result
+
 @dataclass(frozen=True)
 class Approval:
     approval_id:str
@@ -41,20 +64,30 @@ class Approval:
     protocols:tuple
     expires_at:str
     currency:str
-    max_cost_minor:int
-    per_call_bound_minor:int
+    max_cost_minor:int|None
+    per_call_bound_minor:int|None
     max_calls:int
     purpose:str="synthetic_probe_only"
+    owner_approved_unpriced:bool=False
+    diagnostic_reported_model:str|None=None
 
     def validate(self):
+        priced=(type(self.max_cost_minor) is int and self.max_cost_minor>0
+                and type(self.per_call_bound_minor) is int and self.per_call_bound_minor>0
+                and type(self.max_calls) is int
+                and self.max_calls*self.per_call_bound_minor<=self.max_cost_minor)
+        unpriced=(self.owner_approved_unpriced is True and self.max_cost_minor is None
+                  and self.per_call_bound_minor is None)
         if (not re.fullmatch(r"[a-f0-9]{64}",self.approval_id)
                 or not re.fullmatch(r"[a-f0-9]{64}",self.endpoint_fingerprint)
                 or self.purpose!="synthetic_probe_only"
                 or self.currency not in ("USD","CNY")
                 or type(self.max_calls) is not int or not 1<=self.max_calls<=MAX_CALLS
-                or type(self.max_cost_minor) is not int or self.max_cost_minor<=0
-                or type(self.per_call_bound_minor) is not int or self.per_call_bound_minor<=0
-                or self.max_calls*self.per_call_bound_minor>self.max_cost_minor
+                or not (priced or unpriced)
+                or (self.diagnostic_reported_model is not None and (
+                    self.model!="agnes-3.0-flash"
+                    or self.diagnostic_reported_model!="agnes-3-0-flash"
+                    or not self.owner_approved_unpriced))
                 or not self.protocols or len(set(self.protocols))!=len(self.protocols)
                 or any(p not in PROTOCOLS for p in self.protocols)):
             raise PermissionError("probe_approval_invalid")
@@ -105,9 +138,10 @@ def run_probe(root,approval,protocol,*,load_profile,authorize_and_reserve):
     """Only fixed challenge messages. No caller-supplied prompts or tools.
 
     Trusted callback must verify current authorization, external-transfer scope
-    and independently established cost bound (including provider fees) and
-    atomically reserve the unique request ID. A local counter is not a vendor
-    spending cap. No default callback exists.
+    and independently established cost bound (including provider fees), or
+    explicit owner approval of unpriced count-limited testing, and reserve the
+    unique request ID. A local counter is not a vendor spending cap.
+    No default callback exists.
     """
     if not isinstance(approval,Approval) or not callable(authorize_and_reserve):
         raise PermissionError("explicit_probe_approval_required")
@@ -146,19 +180,27 @@ def run_probe(root,approval,protocol,*,load_profile,authorize_and_reserve):
             raise PermissionError("unsettled_probe_attempt")
         ledger["protocols"][protocol]={"status":"started"}
         save()
-        adapter=ProtocolAdapter(route,[ECHO],FINAL)
+        # Only a named diagnostic experiment can decode the observed alias.
+        # The wire request always uses the configured model. Never change
+        # production ProtocolAdapter identity checks or certify vendor identity.
+        from dataclasses import replace
+        decoder_route=replace(route,model=approval.diagnostic_reported_model) if approval.diagnostic_reported_model else route
+        adapter=ProtocolAdapter(decoder_route,[ECHO],FINAL)
         tokens={k:secrets.token_hex(16) for k in "abc"}
         messages=[{"role":"user","content":PROMPT}]
         result={"protocol":protocol,"model":route.model,"route_hash":digest(asdict(route)),
             "evidence_kind":"transport_test" if os.environ.get("CRM_TEST_MODE")=="1" else "synthetic_provider_probe",
             "capability":"unknown","reason":"incomplete","tool_count":0,"request_count":0,
-            "usage":[],"actual_cost":None,"production_admission":False}
+            "usage":[],"observations":[],"actual_cost":None,"production_admission":False,
+            "diagnostic_reported_model":approval.diagnostic_reported_model,
+            "independent_model_identity_verified":False}
         pending=None
         try:
             for index in range(3):
                 approval.validate()
                 profile,_=bound_profile()
                 body=adapter.payload(messages)
+                body["model"]=route.model
                 body["max_tokens"]=MAX_OUTPUT_TOKENS
                 raw=canonical(body).encode("utf-8")
                 if len(raw)>MAX_REQUEST_BYTES:raise ProtocolError("probe_payload_too_large")
@@ -173,14 +215,17 @@ def run_probe(root,approval,protocol,*,load_profile,authorize_and_reserve):
                 result["request_count"]+=1
                 response=_post(profile,raw)
                 # Persist response digest before decode; never persist raw vendor body.
-                pending.update(status="response_received",response_hash=digest(response))
+                observation=observed_metadata(response)
+                result["observations"].append(observation)
+                pending.update(status="response_received",response_hash=digest(response),observation=observation)
                 save();pending=None
                 turn=adapter.decode(response)
                 result["usage"].append(turn.usage)
                 if index==2:
                     if turn.calls or turn.final!={"tokens":[tokens[k] for k in "abc"]}:
                         raise ProtocolError("challenge_not_proven")
-                    result.update(capability="supported",reason="challenge_passed")
+                    result.update(capability="unknown" if approval.diagnostic_reported_model else "supported",
+                        reason="alias_diagnostic_challenge_passed" if approval.diagnostic_reported_model else "challenge_passed")
                     break
                 expected=("a","b") if index==0 else ("c",)
                 slots=tuple(c.arguments["slot"] for c in turn.calls)
@@ -200,7 +245,8 @@ def run_probe(root,approval,protocol,*,load_profile,authorize_and_reserve):
                 pending["status"]="uncertain";save()
             result.update(capability="degraded",reason="probe_outcome_unknown")
         result["usage"] += [None]*(result["request_count"]-len(result["usage"]))
-        result["reserved_cost_minor"]=sum(a["cost_bound_minor"] for a in ledger["attempts"])
+        result["reserved_cost_minor"]=(None if approval.owner_approved_unpriced
+            else sum(a["cost_bound_minor"] for a in ledger["attempts"]))
         result["currency"]=approval.currency
         ledger["protocols"][protocol]=result
         save()

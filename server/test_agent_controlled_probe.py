@@ -77,6 +77,50 @@ class ControlledProbeTests(unittest.TestCase):
             with self.assertRaises(PermissionError):self.run_probe()
             network.assert_called_once()
 
+    def test_explicit_owner_unpriced_authorization_still_limits_attempts(self):
+        unpriced=replace(self.approval,max_cost_minor=None,per_call_bound_minor=None,max_calls=3)
+        echo=EchoMock(FUNCTION)
+        with patch.object(P,"_post",side_effect=lambda profile,raw: echo(json.loads(raw))) as network:
+            with self.assertRaises(PermissionError):self.run_probe(approval=unpriced)
+            result=self.run_probe(approval=replace(unpriced,owner_approved_unpriced=True))
+            self.assertEqual(result["capability"],"supported")
+            self.assertIsNone(result["reserved_cost_minor"])
+            self.assertIsNone(result["actual_cost"])
+            self.assertEqual(network.call_count,3)
+
+    def test_response_identity_diagnostic_without_relaxing_binding(self):
+        raw=json.dumps({"model":"different-model","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{}]}}]})
+        with patch.object(P,"_post",return_value=raw) as network:
+            r=self.run_probe()
+            self.assertEqual(r["reason"],"reported_model_mismatch")
+            self.assertEqual(r["observations"][0]["reported_model"],"different-model")
+            self.assertEqual(r["observations"][0]["usage"]["total_tokens"],12)
+            self.assertFalse(r["production_admission"])
+            network.assert_called_once()
+
+    def test_alias_diagnostic_never_admits_production_or_changes_wire_model(self):
+        from agent_provider_adapter import bind_route
+        self.profile["model"]="agnes-3.0-flash"
+        r=bind_route(self.profile["id"],self.profile["model"],self.profile["base_url"],FUNCTION)
+        a=replace(self.approval,model=r.model,endpoint_fingerprint=r.endpoint_fingerprint,
+            max_cost_minor=None,per_call_bound_minor=None,max_calls=3,owner_approved_unpriced=True,
+            diagnostic_reported_model="agnes-3-0-flash")
+        echo=EchoMock(FUNCTION)
+        def post(profile,raw):
+            payload=json.loads(raw)
+            self.assertEqual(payload["model"],"agnes-3.0-flash")
+            payload["model"]="synthetic-model"
+            response=json.loads(echo(payload))
+            response["model"]="agnes-3-0-flash"
+            return json.dumps(response)
+        with patch.object(P,"_post",side_effect=post) as network:
+            result=self.run_probe(approval=a)
+            self.assertEqual(result["reason"],"alias_diagnostic_challenge_passed",result)
+            self.assertEqual(result["capability"],"unknown")
+            self.assertFalse(result["production_admission"])
+            self.assertEqual(result["tool_count"],3)
+            self.assertEqual(network.call_count,3)
+
     def test_route_change_and_expired_approval(self):
         with patch.object(P,"_post") as network:
             with self.assertRaises(PermissionError):
