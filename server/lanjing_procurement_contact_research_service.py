@@ -1104,16 +1104,30 @@ def persist(conn,customer,result,*,repository=None):
 
 
 def _next_customer(conn,current):
+    from prospect_promotion_repository import PromotionRepository
+    repo=PromotionRepository(conn,dialect="sqlite")
     due=str(current or now_str())
+    return _select_customer(conn,due,repository=repo,
+        automatic_inputs=lambda:_sqlite_selection_inputs(conn,due,repository=repo))
+
+
+def _select_customer(conn,due,*,repository,automatic_inputs):
+    """Original selection order; lazy inputs preserve the early returns."""
+    if repository.conn is not conn:raise ValueError("Selection repository connection mismatch")
     import procurement_schedule_policy as SCHED
-    manual=SCHED.next_manual(conn,due)
+    manual=SCHED.next_manual(conn,due,repository=repository)
     if manual:return manual
     # QEV Invalid recovery jobs get priority BEFORE generic acquisition, but
     # only while the SAME bounded procurement-research worker is actually
     # due. Reuse its customer quota, daily research ceiling and evidence
     # checks; recovery never licenses a separate paid AI call.
-    urgent=_urgent_recovery_customer(conn,due)
+    urgent=_urgent_recovery_customer(conn,due,repository=repository)
     if urgent:return urgent
+    return _automatic_customer(conn,due,repository=repository,**automatic_inputs())
+
+
+def _sqlite_selection_inputs(conn,due,*,repository):
+    import procurement_schedule_policy as SCHED
     # Both historical held-EML reviews AND new pre-AI contact reviews
     # prioritize research. The latter does not waste a first-touch writing
     # call merely to create an EML/hold. Neither may bypass daily budget.
@@ -1122,8 +1136,7 @@ def _next_customer(conn,current):
     # Old synthetic and migrated provider audit tables may not have receipt
     # provenance. In that case count all records conservatively; only known
     # no-execution receipt sources are excluded when the column exists.
-    audit_fields={str(r["name"]) for r in conn.execute(
-        "PRAGMA table_info(provider_call_audit)")}
+    audit_fields={str(r[1]) for r in repository.rows("provider_audit_fields")}
     import account_limit_config as LIMIT
     eligible=[]
     if LIMIT.per_account(conn,"procurement_daily"):
@@ -1136,7 +1149,7 @@ def _next_customer(conn,current):
     if POST.enabled() and eligible:
         import approval_budget_service as ABS
         capacity_owners=[u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
-    return _automatic_customer(conn,due,eligible,capacity_owners,
+    return dict(eligible=eligible,capacity_owners=capacity_owners,
         receipt_column="receipt_source" in audit_fields,stage_enabled=STAGE.enabled(),
         post_enabled=POST.enabled(),dependency_enabled=DEP.enabled())
 

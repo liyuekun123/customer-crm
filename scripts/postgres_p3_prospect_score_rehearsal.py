@@ -794,6 +794,35 @@ def run(admin,root,source):
             assert PCR._urgent_recovery_customer(admin,stamp,repository=repo) is None and PCR._urgent_recovery_customer(local,stamp) is None;selection_checks+=1
             both("UPDATE crm_procurement_research SET status='result_review' WHERE customer_id=?",("SELECT-B",))
             select("SELECT-A",receipt_column=False,stage_enabled=False,post_enabled=False,dependency_enabled=False);selection_checks+=1
+            # Shared original selection path. The fixture supplies only
+            # automatic input values; no alternate scheduler or paid call.
+            sqrepo=PromotionRepository(local,dialect="sqlite")
+            def select_shared(expected,early):
+                for c,r in ((admin,repo),(local,sqrepo)):
+                    calls=[]
+                    def inputs():
+                        calls.append(True)
+                        return dict(eligible=[MS.ALEX_ID],capacity_owners=[MS.ALEX_ID],
+                            receipt_column="receipt_source" in {v[1] for v in r.rows("provider_audit_fields")},
+                            stage_enabled=False,post_enabled=False,dependency_enabled=False)
+                    selected=PCR._select_customer(c,stamp,repository=r,automatic_inputs=inputs)
+                    assert selected["id"]==expected,(selected,expected)
+                    assert len(calls)==(0 if early else 1)
+                return 4
+            selection_checks+=select_shared("SELECT-A",False)
+            both("UPDATE crm_procurement_research SET status='deferred',attempt_count=1,next_due_at=? WHERE customer_id=?",(stamp,"SELECT-B"))
+            selection_checks+=select_shared("SELECT-B",True)
+            for c,r in ((admin,repo),(local,sqrepo)):
+                SCHED.defer(c,"SELECT-A",stamp,"fixture_manual_due",stamp,repository=r)
+            both("INSERT INTO email_outbox(id,customer_id,to_addr,status,approval_status) VALUES(?,?,?,?,?)",
+                 ("EML-SELECT-MANUAL","SELECT-A","info@select-a.example","sent","approved"))
+            both("""INSERT INTO lanjing_manual_info_followup_requests(email_id,customer_id,requested_by,original_recipient,requested_at,deadline_date,mode,max_contacts,state,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",("EML-SELECT-MANUAL","SELECT-A",MS.ALEX_ID,"info@select-a.example",stamp,"2026-12-31","parallel",3,"research",stamp))
+            selection_checks+=select_shared("SELECT-A",True)
+            both("UPDATE lanjing_manual_info_followup_requests SET state='closed' WHERE email_id=?",("EML-SELECT-MANUAL",))
+            selection_checks+=select_shared("SELECT-B",True)
+            both("UPDATE crm_procurement_research SET status='result_review' WHERE customer_id=?",("SELECT-B",))
+            selection_checks+=select_shared("SELECT-A",False)
         local.commit()
         print(json.dumps({"procurement_selection_checks":selection_checks}),flush=True)
         import quickemailverification_service as QEV
