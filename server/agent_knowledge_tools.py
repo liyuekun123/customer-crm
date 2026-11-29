@@ -276,9 +276,17 @@ def build_snapshot(request, access, *, commercial=None, prospect=None,
         if not row.get("id") or not row.get("source_ref"):
             raise KnowledgeError("history_provenance_missing")
         parts=_chunks(row.get("body"))
+        # Existing provenance check: actual sent/inbound message alone is
+        # not proof of a buyer statement. Require explicit matched status.
+        import ai_evidence_provenance as PROVENANCE
+        buyer_sender_bound=(row.get("direction")=="inbound"
+            and row.get("match_status") in ("matched","applied")
+            and PROVENANCE.verified_buyer_inbound(row,request.customer_id,
+                [recipient] if recipient else [],company.get("domain")))
         for i,part in enumerate(parts):
             history.append({**_project(row,HISTORY_FIELDS),"body":part,"part":i+1,
-                            "parts":len(parts),"trust":"untrusted_message_data"})
+                            "parts":len(parts),"buyer_sender_bound":buyer_sender_bound,
+                            "trust":"untrusted_message_data"})
     legacy=[]
     for row in legacy_evidence:
         if (row.get("customer_id")!=request.customer_id or row.get("owner_user_id")!=request.owner_user_id
