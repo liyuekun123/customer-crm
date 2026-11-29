@@ -45,6 +45,8 @@ def now_str() -> str:
 
 
 def get_conn(db_path: str | None = None) -> sqlite3.Connection:
+    from database_engine_config import require_legacy_sqlite
+    require_legacy_sqlite()
     path = db_path or DB_PATH
     _assert_safe_db_path(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -77,6 +79,8 @@ def get_conn(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection | None = None) -> None:
+    from database_engine_config import require_legacy_sqlite
+    require_legacy_sqlite()
     own = conn is None
     if own:
         conn = get_conn()
