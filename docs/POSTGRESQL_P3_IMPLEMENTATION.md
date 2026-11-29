@@ -551,3 +551,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 核对源库只读catalog发现仅crm_qev_verifications.email与crm_qev_mx_domains.domain两个NOCASE主键。源catalog新增识别、目标保留原普通主键并补充ASCII translate唯一索引，分别核算，不改变原普通索引统计、业务数据或外键形状。历史可达与MX cache UPSERT使用相应表达式冲突键，保留原始主键拼写；原SQLite SQL不变。
 - [x] 真PG新增8/8，潜客/采购/QEV/Provider专项累计799/799；SQLite相关回归70/70。两处大小写混合合成键的历史记录及MX更新、原拼写保留、重复键拒绝、唯一记录数对照通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 本轮补齐ASCII唯一性和两个UPSERT，尚非全部历史混合大小写数据及非ASCII查询语义验收；全量导入前仍需实际数据预检、所有相关SQL读写一致性及迁移后的约束回归。正式Worker/gate/drain、运行角色与统一连接依旧未接通；主分支新增提交待同步。仅数据库适配，不改变业务逻辑、不部署、不切换、不双写。
+
+#### P3-3D-10 QEV原NOCASE读写及审计比较语义（隔离验收）
+- [x] 修正QEVRepository中20组固定PG SQL的原NOCASE比较/排序及相关连接查询，采用ASCII translate而非Unicode lower，保留原SQLite SQL、BINARY付费审计地址比较与业务状态判断；无运行时SQL改写。
+- [x] 真PG新增32/32、潜客/采购/QEV/Provider专项累计831/831；SQLite相关回归70/70。合成混合大小写读取、DNS状态、延期、付费认领及结果更新SQL、非ASCII不同键、审计精确匹配、统计缓存及待核验地址排除一致。首次统计夹具比较包含各库独立生成的审计ID，去除该夹具ID差异后全量通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 仍须全量迁移数据预检与完整运行验收；新增边界测试不覆盖所有非ASCII文本表达式、所有历史投递连接或全库排序规则。正式Worker/gate/drain、统一运行连接/角色、事务及主分支同步仍待完成，不能标记D10完成。仅数据库适配，不改业务逻辑、不部署、不切换、不双写。

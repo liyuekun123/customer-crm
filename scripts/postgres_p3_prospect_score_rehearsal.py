@@ -1761,6 +1761,53 @@ def run(admin,root,source):
             assert admin.execute("SELECT count(*) FROM crm_qev_verifications WHERE lower(email)=%s",(addr.lower(),)).fetchone()[0]==1;nocase_checks+=1
         local.commit()
         print(json.dumps({"qev_nocase_primary_key_checks":nocase_checks}),flush=True)
+        nocase_operation_checks=0
+        with admin.transaction():
+            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+            repo=QEVRepository(admin,dialect="postgresql")
+            sqrepo=QEVRepository(local)
+            stamp="2026-12-27 10:00:00"
+            due="2026-12-28 00:05:00"
+            addr="MiXeD-Operation@Example.Invalid"
+            other="mixed-operation@example.invalid"
+            both("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(?,?,?)",(addr,"queued",stamp))
+            for key,args in (
+                ("verification",(other,)),("badge_row",(other,)),("seed_before",(other,)),
+                ("recovery_original",(addr,)),("recovery_candidate_verdict",(addr,)),
+                ("due_target",(stamp,stamp,other)),
+            ):
+                assert dict(repo.query(key,*args).fetchone())==dict(sqrepo.query(key,*args).fetchone());nocase_operation_checks+=1
+            for key,args in (
+                ("mx_claim",(stamp,other)),
+                ("mx_result",("mx_retry","mx_dns_inconclusive",stamp,due,due,stamp,other)),
+                ("gate_queue_existing",(stamp,stamp,addr)),
+                ("mx_claim",(stamp,other)),
+                ("pause_queue",(due,stamp,addr)),
+                ("mx_claim",(stamp,other)),
+                ("budget_queue",(due,stamp,addr)),
+                ("mx_claim",(stamp,other)),
+                ("api_claim",(stamp,other)),
+                ("api_result",("passed","valid","fixture",1,0,0,0,None,stamp,due,None,None,stamp,other)),
+            ):
+                assert repo.query(key,*args).rowcount==sqrepo.query(key,*args).rowcount==1;nocase_operation_checks+=1
+                assert dict(repo.query("verification",other).fetchone())==dict(sqrepo.query("verification",other).fetchone());nocase_operation_checks+=1
+            # SQLite NOCASE folds ASCII only. Do not collapse distinct
+            # non-ASCII case variants or rewrite the paid audit key.
+            for address in ("Ä-case@example.invalid","ä-case@example.invalid"):
+                both("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(?,?,?)",(address,"queued",stamp))
+            for address in ("Ä-CASE@EXAMPLE.INVALID","ä-CASE@EXAMPLE.INVALID"):
+                assert dict(repo.query("verification",address).fetchone())==dict(sqrepo.query("verification",address).fetchone());nocase_operation_checks+=1
+            assert repo.query("verification","Ä-case@example.invalid").fetchone()["email"]!=repo.query("verification","ä-case@example.invalid").fetchone()["email"];nocase_operation_checks+=1
+            both("INSERT INTO crm_qev_api_audit(email,requested_at,result) VALUES(?,?,?)",(addr,stamp,"passed"))
+            assert not repo.query("attempts",other).fetchall() and not sqrepo.query("attempts",other).fetchall();nocase_operation_checks+=1
+            def statistics(r):
+                return [{k:v for k,v in dict(row).items() if k!="id"} for row in r.query("stats_results",stamp,due)]
+            assert statistics(repo)==statistics(sqrepo);nocase_operation_checks+=1
+            both("INSERT INTO customers(id,name,owner_user_id) VALUES(?,?,?)",("CASE-OUTBOX","CASE-OUTBOX",MS.ALEX_ID))
+            both("INSERT INTO email_outbox(id,customer_id,to_addr,status,created_at) VALUES(?,?,?,?,?)",("EML-CASE-OUTBOX","CASE-OUTBOX",other,"awaiting_approval",stamp))
+            assert other not in {r[0] for r in repo.query("seed_addresses",50)} and other not in {r[0] for r in sqrepo.query("seed_addresses",50)};nocase_operation_checks+=1
+        local.commit()
+        print(json.dumps({"qev_nocase_operation_checks":nocase_operation_checks}),flush=True)
     print(json.dumps({"prospect_score_checks":checks,"mapped_tables":report["ordinary_tables"],"production_rows":0,"external_calls":0}),flush=True)
 
 
