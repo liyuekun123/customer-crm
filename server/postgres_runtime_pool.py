@@ -24,6 +24,7 @@ ROLES={
     "p3_task_context_reader":"p3_task_claim",
     "p3_prospect_score":"p3_prospect",
     "p3_prospect_discovery":"p3_prospect",
+    "p3_qev_ledger":"p3_prospect",
     "p3_identity_reader":"p3_evidence",
     "p3_cdc_replica":"p3_cdc",
     "p3_budget_worker":"p3_budget","p3_budget_config":"p3_budget",
