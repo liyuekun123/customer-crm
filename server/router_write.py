@@ -1055,6 +1055,9 @@ def patch_customer_fields(cid: str, payload: CustomerFieldsIn):
                      list(after.values()) + [cid])
         if approval is not None:
             OPEN_GUARD.consume(conn,approval)
+        if after.get("status") == "不再开发":
+            import stopped_retained_research_cleanup as STOPPED
+            STOPPED.retire(conn,customer_id=cid)
         n = _diff(conn, "customers", cid, {k: before.get(k) for k in after}, after,
                   payload.reason or "客户资料维护")
         if after.get("status") == "样品/报价中":

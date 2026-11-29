@@ -378,6 +378,7 @@ def repair_false_contact_completion(conn, *,apply=False,limit=30):
                  t.processing_state='research_evidence_ready' AND t.is_send=0
              AND t.note LIKE '%Worker公开证据：%'
              AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
              AND NOT EXISTS (
                SELECT 1 FROM contacts ct WHERE ct.customer_id=t.customer_id
                  AND ct.verify_result='通过' AND ct.email_mx=1
@@ -726,6 +727,8 @@ def resume_paused_on_source_change(conn,*,limit=60,owner_user_id=None):
            JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open' AND t.task_type IN (?,?)
              AND t.processing_state='research_paused_no_new_evidence'
+             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
            """+owner_filter+"""
            ORDER BY t.id LIMIT ?""",
         (*TYPES,*((owner_user_id,) if owner_user_id else ()),
@@ -783,7 +786,7 @@ def resume_paused_on_periodic_due(conn,*,limit=5,owner_user_id=None,now=None):
           AND IFNULL(t.worker_state,'')<>'needs_human'
           AND IFNULL(t.claimed_by,'')=''
           AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
-          AND c.status NOT IN ('暂停','停止联系','不再开发','排除','禁联')
+          AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
         """+owner_filter+""" ORDER BY t.due_date,t.id LIMIT ?""",
         (*TYPES,stamp,*((owner_user_id,owner_user_id) if owner_user_id else ()),quota*3)).fetchall()
     changed=[]
@@ -838,6 +841,7 @@ def _recover_new_contact_evidence(conn):
            WHERE t.task_type=? AND t.status='open'
              AND t.processing_state='needs_human'
              AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
              AND (c.updated_at>t.last_worker_at
                 OR EXISTS(SELECT 1 FROM contacts ct
                    WHERE ct.customer_id=t.customer_id
@@ -864,6 +868,9 @@ def run_batch(*,limit=MAX_BATCH,searcher=None,site_research=None,
     output=[]
     try:
         import lanjing_obsolete_identity_cleanup as OBSOLETE
+        import stopped_retained_research_cleanup as STOPPED
+        retired=STOPPED.retire(conn,owner_user_id=owner_user_id)
+        if retired:conn.commit()
         # In multi-user mode the caller may request Alex-owned retained
         # evidence-only research. Never sweep/migrate every other employee's
         # records, infer a new sender or create outbound.

@@ -584,6 +584,11 @@ def prospect_summaries(conn,uid,*,limit:int=200,ids:str="",q:str="",
 
 
 HUMAN_ACTION_WHERE = """t.status='open' AND t.is_send=0
+       AND EXISTS (SELECT 1 FROM customers active_customer
+           WHERE active_customer.id=t.customer_id
+             AND IFNULL(active_customer.status,'') NOT IN ('不再开发','无效联系人','终止开发')
+             AND IFNULL(active_customer.excluded,0)=0
+             AND IFNULL(active_customer.merged_into,'')='')
        AND t.kind='action'
        AND IFNULL(t.note,'') NOT LIKE '【客户新回复待处理】%'
        AND IFNULL(t.processing_state,'') NOT IN (
