@@ -55,6 +55,13 @@ def _read(pathname:str,mtime_ns:int,size:int):
 
 
 def _source(path:Path):
+    from postgres_writer_source_versions import pinned_source
+    pinned,raw=pinned_source(path)
+    if pinned:
+        if raw is None:raise FileNotFoundError("Required local routed skill unavailable: "+str(path))
+        src=raw.decode("utf-8").replace("\r\n","\n").replace("\r","\n")
+        data=src.encode("utf-8")
+        return src,hashlib.sha256(data).hexdigest(),len(data)
     if not path.is_file():
         raise FileNotFoundError("Required local routed skill unavailable: "+str(path))
     st=path.stat()
@@ -196,6 +203,17 @@ def expert_references(task_name,manifest):
             "source_backed_sections":True,"model_delivery_mode":"expert_original_excerpt",
             "model_excerpt_bytes":len(excerpt.encode()),"model_excerpt_sha256":digest}))
     return out
+
+
+def source_paths(paths:dict):
+    """Exact file allowlist used by source_revision and routed assembly."""
+    for name,raw in paths.items():
+        path=Path(str(raw))
+        yield path
+        for filename in EXPERT_REFERENCE_SECTIONS.get(name,{}):
+            yield path.parent/"references"/filename
+        if name=="luoke_crm_maintain":
+            yield path.parent/"references/lanjing-legacy-knowledge-and-first-touch.md"
 
 
 def source_revision(paths:dict)->str:

@@ -10,11 +10,18 @@ PATH=Path(__file__).with_name("provider_product_identity.json")
 
 @functools.lru_cache(maxsize=8)
 def _load(mtime,size):
-    raw=PATH.read_bytes()
+    return _parse(PATH.read_bytes())
+
+def _parse(raw):
     data=json.loads(raw)
     return {(r["code"],r["cas"]):r for r in data["records"]},hashlib.sha256(raw).hexdigest()
 
 def _current():
+    from postgres_writer_source_versions import pinned_source
+    pinned,raw=pinned_source(PATH)
+    if pinned:
+        if raw is None:raise FileNotFoundError(str(PATH))
+        return _parse(raw)
     st=PATH.stat()
     return _load(st.st_mtime_ns,st.st_size)
 

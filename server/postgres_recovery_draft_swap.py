@@ -1,6 +1,7 @@
 """Private recovery transaction using original canonical rendering, synthetic copy only."""
 import json
 import os
+from contextlib import nullcontext
 from copy import deepcopy
 from postgres_recovery_draft_claim import GRANTS as CLAIM_GRANTS, read_admission, _stable
 from postgres_recovery_draft_preflight import RecoverySwapPort, inspect_port
@@ -49,23 +50,31 @@ GRANTS["provider_copy_yield"]={"SELECT":YIELD_FIELDS,"INSERT":YIELD_FIELDS,
     "UPDATE":",".join(YIELD_FIELDS.split(",")[2:])}
 
 def swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None,provider_fixture=None):
+    from postgres_writer_source_versions import SourceBundle
+    bundle=SourceBundle(knowledge) if writer_result is not None or provider_fixture is not None else None
+    with bundle.pin() if bundle else nullcontext():
+        return _swap_with_rejection(reader,writer,job_id,token=token,new_id=new_id,transport=transport,key=key,new_task_id=new_task_id,writer_result=writer_result,knowledge=knowledge,provider_fixture=provider_fixture,bundle=bundle)
+
+def _swap_with_rejection(reader,writer,job_id,*,token,new_id,transport,key,new_task_id,writer_result,knowledge,provider_fixture,bundle):
     from postgres_recovery_provider import CachedRejection,verified_completed
     try:
-        return _swap_fixture(reader,writer,job_id,token=token,new_id=new_id,transport=transport,key=key,new_task_id=new_task_id,writer_result=writer_result,knowledge=knowledge,provider_fixture=provider_fixture)
+        return _swap_fixture(reader,writer,job_id,token=token,new_id=new_id,transport=transport,key=key,new_task_id=new_task_id,writer_result=writer_result,knowledge=knowledge,provider_fixture=provider_fixture,bundle=bundle)
     except (FINAL.Rejected,CachedRejection) as exc:
         if provider_fixture is None:raise
         if isinstance(exc,CachedRejection):
-            return record_fixture_generation_failure(writer,job_id,token=token,reason="recovery_ai_copy_invalid",cached_digest=exc.digest)
+            with bundle.verify_current():
+                return record_fixture_generation_failure(writer,job_id,token=token,reason="recovery_ai_copy_invalid",cached_digest=exc.digest,bundle=bundle)
         # Only a completed, audited result can release a paid-generation
         # claim. Uncertain transport or database errors are not rejections.
         with writer.transaction(read_only=True) as c:
             claim=c.execute("SELECT snapshot FROM recovery_draft_claims WHERE job_id=%s AND claim_token=%s",(job_id,token)).fetchone()
             if not claim:raise RuntimeError("recovery_generation_claim_mismatch")
         proof=verified_completed(provider_fixture,job_id,token,claim[0]["customer_id"])
-        return record_fixture_generation_failure(writer,job_id,token=token,reason="recovery_ai_copy_invalid",
-            rejection=(proof["rejection_digest"],exc.outcome,"; ".join(exc.reasons)))
+        with bundle.verify_current():
+            return record_fixture_generation_failure(writer,job_id,token=token,reason="recovery_ai_copy_invalid",
+                rejection=(proof["rejection_digest"],exc.outcome,"; ".join(exc.reasons)),bundle=bundle)
 
-def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None,provider_fixture=None):
+def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_task_id=None,writer_result=None,knowledge=None,provider_fixture=None,bundle=None):
     # Fixed synthetic content, no caller-supplied AI evidence or arbitrary
     # creator. The canonical writer remains a separate integration blocker.
     if new_id is not None and (not isinstance(new_id,str) or not new_id.startswith("EML-fixture-swap-")):
@@ -83,15 +92,17 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
         with writer.transaction(read_only=True) as c:
             claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
             if not claim or claim[0]!=token or claim[1]!=_stable(before):raise RuntimeError("recovery_generation_claim_mismatch")
-        context,signals,history,legacy,copy_digest,prepared,copy_customer,copy_person,copy_model=prepare_copy_writer_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
-                                 contact=before["selected_contact_id"],as_of=before["job_updated_at"],knowledge=knowledge)
+        with bundle.verify_current():
+            context,signals,history,legacy,copy_digest,prepared,copy_customer,copy_person,copy_model=prepare_copy_writer_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
+                                     contact=before["selected_contact_id"],as_of=before["job_updated_at"],knowledge=knowledge)
+            bundle.check()
         # Original non-trial COPY strategy and fingerprint, with the
         # same active three-layer projection as the SQLite entrypoint.
         trace={}
         def provider(payload):
             if provider_fixture is None:return writer_result
             from postgres_recovery_provider import generate
-            return generate(provider_fixture,reader,writer,before,token,payload,copy_digest=copy_digest)
+            return generate(provider_fixture,reader,writer,before,token,payload,copy_digest=copy_digest,source_revision=bundle.revision)
         try:
             proposal=ADAPTER.generate_prepared(context,legacy,
                 legacy_provider=provider,engagement=lambda:signals,trace=trace)
@@ -99,7 +110,7 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
             if provider_fixture is not None and trace.get("three_layer_result_received"):
                 raise FINAL.Rejected(trace.get("three_layer_hard_errors") or [str(exc)],outcome="provider_copy_rejected") from exc
             raise RuntimeError("recovery_three_layer_fact_review_rejected") from exc
-    with writer.transaction() as c:
+    with bundle.verify_current() if bundle else nullcontext(), writer.transaction() as c:
         port=RecoverySwapPort(c)
         # Bound waits on the existing locks; the final fact fence itself is
         # NOWAIT. Any contention aborts this transaction, retaining the claim.
@@ -173,6 +184,7 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
             ai["metadata"]["writing_decision"]=proposal["writing_decision"]
             ai["metadata"]["three_layer_model_input_bytes"]=trace["three_layer_model_input_bytes"]
             ai["metadata"]["copy_context_digest"]=copy_digest
+            ai["metadata"]["writer_source_revision"]=bundle.revision
             for field in ("commercial_writing_review","buyer_product_decision","grounded_copy_evidence","subject_review"):
                 if field in trace:ai["metadata"][field]=trace[field]
             if provider_fixture is not None:
@@ -243,10 +255,11 @@ def _swap_fixture(reader,writer,job_id,*,token,new_id=None,transport,key,new_tas
         audit("email_outbox",new_id,"created",None,"awaiting_approval","synthetic atomic replacement","qev_contact_recovery_worker")
         if c.execute("DELETE FROM recovery_draft_claims WHERE job_id=%s AND claim_token=%s",(job_id,token)).rowcount!=1:
             raise RuntimeError("recovery_generation_claim_mismatch")
+        if bundle:bundle.check()
     return {"created":True,"new_email_id":new_id,"old_email_id":old["id"] if old else None,"task_id":task_id,"synthetic_fixture":True,
             "approved":False,"scheduled":False,"sent":False}
 
-def record_fixture_generation_failure(writer,job_id,*,token,reason,rejection=None,cached_digest=None):
+def record_fixture_generation_failure(writer,job_id,*,token,reason,rejection=None,cached_digest=None,bundle=None):
     """Only a known synthetic generation failure, never an unknown outcome.
 
     No timeout/connection error is accepted as evidence of a failed Provider
@@ -290,6 +303,7 @@ def record_fixture_generation_failure(writer,job_id,*,token,reason,rejection=Non
         if n!=1:raise RuntimeError("recovery_generation_failure_cas")
         if c.execute("DELETE FROM recovery_draft_claims WHERE job_id=%s AND claim_token=%s",(job_id,token)).rowcount!=1:
             raise RuntimeError("recovery_generation_claim_mismatch")
+        if bundle:bundle.check()
     return {"created":False,"state":"retry_wait","claim_released":True,"synthetic_fixture":True,"sent":False}
 
 

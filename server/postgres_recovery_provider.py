@@ -132,7 +132,7 @@ def verified_completed(fixture,job_id,token,customer_id):
                 raise RuntimeError("recovery_provider_cached_audit_unverified")
     return receipt
 
-def generate(fixture,reader,writer,snapshot,token,context,*,copy_digest):
+def generate(fixture,reader,writer,snapshot,token,context,*,copy_digest,source_revision):
     import email_ai_provider as A
     if type(fixture) is not Fixture or current() is not None:raise PermissionError("Explicit isolated Provider required")
     scope=Scope(fixture,reader,writer,snapshot,token)
@@ -144,7 +144,8 @@ def generate(fixture,reader,writer,snapshot,token,context,*,copy_digest):
     if not isinstance(rejection,str) or len(rejection)!=64:raise ValueError("Original COPY fingerprint required")
     from provider_audit_repository import ProviderAuditRepository
     import provider_efficiency_guard as EFF
-    digest=hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
+    if not isinstance(source_revision,str) or len(source_revision)!=64:raise ValueError("Writer source revision required")
+    digest=hashlib.sha256(json.dumps({"context":context,"source_revision":source_revision},sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
     base=fixture.root/"recovery_provider_claim_receipts"
     base.mkdir(mode=0o700,exist_ok=True)
     # Keep the input binding across proven quota-refused rearming.

@@ -486,9 +486,11 @@ def skill_status() -> dict[str, dict[str, Any]]:
     out = {}
     for key, raw in SKILL_PATHS.items():
         path = Path(raw)
+        from postgres_writer_source_versions import pinned_source
+        pinned,content=pinned_source(path)
         out[key] = {
             "path": raw,
-            "readable": path.is_file() and os.access(path, os.R_OK),
+            "readable": content is not None if pinned else path.is_file() and os.access(path, os.R_OK),
         }
     return out
 

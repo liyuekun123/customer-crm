@@ -744,6 +744,46 @@ def run(admin,root,source):
                             archive.execute("INSERT INTO knowledge_evidence(evidence_id,customer_identity_id,legacy_record_type,legacy_record_id,evidence_kind,observed_at,summary) VALUES('fixture-profile','KID:CUS-99999','customer','CUS-99999','company_profile',?,'Historical fixture profile')",(STAMP,))
                             archive.commit()
                         knowledge=HISTORY.IsolatedKnowledge(archive_path,root=root)
+                        # Source pinning uses actual bytes, not mtime/size caches.
+                        from postgres_writer_source_versions import SourceBundle,publication_lock,publish_private
+                        import provider_skill_retrieval as SKILLS
+                        skill_fixture=root/"fixture_skill.md"
+                        skill_fixture.write_text("original fixture")
+                        with patch.object(PRODUCT_ID,"PATH",identity_fixture),patch.object(FIRST.LBC,"SKILL_PATHS",{"foreign_trade_expert":str(skill_fixture)}):
+                            bundle=SourceBundle(knowledge)
+                            old_revision=PRODUCT_ID.revision()
+                            old_skill=SKILLS._source(skill_fixture)
+                            old_identity=identity_fixture.read_bytes()
+                            with bundle.pin():
+                                # Same-length file edit with restored mtime is
+                                # not a new version to a pinned invocation.
+                                original_stat=skill_fixture.stat()
+                                skill_fixture.write_text("modified fixture")
+                                os.utime(skill_fixture,ns=(original_stat.st_atime_ns,original_stat.st_mtime_ns))
+                                identity_fixture.write_text('{"records":[{"code":"FIXTURE","cas":"1","chemical_name":"Fixture","chemical_family":"Fixture","technical_identity_source":"fixture"}]}')
+                                assert SKILLS._source(skill_fixture)==old_skill;checks+=1
+                                assert PRODUCT_ID.revision()==old_revision and PRODUCT_ID.facts("FIXTURE","1")=={};checks+=1
+                                try:bundle.check()
+                                except RuntimeError as exc:assert str(exc)=="recovery_writer_context_changed";checks+=1
+                                else:raise AssertionError("Changed source version accepted")
+                            identity_fixture.write_bytes(old_identity)
+                            skill_fixture.write_text("original fixture")
+                            assert SourceBundle(knowledge).revision==bundle.revision;checks+=1
+                            with bundle.verify_current():
+                                candidate=root/"fixture_skill_next.md"
+                                candidate.write_text("modified fixture")
+                                try:publish_private(root,candidate,skill_fixture)
+                                except BlockingIOError:checks+=1
+                                else:raise AssertionError("Publication bypassed shared lock")
+                            publish_private(root,candidate,skill_fixture)
+                            assert SourceBundle(knowledge).revision!=bundle.revision;checks+=1
+                            skill_fixture.write_text("original fixture")
+                            journal=Path(str(archive_path)+"-wal")
+                            journal.touch()
+                            try:SourceBundle(knowledge)
+                            except RuntimeError as exc:assert str(exc)=="recovery_writer_archive_not_closed";checks+=1
+                            else:raise AssertionError("Live archive accepted")
+                            finally:journal.unlink()
                         DIRECTORY.ensure_schema(local)
                         local.execute("CREATE TABLE IF NOT EXISTS lanjing_company_configuration(company_id TEXT PRIMARY KEY,legal_name TEXT,display_name TEXT,sender_email TEXT,signature_brand TEXT,old_history_company TEXT,operational_status TEXT,created_at TEXT)")
                         local.execute("CREATE TABLE IF NOT EXISTS lanjing_history_links(lanjing_customer_id TEXT PRIMARY KEY,legacy_customer_id TEXT,shared_identity_id TEXT,verified_by TEXT,linked_at TEXT)")
@@ -1292,7 +1332,7 @@ def run(admin,root,source):
                         # Two additional clean synthetic customers, one with a
                         # real original QEV dependency, one with no task.
                         with admin.transaction():
-                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy"):
+                            for label in ("reuse-fixture","new-fixture","failed-fixture","provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy","provider-source-change"):
                                 admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,owner_user_id,tz) VALUES(%s,%s,%s,'usr_recovery_fixture','Asia/Shanghai')",(label,label,label+".example.invalid"))
                                 admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES(%s,%s,%s,'Fixture Buyer','Purchasing Manager','fixture','通过',1,%s)",(label+"-alt",label,addr(label,True),STAMP))
                                 admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(%s,'passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(addr(label,True),STAMP,STAMP))
@@ -1382,6 +1422,8 @@ def run(admin,root,source):
                             response_mode=["ok"]
                             def model_response(request):
                                 mock_calls.append(request.url.path)
+                                with publication_lock(root,exclusive=True):
+                                    pass
                                 with closing(PG.connect(root)) as observer:
                                     with observer.transaction():
                                         observer.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT")
@@ -1407,7 +1449,7 @@ def run(admin,root,source):
                                     stack.enter_context(patch.object(PRODUCT_ID,"PATH",identity_fixture))
                                     stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
                                     yield Fixture(root,ap,httpx.MockTransport(model_response))
-                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy"):
+                            for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy","provider-source-change"):
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                 response_mode[0]="unknown" if label=="provider-unknown" else "quota" if label=="provider-quota" else "layer_reject" if label=="provider-layer-reject" else "ok"
                                 def invoke(fixture):
@@ -1470,6 +1512,42 @@ def run(admin,root,source):
                                         permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                         assert invoke(fixture)["created"];checks+=1
                                         assert mock_calls[start:]==["/codex","/codex"];checks+=1
+                                    elif label=="provider-source-change":
+                                        import postgres_recovery_draft_swap as SWAP
+                                        original_generate=SWAP.ADAPTER.generate_prepared
+                                        original_bytes=identity_fixture.read_bytes()
+                                        candidate=root/"fixture_identity_next.json"
+                                        def changed_sources(*args,**kwargs):
+                                            result=original_generate(*args,**kwargs)
+                                            candidate.write_bytes(original_bytes+b" ")
+                                            publish_private(root,candidate,identity_fixture)
+                                            return result
+                                        with patch.object(SWAP.ADAPTER,"generate_prepared",side_effect=changed_sources):
+                                            try:invoke(fixture)
+                                            except RuntimeError as exc:assert str(exc)=="recovery_writer_context_changed";checks+=1
+                                            else:raise AssertionError("Stale source result persisted")
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        assert inspect_fixture_outcome(swap_pool,ids[label])["outcome"]=="claim_present_requires_reconciliation";checks+=1
+                                        try:invoke(fixture)
+                                        except RuntimeError as exc:assert str(exc)=="recovery_provider_input_changed";checks+=1
+                                        else:raise AssertionError("Changed source reused old receipt")
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        candidate.write_bytes(original_bytes)
+                                        publish_private(root,candidate,identity_fixture)
+                                        original_transition=R._transition
+                                        def blocked_publication(*args,**kwargs):
+                                            nonlocal checks
+                                            candidate.write_bytes(original_bytes+b" ")
+                                            try:publish_private(root,candidate,identity_fixture)
+                                            except BlockingIOError:checks+=1
+                                            else:raise AssertionError("Final transaction allowed source publication")
+                                            return original_transition(*args,**kwargs)
+                                        with patch.object(R,"_transition",side_effect=blocked_publication):
+                                            assert invoke(fixture)["created"];checks+=1
+                                        assert mock_calls[start:]==["/codex"];checks+=1
+                                        with admin.transaction():
+                                            row=admin.execute("SELECT ai_metadata_json FROM p3_prospect.email_outbox WHERE id=%s",("EML-fixture-swap-"+label,)).fetchone()
+                                            assert json.loads(row[0])["writer_source_revision"]==SourceBundle(knowledge).revision;checks+=1
                                     elif label=="provider-fence-busy":
                                         import postgres_writer_consistency as FENCE
                                         original_acquire=FENCE.acquire
