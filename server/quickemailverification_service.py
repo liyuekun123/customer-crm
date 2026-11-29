@@ -422,12 +422,20 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
     from qev_repository import QEVRepository
     repo=QEVRepository(conn)
+    import qev_durable_intents as INTENTS
+    return _gate_after_cooldown(conn,addr,customer_id=customer_id,contact_id=contact_id,now=now,
+        repo=repo,evidence=None,remember=lambda:INTENTS.remember(conn,addr,customer_id,contact_id))
+
+
+def _gate_after_cooldown(conn,addr,*,customer_id,contact_id,now,repo,evidence,remember):
+    """Original decision and writes; caller owns cooldown, transaction and intent path."""
+    if repo.conn is not conn or (evidence is not None and evidence.conn is not conn):
+        raise ValueError("QEV gate repository connection mismatch")
     row=repo.query("verification",addr).fetchone()
-    result,history_to_store=_gate_existing_decision(conn,addr,row,customer_id=customer_id,contact_id=contact_id,now=now)
+    result,history_to_store=_gate_existing_decision(conn,addr,row,customer_id=customer_id,contact_id=contact_id,now=now,repository=evidence)
     if result is not None:
         if history_to_store:
-            import qev_durable_intents as INTENTS
-            INTENTS.remember(conn,addr,customer_id,contact_id)
+            remember()
             _mark_historical(conn,addr,history_to_store,repository=repo)
         return result
     policy=attempt_policy(conn,addr,row,repository=repo)
@@ -435,8 +443,7 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
     if result is not None:return result
     # This intent survives a rollback of the caller's draft transaction.
     # The independent worker revalidates the contact before materializing it.
-    import qev_durable_intents as INTENTS
-    INTENTS.remember(conn,addr,customer_id,contact_id)
+    remember()
     if row:
         repo.query("gate_queue_existing",now,now,addr)
     else:

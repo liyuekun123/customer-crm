@@ -47,7 +47,7 @@ GRANTS = {
 }
 
 
-def install_fixture_role(admin, root, password):
+def install_fixture_role(admin, root, password, *, role=ROLE, grants=GRANTS):
     from psycopg import sql
     # Recheck the private cluster identity before any role/privilege mutation.
     root = Path(root).resolve()
@@ -60,14 +60,14 @@ def install_fixture_role(admin, root, password):
         raise RuntimeError("Unexpected rehearsal administrator identity")
     with admin.transaction():
         admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Identifier(ROLE), sql.Literal(password)))
-        admin.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(sql.Identifier(SCHEMA), sql.Identifier(ROLE)))
-        for table, operations in GRANTS.items():
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
+        admin.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(sql.Identifier(SCHEMA), sql.Identifier(role)))
+        for table, operations in grants.items():
             for operation, columns in operations.items():
                 clause = (sql.SQL(" ({})").format(sql.SQL(",").join(map(sql.Identifier, columns.split(","))))
                           if columns else sql.SQL(""))
                 admin.execute(sql.SQL("GRANT {}{} ON {} TO {}").format(
-                    sql.SQL(operation), clause, sql.Identifier(SCHEMA, table), sql.Identifier(ROLE)))
+                    sql.SQL(operation), clause, sql.Identifier(SCHEMA, table), sql.Identifier(role)))
 
 
 def run(admin, root, source):

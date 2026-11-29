@@ -39,13 +39,26 @@ REQUIREMENTS={
 
 def missing_prerequisites(conn,worker):
     require_transaction(conn)
-    if worker not in REQUIREMENTS:
+    if worker=="qev_gate":
+        # Narrow gate contract, not full QEV Worker readiness.
+        from postgres_qev_gate import READS
+        requirements=(
+            ("crm_qev_verifications","SELECT",None),
+            ("crm_qev_verifications","INSERT",("email","status","next_due_at","updated_at","reason","checked_at")),
+            ("crm_qev_verifications","UPDATE",("status","next_due_at","updated_at","reason","checked_at")),
+            ("crm_qev_api_audit","SELECT",("id","email","result","reason","requested_at","status_code")),
+            ("crm_qev_api_evidence","SELECT",("audit_id","provider_verdict","technical_error","completed_at")),
+            *((table,"SELECT",tuple(cols.split(","))) for table,cols in READS.items()),
+        )
+    elif worker in REQUIREMENTS:
+        requirements=REQUIREMENTS[worker]
+    else:
         raise ValueError("Unknown worker prerequisite inventory")
     identity=conn.execute("SELECT session_user::text,current_user::text,current_setting('transaction_read_only')").fetchone()
     if identity[0]!=identity[1] or identity[2]!="on":
         raise RuntimeError("Worker prerequisite inventory requires an unchanged read-only session")
     missing=[]
-    for table,operation,columns in REQUIREMENTS[worker]:
+    for table,operation,columns in requirements:
         oid=conn.execute("SELECT pg_catalog.to_regclass(%s)::oid",(table,)).fetchone()[0]
         if oid is None:
             missing.append((table,"MISSING_RELATION",None))

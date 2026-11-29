@@ -64,12 +64,11 @@ def drain(conn,limit=200):
     return _commit_and_remove(conn.commit,done)
 
 
-def _process_batch(conn,root,limit,*,repository):
+def _process_batch(conn,root,limit,*,repository,pg_evidence=None):
     """Original batch processing; caller owns commit and file consumption.
 
-    Full gate replay remains SQLite-only until the PG evidence/write role
-    contract is integrated. Never discard a valid intent on an unsupported
-    backend.
+    PG replay requires the explicit isolated evidence role. Never discard
+    a valid intent on an unsupported backend.
     """
     import quickemailverification_service as Q
     if repository.conn is not conn:raise ValueError("Intent repository connection mismatch")
@@ -79,14 +78,22 @@ def _process_batch(conn,root,limit,*,repository):
         try:
             d=json.loads(path.read_text())
             addr=_current_intent_address(conn,d,repository=repository)
-            if addr:
-                if repository.index:
-                    raise NotImplementedError("PostgreSQL durable intent gate not integrated")
-                Q.gate(conn,addr,customer_id=d["customer_id"],contact_id=d["contact_id"],lane="durable_intent_replay")
-            done.append(path)
         except (ValueError,KeyError,TypeError,OSError):
             # Retain malformed/unreadable intent for investigation.
             continue
+        if addr and repository.index:
+            if pg_evidence is None:
+                raise NotImplementedError("PostgreSQL durable intent gate not integrated")
+            from postgres_qev_gate import _replay_gate
+            # Gate failures are not malformed files. Abort the transaction,
+            # preserving all intents rather than committing a partial batch.
+            _replay_gate(conn,addr,d["customer_id"],d["contact_id"],repo=repository,evidence=pg_evidence,root=root)
+        elif addr:
+            try:
+                Q.gate(conn,addr,customer_id=d["customer_id"],contact_id=d["contact_id"],lane="durable_intent_replay")
+            except (ValueError,KeyError,TypeError,OSError):
+                continue
+        done.append(path)
     return done
 
 
