@@ -49,6 +49,15 @@ GRANTS["crm_users"]="id,username,role,status,display_name"
 GRANTS["lanjing_generic_prewrite_reviews"]="customer_id,recipient,started_at,deadline_date,base_research_attempts,state,updated_at"
 GRANTS["provider_call_audit"]="customer_id,task_name,started_at,status,receipt_source,receipt_id"
 GRANTS["provider_copy_yield"]="customer_id,task_name,evidence_hash,last_outcome,reason,rejected_count,last_attempt_at,next_retry_at"
+# Original V3 first-touch readiness needs these fixed source projections.
+GRANTS["tasks"]+=",action,opportunity_id"
+GRANTS["customers"]+=",name"
+GRANTS["prospect_candidates"]+=",buyer_fit,country_validation_status"
+GRANTS["prospect_evidence"]+=",source_title,confidence,provenance,metadata_json"
+GRANTS["crm_prospect_research_snapshots"]="customer_id,snapshot_json"
+GRANTS["prospect_product_matches"]="id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at"
+GRANTS["discovery_products"]="product_code,category,exact_keywords_json,generic_keywords_json,application_keywords_json,buyer_type_keywords_json,negative_keywords_json,is_active,created_at,updated_at"
+GRANTS["discovery_source_registry"]="id,source_type,source_name,entry_url,country,provider_type,is_enabled,is_public,source_only,priority"
 PREWRITE_WRITES={"INSERT":GRANTS["lanjing_generic_prewrite_reviews"],"UPDATE":"state,updated_at"}
 GRANTS["channel_accounts"]="id,company_id,channel,address_normalized,enabled,verification_status"
 GRANTS["user_channel_bindings"]="user_id,account_id,permission,active"
@@ -90,9 +99,9 @@ class ProcurementReadPort(PromotionRepository):
     def _lookup(self,key,*args):
         self.port.identity._check()
         projections={"procurement_row":"crm_procurement_research","procurement_contacts":"contacts",
-                     "official_accepted_contact":"prospect_contacts","post_existing_tasks":"tasks","post_email_outbox":"email_outbox","post_whatsapp_outbox":"whatsapp_outbox"}
+                     "official_accepted_contact":"prospect_contacts","post_existing_tasks":"tasks","post_email_outbox":"email_outbox","post_whatsapp_outbox":"whatsapp_outbox","post_candidate":"prospect_candidates","post_customer":"customers"}
         allowed={"post_link_table","post_link","procurement_customer_source","procurement_held_tasks",
-                 "procurement_post","procurement_business_block","official_named_pages","post_inbound","post_inbound_events","post_communication",*projections}
+                 "procurement_post","procurement_business_block","official_named_pages","post_inbound","post_inbound_events","post_communication","category_pages","shared_source_table","shared_source_rows","shared_stored",*projections}
         if key not in allowed:raise PermissionError("Procurement read-only query required")
         if key=="post_link_table":
             if args[0] not in ("prospect_candidates","crm_procurement_research","crm_qev_verifications"):
@@ -101,7 +110,15 @@ class ProcurementReadPort(PromotionRepository):
         sql=QUERIES[key][1]
         if key in projections:sql=sql.replace("SELECT *","SELECT "+GRANTS[projections[key]],1)
         return self.port._read(sql,*args)
-    def _query(self,key,*args):return self._lookup(key,*args)
+    def _query(self,key,*args):
+        from prospect_score_repository import QUERIES as SCORE
+        projections={"candidate":"prospect_candidates","matches":"prospect_product_matches","active_code":"discovery_products"}
+        if key in (*projections,"original_pages","semantic_verdict"):
+            self.port.identity._check()
+            sql=SCORE[key][1]
+            if key in projections:sql=sql.replace("SELECT *","SELECT "+GRANTS[projections[key]],1)
+            return self.port._read(sql,*args)
+        return self._lookup(key,*args)
 
 
 class GenericPrewriteRequired(NotImplementedError):
@@ -166,7 +183,12 @@ class RecoveryDraftPort(PurposeEvidence):
         from provider_audit_repository import ProviderAuditRepository
         return ProviderAuditRepository(self.conn,dialect="postgresql")
     def approval_store(self):
-        return PostgresApprovalRepository(self.conn)
+        if not hasattr(self,"_approval_store"):self._approval_store=PostgresApprovalRepository(self.conn)
+        return self._approval_store
+    def first_touch_customer(self,cid):
+        return self._read("SELECT "+GRANTS["customers"]+" FROM customers WHERE id=%s",cid).fetchone()
+    def product_research_snapshot(self,cid):
+        return self._read("SELECT snapshot_json FROM crm_prospect_research_snapshots WHERE customer_id=%s",cid).fetchone()
     def active_first_touch_draft(self,cid):
         return self._read("""SELECT id,status FROM email_outbox WHERE customer_id=%s
           AND status NOT IN ('sent','sent_archive_failed','cancelled') AND NOT (
@@ -237,6 +259,11 @@ class GenericPrewritePort(RecoveryDraftPort):
 class RecoveryClaimPort(RecoveryDraftPort):
     evidence_type=RecoveryClaimEvidence
     read_only="off"
+    def claim_first_touch(self,cid,tid,token,stamp,snapshot):
+        self.identity._check()
+        from psycopg.types.json import Jsonb
+        return self.conn.execute("SELECT claim_ordinary_first_touch(%s,%s,%s,%s,%s)",(cid,tid,token,stamp,Jsonb(snapshot))).fetchone()[0]
+
 
 
 class RecoverySwapPort(RecoveryClaimPort):

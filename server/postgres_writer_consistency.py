@@ -25,7 +25,7 @@ def relations(conn,schema):
 def fingerprint(names):
     return hashlib.sha256("\n".join(names).encode()).hexdigest()
 
-def install(conn,schema,*,owner,grantee):
+def install(conn,schema,*,owner,grantee,claim_grantee=None):
     """Offline candidate DDL; caller owns the private migration transaction."""
     from psycopg import sql
     from postgres_rehearsal_adapter import require_transaction
@@ -47,8 +47,9 @@ def install(conn,schema,*,owner,grantee):
     # The definer has lock privilege, not the application login. No
     # caller-controlled SQL, table name or lock mode is accepted.
     conn.execute(sql.SQL("GRANT UPDATE ON TABLE {} TO {}").format(tables,ident(owner)))
+    roles=(grantee,) if claim_grantee is None else (grantee,claim_grantee)
     body="""BEGIN
-      IF session_user::text <> """+sql.Literal(grantee).as_string(conn)+""" OR
+      IF session_user::text NOT IN ("""+sql.SQL(",").join(map(sql.Literal,roles)).as_string(conn)+""") OR
          current_setting('transaction_read_only') <> 'off' OR
          current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'writer fence role or transaction denied' USING ERRCODE='42501';
@@ -60,7 +61,8 @@ def install(conn,schema,*,owner,grantee):
     conn.execute(sql.SQL("CREATE FUNCTION {}() RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog,pg_temp AS {}").format(fn,sql.Literal(body)))
     conn.execute(sql.SQL("ALTER FUNCTION {}() OWNER TO {}").format(fn,ident(owner)))
     conn.execute(sql.SQL("REVOKE ALL ON FUNCTION {}() FROM PUBLIC").format(fn))
-    conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {}() TO {}").format(fn,ident(grantee)))
+    for role in roles:
+        conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {}() TO {}").format(fn,ident(role)))
 
 def acquire(conn):
     from postgres_rehearsal_adapter import require_transaction

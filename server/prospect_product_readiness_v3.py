@@ -104,10 +104,10 @@ def is_category_only_hold(candidate):
     reason=reason.strip()
     return reason in {"缺少产品匹配证据","缺少具体产品匹配或已核实的官网业务类别证据"}
 
-def research_only_admission(conn,customer_id):
-    row=conn.execute("SELECT snapshot_json FROM crm_prospect_research_snapshots WHERE customer_id=?",(customer_id,)).fetchone()
+def research_only_admission(conn,customer_id,*,repository=None):
+    row=repository.product_research_snapshot(customer_id) if repository else conn.execute("SELECT snapshot_json FROM crm_prospect_research_snapshots WHERE customer_id=?",(customer_id,)).fetchone()
     if row and (obj(row["snapshot_json"]).get("product_admission_v3") or {}).get("research_only") is True:return True
-    customer=conn.execute("SELECT notes FROM customers WHERE id=?",(customer_id,)).fetchone()
+    customer=repository.first_touch_customer(customer_id) if repository else conn.execute("SELECT notes FROM customers WHERE id=?",(customer_id,)).fetchone()
     return bool(customer and str(customer["notes"] or "").startswith("Prospect Discovery 官网类别证据入库（继续背调）；"))
 
 def offer_context(conn,candidate,*,repository=None,catalogue_repository=None):

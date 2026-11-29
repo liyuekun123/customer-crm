@@ -74,15 +74,20 @@ def v2_review_required(cid):
     import prospect_research_v2_worker as B
     return B._enabled() and B.cohort_allows(cid)
 
-def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False):
-    c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
+def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False,repository=None):
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort
+        if type(repository) not in (RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort) or repository.conn is not conn or allow_recovery or allow_claimed:
+            raise PermissionError("Isolated ordinary first-touch state required")
+    repo=repository.procurement if repository else None
+    c=repository.first_touch_customer(cid) if repository else conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
     if not c:return {"state":"missing_customer","eligible":False}
     if c["excluded"] or c["merged_into"]:return {"state":"excluded_or_merged","eligible":False}
-    if inbound(conn,cid):return {"state":"reply_received","eligible":False}
-    boxes=outboxes(conn,cid)
+    if inbound(conn,cid,repository=repo):return {"state":"reply_received","eligible":False}
+    boxes=outboxes(conn,cid,repository=repo)
     if any(x.get("sent_at") or x.get("status") in {"sent","sent_archive_failed"} for _,x in boxes):
         return {"state":"sent","eligible":False}
-    if communication(conn,cid):return {"state":"existing_communication","eligible":False}
+    if communication(conn,cid,repository=repo):return {"state":"existing_communication","eligible":False}
     if boxes:
         if len(boxes)>1:return {"state":"multiple_outbox_history","eligible":False}
         channel,row=boxes[0];status=row["status"]
@@ -91,20 +96,20 @@ def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False):
         elif status in {"failed","cancelled","rejected"}:label="outbox_terminal_review"
         else:label="outbox_review"
         return {"state":label,"eligible":False,"outbox_id":row["id"],"channel":channel,"outbox_status":status}
-    guard=CLS.automatic_outreach_guard(conn,cid)
+    guard=CLS.automatic_outreach_guard(conn,cid,repository=repository.lifecycle if repository else None)
     if not guard["allowed"]:return {"state":"lifecycle_blocked","eligible":False,"reason":guard["blocked"]}
-    if PRODUCT.research_only_admission(conn,cid) or v2_review_required(cid):
+    if PRODUCT.research_only_admission(conn,cid,repository=repository) or v2_review_required(cid):
         return {"state":"research_or_human_review_required","eligible":False}
     import prospect_post_promotion_v3 as POST
-    if POST.enabled() and not POST.evidence(conn,cid)["ready"]:
+    if POST.enabled() and not POST.evidence(conn,cid,repository=repo)["ready"]:
         return {"state":"business_evidence_review","eligible":False}
     import prospect_procurement_first_v3 as PROCUREMENT_STAGE
     if PROCUREMENT_STAGE.enabled():
-        procurement=PROCUREMENT_STAGE.assessment(conn,cid)
+        procurement=PROCUREMENT_STAGE.assessment(conn,cid,repository=repo,evidence=repository.identity if repository else None)
         if procurement["scoped"] and not procurement["ready"]:
             return {"state":"procurement_research_wait","eligible":False,
                     "procurement_state":procurement["state"],"next_due_at":procurement.get("next_due_at")}
-    ts=tasks(conn,cid)
+    ts=tasks(conn,cid,repository=repo)
     if len(ts)>1:return {"state":"duplicate_initial_tasks","eligible":False}
     if ts:
         t=ts[0]
@@ -116,7 +121,9 @@ def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False):
             return {"state":"leased","eligible":False,"task_id":t["id"]}
         if t["processing_state"]=="deferred" and str(t["next_worker_at"] or "")>now_str():
             return {"state":"retry_scheduled","eligible":False,"task_id":t["id"]}
-        gate=GATE.current_gate(conn,t["id"])
+        if repository and repository.open_task_gate(t["id"]):
+            return {"state":"gate_recovery","eligible":False,"task_id":t["id"]}
+        gate=None if repository else GATE.current_gate(conn,t["id"])
         if gate:
             recovery=GATE.recovery_state(gate)
             # Existing recovery worker owns all unresolved gates.
@@ -132,12 +139,22 @@ def claim(conn,cid,tid,*,allow_recovery=False,allow_claimed=False):
         result=state(conn,cid,task_id=tid,allow_recovery=allow_recovery,allow_claimed=allow_claimed)
         if not result["eligible"] or result["state"]!="task_ready":
             conn.rollback();return result
-        changed=conn.execute("""UPDATE tasks SET processing_state='prospect_draft_running',updated_at=?
-            WHERE id=? AND customer_id=? AND status='open' AND is_send=1""",(now_str(),tid,cid)).rowcount
+        changed=claim_transition(conn,cid,tid)
         conn.commit()
         return {"state":"claimed","eligible":bool(changed)}
     except Exception:
         conn.rollback();raise
+
+def claim_transition(conn,cid,tid,*,repository=None,token=None,snapshot=None):
+    """Original running-state transition; caller owns admission transaction."""
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryClaimPort
+        if type(repository) is not RecoveryClaimPort or repository.conn is not conn or not token:
+            raise PermissionError("Explicit ordinary claim transaction required")
+        return repository.claim_first_touch(cid,tid,token,now_str(),snapshot)
+    return conn.execute("""UPDATE tasks SET processing_state='prospect_draft_running',updated_at=?
+        WHERE id=? AND customer_id=? AND status='open' AND is_send=1""",(now_str(),tid,cid)).rowcount
+
 
 def recheck_claim(conn,customer,contact,tid,*,channel="email"):
     """Caller holds write lock; no stale recipient/owner, reply or duplicate."""

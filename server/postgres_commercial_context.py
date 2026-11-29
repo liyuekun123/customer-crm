@@ -1,6 +1,6 @@
 """Isolated original Layer-1 context port; no generic SQL translation or writes."""
 import os
-from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoverySwapPort
+from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoverySwapPort,RecoveryClaimPort
 from prospect_score_repository import ProspectScoreRepository
 import ai_commercial_context_service as CONTEXT
 import ai_sales_draft_service as SALES
@@ -58,7 +58,7 @@ QUERIES={
 
 class ContextPort:
     def __init__(self,conn,*,base=None):
-        if base is not None and (type(base) is not RecoverySwapPort or base.conn is not conn):raise PermissionError("Invalid writer context transaction")
+        if base is not None and (type(base) not in (RecoverySwapPort,RecoveryClaimPort) or base.conn is not conn):raise PermissionError("Invalid writer context transaction")
         self.base=base or RecoveryDraftPort(conn)
         self.conn=conn
         self.identity_store=self.base.identity_store

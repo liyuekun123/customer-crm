@@ -32,8 +32,8 @@ class IsolatedKnowledge:
 class HistoryPort:
     dialect="postgresql"
     def __init__(self,base):
-        from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoverySwapPort
-        if type(base) not in (RecoveryDraftPort,RecoverySwapPort):raise PermissionError("History role required")
+        from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoverySwapPort,RecoveryClaimPort
+        if type(base) not in (RecoveryDraftPort,RecoverySwapPort,RecoveryClaimPort):raise PermissionError("History role required")
         self.base=base;self.conn=base.conn
         for t in READS:base._relation(t)
     def company_sender(self):return self.base._read("SELECT sender_email FROM lanjing_company_configuration WHERE company_id='LANJING'").fetchone()

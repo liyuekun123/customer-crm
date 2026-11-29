@@ -22,6 +22,27 @@ TABLE="recovery_draft_claims"
 FIELDS="job_id,customer_id,owner_user_id,claim_token,claimed_at,snapshot"
 GRANTS={t:{"SELECT":cols} for t,cols in READS.items()}
 GRANTS[TABLE]={"SELECT":FIELDS,"INSERT":FIELDS}
+ORDINARY_TABLE="ordinary_first_touch_claims"
+ORDINARY_FIELDS="task_id,customer_id,owner_user_id,contact_id,claim_token,claimed_at,snapshot"
+ORDINARY_CONTRACT=[{"name":n,"type":"jsonb" if n=="snapshot" else "text","pk":int(n=="task_id"),"notnull":True} for n in ORDINARY_FIELDS.split(",")]
+GRANTS[ORDINARY_TABLE]={"SELECT":ORDINARY_FIELDS}
+# Both claim lanes share customer uniqueness and capacity under the same lock.
+from postgres_commercial_context import READS as CONTEXT_READS
+for table,cols in CONTEXT_READS.items():
+    ops=GRANTS.setdefault(table,{})
+    if "SELECT" not in ops:ops["SELECT"]=cols
+    elif ops["SELECT"] is not None:ops["SELECT"]=",".join(dict.fromkeys((ops["SELECT"]+","+cols).split(",")))
+
+def customer_claimed(conn,cid):
+    return bool(conn.execute("""SELECT 1 FROM recovery_draft_claims WHERE customer_id=%s
+        UNION ALL SELECT 1 FROM ordinary_first_touch_claims WHERE customer_id=%s LIMIT 1""",(cid,cid)).fetchone())
+
+def occupied_claims(conn,mode,owner):
+    return conn.execute("""SELECT count(*) FROM (
+        SELECT owner_user_id FROM recovery_draft_claims UNION ALL
+        SELECT owner_user_id FROM ordinary_first_touch_claims) AS claims
+        WHERE (%s='company' OR owner_user_id=%s)""",(mode,owner)).fetchone()[0]
+
 # Technical contract for the private rehearsal, not a production migration.
 CONTRACT=[{"name":n,"type":"jsonb" if n=="snapshot" else "bigint" if n=="job_id" else "text",
            "pk":int(n=="job_id"),"notnull":True} for n in FIELDS.split(",")]
@@ -64,8 +85,7 @@ def claim_isolated(reader,writer,job_id,*,transport,key):
         approval=PostgresApprovalRepository(c)
         approval.lock()
         port.qev_repo.admission_lock()
-        if c.execute("SELECT 1 FROM recovery_draft_claims WHERE job_id=%s OR customer_id=%s",
-                     (job_id,before["customer_id"])).fetchone():
+        if customer_claimed(c,before["customer_id"]):
             raise RuntimeError("recovery_generation_claim_exists")
         after=inspect_port(port,job_id,admission=True,approval=approval,
             receipt_fn=lambda conn,uid,eid:receipts[(uid,eid)])
@@ -74,8 +94,7 @@ def claim_isolated(reader,writer,job_id,*,transport,key):
         if not approval.configured():
             raise RuntimeError("recovery_generation_capacity_config_required")
         mode=approval.config()["modes"]["email"]
-        count=c.execute("""SELECT count(*) FROM recovery_draft_claims
-            WHERE (%s='company' OR owner_user_id=%s)""",(mode,after["owner_user_id"])).fetchone()[0]
+        count=occupied_claims(c,mode,after["owner_user_id"])
         if count>=after["approval_remaining"]:
             raise RuntimeError("recovery_generation_capacity_claimed")
         n=c.execute("""INSERT INTO recovery_draft_claims

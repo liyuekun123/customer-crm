@@ -63,7 +63,7 @@ def missing_prerequisites(conn,worker):
             for table,ops in GRANTS.items() for operation,cols in ops.items())
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
-    elif worker in ("qev_draft_claim","qev_draft_swap"):
+    elif worker in ("qev_draft_claim","qev_draft_swap","ordinary_first_touch_claim"):
         if worker=="qev_draft_swap":
             from postgres_recovery_draft_swap import GRANTS
         else:
@@ -74,7 +74,9 @@ def missing_prerequisites(conn,worker):
             return [("lock_approval_runtime","EXECUTE",None)]
         if worker=="qev_draft_swap" and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.allocate_display_id(text)')::oid,'EXECUTE'),false)").fetchone()[0]:
             return [("allocate_display_id","EXECUTE",None)]
-        if worker=="qev_draft_swap" and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.lock_recovery_writer_facts()')::oid,'EXECUTE'),false)").fetchone()[0]:
+        if worker=="ordinary_first_touch_claim" and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.claim_ordinary_first_touch(text,text,text,text,jsonb)')::oid,'EXECUTE'),false)").fetchone()[0]:
+            return [("claim_ordinary_first_touch","EXECUTE",None)]
+        if worker in ("qev_draft_swap","ordinary_first_touch_claim") and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.lock_recovery_writer_facts()')::oid,'EXECUTE'),false)").fetchone()[0]:
             return [("lock_recovery_writer_facts","EXECUTE",None)]
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)

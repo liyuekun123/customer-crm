@@ -41,6 +41,14 @@ def run(admin,root,source):
             owner_user_id text NOT NULL,claim_token text NOT NULL UNIQUE,
             claimed_at text NOT NULL,snapshot jsonb NOT NULL)""")
     contract["recovery_draft_claims"]=CLAIM_CONTRACT
+    from postgres_recovery_draft_claim import ORDINARY_CONTRACT
+    with admin.transaction():
+        admin.execute("""CREATE TABLE p3_prospect.ordinary_first_touch_claims(
+            task_id text PRIMARY KEY NOT NULL REFERENCES p3_prospect.tasks(id),
+            customer_id text NOT NULL UNIQUE REFERENCES p3_prospect.customers(id),
+            owner_user_id text NOT NULL,contact_id text NOT NULL REFERENCES p3_prospect.contacts(id),
+            claim_token text NOT NULL UNIQUE,claimed_at text NOT NULL,snapshot jsonb NOT NULL)""")
+    contract["ordinary_first_touch_claims"]=ORDINARY_CONTRACT
     password=secrets.token_urlsafe(32)
     from postgres_recipient_purpose_evidence import READS as PURPOSE_READS
     grants=deepcopy(GRANTS)
@@ -579,7 +587,42 @@ def run(admin,root,source):
                     contract["display_id_counters"]=ID_CONTRACT
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
-                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role)
+                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role)
+                    admin.execute("CREATE ROLE p3_ordinary_claim_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
+                    admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_ordinary_claim_guard")
+                    admin.execute("GRANT SELECT(id,customer_id,status,is_send,processing_state,updated_at,note,opportunity_id,lease_until,next_worker_at),UPDATE(processing_state,updated_at) ON p3_prospect.tasks TO p3_ordinary_claim_guard")
+                    admin.execute("GRANT SELECT(id,owner_user_id,excluded,merged_into) ON p3_prospect.customers TO p3_ordinary_claim_guard")
+                    admin.execute("GRANT SELECT(id,customer_id,is_do_not_send) ON p3_prospect.contacts TO p3_ordinary_claim_guard")
+                    admin.execute("GRANT SELECT(customer_id) ON p3_prospect.recovery_draft_claims TO p3_ordinary_claim_guard")
+                    admin.execute("GRANT SELECT(customer_id),INSERT ON p3_prospect.ordinary_first_touch_claims TO p3_ordinary_claim_guard")
+                    admin.execute("GRANT EXECUTE ON FUNCTION p3_prospect.lock_approval_runtime() TO p3_ordinary_claim_guard")
+                    definer(admin,SCHEMA,"claim_ordinary_first_touch","cid text,tid text,token text,stamp text,proof jsonb","integer", """DECLARE changed integer;
+                    BEGIN
+                        IF session_user::text <> 'p3_qev_draft_claim' OR current_setting('transaction_read_only') <> 'off'
+                           OR current_setting('transaction_isolation') <> 'read committed'
+                           OR token !~ '^[0-9a-f]{64}$' OR proof->>'task_id' IS DISTINCT FROM tid
+                           OR proof->>'customer_id' IS DISTINCT FROM cid
+                           OR proof->>'context_hash' IS NULL OR proof->>'source_revision' IS NULL
+                        THEN RAISE EXCEPTION 'ordinary claim identity denied' USING ERRCODE='42501'; END IF;
+                        PERFORM lock_approval_runtime();
+                        IF EXISTS(SELECT 1 FROM recovery_draft_claims WHERE customer_id=cid)
+                           OR EXISTS(SELECT 1 FROM ordinary_first_touch_claims WHERE customer_id=cid)
+                        THEN RETURN 0; END IF;
+                        UPDATE tasks SET processing_state='prospect_draft_running',updated_at=stamp
+                         WHERE id=tid AND customer_id=cid AND status='open' AND is_send=1
+                           AND opportunity_id IS NULL AND note IS NOT DISTINCT FROM proof->>'task_note'
+                           AND updated_at IS NOT DISTINCT FROM proof->>'task_updated_at'
+                           AND COALESCE(processing_state,'') NOT IN ('prospect_quota_wait','needs_human','loop_frozen','prospect_draft_running','awaiting_approval','awaiting_email_approval','awaiting_whatsapp_approval','provider_paused')
+                           AND (lease_until IS NULL OR lease_until<=stamp)
+                           AND NOT (COALESCE(processing_state,'')='deferred' AND COALESCE(next_worker_at,'')>stamp)
+                           AND EXISTS(SELECT 1 FROM customers WHERE id=cid AND owner_user_id=proof->>'owner_user_id' AND excluded=0 AND merged_into IS NULL)
+                           AND EXISTS(SELECT 1 FROM contacts WHERE id=proof->>'contact_id' AND customer_id=cid AND is_do_not_send=0);
+                        GET DIAGNOSTICS changed=ROW_COUNT;
+                        IF changed<>1 THEN RETURN 0; END IF;
+                        INSERT INTO ordinary_first_touch_claims(task_id,customer_id,owner_user_id,contact_id,claim_token,claimed_at,snapshot)
+                        VALUES(tid,cid,proof->>'owner_user_id',proof->>'contact_id',token,stamp,proof);
+                        RETURN 1;
+                    END""","p3_ordinary_claim_guard",(claim_role,))
                     admin.execute("CREATE POLICY fixture_swap_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK((id LIKE 'EML-fixture-swap-%' OR id ~ '^EML-[0-9]+$') AND ai_provider='fixture' AND "+eligible+")")
                     for table in ("email_outbox","whatsapp_outbox","customers","crm_users"):
                         admin.execute("CREATE TRIGGER budget_lock BEFORE INSERT OR UPDATE OR DELETE ON p3_prospect."+table+" FOR EACH STATEMENT EXECUTE FUNCTION p3_prospect.serialize_occupancy()")
@@ -1402,6 +1445,99 @@ def run(admin,root,source):
                             with admin.transaction():
                                 assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
                                 admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,))
+                        # Claim an actual original V3 task, with source-linked
+                        # buyer and business evidence, not a recovery job.
+                        from postgres_ordinary_first_touch_claim import claim_isolated as ordinary_claim
+                        import prospect_first_touch_v3 as FT
+                        import prospect_post_promotion_v3 as POST
+                        candidate="ordinary-prospect"
+                        tid="ordinary-first-task"
+                        both("UPDATE customers SET name='Fixture Polymers Ltd',country='India',source_primary='Prospect Discovery',source_ref=? WHERE id=?",(candidate,cid))
+                        both("INSERT INTO prospect_candidates(id,company_name,domain,country,country_validation_status,buyer_fit,crm_customer_id,discovery_status) VALUES(?,'Fixture Polymers Ltd',?,'India','confirmed','target_buyer',?,'promoted_to_crm')",(candidate,cid+".example.invalid",cid))
+                        both("UPDATE contacts SET name=NULL,role='Purchasing Department',source=?,verify_note=?,notes=? WHERE id=?",("External Agent API:public_procurement_research:https://"+cid+".example.invalid/contact","公开名录采购部门邮箱MX技术通过","证据等级：已读取源页面；"+email,ct))
+                        page="We manufacture color masterbatches for the plastics industry. Our products are used by packaging film manufacturers and injection moulding companies."
+                        both("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at) VALUES('ordinary-business-page',?,'website_page',?,?,?)",(candidate,"https://"+cid+".example.invalid/products",page,STAMP))
+                        tasknote="agent_source=prospect:"+candidate+":initial\nagent_channel=email"
+                        both("INSERT INTO tasks(id,customer_id,status,task_type,is_send,processing_state,note,updated_at) VALUES(?,?,'open','first_touch',1,'idle',?,?)",(tid,cid,tasknote,STAMP))
+                        with patch.object(PRODUCT_ID,"PATH",identity_fixture),patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.dict(os.environ,{"CRM_QEV_REQUIRE_BEFORE_AI":"1","CRM_PROSPECT_POST_PROMOTION_V3":"1"}),open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=2) as ordinary_pool:
+                            def ordinary():
+                                return ordinary_claim(ordinary_pool,tid,owner="usr_recovery_fixture",knowledge=knowledge)
+                            def blocked(reason):
+                                try:ordinary()
+                                except RuntimeError as exc:assert str(exc)==reason,(reason,str(exc))
+                                else:raise AssertionError("Ordinary claim accepted "+reason)
+                            with draft_pool.transaction(read_only=True) as c:
+                                pg=FT.state(c,cid,task_id=tid,repository=RecoveryDraftPort(c))
+                                sq=FT.state(local,cid,task_id=tid)
+                                assert pg==sq and pg["eligible"],(pg,sq);checks+=1
+                            both("UPDATE tasks SET lease_until='2099-01-01 00:00:00' WHERE id=?",(tid,))
+                            blocked("leased");checks+=1
+                            both("UPDATE tasks SET lease_until=NULL WHERE id=?",(tid,))
+                            both("UPDATE prospect_evidence SET raw_text='Unrelated fixture' WHERE id='ordinary-business-page'")
+                            blocked("business_evidence_review");checks+=1
+                            both("UPDATE prospect_evidence SET raw_text=? WHERE id='ordinary-business-page'",(page,))
+                            both("UPDATE tasks SET note=? WHERE id=?",(tasknote.replace("agent_channel=email","agent_channel=whatsapp"),tid))
+                            blocked("unsupported_first_touch_channel");checks+=1
+                            both("UPDATE tasks SET note=? WHERE id=?",(tasknote,tid))
+                            try:ordinary_claim(ordinary_pool,tid,owner="usr_other",knowledge=knowledge)
+                            except PermissionError:checks+=1
+                            else:raise AssertionError("Wrong owner claimed")
+                            # Existing recovery claims occupy the same account
+                            # capacity, not a second independent allowance.
+                            from postgres_recovery_draft_claim import occupied_claims,customer_claimed
+                            with ordinary_pool.transaction(read_only=True) as c:
+                                occupied=occupied_claims(c,"per_account","usr_recovery_fixture")
+                                assert occupied>0;checks+=1
+                                budget=BUDGET.check(c,"email",customer_id=cid,repository=PostgresApprovalRepository(c))
+                            with admin.transaction():
+                                original_config=admin.execute("SELECT payload FROM p3_prospect.approval_runtime_config WHERE id=1").fetchone()[0]
+                                tight=deepcopy(original_config)
+                                tight["defaults"]["email"]=budget["counts"]["email"]+occupied
+                                admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(tight),))
+                            blocked("first_touch_generation_capacity_claimed");checks+=1
+                            with admin.transaction():
+                                admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(original_config),))
+                            # Rollback after the actual running-state transition
+                            # must remove both task change and durable token.
+                            original_transition=FT.claim_transition
+                            def fail_after_transition(*args,**kwargs):
+                                assert original_transition(*args,**kwargs)==1
+                                raise RuntimeError("fixture_after_claim")
+                            with patch.object(FT,"claim_transition",fail_after_transition):
+                                blocked("fixture_after_claim");checks+=1
+                            with admin.transaction():
+                                assert admin.execute("SELECT processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[0]=="idle";checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                            from concurrent.futures import ThreadPoolExecutor
+                            def race():
+                                try:return ordinary()
+                                except RuntimeError as exc:return str(exc)
+                                except errors.LockNotAvailable:return "lock_busy"
+                            with ThreadPoolExecutor(max_workers=2) as executor:
+                                results=list(executor.map(lambda _:race(),range(2)))
+                            winners=[x for x in results if isinstance(x,dict)]
+                            assert len(winners)==1,results;checks+=1
+                            win=winners[0]
+                            assert win["claim_committed"] and not win["ai_authorized"] and not win["created"];checks+=1
+                            assert win["contact_id"]==ct and win["candidate_id"]==candidate;checks+=1
+                            blocked("first_touch_generation_claim_exists");checks+=1
+                            with ordinary_pool.transaction(read_only=True) as c:
+                                assert customer_claimed(c,cid) and occupied_claims(c,"per_account","usr_recovery_fixture")==occupied+1;checks+=1
+                            with admin.transaction():
+                                assert admin.execute("SELECT processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[0]=="prospect_draft_running";checks+=1
+                                stored=admin.execute("SELECT claim_token,snapshot FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone()
+                                assert stored[0]==win["claim_token"] and stored[1]["context_hash"]==win["context_hash"];checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                            for sql in ("DELETE FROM ordinary_first_touch_claims","UPDATE ordinary_first_touch_claims SET claim_token='forged'","UPDATE tasks SET processing_state='idle'"):
+                                try:
+                                    with ordinary_pool.transaction() as c:c.execute(sql)
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Claim role could rewrite committed task/permit")
+                            # Fixture teardown only, not a runtime release path.
+                            with admin.transaction():
+                                admin.execute("DELETE FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,))
+                                admin.execute("DELETE FROM p3_prospect.tasks WHERE id=%s",(tid,))
                         with open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=1) as claim_pool,open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as swap_pool:
                             assert inspect_fixture_outcome(swap_pool,unknown_id)=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
                             # Original Provider completion audit, not a fabricated
