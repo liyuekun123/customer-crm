@@ -152,6 +152,15 @@ class EmailAIError(RuntimeError):
     pass
 
 
+class ProviderResultUncertain(EmailAIError):
+    """A provider attempt may have been charged; result requires review.
+
+    Do not classify as a definitive no-call or automatically retry with
+    modified context. Preserve the separate receipt and business state.
+    """
+    pass
+
+
 class ProviderPausedError(EmailAIError):
     pass
 
@@ -1802,7 +1811,7 @@ def _compatible_request(task_name,prompt_version,context,profile):
                     RECEIPTS.uncertain(receipt,"external_result_unverified")
                     audit["receipt_outcome"]="result_uncertain"
                     _finish_provider_audit({},audit,error="external provider result unverified")
-                    raise EmailAIError("外部 API 未返回可核验结果，未自动重试") from None
+                    raise ProviderResultUncertain("外部 API 未返回可核验结果，未自动重试") from None
                 success=True
                 return _finish_provider_audit(data,audit)
             finally:

@@ -817,7 +817,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                         cause is None or isinstance(cause,AI.RECEIPTS.CircuitPausedNoCall)))):
                     persistence=_defer_known_no_call_or_uncertain(conn,item,reason='provider_paused_no_call')
                     status='provider_paused_no_call'
-                elif (phase in ('context','verification','persistence') or isinstance(cause,
+                elif (phase in ('context','verification','persistence') or isinstance(exc,AI.ProviderResultUncertain) or isinstance(cause,
                         (AI.RECEIPTS.OutcomeUncertain,AI.RECEIPTS.DuplicatePending))):
                     persistence=_defer_known_no_call_or_uncertain(conn,item,
                          reason='provider_or_result_persistence_uncertain',uncertain=True)

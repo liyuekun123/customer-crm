@@ -991,7 +991,7 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
             except Exception as exc:
                 import email_ai_provider as AIP
                 ai_status=("provider_quota_wait" if isinstance(exc,AIP.ProviderQuotaError)
-                    else "result_uncertain" if isinstance(exc.__cause__,(AIP.RECEIPTS.OutcomeUncertain,AIP.RECEIPTS.DuplicatePending))
+                    else "result_uncertain" if isinstance(exc,AIP.ProviderResultUncertain) or isinstance(exc.__cause__,(AIP.RECEIPTS.OutcomeUncertain,AIP.RECEIPTS.DuplicatePending))
                     else "unavailable:"+type(exc).__name__)
                 attempts.append({"category":"ai_live_public_source",
                                  "status":ai_status,"results":0})
