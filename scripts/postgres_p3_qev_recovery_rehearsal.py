@@ -1341,6 +1341,67 @@ def run(admin,root,source):
                                     VALUES(%s,'usr_recovery_fixture',%s,%s,%s,'fixture_invalid','ready_for_draft',%s,%s,%s) RETURNING id""",(label,label+"-old",addr(label),STAMP,label+"-alt",STAMP,STAMP)).fetchone()[0]
                             reuse_note=note.replace(addr("ready"),addr("reuse-fixture")).replace("ready-old","reuse-fixture-old")
                             admin.execute("INSERT INTO p3_prospect.tasks(id,customer_id,status,task_type,is_send,processing_state,note) VALUES('reuse-original','reuse-fixture','open','first_touch',0,'deferred',%s)",(reuse_note,))
+                        # Ordinary first-touch entry, independent of recovery jobs.
+                        import email_generation_preflight as PRE
+                        from postgres_commercial_context import prepare_new_first_touch_isolated
+                        cid="ordinary-writer-fixture"
+                        ct=cid+"-buyer"
+                        email=addr(cid,True)
+                        both("INSERT INTO customers(id,name,domain,owner_user_id,tz) VALUES(?,?,?,'usr_recovery_fixture','Asia/Shanghai')",(cid,cid,cid+".example.invalid"))
+                        both("INSERT INTO contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at) VALUES(?,?,?,'Fixture Buyer','Purchasing Manager','fixture','通过',1,?)",(ct,cid,email,STAMP))
+                        both("INSERT INTO crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(?,'passed','valid',1,0,0,?,?,'2026-12-14 00:00:00')",(email,STAMP,STAMP))
+                        with patch.object(PRODUCT_ID,"PATH",identity_fixture),patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.dict(os.environ,{"CRM_QEV_REQUIRE_BEFORE_AI":"1"}):
+                            def normal():
+                                return prepare_new_first_touch_isolated(draft_pool,cid,owner="usr_recovery_fixture",contact=ct,as_of=STAMP,knowledge=knowledge)
+                            def normal_block(reason):
+                                try:normal()
+                                except RuntimeError as exc:assert str(exc)==reason,(reason,str(exc))
+                                else:raise AssertionError("Ordinary writer admitted "+reason)
+                            def parity():
+                                customer=dict(local.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
+                                person=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone())
+                                sq=PRE.new_first_touch(local,customer,person)
+                                with draft_pool.transaction(read_only=True) as c:
+                                    pg=PRE.new_first_touch(c,customer,person,repository=RecoveryDraftPort(c))
+                                assert pg==sq,(pg,sq)
+                                return pg
+                            assert parity()["allowed"];checks+=1
+                            first=normal()
+                            assert first["admission_snapshot_passed"] and not first["ai_authorized"] and not first["created"];checks+=1
+                            assert normal()==first;checks+=1
+                            with admin.transaction():
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                            try:prepare_new_first_touch_isolated(draft_pool,cid,owner="usr_other",contact=ct,as_of=STAMP,knowledge=knowledge)
+                            except PermissionError:checks+=1
+                            else:raise AssertionError("Wrong owner admitted")
+                            for sql,args,undo,undo_args,reason in (
+                                ("UPDATE contacts SET is_do_not_send=1 WHERE id=?",(ct,),"UPDATE contacts SET is_do_not_send=0 WHERE id=?",(ct,),"pre_provider_contact_not_verified"),
+                                ("UPDATE contacts SET email=? WHERE id=?",("sales@"+cid+".example.invalid",ct),"UPDATE contacts SET email=? WHERE id=?",(email,ct),"sales_referral_prohibited"),
+                                ("UPDATE crm_qev_verifications SET verdict='invalid' WHERE email=?",(email,),"UPDATE crm_qev_verifications SET verdict='valid' WHERE email=?",(email,),"qev_blocked")):
+                                both(sql,args)
+                                decision=parity()
+                                assert not decision["allowed"];checks+=1
+                                normal_block(decision["blocked"]);checks+=1
+                                both(undo,undo_args)
+                            both("INSERT INTO email_outbox(id,customer_id,contact_id,to_addr,subject,body_text,status) VALUES('ordinary-existing',?,?,?,'Fixture','Fixture','awaiting_approval')",(cid,ct,email))
+                            normal_block("pre_provider_existing_active_draft");checks+=1
+                            both("UPDATE email_outbox SET status='failed',smtp_status='preflight_refused',delivery_status='blocked_before_smtp' WHERE id='ordinary-existing'")
+                            assert parity()["allowed"];checks+=1
+                            both("DELETE FROM email_outbox WHERE id='ordinary-existing'")
+                            with admin.transaction():
+                                admin.execute("DELETE FROM p3_prospect.crm_qev_verifications WHERE email=%s",(email,))
+                            normal_block("qev_verification_pending");checks+=1
+                            with admin.transaction():
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_qev_verifications WHERE email=%s",(email,)).fetchone();checks+=1
+                                admin.execute("INSERT INTO p3_prospect.crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(%s,'passed','valid',1,0,0,%s,%s,'2026-12-14 00:00:00')",(email,STAMP,STAMP))
+                                from provider_audit_repository import ProviderAuditRepository
+                                import provider_efficiency_guard as EFF
+                                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                                EFF.mark(admin,cid,first["copy_context_digest"],"provider_copy_rejected",reason="fixture",task_name="generate_initial_outreach_v1:central_copy_gate",repository=ProviderAuditRepository(admin,dialect="postgresql"))
+                            normal_block("provider_copy_rejected_cached");checks+=1
+                            with admin.transaction():
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,))
                         with open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=1) as claim_pool,open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as swap_pool:
                             assert inspect_fixture_outcome(swap_pool,unknown_id)=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
                             # Original Provider completion audit, not a fabricated

@@ -152,24 +152,62 @@ def prepare_recovery_writer_isolated(pool,cid,*,owner,contact,as_of,knowledge):
 
 _CURRENT_MODEL=object()
 
-def prepare_copy_writer(conn,port,cid,*,owner,contact,as_of,knowledge,model=_CURRENT_MODEL):
+def prepare_copy_writer(conn,port,cid,*,owner,contact,as_of,knowledge,model=_CURRENT_MODEL,parallel_recipient=True):
     """The same original non-trial COPY preparation and central fingerprint."""
     import lanjing_verified_research_outreach_service as COPY
+    raw=port.cursor("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
+    if not raw or raw["owner_user_id"]!=owner:raise PermissionError("Writer owner mismatch")
+    customer=dict(raw)
+    raw_person=port.base.writing_contact({"customer_id":cid,"selected_contact_id":contact})
+    if not raw_person:raise RuntimeError("pre_provider_contact_changed_or_missing")
+    person=dict(raw_person)
+    import email_generation_preflight as PRE
+    admission=PRE.new_first_touch(conn,customer,person,parallel=parallel_recipient,
+        check_generic=not parallel_recipient,check_capacity=not parallel_recipient,
+        check_lifecycle=not parallel_recipient,explicit_parallel_owner_action=parallel_recipient,
+        repository=port.base)
+    if not admission["allowed"]:raise RuntimeError(admission["blocked"])
     context,signals,history=prepare_recovery_writer(conn,port,cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge)
-    customer=dict(port.cursor("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
-    person=dict(port.base.writing_contact({"customer_id":cid,"selected_contact_id":contact}))
     historical=history["full_historical_relationship"]
     prepared=COPY.prepare_copy_context(conn,customer,person,historical=historical,
-        warm_context={},parallel_recipient=True,repository=port)
+        warm_context={},parallel_recipient=parallel_recipient,repository=port)
     if prepared is None or not prepared[1] or prepared[1]["user_id"]!=owner:
         raise PermissionError("Original COPY sender not ready")
     if model is _CURRENT_MODEL:model=COPY.AIP.current_model()
     digest=COPY.copy_context_digest(conn,customer,person,historical,prepared,repository=port,model=model)
     return context,signals,history,prepared[0],digest,prepared,customer,person,model
 
-def prepare_copy_writer_isolated(pool,cid,*,owner,contact,as_of,knowledge):
+def prepare_copy_writer_isolated(pool,cid,*,owner,contact,as_of,knowledge,parallel_recipient=True):
     if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer only")
     with pool.transaction(read_only=True) as c:
         from postgres_worker_preflight import missing_prerequisites
         if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
-        return prepare_copy_writer(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge)
+        return prepare_copy_writer(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge,parallel_recipient=parallel_recipient)
+
+
+def prepare_new_first_touch_isolated(pool,cid,*,owner,contact,as_of,knowledge):
+    """Ordinary new-customer Writer admission, not the replacement lane.
+
+    Reuse the original objective preflight, COPY strategy and central yield
+    ledger without granting a Provider reservation. No recovery job needed.
+    The eventual writer must repeat these checks under its final write lock.
+    """
+    from postgres_writer_source_versions import SourceBundle
+    from provider_audit_repository import ProviderAuditRepository
+    import provider_efficiency_guard as EFF
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer only")
+    bundle=SourceBundle(knowledge)
+    with bundle.pin(),bundle.verify_current(),pool.transaction(read_only=True) as c:
+        from postgres_worker_preflight import missing_prerequisites
+        if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
+        port=ContextPort(c)
+        result=prepare_copy_writer(c,port,cid,owner=owner,contact=contact,as_of=as_of,knowledge=knowledge,parallel_recipient=False)
+        digest=result[4]
+        if not EFF.can_attempt(c,cid,digest,task_name="generate_initial_outreach_v1:central_copy_gate",
+                               repository=ProviderAuditRepository(c,dialect="postgresql")):
+            raise RuntimeError("provider_copy_rejected_cached")
+        bundle.check()
+        return {"customer_id":cid,"contact_id":contact,"owner_user_id":owner,
+                "context_hash":result[0].context_hash,"copy_context_digest":digest,
+                "source_revision":bundle.revision,"admission_snapshot_passed":True,
+                "ai_authorized":False,"created":False,"sent":False}

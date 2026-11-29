@@ -77,7 +77,7 @@ def has_unresolved_quote_price(body_text: Any, body_html: Any = None) -> bool:
     return bool(_UNRESOLVED_QUOTE_PRICE_RE.search(text))
 
 
-def signature_payload_consistent(row: Mapping[str, Any], conn=None) -> bool:
+def signature_payload_consistent(row: Mapping[str, Any], conn=None,*,identity_repository=None) -> bool:
     """Match both MIME alternatives against this draft's legitimate signature.
 
     When a connection is provided, never trust stale worker module globals.
@@ -91,7 +91,7 @@ def signature_payload_consistent(row: Mapping[str, Any], conn=None) -> bool:
         if row.get("mailbox_account_id"):
             import multi_sales_mailbox as MAILBOX
             try:
-                personal = MAILBOX.signature_snapshot(conn, row["mailbox_account_id"])
+                personal = MAILBOX.signature_snapshot(conn, row["mailbox_account_id"],**({"repository":identity_repository} if identity_repository is not None else {}))
             except MAILBOX.MailboxIdentityError:
                 return False
             signature_text, signature_html = (

@@ -29,6 +29,7 @@ for t,cols in READS.items():
     if t not in GRANTS:GRANTS[t]=cols
     elif GRANTS[t] is not None:GRANTS[t]=",".join(dict.fromkeys((GRANTS[t]+","+cols).split(",")))
 GRANTS["email_outbox"]=",".join(dict.fromkeys((GRANTS["email_outbox"]+","+MAIL_FIELDS).split(",")))
+GRANTS["email_outbox"]+=",smtp_status,delivery_status"
 GRANTS["customers"]+=",tz,country,source_ref,exclude_reason,stop_reason,stop_note,notes,last_touch_at"
 GRANTS["contacts"]+=",email_status"
 GRANTS["tasks"]+=",processing_state,next_worker_at,note,created_at,inferred_task_type,trigger_at,updated_at,due_date"
@@ -47,6 +48,7 @@ GRANTS["crm_procurement_research"]="customer_id,status,attempt_count,next_due_at
 GRANTS["crm_users"]="id,username,role,status,display_name"
 GRANTS["lanjing_generic_prewrite_reviews"]="customer_id,recipient,started_at,deadline_date,base_research_attempts,state,updated_at"
 GRANTS["provider_call_audit"]="customer_id,task_name,started_at,status,receipt_source,receipt_id"
+GRANTS["provider_copy_yield"]="customer_id,task_name,evidence_hash,last_outcome,reason,rejected_count,last_attempt_at,next_retry_at"
 PREWRITE_WRITES={"INSERT":GRANTS["lanjing_generic_prewrite_reviews"],"UPDATE":"state,updated_at"}
 GRANTS["channel_accounts"]="id,company_id,channel,address_normalized,enabled,verification_status"
 GRANTS["user_channel_bindings"]="user_id,account_id,permission,active"
@@ -102,6 +104,10 @@ class ProcurementReadPort(PromotionRepository):
     def _query(self,key,*args):return self._lookup(key,*args)
 
 
+class GenericPrewriteRequired(NotImplementedError):
+    """A read snapshot cannot start or advance the generic mailbox ledger."""
+
+
 class RecoveryDraftPort(PurposeEvidence):
     evidence_type=RecoveryDraftEvidence
     read_only="on"
@@ -124,7 +130,7 @@ class RecoveryDraftPort(PurposeEvidence):
         return self._read("SELECT "+GRANTS["lanjing_generic_prewrite_reviews"]+" FROM lanjing_generic_prewrite_reviews WHERE customer_id=%s AND recipient=%s",cid,addr).fetchone()
     def prewrite_review(self,cid,addr,start,deadline,stamp):
         row=self._prewrite_row(cid,addr)
-        if row is None:raise NotImplementedError("generic_prewrite_ledger_write_not_integrated")
+        if row is None:raise GenericPrewriteRequired("generic_prewrite_ledger_write_not_integrated")
         return row
     def completed_research(self,cid,start):
         row=self._read("""SELECT COUNT(DISTINCT receipt_id) FROM provider_call_audit
@@ -133,7 +139,7 @@ class RecoveryDraftPort(PurposeEvidence):
               AND COALESCE(receipt_id,'')<>''""",cid,str(start or "")[:10]).fetchone()
         return min(GENERIC.RESEARCH_ATTEMPT_LIMIT,max(0,int(row[0] or 0)))
     def prewrite_ready(self,cid,addr,stamp):
-        raise NotImplementedError("generic_prewrite_ledger_write_not_integrated")
+        raise GenericPrewriteRequired("generic_prewrite_ledger_write_not_integrated")
     def recipient(self,cid,email):
         return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE customer_id=%s AND lower(trim(email))=%s ORDER BY id COLLATE \"C\" LIMIT 1",cid,str(email or "").strip().lower()).fetchone()
     def eligible_contacts(self,cid):
@@ -156,6 +162,33 @@ class RecoveryDraftPort(PurposeEvidence):
         if not PROC.admission(self.conn,cid,person,repository=self.procurement,evidence=self.identity)["allowed"]:
             raise RuntimeError("alternative_procurement_route_not_ready")
         return previous[0]
+    def provider_owner_store(self):
+        from provider_audit_repository import ProviderAuditRepository
+        return ProviderAuditRepository(self.conn,dialect="postgresql")
+    def approval_store(self):
+        return PostgresApprovalRepository(self.conn)
+    def active_first_touch_draft(self,cid):
+        return self._read("""SELECT id,status FROM email_outbox WHERE customer_id=%s
+          AND status NOT IN ('sent','sent_archive_failed','cancelled') AND NOT (
+          status='failed' AND smtp_status='preflight_refused'
+          AND delivery_status='blocked_before_smtp' AND sent_at IS NULL AND smtp_message_id IS NULL)
+          ORDER BY created_at DESC NULLS LAST LIMIT 1""",cid).fetchone()
+    def first_touch_qev_snapshot(self,cid,person):
+        from temporary_delivery_policy import cooldown
+        QEV=R.QEV
+        addr=QEV.normalize(person.get("email"))
+        if not addr:return {"allowed":False,"reason":"qev_email_syntax_invalid"}
+        stamp=QEV._now().strftime("%Y-%m-%d %H:%M:%S")
+        wait=cooldown(self.conn,addr,stamp,repository=self.identity)
+        if wait:return {"allowed":False,**wait}
+        row=self.qev_repo.query("verification",addr).fetchone()
+        result,history_to_store=QEV._gate_existing_decision(self.conn,addr,row,customer_id=cid,
+            contact_id=person["id"],now=stamp,repository=self.identity)
+        # A snapshot cannot materialize an intent or queue a new address.
+        # Do not grant generation on evidence requiring a durable write.
+        if history_to_store or result is None:
+            return {"allowed":False,"reason":"qev_verification_pending","requires_qev_worker":True}
+        return result
     def job(self,jid):return self._read("SELECT * FROM crm_contact_recovery_jobs WHERE id=%s",jid).fetchone()
     def writing_contact(self,job):
         return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE id=%s AND customer_id=%s",job["selected_contact_id"],job["customer_id"]).fetchone()
