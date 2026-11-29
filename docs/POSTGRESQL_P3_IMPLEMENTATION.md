@@ -632,3 +632,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原gate调用_gate_existing_decision及_gate_pending_decision，原开关、地址规范、冷却、schema、Invalid、历史证据、缓存、在途、不可重试/技术重试及持久化意图写入顺序保持；证据读取接收原同连接EvidenceRepository，返回历史写入提示但不执行写入，不构成单独准入或授权入口。保留原SQLite完整gate/drain，不新增Worker或权限。
 - [x] 既有真实PG证据角色新增9/9，原审批证据及授权专项通过；隔离账本重试新增6/6，潜客/采购/QEV/Provider累计932/932；SQLite QEV及用途恢复79/79。覆盖有效、Invalid、未知、历史回复、后续负面证据、缺失、名片证据与不匹配来源，以及已付费/在途/重试条件。154张映射表，0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 正式角色阻塞：p3_evidence_reader要求RR只读，p3_approval_writer仅既有审批事务，当前证据角色的QEV审计仅SELECT(id)，没有完整attempt账本和QEV写入权限；不能将其当作通用Worker角色，也不能以跨连接或模拟证据替代原准入。PG完整gate/drain、正式运行配置、原采购/QEV Worker及主分支dfa99cf同步仍待完成。仅数据库适配，不部署、不切换、不双写。
+
+#### P3-3D-10 显式Worker文件目录配置校验（部分接入）
+- [x] 原PG Intake回执读取与QEV持久化意图目录共用private_directory；要求绝对路径、当前运行用户所有、无组/其他用户权限、目录本身非符号链接；仅QEV允许在已有私有父目录创建新叶目录，创建后复核。不改变SQLite目录推导，不自动chmod既有目录、不默认回退生产路径、不读写真实回执。
+- [x] 隔离PG新增7/7（回执3、意图4），专项累计939/939；SQLite Intake、依赖、回执、QEV回归65/65。拒绝公开目录、符号链接目录、公开父目录的新叶路径，原权限不改变；154张映射表、0生产业务行、0真实外部调用，临时集群清理。既有SQLite ResourceWarning保留。
+- [ ] 本轮仅显式目录参数的基础校验，非完整正式配置注入或文件系统安全验收（祖先路径、并发替换、实际运行账户与目录归属须在部署前验证）。正式角色与完整采购/QEV Worker仍未接通；主分支a5c9024（AG-10、AG-07）尚待同步。仍未满足D10退出条件，不开始生产切换。仅数据库适配，不部署、不切换、不双写。

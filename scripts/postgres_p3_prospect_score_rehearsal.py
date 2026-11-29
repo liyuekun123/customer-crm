@@ -1604,6 +1604,7 @@ def run(admin,root,source):
         # explicit directory. Never recover or archive a provider receipt.
         import email_ai_provider as AIP
         import tempfile
+        import stat
         receipt_projection_checks=0
         with tempfile.TemporaryDirectory(prefix="intake-receipt-fixture-") as folder:
             base=Path(folder)
@@ -1623,6 +1624,16 @@ def run(admin,root,source):
                     try:PROGRESS.provider_receipt_recovery(admin,cid,trial,repository=repo,receipt_root=bad_root)
                     except RuntimeError:receipt_projection_checks+=1
                     else:raise AssertionError("Invalid PG receipt root accepted")
+                public=base/"public"
+                public.mkdir()
+                public.chmod(0o755)
+                link=base/"linked-receipts"
+                link.symlink_to(root_receipts,target_is_directory=True)
+                for bad_root in (public,link):
+                    try:PROGRESS.provider_receipt_recovery(admin,cid,trial,repository=repo,receipt_root=bad_root)
+                    except RuntimeError:receipt_projection_checks+=1
+                    else:raise AssertionError("Non-private PG receipt root accepted")
+                assert stat.S_IMODE(public.stat().st_mode)==0o755;receipt_projection_checks+=1
                 def compare_receipt():
                     a=PROGRESS.project(admin,cid,repository=repo,receipt_root=root_receipts)
                     b=PROGRESS.project(local,cid)
@@ -1806,6 +1817,16 @@ def run(admin,root,source):
                 try:INTENTS.directory(admin,repository=repo,configured_path=bad)
                 except ValueError:file_checks+=1
                 else:raise AssertionError("Unconfigured PG intent path accepted")
+            public_intents=Path(root)/"public-intents"
+            public_intents.mkdir()
+            public_intents.chmod(0o755)
+            linked_intents=Path(root)/"linked-intents"
+            linked_intents.symlink_to(public_intents,target_is_directory=True)
+            for bad in (public_intents,linked_intents,public_intents/"missing-leaf"):
+                try:INTENTS.directory(admin,repository=repo,configured_path=bad)
+                except ValueError:file_checks+=1
+                else:raise AssertionError("Unsafe PG intent path accepted")
+            assert stat.S_IMODE(public_intents.stat().st_mode)==0o755;file_checks+=1
             INTENTS.remember(admin,addr,cid,contact,repository=repo,configured_path=intent_root)
             INTENTS.remember(admin,addr,cid,contact,repository=repo,configured_path=intent_root)
             paths=list(intent_root.glob("*.json"))

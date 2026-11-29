@@ -177,15 +177,13 @@ def provider_receipt_recovery(conn, customer_id, trial, *, repository=None, rece
                 "provider_receipt_unsettled:")):
         return {"available":False}
     from prospect_promotion_repository import PromotionRepository
-    from pathlib import Path
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     if repo.conn is not conn:raise ValueError("Intake receipt repository connection mismatch")
     if repo.index:
-        if receipt_root is None:
-            raise RuntimeError("PostgreSQL Intake receipt root must be configured")
-        root=Path(receipt_root)
-        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
-            raise RuntimeError("Invalid PostgreSQL Intake receipt root")
+        from postgres_worker_paths import private_directory
+        try:root=private_directory(receipt_root)
+        except (OSError,ValueError) as exc:
+            raise RuntimeError("Invalid PostgreSQL Intake receipt root") from exc
     else:
         import email_ai_provider as AIP
         root=AIP.RUNTIME_SETTINGS_PATH.parent/"provider_receipts"
