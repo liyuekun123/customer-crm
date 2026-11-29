@@ -36,6 +36,8 @@ for table,cols in list(CONTEXT_READS.items())+list(FINAL.READS.items()):
     elif ops["SELECT"] is not None:ops["SELECT"]=",".join(dict.fromkeys((ops["SELECT"]+","+cols).split(",")))
 GRANTS["recovery_draft_claims"].pop("INSERT")
 GRANTS["recovery_draft_claims"]["DELETE"]=None
+GRANTS["ordinary_first_touch_claims"]["DELETE"]=None
+GRANTS["email_outbox"]["SELECT"]+=",ai_provider"
 GRANTS["email_outbox"]["UPDATE"]="status,approval_status,approved_content_hash,approved_at,approved_by,updated_at"
 GRANTS["email_outbox"]["INSERT"]=",".join(FIELDS)
 GRANTS["tasks"]["UPDATE"]="processing_state,kind,is_send,requires_approval,next_worker_at,updated_at,note"

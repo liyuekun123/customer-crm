@@ -156,22 +156,27 @@ def claim_transition(conn,cid,tid,*,repository=None,token=None,snapshot=None):
         WHERE id=? AND customer_id=? AND status='open' AND is_send=1""",(now_str(),tid,cid)).rowcount
 
 
-def recheck_claim(conn,customer,contact,tid,*,channel="email"):
+def recheck_claim(conn,customer,contact,tid,*,channel="email",repository=None):
     """Caller holds write lock; no stale recipient/owner, reply or duplicate."""
     cid=customer["id"]
-    t=conn.execute("SELECT * FROM tasks WHERE id=? AND customer_id=?",(tid,cid)).fetchone()
-    c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
-    r=conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(contact["id"],cid)).fetchone()
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort
+        if type(repository) not in (RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort) or repository.conn is not conn or channel!="email":
+            raise PermissionError("Ordinary claimed task repository required")
+    repo=repository.procurement if repository else None
+    t=repository._read("SELECT id,status,processing_state FROM tasks WHERE id=%s AND customer_id=%s",tid,cid).fetchone() if repository else conn.execute("SELECT * FROM tasks WHERE id=? AND customer_id=?",(tid,cid)).fetchone()
+    c=repository.first_touch_customer(cid) if repository else conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
+    r=repository.writing_contact({"customer_id":cid,"selected_contact_id":contact["id"]}) if repository else conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(contact["id"],cid)).fetchone()
     if not t or t["status"]!="open" or t["processing_state"]!="prospect_draft_running":return "claim_changed"
     if not c or c["owner_user_id"]!=customer.get("owner_user_id") or c["excluded"] or c["merged_into"]:return "owner_or_customer_changed"
-    if inbound(conn,cid):return "reply_received"
-    if communication(conn,cid) or outboxes(conn,cid) or len(tasks(conn,cid))!=1:return "existing_communication_or_initial_work"
-    if not CLS.automatic_outreach_guard(conn,cid)["allowed"]:return "lifecycle_changed"
+    if inbound(conn,cid,repository=repo):return "reply_received"
+    if communication(conn,cid,repository=repo) or outboxes(conn,cid,repository=repo) or len(tasks(conn,cid,repository=repo))!=1:return "existing_communication_or_initial_work"
+    if not CLS.automatic_outreach_guard(conn,cid,repository=repository.lifecycle if repository else None)["allowed"]:return "lifecycle_changed"
     if not r or (channel=="email" and (r["email"]!=contact.get("email") or r["email_mx"]!=1 or r["verify_result"]!="通过")) or (channel=="whatsapp" and r["whatsapp"]!=contact.get("whatsapp")) or r["is_do_not_send"] or not PURPOSE.cold_referral_eligible(dict(r)):
         return "recipient_changed_or_suppressed"
     if channel=="email":
         import prospect_procurement_first_v3 as PROCUREMENT_STAGE
-        if not PROCUREMENT_STAGE.admission(conn,cid,dict(r))["allowed"]:
+        if not PROCUREMENT_STAGE.admission(conn,cid,dict(r),**({"repository":repo,"evidence":repository.identity} if repository else {}))["allowed"]:
             return "procurement_recipient_changed"
     return None
 

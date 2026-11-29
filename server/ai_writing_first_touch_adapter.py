@@ -113,6 +113,13 @@ def generate_prepared(ctx,legacy_context,*,legacy_provider,engagement,trace=None
         "risk_flags":list(raw_result.get("risk_flags") or []),
         "research":raw_result.get("research") or {},
         "draft_strategy":raw_result.get("draft_strategy"),
+        # IOAI's original validation consumes these Provider fields. Do not
+        # silently turn a valid confidence into zero after Layer 3 review.
+        "confidence":raw_result.get("confidence"),
+        "summary":raw_result.get("summary"),
+        "personalization_basis":raw_result.get("personalization_basis") or [],
+        "suggested_message":raw_result.get("suggested_message") or "",
+
         "_provider_audit":raw_result.get("_provider_audit"),
         "writing_decision":draft.writing_decision,
         "three_layer_context_hash":ctx.context_hash,

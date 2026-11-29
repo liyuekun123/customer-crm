@@ -31,6 +31,7 @@ class Scope:
     def __init__(self,fixture,reader,writer,snapshot,token):
         self.fixture=fixture;self.reader=reader;self.writer=writer
         self.snapshot=snapshot;self.token=token;self.context=None;self.responses=[]
+    def receipt_path(self):return claim_receipt(self.fixture,self.snapshot["job_id"],self.token)
     def check(self):
         import email_ai_provider as A
         import agent_writing_entrypoints as AGENT
@@ -113,7 +114,12 @@ def verified_completed(fixture,job_id,token,customer_id):
     # Inspection only: never reserve or recover an uncertain result here.
     if type(fixture) is not Fixture or os.environ.get("CRM_TEST_MODE")!="1":
         raise PermissionError("Explicit isolated Provider required")
-    path=claim_receipt(fixture,job_id,token)
+    return verified_completed_path(fixture,claim_receipt(fixture,job_id,token),customer_id)
+
+
+def verified_completed_path(fixture,path,customer_id):
+    if type(fixture) is not Fixture or os.environ.get("CRM_TEST_MODE")!="1" or path.parent.parent!=fixture.root:
+        raise PermissionError("Explicit isolated Provider receipt required")
     meta=RECEIPTS._read_json(path/"state.json")
     raw=(path/"receipt.json").read_bytes()
     if (meta.get("status")!="completed" or meta.get("key")!=path.name
@@ -136,17 +142,24 @@ def generate(fixture,reader,writer,snapshot,token,context,*,copy_digest,source_r
     import email_ai_provider as A
     if type(fixture) is not Fixture or current() is not None:raise PermissionError("Explicit isolated Provider required")
     scope=Scope(fixture,reader,writer,snapshot,token)
+    return _generate(scope,context,copy_digest=copy_digest,source_revision=source_revision)
+
+
+def _generate(scope,context,*,copy_digest,source_revision):
+    import email_ai_provider as A
+    fixture,writer,snapshot,token=scope.fixture,scope.writer,scope.snapshot,scope.token
+    if type(fixture) is not Fixture or current() is not None:raise PermissionError("Explicit isolated Provider required")
     scope.recipient(TASK,context)
     # Bind one durable generation claim to exactly one logical input.
     # Unknown output remains quarantined, even if the caller changes prompts.
-    key=claim_receipt(fixture,snapshot["job_id"],token).name
+    key=scope.receipt_path().name
     rejection=copy_digest
     if not isinstance(rejection,str) or len(rejection)!=64:raise ValueError("Original COPY fingerprint required")
     from provider_audit_repository import ProviderAuditRepository
     import provider_efficiency_guard as EFF
     if not isinstance(source_revision,str) or len(source_revision)!=64:raise ValueError("Writer source revision required")
     digest=hashlib.sha256(json.dumps({"context":context,"source_revision":source_revision},sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
-    base=fixture.root/"recovery_provider_claim_receipts"
+    base=scope.receipt_path().parent
     base.mkdir(mode=0o700,exist_ok=True)
     # Keep the input binding across proven quota-refused rearming.
     with open(base/("."+key+".binding-lock"),"a") as lock:

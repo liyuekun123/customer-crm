@@ -1459,7 +1459,21 @@ def run(admin,root,source):
                         both("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at) VALUES('ordinary-business-page',?,'website_page',?,?,?)",(candidate,"https://"+cid+".example.invalid/products",page,STAMP))
                         tasknote="agent_source=prospect:"+candidate+":initial\nagent_channel=email"
                         both("INSERT INTO tasks(id,customer_id,status,task_type,is_send,processing_state,note,updated_at) VALUES(?,?,'open','first_touch',1,'idle',?,?)",(tid,cid,tasknote,STAMP))
-                        with patch.object(PRODUCT_ID,"PATH",identity_fixture),patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.dict(os.environ,{"CRM_QEV_REQUIRE_BEFORE_AI":"1","CRM_PROSPECT_POST_PROMOTION_V3":"1"}),open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=2) as ordinary_pool:
+                        import provider_profiles as ORD_PROFILES
+                        import email_ai_provider as AIP
+
+                        ordinary_settings=root/"ordinary_provider_settings.json"
+                        ordinary_external=ORD_PROFILES.save(ordinary_settings,{"name":"Ordinary fixture","model":"fixture-model","base_url":"https://example.invalid/v1","api_key":"synthetic-key"})
+                        ORD_PROFILES.configure_task_routes(ordinary_settings,{"simple":[ordinary_external],"reasoning":["codex",ordinary_external]},True)
+                        from contextlib import ExitStack
+                        with ExitStack() as ordinary_stack:
+                            for k,v in (("RUNTIME_SETTINGS_PATH",ordinary_settings),("MODE","codex"),("MODEL","fixture-model"),("CODEX_CWD",str(root))):
+                                ordinary_stack.enter_context(patch.object(AIP,k,v))
+                            ordinary_stack.enter_context(patch.object(AIP,"resolve_codex_bin",return_value="/nonexistent/fixture-codex"))
+                            ordinary_stack.enter_context(patch.object(PRODUCT_ID,"PATH",identity_fixture))
+                            ordinary_stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
+                            ordinary_stack.enter_context(patch.dict(os.environ,{"CRM_QEV_REQUIRE_BEFORE_AI":"1","CRM_PROSPECT_POST_PROMOTION_V3":"1"}))
+                            ordinary_pool=ordinary_stack.enter_context(open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=2))
                             def ordinary():
                                 return ordinary_claim(ordinary_pool,tid,owner="usr_recovery_fixture",knowledge=knowledge)
                             def blocked(reason):
@@ -1534,10 +1548,93 @@ def run(admin,root,source):
                                     with ordinary_pool.transaction() as c:c.execute(sql)
                                 except errors.InsufficientPrivilege:checks+=1
                                 else:raise AssertionError("Claim role could rewrite committed task/permit")
-                            # Fixture teardown only, not a runtime release path.
+                            from postgres_ordinary_first_touch_writer import write_isolated,inspect_outcome
+                            from postgres_recovery_provider import Fixture
+                            import postgres_recovery_final_review as FINAL
+                            ordinary_calls=[]
+                            ordinary_mode=["ok"]
+                            def ordinary_response(request):
+                                ordinary_calls.append(request.url.path)
+                                if ordinary_mode[0]=="unknown":return httpx.Response(503)
+                                with publication_lock(root,exclusive=True):pass
+                                with closing(PG.connect(root)) as observer:
+                                    with observer.transaction():observer.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT")
+                                result={"summary":"Synthetic","draft_strategy":"direct","personalization_basis":[],"focus_products":[],
+                                    "suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives.",
+                                    "suggested_message":"","confidence":0.9,"risk_flags":[]}
+                                if AIP.RESEARCH_POLICY.enabled("generate_initial_outreach_v1"):
+                                    result["research"]={"status":"not_needed","strategy":"fixture","sources":[],"conflicts":[],"limitations":[],
+                                        "writing_decision":{"objective":"introduction","selected_products":[],"evidence_basis":[],"actual_risks":[]}}
+                                return httpx.Response(200,json=result)
+                            with open_runtime(postgres_root=root,postgres_role=AUDIT_ROLE,postgres_password=audit_password,postgres_schema_contract=contract,max_size=1) as ap,open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as sw,patch.object(db,"get_conn",side_effect=AssertionError("SQLite Provider fallback")):
+                                fixture=Fixture(root,ap,httpx.MockTransport(ordinary_response))
+                                def invoke(token=win["claim_token"]):
+                                    return write_isolated(draft_pool,sw,tid,token=token,knowledge=knowledge,provider_fixture=fixture)
+                                try:invoke("wrong-token")
+                                except RuntimeError as exc:assert str(exc)=="ordinary_generation_claim_mismatch";checks+=1
+                                else:raise AssertionError("Wrong token accepted")
+                                assert not ordinary_calls;checks+=1
+                                both("UPDATE tasks SET note=? WHERE id=?",(tasknote+" changed",tid))
+                                try:invoke()
+                                except RuntimeError as exc:assert str(exc)=="ordinary_task_changed";checks+=1
+                                else:raise AssertionError("Changed task admitted")
+                                assert not ordinary_calls;checks+=1
+                                both("UPDATE tasks SET note=? WHERE id=?",(tasknote,tid))
+                                with admin.transaction():
+                                    before_counter=admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='email_outbox'").fetchone()[0]
+                                def fail_review(*args,**kwargs):raise RuntimeError("fixture_after_insert")
+                                with patch.object(FINAL,"review",side_effect=fail_review):
+                                    try:invoke()
+                                    except RuntimeError as exc:assert str(exc)=="fixture_after_insert",str(exc);checks+=1
+                                    else:raise AssertionError("Injected final review failure not raised")
+                                assert len(ordinary_calls)==1,ordinary_calls;checks+=1
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                    assert admin.execute("SELECT processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[0]=="prospect_draft_running";checks+=1
+                                    assert admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                assert inspect_outcome(sw,tid,token=win["claim_token"])=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
+                                out=invoke()
+                                assert out["created"] and not out["approved"] and not out["scheduled"] and not out["sent"];checks+=1
+                                assert len(ordinary_calls)==1;checks+=1
+                                with admin.transaction():
+                                    mail=admin.execute("SELECT status,approval_status,ai_provider,task_id,contact_id,ai_metadata_json FROM p3_prospect.email_outbox WHERE id=%s",(out["outbox_id"],)).fetchone()
+                                    assert tuple(mail[:5])==("awaiting_approval","awaiting_approval","fixture",tid,ct);checks+=1
+                                    assert json.loads(mail[5])["synthetic_provider_receipt"]["synthetic_fixture"];checks+=1
+                                    assert admin.execute("SELECT processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[0]=="awaiting_approval";checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                assert inspect_outcome(sw,tid,token=win["claim_token"])=={"outcome":"committed","outbox_id":out["outbox_id"],"retry_allowed":False};checks+=1
+                                assert inspect_outcome(sw,tid,token="wrong-token")=={"outcome":"unresolved","retry_allowed":False};checks+=1
+                                try:invoke()
+                                except RuntimeError as exc:assert str(exc)=="ordinary_generation_claim_mismatch";checks+=1
+                                else:raise AssertionError("Completed ordinary claim replayed")
+                                assert len(ordinary_calls)==1;checks+=1
+                                # A separate claim after fixture-only reset:
+                                # an uncertain Provider outcome is never replayed.
+                                with admin.transaction():
+                                    admin.execute("DELETE FROM p3_prospect.email_outbox WHERE id=%s",(out["outbox_id"],))
+                                    admin.execute("UPDATE p3_prospect.tasks SET processing_state='idle',updated_at=%s WHERE id=%s",(STAMP,tid))
+                                # Change actual model evidence so this is not
+                                # the already completed logical Provider input.
+                                both("UPDATE customers SET name='Fixture Alternate Polymers Ltd' WHERE id=?",(cid,))
+                                both("UPDATE prospect_candidates SET company_name='Fixture Alternate Polymers Ltd' WHERE id=?",(candidate,))
+                                unknown_permit=ordinary()
+                                ordinary_mode[0]="unknown"
+                                start=len(ordinary_calls)
+                                for _ in range(2):
+                                    try:invoke(unknown_permit["claim_token"])
+                                    except Exception:pass
+                                    else:raise AssertionError("Unknown Provider outcome accepted")
+                                    assert len(ordinary_calls)==start+1;checks+=1
+                                assert inspect_outcome(sw,tid,token=unknown_permit["claim_token"])=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    admin.execute("DELETE FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,))
+                            # Isolated fixture teardown only, restore the ID counter
+                            # for existing independent historical-ID assertions.
                             with admin.transaction():
-                                admin.execute("DELETE FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,))
+                                admin.execute("DELETE FROM p3_prospect.email_outbox WHERE id=%s",(out["outbox_id"],))
                                 admin.execute("DELETE FROM p3_prospect.tasks WHERE id=%s",(tid,))
+                                admin.execute("UPDATE p3_prospect.display_id_counters SET n=%s WHERE entity='email_outbox'",(before_counter,))
                         with open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=1) as claim_pool,open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as swap_pool:
                             assert inspect_fixture_outcome(swap_pool,unknown_id)=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
                             # Original Provider completion audit, not a fabricated

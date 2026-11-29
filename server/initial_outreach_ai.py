@@ -272,9 +272,9 @@ def _strip_signature(text: str) -> str:
     return value
 
 
-def _all_known_codes(conn) -> list[str]:
+def _all_known_codes(conn,*,repository=None) -> list[str]:
     return sorted(
-        {str(p.get("code") or "").strip() for p in LBC.allowed_products(conn) if str(p.get("code") or "").strip()},
+        {str(p.get("code") or "").strip() for p in LBC.allowed_products(conn,**({"repository":repository} if repository is not None else {})) if str(p.get("code") or "").strip()},
         key=len,
         reverse=True,
     )
@@ -432,6 +432,12 @@ def generate(
             "retryable": True,
         }
 
+    return validate_generated(result,context,context_hash,status,employee,channel,gateway_mode,
+        known_codes=lambda:_all_known_codes(conn))
+
+
+def validate_generated(result,context,context_hash,status,employee,channel,gateway_mode,*,known_codes):
+    """Original IOAI output policy, also used by an isolated prepared writer."""
     risk_flags = [str(x).strip() for x in result.get("risk_flags") or [] if str(x).strip()]
     focus = [str(x).strip() for x in result.get("focus_products") or [] if str(x).strip()]
     # AI ranking shortlist is advisory; true seller catalogue defines
@@ -476,7 +482,7 @@ def generate(
     if employee and "Alex Li" in customer_text:
         risk_flags.append("AI 文案使用了其他员工 Alex 的个人发信身份")
 
-    known = _all_known_codes(conn)
+    known = known_codes()
     mentioned = _mentioned_known_codes(customer_text, known)
     unauthorized_mentions = sorted(x for x in mentioned if x not in allowed_codes)
     if invalid_focus:
