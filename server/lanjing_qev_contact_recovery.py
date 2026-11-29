@@ -161,7 +161,7 @@ def _hard_bounced(conn,address,*,repository=None):
     return bool(repo.query("recovery_hard_bounce",*(address,)).fetchone())
 
 
-def _candidate_rows(conn,job,*,repository=None):
+def _candidate_rows(conn,job,*,repository=None,evidence=None):
     """Read-only original candidate projection; not a recovery or send entry."""
     from qev_repository import QEVRepository
     from approval_evidence_repository import EvidenceRepository
@@ -169,7 +169,8 @@ def _candidate_rows(conn,job,*,repository=None):
     if repo.conn is not conn:raise ValueError("Candidate repository connection mismatch")
     # Preserve the existing trusted evidence-reader role and snapshot
     # requirement; no permission change and no independently authorized write.
-    evidence=EvidenceRepository(conn,dialect="postgresql") if repo.index else None
+    if evidence is not None and evidence.conn is not conn:raise ValueError("Recovery evidence connection mismatch")
+    if evidence is None and repo.index:evidence=EvidenceRepository(conn,dialect="postgresql")
     contacts=[]
     for row in repo.query("recovery_candidates",job["customer_id"]):
         c=dict(row)
@@ -286,6 +287,17 @@ def advance_one(conn,job,*,evaluate_only=False):
     """P0-2/3: no AI, no SMTP, no EML writes; fully idempotent."""
     from qev_repository import QEVRepository
     repo=QEVRepository(conn)
+    from temporary_delivery_policy import research_paused
+    return _advance_one(conn,job,repo=repo,evidence=None,
+        admit=lambda email,cid,contact:QEV.gate(conn,email,customer_id=cid,contact_id=contact,lane="qev_contact_recovery"),
+        paused=lambda cid:research_paused(conn,cid),queue=lambda j:_queue_research(conn,j))
+
+
+def _advance_one(conn,job,*,repo,evidence,admit,paused,queue):
+    """Shared original decision path; explicit ports for isolated PG invalid recovery."""
+    if repo.conn is not conn:raise ValueError("Recovery repository connection mismatch")
+    def transition(conn,job,state,reason,**kwargs):
+        return _transition(conn,job,state,reason,repository=repo,**kwargs)
     if job["state"] in TERMINAL or job["state"]=="awaiting_approval":
         return job
     current=repo.query("recovery_current",job["id"]).fetchone()
@@ -294,42 +306,43 @@ def advance_one(conn,job,*,evaluate_only=False):
     customer=repo.query("recovery_customer",job["customer_id"]).fetchone()
     if not customer or customer["owner_user_id"]!=job["owner_user_id"] or (
             customer["excluded"] or customer["merged_into"]):
-        return _transition(conn,job,"needs_human","customer_owner_or_state_changed")
+        return transition(conn,job,"needs_human","customer_owner_or_state_changed")
     from temporary_delivery_policy import research_paused,cooldown,RECOVERY_REASON
-    if research_paused(conn,job["customer_id"]):
-        return _transition(conn,job,"needs_human","consecutive_mailbox_full_research_paused")
+    if paused(job["customer_id"]):
+        return transition(conn,job,"needs_human","consecutive_mailbox_full_research_paused")
     import lanjing_recipient_purpose_recovery as PURPOSE
     purpose=job["verification_reason"]==PURPOSE.REASON
+    if repo.index and (purpose or job["verification_reason"]==RECOVERY_REASON):
+        raise PermissionError("Non-QEV recovery source not yet ported")
     if purpose and not PURPOSE.current(conn,job):
-        return _transition(conn,job,"needs_human","recipient_purpose_source_or_customer_changed")
+        return transition(conn,job,"needs_human","recipient_purpose_source_or_customer_changed")
     temporary=job["verification_reason"]==RECOVERY_REASON
     original=repo.query("recovery_original",job["failed_email"]).fetchone()
     if temporary:
         if not cooldown(conn,job["failed_email"]):
-            return _transition(conn,job,"needs_human","mailbox_full_cooldown_ended_review_before_contact")
+            return transition(conn,job,"needs_human","mailbox_full_cooldown_ended_review_before_contact")
     elif not purpose and (not original or not (
             original["status"]=="blocked" and original["verdict"]=="invalid")):
         # QEV may reclassify the old address after a new check. Never
         # replace a pending original draft based on an obsolete Invalid.
-        return _transition(conn,job,"completed",
+        return transition(conn,job,"completed",
                            "original_qev_invalid_no_longer_current")
     if job["state"]=="pending":
-        job=_transition(conn,job,"checking_alternatives",
+        job=transition(conn,job,"checking_alternatives",
                         "checking_current_contact_candidates")
     selected=None
     checked=[]
     waiting=False
-    for c in _candidate_rows(conn,job):
+    for c in _candidate_rows(conn,job,repository=repo,evidence=evidence):
         if purpose:
             c=PURPOSE.apply_cached_mx(conn,c,dict(customer))
-        verdict=QEV.gate(conn,c["email"],customer_id=job["customer_id"],
-                         contact_id=c["id"],lane="qev_contact_recovery")
+        verdict=admit(c["email"],job["customer_id"],c["id"])
         checked.append({"contact_id":c["id"],
                         "qev":verdict["reason"] or "passed"})
         fresh=repo.query("verification",QEV.normalize(c["email"])).fetchone()
         # This recovery worker never accepts an unverified address, even in
         # an isolated test runtime that disables the ordinary QEV switch.
-        checked_qev=QEV.assess_cached(conn,fresh,c["email"],customer_id=job["customer_id"],contact_id=c["id"])["allowed"]
+        checked_qev=QEV.assess_cached(conn,fresh,c["email"],customer_id=job["customer_id"],contact_id=c["id"],repository=evidence)["allowed"]
         if verdict["allowed"] and checked_qev:
             # QEV technical proof must not override role/source, original
             # hard stop, or actual contact technical verification.
@@ -348,23 +361,23 @@ def advance_one(conn,job,*,evaluate_only=False):
             # This is a new contact, not a retry of the old conversation.
             # Owner can review the qualified alternative; no unsolicited
             # duplicate draft or automatic outreach on an already-sent thread.
-            return _transition(conn,job,"needs_human","mailbox_full_verified_alternative_ready",
+            return transition(conn,job,"needs_human","mailbox_full_verified_alternative_ready",
                                contact=selected["id"],checked=checked)
-        blocked=_existing_outbox_protection(conn,job)
-        return _transition(conn,job,
+        blocked=_existing_outbox_protection(conn,job,repository=repo)
+        return transition(conn,job,
             "existing_email_protected" if blocked else "ready_for_draft",
             blocked or "validated_replacement_contact_ready",
             contact=selected["id"],next_due=later(20) if blocked else nowstr(),
             checked=checked)
     if waiting:
-        return _transition(conn,job,"verifying_email",
+        return transition(conn,job,"verifying_email",
             "waiting_existing_contact_qev",checked=checked,next_due=later(20))
     # If all candidate addresses were invalid, or there was no evidence-
     # backed alternative, initiate independent bounded buyer discovery.
     if job["state"] not in ("researching","research_required"):
-        job=_transition(conn,job,"research_required",
+        job=transition(conn,job,"research_required",
                         "no_eligible_existing_contact",checked=checked)
-    research=_queue_research(conn,job)
+    research=queue(job)
     if checked:
         repo.query("recovery_checked",json.dumps(checked,ensure_ascii=False),job["id"])
     return research

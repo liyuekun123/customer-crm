@@ -125,6 +125,7 @@ QUERIES.update({
 
 
 QUERIES.update({
+    "recovery_pause":("SELECT 1 FROM tasks WHERE customer_id=? AND status='open' AND note LIKE ? LIMIT 1","SELECT 1 FROM tasks WHERE customer_id=%s AND status='open' AND note LIKE %s LIMIT 1"),
     "recovery_current":("SELECT * FROM crm_contact_recovery_jobs WHERE id=?","SELECT * FROM crm_contact_recovery_jobs WHERE id=%s"),
     "recovery_customer":("SELECT * FROM customers WHERE id=?","SELECT * FROM customers WHERE id=%s"),
     "recovery_original":(
@@ -208,13 +209,16 @@ class QEVRepository:
             raise RuntimeError("QEV admission requires a read-write READ COMMITTED transaction")
         self.conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,))
 
-    def recovery_due(self,now,limit,customer_ids=None):
+    def recovery_due(self,now,limit,customer_ids=None,*,exclude_reasons=()):
         if customer_ids is not None and not customer_ids:return []
         marker="%s" if self.index else "?"
         sql="""SELECT * FROM crm_contact_recovery_jobs
            WHERE state NOT IN ('completed','needs_human','closed','awaiting_approval')
              AND (next_worker_at IS NULL OR next_worker_at<="""+marker+")"
         args=[now]
+        if exclude_reasons:
+            sql+=" AND verification_reason NOT IN ("+",".join(marker for _ in exclude_reasons)+")"
+            args.extend(exclude_reasons)
         if customer_ids is not None:
             sql+=" AND customer_id IN ("+",".join(marker for _ in customer_ids)+")"
             args.extend(customer_ids)

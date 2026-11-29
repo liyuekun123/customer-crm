@@ -704,3 +704,9 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 补齐seed所需email_outbox.review_held_at/send_at_beijing/updated_at三列读取权限；新增qev_worker必要写入及MX/逐次证据权限预检，撤销last_error写权限时在外部调用前拒绝启动。原QEV认领锁、DNS独立事务、付费前认领提交、结果独立提交、预算/暂停/重试/历史证据均复用。
 - [x] 新增Worker入口专项27/27：同一合成待审稿两引擎计数及四种完整核验行对照（valid、无MX、DNS异常、超时）；排除/挂起/已发不种子化；独立观察已提交付费认领、预算上限、结果写入失败后不重复付费、HTTP429暂停、两个独立连接交错认领、DNS期间新增回复证据复查、权限缺失拒绝、未修改待审稿。原gate53/53、账本30/30、潜客/采购/Provider等987/987，合计1097项；SQLite回归111/111。首次测试显式切换合成SQLite连接配置并补齐seed缺失读取列后通过。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
 - [ ] 仅隔离Worker入口，生产run_background仍为SQLite。未验收联系人恢复完整写入角色、正式密码认证/配置、Provider回执、真正跨进程并发文件消费、DNS超时租约被重新认领时旧结果竞争、非QEV写入者在最终认领事务中并发改变联系人/退信证据、所有seed排序边界。下一步先完成联系人恢复端到端及剩余并发验收，再采购独立角色/完整入口。主分支b44d2a9待同步；S1/D10未完成，不部署、不切换、不双写。
+
+#### P3-3D-10 QEV Invalid联系人恢复决策链（隔离阶段）
+- [x] 新增独立p3_qev_recovery候选角色及postgres_qev_recovery.reconcile_invalid，复用原advance_one、backfill_invalid、候选筛选、证据gate、采购排队、状态事件及通知；同一QEV认领事务锁下完成决策，不授予联系人/客户/邮件业务写入、付费核验账本写入、研究attempt_count写入或删除恢复事件权限。原SQLite入口及策略保留。
+- [x] 新增真实PG角色专项36/36：8种恢复场景与原SQLite状态、原因、选中联系人、候选记录对照；独立p3_qev_worker真实执行原核验循环（合成DNS/Provider传输）并由恢复角色推进到ready_for_draft；采购冷却及三次研究上限、已批准邮件保护、排除/连续邮箱满暂停、过期Invalid、Sales排除、权限撤销回滚、重复任务去重、非Invalid来源保留、越权拒绝。原专项987/987、账本30/30、gate53/53、Worker27/27，合计1133项；SQLite回归120/120（新增recipient_purpose_recovery）。154张映射表、0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 本阶段只到恢复决策及ready_for_draft/采购排队，不包含write_ready_one、4193签名回执及旧稿原子替换，不包含原首封/Intake恢复执行、用途不合适及临时邮箱满来源的完整恢复（显式跳过、不修改）。隔离角色因原SELECT *暂有contacts/customers/notifications整表读权限，正式权限仍需收敛；尚无完整启动权限预检、跨进程锁、与采购/其他证据写入者竞争验收；当前数据库异常回滚整批，原逐任务retry_wait隔离及错误通知待验收。下一步补齐恢复来源/写稿边界及并发一致性，再采购独立角色。S1/D10未完成，不部署、不切换、不双写。
+- [ ] 主分支最新2529ad3（Agent独立开发）仍待同步，未合并或修改主分支。
