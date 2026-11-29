@@ -44,6 +44,25 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
     if mode=="shadow":
         # No extra model call, no external source discovery, no outbox writes.
         return legacy_provider(legacy_context)
+    def engagement():
+        if conn is not None:
+            import email_engagement_service as ENG
+            return ENG.ai_context(conn,customer["id"],actor=owner)
+        return None
+    return generate_prepared(ctx,legacy_context,legacy_provider=legacy_provider,
+                             engagement=engagement,trace=trace)
+
+
+def generate_prepared(ctx,legacy_context,*,legacy_provider,engagement,trace=None):
+    """Original active-mode adapter over an already verified context.
+
+    The caller owns recipient admission, feature mode, evidence preparation
+    and Provider receipt/audit. This function does not open a database or
+    start a transaction. A PG caller can release its read snapshot before
+    invoking the Provider. No fallback to legacy or a template occurs here.
+    """
+    trace=trace if trace is not None else {}
+    trace["three_layer_context_hash"]=ctx.context_hash
     raw_result={}
     def provider(new_payload):
         # Keep the old transport/skill settings temporarily; adopt source
@@ -51,9 +70,8 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
         import ai_writing_input_projection as INPUT
         portable=INPUT.merge_legacy(new_payload,legacy_context,
                                     lane="first_touch")
-        if conn is not None:
-            import email_engagement_service as ENG
-            signals=ENG.ai_context(conn,customer["id"],actor=owner)
+        signals=engagement()
+        if signals is not None:
             if signals["open_signal_count"] or signals["link_interest"]:
                 portable["engagement"]=signals
                 portable["engagement_policy"]=(

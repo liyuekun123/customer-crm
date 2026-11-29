@@ -87,8 +87,8 @@ class BusinessRepository:
         prefix=PREFIXES[table]
         if self.dialect=="sqlite":return IdGen(self.conn,table,prefix).next()
         # Database function owns a stable counter row; no shared MAX+1 race.
-        n=self.conn.execute("SELECT allocate_business_id(%s)",(table,)).fetchone()[0]
-        return f"{prefix}-{n:04d}"
+        from postgres_display_ids import next_display_id
+        return next_display_id(self.conn,table)
 
     def insert(self,table,values):
         if not values or not set(values)<=FIELDS[table]:raise ValueError("Unapproved insert fields")

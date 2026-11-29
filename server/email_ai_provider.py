@@ -310,6 +310,11 @@ def save_provider_enabled(enabled: bool) -> dict[str, Any]:
 
 
 def require_provider_enabled() -> None:
+    from database_engine_config import selected_engine
+    # The isolated PG audit sink does not yet authorize a paid invocation.
+    # Until the full admission/receipt path is ported, fail before transport.
+    if selected_engine()=="postgresql":
+        raise EmailAIError("PostgreSQL Provider execution not yet enabled")
     if not provider_enabled():
         raise ProviderPausedError("Provider 已暂停：CRM 当前禁止任何 AI Provider 调用")
 
@@ -1062,7 +1067,11 @@ def _audit_refs(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: str | None = None) -> bool:
-    """Best-effort durable audit; Provider correctness never depends on audit DB availability."""
+    """Persist in the selected engine; PG requires explicit durable audit scope."""
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_provider_audit import persist
+        return persist(meta,status=status,error=error)
     try:
         import db as CRM_DB
         conn = CRM_DB.get_conn()

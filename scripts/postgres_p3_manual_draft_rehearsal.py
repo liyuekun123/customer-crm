@@ -43,9 +43,9 @@ SEEDS={
 def seed(c,pg):
     for t,(cols,rows) in SEEDS.items():
         with closing(c.cursor()) as cur:cur.executemany("INSERT INTO "+t+"("+",".join(cols)+") VALUES("+",".join(["%s" if pg else "?"]*len(cols))+")",rows)
-def setup(admin):
+def setup(admin,source=None):
     from psycopg import sql
-    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True)
+    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source)
     passwords={u:secrets.token_urlsafe(32) for u in USERS}
     roles=",".join(USERS)
     with admin.transaction():
@@ -66,9 +66,8 @@ def setup(admin):
          IF NOT FOUND THEN RAISE EXCEPTION 'missing lock'; END IF;
         END""","p3_manual_guard",USERS)
         definer(admin,SCHEMA,"serialize_manual","","trigger","BEGIN PERFORM lock_manual_draft_runtime(); RETURN NULL; END","p3_manual_guard",())
-        definer(admin,SCHEMA,"allocate_manual_email_id","","bigint","""DECLARE v bigint; BEGIN
-         UPDATE manual_runtime SET n=n+1 WHERE id=1 RETURNING n INTO v; RETURN v;
-        END""","p3_manual_guard",USERS)
+        from postgres_display_ids import install
+        install(admin,SCHEMA,owner="p3_manual_guard",grantees={role:('email_outbox',) for role in USERS})
         for table in ("crm_users","customers","contacts","tasks","channel_accounts","user_channel_bindings","mailbox_transport_profiles","email_account_signatures","email_outbox"):
             admin.execute("CREATE TRIGGER manual_lock BEFORE INSERT OR UPDATE OR DELETE ON "+table+" FOR EACH STATEMENT EXECUTE FUNCTION serialize_manual()")
         admin.execute("GRANT SELECT(id,username,display_name,role,status) ON crm_users TO "+roles)
@@ -177,10 +176,10 @@ def deny(call,code):
     else:raise AssertionError("unexpected authorization")
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument('--schema-source',type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
-        report,passwords=setup(admin);authenticate(root,a.bin)
+        report,passwords=setup(admin,a.schema_source);authenticate(root,a.bin)
         with tempfile.TemporaryDirectory(prefix="manual-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_DB":str(Path(tmp)/"db.sqlite"),"CRM_EMAIL_ENGAGEMENT_MODE":"off"}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);s.execute(H.SCHEMA);s.execute(IM.SCHEMA);seed(s,False);s.commit()
@@ -234,7 +233,7 @@ def main():
                         else:raise AssertionError("stale signature accepted")
                     import psycopg
                     for sql,args in (APPROVE.bind(dict(stamp=STAMP,uid=uid,digest=actual["content_hash"],eid=eid,account="mail-0"),dialect="postgresql"),
-                        ("UPDATE manual_runtime SET n=0",()),("SELECT credential_ref FROM mailbox_transport_profiles",())):
+                        ("UPDATE manual_runtime SET n=0",()),("UPDATE display_id_counters SET n=0",()),("SELECT credential_ref FROM mailbox_transport_profiles",())):
                         try:
                             with pool.transaction() as p:p.execute(sql,args)
                         except psycopg.errors.InsufficientPrivilege:pass

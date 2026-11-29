@@ -551,6 +551,9 @@ def run(admin,root,source):
                 claim_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,claim_password,role=claim_role,grants=CLAIM_GRANTS)
                 from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
+                from postgres_provider_audit import ROLE as AUDIT_ROLE,GRANTS as AUDIT_GRANTS,audit_scope
+                audit_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,audit_password,role=AUDIT_ROLE,grants=AUDIT_GRANTS)
                 from postgres_qev_gate import RecoverySwapEvidence
                 swap_role=RecoverySwapEvidence.role
                 swap_password=secrets.token_urlsafe(32)
@@ -567,7 +570,14 @@ def run(admin,root,source):
                         PERFORM lock_approval_runtime(); RETURN NULL;
                     END""","p3_purpose_guard",())
                     admin.execute("CREATE POLICY fixture_swap_cancel ON p3_prospect.email_outbox FOR UPDATE TO p3_qev_draft_swap USING("+eligible+") WITH CHECK(status='cancelled' AND approval_status='revoked' AND approved_at IS NULL AND scheduled_at IS NULL AND sent_at IS NULL)")
-                    admin.execute("CREATE POLICY fixture_swap_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK(id LIKE 'EML-fixture-swap-%' AND "+eligible+")")
+                    admin.execute("INSERT INTO p3_prospect.customers(id,name,owner_user_id) VALUES('id-counter-fixture','Historical ID fixture','usr_recovery_fixture')")
+                    admin.execute("INSERT INTO p3_prospect.tasks(id,customer_id,status) VALUES('TSK-10019','id-counter-fixture','done')")
+                    admin.execute("INSERT INTO p3_prospect.email_outbox(id,customer_id,to_addr,status) VALUES('EML-10010','id-counter-fixture','history@example.invalid','cancelled')")
+                    admin.execute("CREATE ROLE p3_display_allocator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
+                    from postgres_display_ids import install,CONTRACT as ID_CONTRACT
+                    install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks')})
+                    contract["display_id_counters"]=ID_CONTRACT
+                    admin.execute("CREATE POLICY fixture_swap_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK((id LIKE 'EML-fixture-swap-%' OR id ~ '^EML-[0-9]+$') AND ai_provider='fixture' AND "+eligible+")")
                     for table in ("email_outbox","whatsapp_outbox","customers","crm_users"):
                         admin.execute("CREATE TRIGGER budget_lock BEFORE INSERT OR UPDATE OR DELETE ON p3_prospect."+table+" FOR EACH STATEMENT EXECUTE FUNCTION p3_prospect.serialize_occupancy()")
                 def bind_fixture(c,m):
@@ -718,6 +728,32 @@ def run(admin,root,source):
                             assert pg.context_hash==sq.context_hash,(pg,sq)
                             return pg,sq
                         pg,sq=compare_context();checks+=1
+                        from postgres_commercial_context import prepare_first_touch_isolated
+                        import email_engagement_service as ENG
+                        ENG.migrate_empty_schema(local);local.commit()
+                        import ai_writing_first_touch_adapter as ADAPTER
+                        for eid,uid in (("context-sent","usr_recovery_fixture"),("context-other","usr_other")):
+                            both("INSERT INTO email_engagement_manifests(email_id,customer_id,contact_id,sender_user_id,rendered_hash,policy_version,created_at_utc) VALUES(?,'ready','ready-old',?,'fixture','fixture',?)",(eid,uid,STAMP))
+                            both("INSERT INTO email_engagement_links(link_id,email_id,destination_url,product_category,grade_hint) VALUES(?,?,?,'Antioxidants','AO-1010')",(eid+"-link",eid,"https://example.invalid/"+eid))
+                            both("INSERT INTO email_engagement_observations(event_id,email_id,customer_id,contact_id,kind,observed_at_utc,link_id,dedup_key,created_at_utc) VALUES(?,?,'ready','ready-old','click',?,?,?,?)",(eid+"-click",eid,STAMP,eid+"-link",eid+"-dedup",STAMP))
+                        with patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                            prepared,signals=prepare_first_touch_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="ready-alt",as_of=STAMP)
+                        local_signals=ENG.ai_context(local,"ready",actor="usr_recovery_fixture")
+                        assert signals==local_signals and len(signals["link_interest"])==1 and not signals["buyer_product_interest_confirmed"];checks+=1
+                        inputs=[];traces=[{},{}]
+                        raw={"suggested_subject":"Antioxidant supply","suggested_body":"Hello Fixture Buyer, we supply AO-1010.","focus_products":["AO-1010"]}
+                        legacy={"as_of":STAMP,"sender_identity":{"display_name":"Fixture"},"constraints":{"channel":"email"}}
+                        def capture(payload):
+                            inputs.append(payload)
+                            return raw
+                        actual=ADAPTER.generate_prepared(prepared,legacy,legacy_provider=capture,engagement=lambda:signals,trace=traces[0])
+                        expected=ADAPTER.generate_prepared(sq,legacy,legacy_provider=capture,engagement=lambda:local_signals,trace=traces[1])
+                        assert actual==expected and inputs[0]==inputs[1] and traces[0]==traces[1];checks+=1
+                        assert inputs[0]["engagement"]==signals and "engagement_policy" in inputs[0] and inputs[0]["sender_identity"]==legacy["sender_identity"];checks+=1
+                        assert len(inputs)==2;checks+=1
+                        for sql in ("DELETE FROM email_engagement_observations WHERE customer_id='ready'","DELETE FROM email_engagement_links WHERE email_id IN ('context-sent','context-other')","DELETE FROM email_engagement_manifests WHERE email_id IN ('context-sent','context-other')"):
+                            both(sql)
+
                         assert [x["id"] for x in pg.correspondence["sent_email"]]==["context-sent"];checks+=1
                         assert [x["id"] for x in pg.correspondence["inbound_email"]]==["context-reply"];checks+=1
                         assert [x["id"] for x in pg.correspondence["quote_history"]]==["context-quote"];checks+=1
@@ -1098,6 +1134,48 @@ def run(admin,root,source):
                             admin.execute("INSERT INTO p3_prospect.tasks(id,customer_id,status,task_type,is_send,processing_state,note) VALUES('reuse-original','reuse-fixture','open','first_touch',0,'deferred',%s)",(reuse_note,))
                         with open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=1) as claim_pool,open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as swap_pool:
                             assert inspect_fixture_outcome(swap_pool,unknown_id)=={"outcome":"claim_present_requires_reconciliation","retry_allowed":False};checks+=1
+                            # Original Provider completion audit, not a fabricated
+                            # real receipt. Verify strict engine selection and atomic
+                            # audit+metrics persistence using a separate login.
+                            import email_ai_provider as AIP
+                            meta={"audit_id":"PCA-RECOVERY-FIXTURE","task_name":"generate_initial_outreach_v1",
+                                  "prompt_version":"fixture","provider_mode":"fixture","model":"fixture",
+                                  "refs":{"customer_id":"reuse-fixture"},"receipt_source":"synthetic_fixture",
+                                  "started_at":STAMP,"context_metrics":{"total_input_bytes":120,"skill_excerpt_bytes":20,"context_json_bytes":100}}
+                            with patch.object(db,"get_conn",side_effect=AssertionError("SQLite audit fallback")):
+                                try:AIP.require_provider_enabled()
+                                except AIP.EmailAIError as exc:assert "not yet enabled" in str(exc);checks+=1
+                                else:raise AssertionError("Paid Provider allowed before runtime completion")
+                                try:AIP._finish_provider_audit({},meta)
+                                except RuntimeError as exc:assert "scope required" in str(exc);checks+=1
+                                else:raise AssertionError("Missing audit scope accepted")
+                                with open_runtime(postgres_root=root,postgres_role=AUDIT_ROLE,postgres_password=audit_password,postgres_schema_contract=contract,max_size=1) as audit_pool:
+                                    with audit_scope(audit_pool):
+                                        actual=AIP._finish_provider_audit({},meta)
+                                        assert actual["_provider_audit"]["audit_persisted"] and actual["_provider_audit"]["result_receipt_id"] is None;checks+=1
+                                        from provider_audit_repository import ProviderAuditRepository
+                                        with patch.object(ProviderAuditRepository,"save_metrics",side_effect=RuntimeError("fixture metrics write failure")):
+                                            try:AIP._finish_provider_audit({},{**meta,"audit_id":"PCA-RECOVERY-ROLLBACK"})
+                                            except RuntimeError as exc:assert str(exc)=="fixture metrics write failure";checks+=1
+                                            else:raise AssertionError("Partial audit accepted")
+                                    with audit_pool.transaction(read_only=True) as c:
+                                        assert c.execute("SELECT receipt_source FROM provider_call_audit WHERE id=%s",(meta["audit_id"],)).fetchone()[0]=="synthetic_fixture";checks+=1
+                                        assert c.execute("SELECT input_bytes FROM provider_prompt_context_audit WHERE audit_id=%s",(meta["audit_id"],)).fetchone()[0]==120;checks+=1
+                                        assert not c.execute("SELECT 1 FROM provider_call_audit WHERE id='PCA-RECOVERY-ROLLBACK'").fetchone();checks+=1
+                                    try:
+                                        with audit_pool.transaction() as c:c.execute("UPDATE email_outbox SET status='sent'")
+                                    except errors.InsufficientPrivilege:checks+=1
+                                    else:raise AssertionError("Provider audit login wrote mail")
+                                try:AIP._finish_provider_audit({},meta)
+                                except RuntimeError:checks+=1
+                                else:raise AssertionError("Audit scope leaked")
+
+                            for pool,sql in ((swap_pool,"UPDATE display_id_counters SET n=0"),(draft_pool,"SELECT allocate_display_id('email_outbox')"),(swap_pool,"SELECT allocate_display_id('contacts')")):
+                                try:
+                                    with pool.transaction() as c:c.execute(sql)
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Counter privilege escaped")
+
                             failed_id=ids["failed-fixture"]
                             failed_permit=claim_isolated(draft_pool,claim_pool,failed_id,transport=transport,key=key)
                             def fail(reason="recovery_ai_copy_invalid",token=failed_permit["claim_token"]):
@@ -1128,23 +1206,23 @@ def run(admin,root,source):
                                 n=len(calls)
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                 assert permit["original_task_id"]==("reuse-original" if label=="reuse-fixture" else None);checks+=1
-                                eid="EML-fixture-swap-"+label
-                                tid="TSK-fixture-recovery-"+label if label=="new-fixture" else None
+                                eid="EML-10011" if label=="new-fixture" else "EML-fixture-swap-"+label
+                                tid="TSK-10020" if label=="new-fixture" else None
                                 def finish(writer_result=None):
                                     with patch.object(PRODUCT_ID,"PATH",identity_fixture):
-                                        return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,new_task_id=tid,writer_result=writer_result)
+                                        return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=None if tid else eid,transport=transport,key=key,new_task_id=None,writer_result=writer_result)
                                 if label=="reuse-fixture":
                                     try:finish({"suggested_subject":"Unknown grade","suggested_body":"We supply AO-999999.","focus_products":["AO-999999"]})
                                     except RuntimeError as exc:assert str(exc)=="recovery_three_layer_fact_review_rejected";checks+=1
                                     else:raise AssertionError("Unknown grade persisted")
                                     # Mutate a fact after the model returns, before final transaction.
                                     import postgres_recovery_draft_swap as SWAP
-                                    original_exercise=SWAP.exercise_writer_fixture
+                                    original_exercise=SWAP.ADAPTER.generate_prepared
                                     def changed_context(*args,**kwargs):
                                         result=original_exercise(*args,**kwargs)
                                         with admin.transaction():admin.execute("UPDATE p3_prospect.customers SET notes='Changed evidence' WHERE id='reuse-fixture'")
                                         return result
-                                    with patch.object(SWAP,"exercise_writer_fixture",side_effect=changed_context):
+                                    with patch.object(SWAP.ADAPTER,"generate_prepared",side_effect=changed_context):
                                         try:finish({"suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives."})
                                         except RuntimeError as exc:assert str(exc)=="recovery_writer_context_changed";checks+=1
                                         else:raise AssertionError("Stale model context persisted")
@@ -1155,7 +1233,10 @@ def run(admin,root,source):
                                     else:raise AssertionError("Partial no-old transaction accepted")
                                 with admin.transaction():
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE id=%s",(eid,)).fetchone();checks+=1
-                                    if tid:assert not admin.execute("SELECT 1 FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone();checks+=1
+                                    if tid:
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone();checks+=1
+                                        assert dict(admin.execute("SELECT entity,n FROM p3_prospect.display_id_counters").fetchall())["email_outbox"]==10010;checks+=1
+                                        assert dict(admin.execute("SELECT entity,n FROM p3_prospect.display_id_counters").fetchall())["tasks"]==10019;checks+=1
                                     else:assert admin.execute("SELECT note FROM p3_prospect.tasks WHERE id='reuse-original'").fetchone()[0]==reuse_note;checks+=1
                                 if label=="new-fixture":
                                     class LostSwapAck:
@@ -1163,7 +1244,7 @@ def run(admin,root,source):
                                         def transaction(self,*,read_only=False):
                                             with swap_pool.transaction(read_only=read_only) as c:yield c
                                             if not read_only:raise OutcomeUnknown("fixture swap acknowledgement lost")
-                                    try:swap_fixture(draft_pool,LostSwapAck(),ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,new_task_id=tid)
+                                    try:swap_fixture(draft_pool,LostSwapAck(),ids[label],token=permit["claim_token"],new_id=None,transport=transport,key=key,new_task_id=None)
                                     except OutcomeUnknown:checks+=1
                                     else:raise AssertionError("Unknown swap returned success")
                                     outcome=inspect_fixture_outcome(swap_pool,ids[label])

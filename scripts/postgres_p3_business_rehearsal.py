@@ -45,9 +45,9 @@ def seed(c,pg):
         sql="INSERT INTO "+table+"("+",".join(cols)+") VALUES("+",".join(["%s" if pg else "?"]*len(cols))+")"
         with closing(c.cursor()) as cur:cur.executemany(sql,rows)
 
-def setup(admin):
+def setup(admin,source=None):
     from psycopg import sql
-    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True)
+    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source)
     passwords={uid:secrets.token_urlsafe(32) for uid in ACTORS}
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_business,pg_catalog")
@@ -59,19 +59,9 @@ def setup(admin):
         admin.execute("CREATE ROLE p3_business_allocator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
         admin.execute("CREATE ROLE p3_business_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
         seed(admin,True)
-        admin.execute("CREATE TABLE business_id_counters(entity text PRIMARY KEY,n bigint NOT NULL CHECK(n>=0))")
-        for table,high in (("contacts",12),("quotes",10),("tasks",19)):
-            admin.execute("INSERT INTO business_id_counters VALUES(%s,%s)",(table,high))
-        admin.execute("GRANT USAGE ON SCHEMA p3_business TO p3_business_allocator,p3_business_guard,p3_business_alice,p3_business_iris")
-        admin.execute("GRANT SELECT,UPDATE ON business_id_counters TO p3_business_allocator")
-        definer(admin,SCHEMA,"allocate_business_id","entity_name text","bigint","""
-        DECLARE next_n bigint;
-        BEGIN
-          IF session_user::text NOT IN ('p3_business_alice','p3_business_iris') THEN RAISE EXCEPTION 'actor' USING ERRCODE='42501'; END IF;
-          UPDATE business_id_counters SET n=n+1 WHERE entity=entity_name RETURNING n INTO next_n;
-          IF NOT FOUND THEN RAISE EXCEPTION 'unknown entity' USING ERRCODE='22023'; END IF;
-          RETURN next_n;
-        END""","p3_business_allocator",ACTORS)
+        from postgres_display_ids import install
+        install(admin,SCHEMA,owner="p3_business_allocator",grantees={role:('contacts','quotes','tasks') for role in ACTORS})
+        admin.execute("GRANT USAGE ON SCHEMA p3_business TO p3_business_guard,p3_business_alice,p3_business_iris")
         roles=",".join(ACTORS)
         admin.execute("GRANT SELECT(id,username,display_name,role,status) ON crm_users TO "+roles)
         admin.execute("GRANT SELECT ON customers,contacts,quotes,products TO "+roles)
@@ -146,10 +136,10 @@ def rows(c,table,cols):
     return [tuple(r) for r in c.execute("SELECT "+",".join(cols)+" FROM "+table+" ORDER BY id")]
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);args=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument('--schema-source',type=Path);args=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(args.bin) as root, closing(PG.connect(root)) as admin:
-        report,passwords=setup(admin);auth(root,args.bin)
+        report,passwords=setup(admin,args.schema_source);auth(root,args.bin)
         with tempfile.TemporaryDirectory(prefix="sqlite-business-",dir=root) as tmp:
             path=Path(tmp)/"fixture.db";os.environ["CRM_DB"]=str(path)
             with closing(db.get_conn(str(path))) as s:
@@ -208,7 +198,7 @@ def main():
                     denials=0
                     for stmt in ("INSERT INTO contacts(id,customer_id,name) VALUES('forged','CUS-TEST-B','Wrong')",
                         "UPDATE tasks SET status='done' WHERE id='TSK-0019'",
-                        "UPDATE business_id_counters SET n=0",
+                        "UPDATE display_id_counters SET n=0",
                         "SELECT credential_ref FROM crm_users","SELECT * FROM email_outbox"):
                         try:
                             with pool.transaction() as c:

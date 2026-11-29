@@ -990,7 +990,10 @@ def observe(conn: sqlite3.Connection, *, event_id: str, token: str | None = None
 
 
 def customer_signals(conn: sqlite3.Connection, customer_id: str,
-                     *, actor: str | None = None, limit: int = 30) -> list[dict]:
+                     *, actor: str | None = None, limit: int = 30, repository=None) -> list[dict]:
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Engagement connection mismatch")
+        return repository.engagement_signals(customer_id,actor,max(1,min(int(limit),100)))
     if not schema_ready(conn):
         return []
     # All personally attributable signals remain visible to their email owner.
@@ -1013,8 +1016,8 @@ def customer_signals(conn: sqlite3.Connection, customer_id: str,
 
 
 def ai_context(conn: sqlite3.Connection, customer_id: str,
-               *, actor: str | None = None, limit: int = 5) -> dict:
-    signals = customer_signals(conn, customer_id, actor=actor, limit=100)
+               *, actor: str | None = None, limit: int = 5, repository=None) -> dict:
+    signals = customer_signals(conn, customer_id, actor=actor, limit=100,repository=repository)
     qualified = [s for s in signals if s["kind"] == "click"
                  and not s["bot_suspected"] and s.get("product_category")]
     return {"is_buyer_statement": False, "buyer_product_interest_confirmed": False,

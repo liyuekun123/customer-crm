@@ -5,6 +5,9 @@ from prospect_score_repository import ProspectScoreRepository
 import ai_commercial_context_service as CONTEXT
 import ai_sales_draft_service as SALES
 import ai_draft_integrity_service as REVIEW
+import ai_writing_first_touch_adapter as ADAPTER
+import email_engagement_service as ENG
+import sales_recipient_policy as ROUTE
 
 CUSTOMER="id,name,domain,aliases,country,customer_type,status,owner_user_id,updated_at,notes,profile_md,excluded,exclude_reason,stop_reason,source_primary,source_ref"
 CONTACT="id,customer_id,name,role,role_class,email,email_type,whatsapp,wechat,verify_result,verified_at,is_do_not_send,is_primary"
@@ -17,7 +20,10 @@ DISCOVERY="product_code,category,exact_keywords_json,generic_keywords_json,appli
 OPP="id,stage,application,product_codes_json,demand_summary,commercial_context,updated_at"
 QUOTE="id,product_code,qty,price,currency,term,incoterm,valid_until,created_at"
 CANDIDATE="id,crm_customer_id,domain,website,buyer_fit,company_name,country,normalized_name,description,company_type"
-READS={"customers":CUSTOMER,"contacts":CONTACT,"crm_customer_intake":INTAKE,
+READS={"email_engagement_observations":"event_id,email_id,contact_id,kind,observed_at_utc,bot_suspected,confidence,customer_id,link_id",
+       "email_engagement_manifests":"email_id,sender_user_id",
+       "email_engagement_links":"link_id,product_category,grade_hint,destination_url",
+       "customers":CUSTOMER,"contacts":CONTACT,"crm_customer_intake":INTAKE,
        "crm_card_application_evidence":CARD,"email_outbox":SENT,"email_inbound":INBOUND,
        "products":PRODUCT,"discovery_products":DISCOVERY,"sales_opportunities":OPP+",customer_id",
        "quotes":QUOTE+",customer_id,event_id","crm_intake_research_jobs":"id,customer_id,result_json,status,updated_at",
@@ -54,6 +60,14 @@ class ContextPort:
         if norm(sql) not in QUERIES:raise PermissionError("Unknown commercial context statement")
         return self.base._read(QUERIES[norm(sql)],*args)
     def rows(self,sql,args=()):return [dict(r) for r in self.cursor(sql,args)]
+    def engagement_signals(self,cid,owner,limit):
+        if not owner:raise PermissionError("Engagement requires an owner")
+        return [dict(r) for r in self.base._read("""SELECT o.event_id,o.email_id,o.contact_id,o.kind,o.observed_at_utc,
+             o.bot_suspected,o.confidence,l.product_category,l.grade_hint,l.destination_url
+             FROM email_engagement_observations o JOIN email_engagement_manifests m ON m.email_id=o.email_id
+             LEFT JOIN email_engagement_links l ON l.link_id=o.link_id
+             WHERE o.customer_id=%s AND m.sender_user_id=%s
+             ORDER BY o.observed_at_utc DESC NULLS LAST,o.event_id COLLATE "C" DESC LIMIT %s""",cid,owner,limit)]
     def owner(self,cid):return self.base._read("SELECT owner_user_id FROM customers WHERE id=%s",cid).fetchone()
     def sent(self,cid):return self.base._read("SELECT "+SENT+" FROM email_outbox WHERE customer_id=%s AND status IN ('sent','sent_archive_failed') AND sent_at IS NOT NULL ORDER BY sent_at DESC NULLS LAST,id COLLATE \"C\" DESC",cid)
     def inbound(self,cid):return self.base._read("SELECT "+INBOUND+" FROM email_inbound WHERE customer_id=%s AND match_status IN ('applied','matched') ORDER BY received_at_bj DESC NULLS LAST,id COLLATE \"C\" DESC",cid)
@@ -76,3 +90,18 @@ def exercise_writer_fixture(context,*,result):
     if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer fixture only")
     proposal=SALES.write(context,provider=lambda payload:result)
     return proposal,REVIEW.review(context,proposal)
+
+def prepare_first_touch(conn,port,cid,*,owner,contact,as_of):
+    """Prepare the original active Writer inputs inside a scoped snapshot."""
+    context=CONTEXT.build(conn,cid,owner_user_id=owner,contact_id=contact,as_of=as_of,repository=port)
+    if ROUTE.sales_address(conn,cid,context.recipient.get("email"),context.recipient,repository=port.base):
+        raise SALES.WriterError(ROUTE.REASON)
+    signals=ENG.ai_context(conn,cid,actor=owner,repository=port)
+    return context,signals
+
+def prepare_first_touch_isolated(pool,cid,*,owner,contact,as_of):
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer only")
+    with pool.transaction(read_only=True) as c:
+        from postgres_worker_preflight import missing_prerequisites
+        if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
+        return prepare_first_touch(c,ContextPort(c),cid,owner=owner,contact=contact,as_of=as_of)

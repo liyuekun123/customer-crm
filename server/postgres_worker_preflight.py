@@ -72,8 +72,13 @@ def missing_prerequisites(conn,worker):
             for table,ops in GRANTS.items() for operation,cols in ops.items())
         if not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user, pg_catalog.to_regprocedure('p3_prospect.lock_approval_runtime()')::oid, 'EXECUTE'),false)").fetchone()[0]:
             return [("lock_approval_runtime","EXECUTE",None)]
+        if worker=="qev_draft_swap" and not conn.execute("SELECT COALESCE(pg_catalog.has_function_privilege(current_user,pg_catalog.to_regprocedure('p3_prospect.allocate_display_id(text)')::oid,'EXECUTE'),false)").fetchone()[0]:
+            return [("allocate_display_id","EXECUTE",None)]
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
+    elif worker=="provider_audit":
+        from postgres_provider_audit import GRANTS
+        requirements=tuple((t,op,tuple(cols.split(","))) for t,ops in GRANTS.items() for op,cols in ops.items())
     elif worker=="qev_writer_context":
         from postgres_commercial_context import READS
         from postgres_recovery_draft_preflight import GRANTS
