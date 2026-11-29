@@ -2290,7 +2290,7 @@ def _initial_ai_notice_key(candidate_id: str) -> str:
 
 
 def _persist_initial_ai_alert(
-    conn, customer: dict, candidate_id: str, channel: str, ai_result: dict
+    conn, customer: dict, candidate_id: str, channel: str, ai_result: dict, *, repository=None
 ) -> dict:
     failure_kind = str(ai_result.get("failure_kind") or "provider_error")
     blocked = str(ai_result.get("blocked") or "AI 个性化首轮开发失败").strip()
@@ -2323,11 +2323,12 @@ def _persist_initial_ai_alert(
         title=title,
         body=body,
         customer_id=customer.get("id"),
+        **({"repository":repository} if repository is not None else {}),
     )
 
 
-def _resolve_initial_ai_alert(conn, candidate_id: str) -> bool:
-    return NS.resolve_notification(conn, _initial_ai_notice_key(candidate_id))
+def _resolve_initial_ai_alert(conn, candidate_id: str, *, repository=None) -> bool:
+    return NS.resolve_notification(conn, _initial_ai_notice_key(candidate_id),**({"repository":repository} if repository is not None else {}))
 
 
 def _verify_email(conn, contact: dict) -> dict:
@@ -2363,6 +2364,12 @@ def _approval_reserve_check(
         return {"allowed": True, "block_reason": None}
     owner=ABS.owner_for(conn,customer_id) if customer_id and ABS.CONFIG.enabled(conn) else None
     snap = ABS.snapshot(conn,owner_user_id=owner)
+    return _approval_reserve_from_snapshot(snap,channel,approval_limits)
+
+
+def _approval_reserve_from_snapshot(snap,channel,approval_limits):
+    """Original reserve arithmetic, also usable with transactional PG counts."""
+    if not approval_limits:return {"allowed":True,"block_reason":None}
     counts = snap.get("counts") or {}
     # New daily-acquisition plans transmit reserves, not aggregate ceilings.
     if "reserve_total" in approval_limits and snap["scope"]=="accounts_aggregate":

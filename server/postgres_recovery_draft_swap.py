@@ -46,6 +46,8 @@ GRANTS["crm_intake_trial_jobs"]["UPDATE"]="contact_id,outbox_id,last_error,updat
 GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,updated_at,selected_contact_id,new_email_id,draft_attempts,last_draft_date"
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}
 GRANTS["change_log"]["INSERT"]=",".join(AUDIT_COLUMNS)
+from postgres_qev_recovery import GRANTS as RECOVERY_GRANTS
+GRANTS["crm_notifications"]=deepcopy(RECOVERY_GRANTS["crm_notifications"])
 
 from postgres_recovery_provider import YIELD_FIELDS,YIELD_TASK
 GRANTS["provider_copy_yield"]={"SELECT":YIELD_FIELDS,"INSERT":YIELD_FIELDS,

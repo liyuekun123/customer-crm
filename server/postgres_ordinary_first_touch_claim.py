@@ -20,9 +20,33 @@ from provider_audit_repository import ProviderAuditRepository
 import provider_efficiency_guard as EFF
 
 
-def claim_isolated(pool,task_id,*,owner,knowledge):
+def normalize_limits(limits):
+    if limits is None:return {}
+    if not isinstance(limits,dict) or any(k not in {"reserve_total","reserve_email","reserve_whatsapp","total","email","whatsapp"} or type(v) is not int or v<0 for k,v in limits.items()):
+        raise ValueError("Invalid acquisition approval limits")
+    if any(k.startswith("reserve_") for k in limits) and "reserve_total" not in limits:
+        raise ValueError("Acquisition reserve_total required")
+    return dict(limits)
+
+
+def check_capacity(conn,approval,cid,owner,limits,*,own_claim=False):
+    """Count all competing claims under the original approval lock or RR."""
+    if not approval.configured():raise RuntimeError("first_touch_capacity_config_required")
+    budget=BUDGET.check(conn,"email",customer_id=cid,owner_user_id=owner,repository=approval)
+    if not budget["allowed"]:raise RuntimeError("approval_cap_reached")
+    occupied=occupied_claims(conn,approval.config()["modes"]["email"],owner)-int(own_claim)
+    if occupied<0:raise RuntimeError("first_touch_capacity_claim_missing")
+    if occupied>=budget["remaining"]["email"]:raise RuntimeError("first_touch_generation_capacity_claimed")
+    adjusted={**budget,"counts":{**budget["counts"],"email":budget["counts"]["email"]+occupied,
+        "total":budget["counts"]["total"]+occupied}}
+    if not AWS._approval_reserve_from_snapshot(adjusted,"email",limits)["allowed"]:
+        raise RuntimeError("approval_capacity_reserved")
+
+
+def claim_isolated(pool,task_id,*,owner,knowledge,approval_limits=None):
     if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated ordinary task claim only")
     if not PROC.enabled():raise RuntimeError("procurement_first_required")
+    limits=normalize_limits(approval_limits)
     bundle=SourceBundle(knowledge)
     token=secrets.token_hex(32)
     from postgres_qev_gate import RecoveryClaimEvidence
@@ -58,11 +82,7 @@ def claim_isolated(pool,task_id,*,owner,knowledge):
         contact=selected.get("selected_contact_id")
         if not selected["scoped"] or not selected["ready"] or not contact:raise RuntimeError("procurement_research_wait")
         if not AWS._safe_send_time(dict(customer),"email").get("send_at_beijing"):raise RuntimeError("no_timezone")
-        if not approval.configured():raise RuntimeError("first_touch_capacity_config_required")
-        budget=BUDGET.check(c,"email",customer_id=cid,repository=approval)
-        if not budget["allowed"]:raise RuntimeError("approval_cap_reached")
-        if occupied_claims(c,approval.config()["modes"]["email"],owner)>=budget["remaining"]["email"]:
-            raise RuntimeError("first_touch_generation_capacity_claimed")
+        check_capacity(c,approval,cid,owner,limits)
         # Freeze the original task timestamp, source and actual recipient.
         # Do not synthesize a recovery job or choose a different contact.
         as_of=task["updated_at"] or AWS.now_str()
@@ -76,7 +96,7 @@ def claim_isolated(pool,task_id,*,owner,knowledge):
             "contact_id":contact,"candidate_id":linked["id"],"requested_channel":channels[0].lower(),
             "task_note":note,"task_updated_at":task["updated_at"],"as_of":as_of,
             "context_hash":result[0].context_hash,"copy_context_digest":digest,
-            "source_revision":bundle.revision}
+            "source_revision":bundle.revision,"approval_limits":limits}
         if FT.claim_transition(c,cid,task_id,repository=port,token=token,snapshot=snapshot)!=1:
             raise RuntimeError("first_touch_claim_changed")
         bundle.check()

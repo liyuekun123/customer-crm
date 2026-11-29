@@ -1474,8 +1474,8 @@ def run(admin,root,source):
                             ordinary_stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
                             ordinary_stack.enter_context(patch.dict(os.environ,{"CRM_QEV_REQUIRE_BEFORE_AI":"1","CRM_PROSPECT_POST_PROMOTION_V3":"1"}))
                             ordinary_pool=ordinary_stack.enter_context(open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=2))
-                            def ordinary():
-                                return ordinary_claim(ordinary_pool,tid,owner="usr_recovery_fixture",knowledge=knowledge)
+                            def ordinary(limits=None):
+                                return ordinary_claim(ordinary_pool,tid,owner="usr_recovery_fixture",knowledge=knowledge,approval_limits=limits)
                             def blocked(reason):
                                 try:ordinary()
                                 except RuntimeError as exc:assert str(exc)==reason,(reason,str(exc))
@@ -1511,6 +1511,10 @@ def run(admin,root,source):
                             blocked("first_touch_generation_capacity_claimed");checks+=1
                             with admin.transaction():
                                 admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(original_config),))
+                            reserve={"reserve_total":0,"reserve_email":original_config["defaults"]["email"]-budget["counts"]["email"]-occupied}
+                            try:ordinary(reserve)
+                            except RuntimeError as exc:assert str(exc)=="approval_capacity_reserved";checks+=1
+                            else:raise AssertionError("Competing claims bypassed acquisition reserve")
                             # Rollback after the actual running-state transition
                             # must remove both task change and durable token.
                             original_transition=FT.claim_transition
@@ -1549,6 +1553,8 @@ def run(admin,root,source):
                                 except errors.InsufficientPrivilege:checks+=1
                                 else:raise AssertionError("Claim role could rewrite committed task/permit")
                             from postgres_ordinary_first_touch_writer import write_isolated,inspect_outcome
+                            import agent_work_service as AWS
+
                             from postgres_recovery_provider import Fixture
                             import postgres_recovery_final_review as FINAL
                             ordinary_calls=[]
@@ -1556,12 +1562,17 @@ def run(admin,root,source):
                             def ordinary_response(request):
                                 ordinary_calls.append(request.url.path)
                                 if ordinary_mode[0]=="unknown":return httpx.Response(503)
+                                if ordinary_mode[0]=="quota":return httpx.Response(429)
+                                if ordinary_mode[0]=="capacity_race":
+                                    with closing(PG.connect(root)) as observer:
+                                        with observer.transaction():
+                                            observer.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(tight),))
                                 with publication_lock(root,exclusive=True):pass
                                 with closing(PG.connect(root)) as observer:
                                     with observer.transaction():observer.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT")
                                 result={"summary":"Synthetic","draft_strategy":"direct","personalization_basis":[],"focus_products":[],
                                     "suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives.",
-                                    "suggested_message":"","confidence":0.9,"risk_flags":[]}
+                                    "suggested_message":"","confidence":0.1 if ordinary_mode[0]=="reject" else 0.9,"risk_flags":[]}
                                 if AIP.RESEARCH_POLICY.enabled("generate_initial_outreach_v1"):
                                     result["research"]={"status":"not_needed","strategy":"fixture","sources":[],"conflicts":[],"limitations":[],
                                         "writing_decision":{"objective":"introduction","selected_products":[],"evidence_basis":[],"actual_risks":[]}}
@@ -1582,6 +1593,23 @@ def run(admin,root,source):
                                 both("UPDATE tasks SET note=? WHERE id=?",(tasknote,tid))
                                 with admin.transaction():
                                     before_counter=admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='email_outbox'").fetchone()[0]
+                                with admin.transaction():
+                                    admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(tight),))
+                                try:invoke()
+                                except RuntimeError as exc:assert str(exc)=="first_touch_generation_capacity_claimed";checks+=1
+                                else:raise AssertionError("Capacity loss before Provider ignored")
+                                assert not ordinary_calls;checks+=1
+                                with admin.transaction():
+                                    admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(original_config),))
+                                ordinary_mode[0]="capacity_race"
+                                try:invoke()
+                                except RuntimeError as exc:assert str(exc)=="first_touch_generation_capacity_claimed";checks+=1
+                                else:raise AssertionError("Capacity loss after Provider ignored")
+                                assert len(ordinary_calls)==1;checks+=1
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(original_config),))
+                                ordinary_mode[0]="ok"
                                 def fail_review(*args,**kwargs):raise RuntimeError("fixture_after_insert")
                                 with patch.object(FINAL,"review",side_effect=fail_review):
                                     try:invoke()
@@ -1617,6 +1645,30 @@ def run(admin,root,source):
                                 # the already completed logical Provider input.
                                 both("UPDATE customers SET name='Fixture Alternate Polymers Ltd' WHERE id=?",(cid,))
                                 both("UPDATE prospect_candidates SET company_name='Fixture Alternate Polymers Ltd' WHERE id=?",(candidate,))
+                                reject_permit=ordinary()
+                                ordinary_mode[0]="reject"
+                                start=len(ordinary_calls)
+                                with patch.object(AWS,"_persist_initial_ai_alert",side_effect=RuntimeError("fixture_rejection_notice_failure")):
+                                    try:invoke(reject_permit["claim_token"])
+                                    except RuntimeError as exc:assert str(exc)=="fixture_rejection_notice_failure";checks+=1
+                                    else:raise AssertionError("Partial rejection settlement accepted")
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                    assert admin.execute("SELECT processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[0]=="prospect_draft_running";checks+=1
+                                    assert admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                result=invoke(reject_permit["claim_token"])
+                                assert result["state"]=="needs_human" and result["claim_released"] and not result["created"];checks+=1
+                                assert len(ordinary_calls)==start+1;checks+=1
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    task=admin.execute("SELECT processing_state,note FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()
+                                    assert task[0]=="needs_human" and task[1].endswith("v3_first_touch_result=safety_block");checks+=1
+                                    assert admin.execute("SELECT last_outcome,rejected_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,)).fetchone()[:]==("provider_copy_rejected",1);checks+=1
+                                    assert admin.execute("SELECT kind FROM p3_prospect.crm_notifications WHERE dedupe_key=%s",("agent-initial-ai:"+candidate,)).fetchone()[0]=="agent_ai_safety_block";checks+=1
+                                    admin.execute("UPDATE p3_prospect.tasks SET processing_state='idle',updated_at=%s,note=%s WHERE id=%s",(STAMP,tasknote,tid))
+                                both("UPDATE customers SET name='Fixture Unknown Polymers Ltd' WHERE id=?",(cid,))
+                                both("UPDATE prospect_candidates SET company_name='Fixture Unknown Polymers Ltd' WHERE id=?",(candidate,))
                                 unknown_permit=ordinary()
                                 ordinary_mode[0]="unknown"
                                 start=len(ordinary_calls)
@@ -1629,6 +1681,23 @@ def run(admin,root,source):
                                 with admin.transaction():
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE task_id=%s",(tid,)).fetchone();checks+=1
                                     admin.execute("DELETE FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,))
+                                    admin.execute("UPDATE p3_prospect.tasks SET processing_state='idle',updated_at=%s,note=%s WHERE id=%s",(STAMP,tasknote,tid))
+                                both("UPDATE customers SET name='Fixture Quota Polymers Ltd' WHERE id=?",(cid,))
+                                both("UPDATE prospect_candidates SET company_name='Fixture Quota Polymers Ltd' WHERE id=?",(candidate,))
+                                quota_permit=ordinary()
+                                ordinary_mode[0]="quota"
+                                start=len(ordinary_calls)
+                                quota_result=invoke(quota_permit["claim_token"])
+                                assert quota_result["state"]=="idle" and quota_result["blocked"]=="provider_quota_wait" and quota_result["claim_released"];checks+=1
+                                assert len(ordinary_calls)>start;checks+=1
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.ordinary_first_touch_claims WHERE task_id=%s",(tid,)).fetchone();checks+=1
+                                    assert admin.execute("SELECT processing_state,note FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()[1].endswith("v3_first_touch_result=provider_quota_wait");checks+=1
+                                # Native circuit is shared by settings in the same
+                                # private root. Reset only this test fixture state.
+                                assert AIP.EFFICIENCY.circuit_state(ordinary_settings)["paused"];checks+=1
+                                AIP.EFFICIENCY.state_path(ordinary_settings).unlink()
                             # Isolated fixture teardown only, restore the ID counter
                             # for existing independent historical-ID assertions.
                             with admin.transaction():

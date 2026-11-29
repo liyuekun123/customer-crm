@@ -7,6 +7,7 @@ canonical renderer are shared; the PostgreSQL write owns its transaction.
 import hashlib
 import json
 import os
+import fcntl
 import agent_work_service as AWS
 import initial_outreach_ai as IOAI
 import prospect_first_touch_v3 as FT
@@ -21,7 +22,7 @@ import lanjing_verified_research_outreach_service as COPY
 import services as AUDIT
 from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoverySwapPort,MAIL_FIELDS
 from postgres_recovery_draft_swap import INSERT,AUDIT_COLUMNS
-from postgres_recovery_provider import Fixture,Scope,TASK,_generate,current,verified_completed_path
+from postgres_recovery_provider import Fixture,Scope,TASK,_generate,current,verified_completed_path,CachedRejection,YIELD_TASK
 from postgres_commercial_context import ContextPort,prepare_copy_writer
 from postgres_writer_source_versions import SourceBundle
 from postgres_writer_consistency import acquire
@@ -29,6 +30,12 @@ from postgres_worker_preflight import missing_prerequisites
 from postgres_qev_gate import RecoverySwapEvidence
 from postgres_display_ids import next_display_id
 import postgres_recovery_final_review as FINAL
+from postgres_ordinary_first_touch_claim import check_capacity,normalize_limits
+from approval_repository import PostgresApprovalRepository
+from provider_audit_repository import ProviderAuditRepository
+import provider_efficiency_guard as EFF
+import ai_sales_draft_service as SALES
+import provider_result_receipt as RECEIPTS
 
 
 def _claim(c,tid,token):
@@ -76,6 +83,7 @@ class OrdinaryScope(Scope):
         with self.writer.transaction(read_only=True) as c:
             if _claim(c,s["task_id"],self.token)!=(s,self.stamp):
                 raise RuntimeError("ordinary_generation_claim_mismatch")
+            check_capacity(c,PostgresApprovalRepository(c),s["customer_id"],s["owner_user_id"],normalize_limits(s.get("approval_limits")),own_claim=True)
         with self.bundle.verify_current(),self.reader.transaction(read_only=True) as c:
             result=_prepare(RecoveryDraftPort(c),s,self.stamp,self.knowledge)
             person=result[7];sender=result[5][1]
@@ -91,6 +99,23 @@ class OrdinaryScope(Scope):
 def write_isolated(reader,writer,task_id,*,token,knowledge,provider_fixture):
     if os.environ.get("CRM_TEST_MODE")!="1" or type(provider_fixture) is not Fixture or current() is not None:
         raise PermissionError("Explicit isolated ordinary writer required")
+    # Serialize one exact claim across generation and terminal settlement,
+    # without keeping a DB transaction open across Provider execution.
+    lockdir=provider_fixture.root/"ordinary_writer_locks"
+    lockdir.mkdir(mode=0o700,exist_ok=True)
+    key=hashlib.sha256((task_id+":"+token).encode()).hexdigest()
+    with open(lockdir/key,"a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        try:
+            return _write(reader,writer,task_id,token=token,knowledge=knowledge,provider_fixture=provider_fixture)
+        except (FINAL.Rejected,CachedRejection) as exc:
+            return _settle_rejection(reader,writer,task_id,token=token,knowledge=knowledge,fixture=provider_fixture,error=exc)
+        except IOAI.AIP.ProviderQuotaError as exc:
+            if not exc.fallback_safe:raise
+            return _settle_rejection(reader,writer,task_id,token=token,knowledge=knowledge,fixture=provider_fixture,error=exc)
+
+
+def _write(reader,writer,task_id,*,token,knowledge,provider_fixture):
     bundle=SourceBundle(knowledge)
     with writer.transaction(read_only=True) as c:
         RecoverySwapEvidence(c)
@@ -103,19 +128,26 @@ def write_isolated(reader,writer,task_id,*,token,knowledge,provider_fixture):
         context,signals,history,legacy,digest,copy,customer,person,model=prepared
         scope=OrdinaryScope(provider_fixture,reader,writer,s,token,stamp,bundle,knowledge)
         trace={}
-        proposal=ADAPTER.generate_prepared(context,legacy,legacy_provider=lambda payload:
-            _generate(scope,payload,copy_digest=digest,source_revision=bundle.revision),
-            engagement=lambda:signals,trace=trace)
+        try:
+            proposal=ADAPTER.generate_prepared(context,legacy,legacy_provider=lambda payload:
+                _generate(scope,payload,copy_digest=digest,source_revision=bundle.revision),
+                engagement=lambda:signals,trace=trace)
+        except SALES.WriterError as exc:
+            # Only an audited completed result can become a known rejection.
+            verified_completed_path(provider_fixture,scope.receipt_path(),s["customer_id"])
+            raise FINAL.Rejected(trace.get("three_layer_hard_errors") or [str(exc)],outcome="provider_copy_rejected") from exc
         receipt=verified_completed_path(provider_fixture,scope.receipt_path(),s["customer_id"])
         if receipt["result"].get("_provider_audit")!=proposal.get("_provider_audit"):
             raise RuntimeError("ordinary_provider_receipt_unverified")
         with bundle.verify_current(),writer.transaction() as c:
             port=RecoverySwapPort(c)
             c.execute("SET LOCAL lock_timeout='500ms'")
-            port.approval_store().lock()
+            approval=port.approval_store()
+            approval.lock()
             port.qev_repo.admission_lock()
             acquire(c)
             if _claim(c,task_id,token)!=(s,stamp):raise RuntimeError("ordinary_generation_claim_mismatch")
+            check_capacity(c,approval,s["customer_id"],s["owner_user_id"],normalize_limits(s.get("approval_limits")),own_claim=True)
             fresh=_prepare(port,s,stamp,knowledge)
             if fresh[1:5]!=prepared[1:5]:raise RuntimeError("ordinary_writer_context_changed")
             current_context,_,current_history,current_legacy,_,current_copy,customer,person,_=fresh
@@ -174,10 +206,64 @@ def write_isolated(reader,writer,task_id,*,token,knowledge,provider_fixture):
             def write(record):
                 c.execute("INSERT INTO change_log ("+",".join(AUDIT_COLUMNS)+") VALUES ("+",".join(["%s"]*len(AUDIT_COLUMNS))+")",tuple(record[k] for k in AUDIT_COLUMNS))
             AUDIT.log_change(c,"email_outbox",eid,"created",None,"awaiting_approval",reason="synthetic original V3 first touch",actor="agent",write_row=write)
+            AWS._resolve_initial_ai_alert(c,s["candidate_id"],repository=port.qev_repo)
             if c.execute("DELETE FROM ordinary_first_touch_claims WHERE task_id=%s AND claim_token=%s",(task_id,token)).rowcount!=1:
                 raise RuntimeError("ordinary_generation_claim_mismatch")
             bundle.check()
     return {"created":True,"outbox_id":eid,"task_id":task_id,"synthetic_fixture":True,"approved":False,"scheduled":False,"sent":False}
+
+
+def _settle_rejection(reader,writer,task_id,*,token,knowledge,fixture,error):
+    """Settle only proven terminal outcomes, never a transport/commit unknown."""
+    bundle=SourceBundle(knowledge)
+    with writer.transaction(read_only=True) as c:
+        RecoverySwapEvidence(c)
+        s,stamp=_claim(c,task_id,token)
+    if bundle.revision!=s["source_revision"]:raise RuntimeError("ordinary_writer_source_changed")
+    scope=OrdinaryScope(fixture,reader,writer,s,token,stamp,bundle,knowledge)
+    quota=isinstance(error,IOAI.AIP.ProviderQuotaError)
+    cached=isinstance(error,CachedRejection)
+    if quota:
+        try:state=RECEIPTS._read_json(scope.receipt_path()/"state.json")
+        except (OSError,ValueError):raise error
+        if not state or state.get("key")!=scope.receipt_path().name or state.get("status")!="quota_refused" or state.get("reason")!="recovery_definitive_quota_or_no_call":
+            raise error
+    elif not cached:
+        proof=verified_completed_path(fixture,scope.receipt_path(),s["customer_id"])
+        if proof["rejection_digest"]!=s["copy_context_digest"]:raise RuntimeError("ordinary_rejection_digest_changed")
+    with bundle.pin(),bundle.verify_current(),writer.transaction() as c:
+        port=RecoverySwapPort(c)
+        c.execute("SET LOCAL lock_timeout='500ms'")
+        port.approval_store().lock()
+        port.qev_repo.admission_lock()
+        acquire(c)
+        if _claim(c,task_id,token)!=(s,stamp):raise RuntimeError("ordinary_generation_claim_mismatch")
+        fresh=_prepare(port,s,stamp,knowledge)
+        repo=ProviderAuditRepository(c,dialect="postgresql")
+        digest=s["copy_context_digest"]
+        if cached:
+            if error.digest!=digest or EFF.can_attempt(c,s["customer_id"],digest,task_name=YIELD_TASK,repository=repo):
+                raise RuntimeError("ordinary_rejection_cache_changed")
+        elif not quota:
+            EFF.mark(c,s["customer_id"],digest,error.outcome,reason="; ".join(error.reasons),task_name=YIELD_TASK,repository=repo)
+        reason="provider_quota_wait" if quota else "safety_block"
+        target="idle" if quota else "needs_human"
+        now=AWS.now_str()
+        n=c.execute("""UPDATE tasks SET processing_state=%s,updated_at=%s,note=%s
+            WHERE id=%s AND customer_id=%s AND status='open' AND processing_state='prospect_draft_running'
+            AND updated_at=%s AND note=%s""",(target,now,s["task_note"]+"\nv3_first_touch_result="+reason,task_id,s["customer_id"],stamp,s["task_note"])).rowcount
+        if n!=1:raise RuntimeError("ordinary_task_changed")
+        if not quota:
+            AWS._persist_initial_ai_alert(c,fresh[6],s["candidate_id"],"email",
+                {"failure_kind":"safety_block","blocked":"provider_copy_rejected" if not cached else "provider_copy_rejected_cached"},
+                repository=port.qev_repo)
+        def write(record):
+            c.execute("INSERT INTO change_log ("+",".join(AUDIT_COLUMNS)+") VALUES ("+",".join(["%s"]*len(AUDIT_COLUMNS))+")",tuple(record[k] for k in AUDIT_COLUMNS))
+        AUDIT.log_change(c,"tasks",task_id,"processing_state","prospect_draft_running",target,reason=reason,actor="agent",write_row=write)
+        if c.execute("DELETE FROM ordinary_first_touch_claims WHERE task_id=%s AND claim_token=%s",(task_id,token)).rowcount!=1:
+            raise RuntimeError("ordinary_generation_claim_mismatch")
+        bundle.check()
+    return {"created":False,"blocked":reason,"state":target,"claim_released":True,"synthetic_fixture":True,"sent":False}
 
 
 def inspect_outcome(pool,task_id,*,token):
