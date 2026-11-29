@@ -61,11 +61,14 @@ class TaskReschedule(BaseModel):
     note:str|None=Field(default=None,max_length=1500)
 
 
-def _active_owner(conn, uid, customer_id):
-    user=conn.execute("SELECT role,status FROM crm_users WHERE id=?",(uid,)).fetchone()
+def _active_owner(conn, uid, customer_id,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Owner connection mismatch")
+    raw=repository.user(uid) if repository else None
+    user=(raw[1],raw[2]) if raw else None
+    if repository is None:user=conn.execute("SELECT role,status FROM crm_users WHERE id=?",(uid,)).fetchone()
     if not user or user[0] not in ("sales","admin") or user[1]!="active":
         raise HTTPException(403,"正式员工身份未激活")
-    row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
+    row=repository.owner(customer_id) if repository else conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
     if not row:
         raise HTTPException(404,"客户不存在")
     if row[0]!=uid:

@@ -106,6 +106,10 @@ class PurposeSeedEvidence(RecoveryEvidence):
     role = "p3_qev_purpose_seed"
 
 
+class RecoveryDraftEvidence(RecoveryEvidence):
+    role = "p3_qev_draft_reader"
+
+
 def replay_intents(pool, *, configured_path, limit=200):
     """Replay the original gate only after current exact identity validation.
 

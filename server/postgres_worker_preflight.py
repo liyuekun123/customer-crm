@@ -63,6 +63,11 @@ def missing_prerequisites(conn,worker):
             for table,ops in GRANTS.items() for operation,cols in ops.items())
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
+    elif worker=="qev_draft_reader":
+        from postgres_recovery_draft_preflight import GRANTS
+        requirements=tuple((table,"SELECT",tuple(cols.split(",")) if cols else None) for table,cols in GRANTS.items())
+        if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
+            requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
     elif worker=="qev_purpose_source":
         from postgres_recipient_purpose_evidence import READS
         requirements=tuple((table,"SELECT",tuple(cols.split(","))) for table,cols in READS.items())

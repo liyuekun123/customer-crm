@@ -59,8 +59,9 @@ def hold_unapproved(conn,only_id=None):
             ids.append(e["id"])
     return ids
 
-def recovery_hold(conn,email_id):
-    r=conn.execute("SELECT actor,reason FROM change_log WHERE entity='email_outbox' AND entity_id=? AND field='review_held_at' ORDER BY id DESC LIMIT 1",(email_id,)).fetchone()
+def recovery_hold(conn,email_id,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Recovery hold connection mismatch")
+    r=repository.hold_audit(email_id) if repository else conn.execute("SELECT actor,reason FROM change_log WHERE entity='email_outbox' AND entity_id=? AND field='review_held_at' ORDER BY id DESC LIMIT 1",(email_id,)).fetchone()
     return bool(r and r[0]=="qev_delivery_policy" and str(r[1]).startswith("QEV 确认无效邮箱"))
 
 def reconcile_pending(database):

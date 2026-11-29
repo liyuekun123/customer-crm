@@ -270,12 +270,12 @@ def run(admin,root,source):
                 ins("tasks",dict(id="purpose-task",customer_id="purpose",status="open",task_type="first_touch",is_send=0))
                 for eid,status,approval,remote,meta in (
                     ("purpose-parent","cancelled","revoked","REMOTE-FIXTURE",{}),
-                    ("purpose-clone","awaiting_approval","awaiting_approval",None,{"restored_personal_cancelled_schedule":True,"supersedes_email_id":"purpose-parent"})):
-                    row=dict(id=eid,customer_id="purpose",contact_id="purpose-old",task_id="purpose-task",to_addr="investors@purpose.example.invalid",cc="",subject="Fixture",body_text="Fixture",body_html="Fixture",attachments_json="[]",status=status,approval_status=approval,email_mcp_msgid=remote,mailbox_account_id="mail-fixture",sales_owner_user_id="usr_recovery_fixture",ai_metadata_json=json.dumps(meta),created_at=STAMP,updated_at=STAMP,review_held_at=STAMP if eid=="purpose-clone" else None)
+                    ("EML-purpose-clone","awaiting_approval","awaiting_approval",None,{"restored_personal_cancelled_schedule":True,"supersedes_email_id":"purpose-parent"})):
+                    row=dict(id=eid,customer_id="purpose",contact_id="purpose-old",task_id="purpose-task",to_addr="investors@purpose.example.invalid",cc="",subject="Fixture",body_text="Fixture",body_html="Fixture",attachments_json="[]",status=status,approval_status=approval,email_mcp_msgid=remote,mailbox_account_id="mail-fixture",sales_owner_user_id="usr_recovery_fixture",ai_metadata_json=json.dumps(meta),created_at=STAMP,updated_at=STAMP,review_held_at=STAMP if eid=="EML-purpose-clone" else None)
                     row["content_hash"]=compute_content_hash(row)
                     ins("email_outbox",row)
                 ins("personal_email_handoff_intents",dict(email_id="purpose-parent",sales_owner_user_id="usr_recovery_fixture",mailbox_account_id="mail-fixture",approved_content_hash="fixture",send_at_beijing=STAMP,state="cancelled",remote_msgid="REMOTE-FIXTURE",created_at=STAMP,changed_at=STAMP))
-                ins("crm_intake_trial_jobs",dict(customer_id="purpose",stage="awaiting_approval",next_attempt_at=STAMP,contact_id="purpose-old",outbox_id="purpose-clone",updated_at=STAMP))
+                ins("crm_intake_trial_jobs",dict(customer_id="purpose",stage="awaiting_approval",next_attempt_at=STAMP,contact_id="purpose-old",outbox_id="EML-purpose-clone",updated_at=STAMP))
                 ins("crm_qev_verifications",dict(email="investors@purpose.example.invalid",status="passed",verdict="valid",checked_at=STAMP,updated_at=STAMP))
             with admin.transaction():
                 admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
@@ -288,7 +288,7 @@ def run(admin,root,source):
                         pg=P.current(c,job,repository=PurposeEvidence(c))
                     sq=P.current(local,job)
                     assert bool(pg)==bool(sq)==expected,(pg,sq)
-                    if expected:assert pg["id"]==sq["id"]=="purpose-clone" and pg["content_hash"]==sq["content_hash"]
+                    if expected:assert pg["id"]==sq["id"]=="EML-purpose-clone" and pg["content_hash"]==sq["content_hash"]
             compare(True);checks+=1
             # Each mutation is independently rolled back; same original policy
             # for owner, receipt, content, current task and cross-channel state.
@@ -296,10 +296,10 @@ def run(admin,root,source):
                 "UPDATE personal_email_handoff_intents SET state='delivery_unknown' WHERE email_id='purpose-parent'",
                 "UPDATE personal_email_handoff_intents SET remote_msgid='wrong' WHERE email_id='purpose-parent'",
                 "UPDATE personal_email_handoff_intents SET mailbox_account_id='wrong' WHERE email_id='purpose-parent'",
-                "UPDATE email_outbox SET body_text='tampered' WHERE id='purpose-clone'",
-                "UPDATE email_outbox SET review_held_at=NULL WHERE id='purpose-clone'",
+                "UPDATE email_outbox SET body_text='tampered' WHERE id='EML-purpose-clone'",
+                "UPDATE email_outbox SET review_held_at=NULL WHERE id='EML-purpose-clone'",
                 "UPDATE email_outbox SET sent_at='2026-11-29' WHERE id='purpose-parent'",
-                "UPDATE email_outbox SET approved_at='2026-11-29' WHERE id='purpose-clone'",
+                "UPDATE email_outbox SET approved_at='2026-11-29' WHERE id='EML-purpose-clone'",
                 "UPDATE email_outbox SET mailbox_account_id='wrong' WHERE id='purpose-parent'",
                 "UPDATE customers SET status='已回复' WHERE id='purpose'",
                 "UPDATE customers SET owner_user_id=NULL WHERE id='purpose'",
@@ -326,10 +326,10 @@ def run(admin,root,source):
                     for table,key in (("events","id"),("whatsapp_outbox","id"),("email_outbox","id"),("tasks","id"),("personal_email_handoff_intents","email_id"),("crm_intake_trial_jobs","customer_id"),("contacts","id"),("customers","id")):
                         if sql.startswith("INSERT INTO "+table+"("):
                             if table=="events":admin.execute("DELETE FROM activity_attribution WHERE event_id IN ('purpose-in','purpose-out')")
-                            admin.execute("DELETE FROM "+table+" WHERE "+key+" LIKE 'purpose-%%' AND "+key+" NOT IN ('purpose-parent','purpose-clone','purpose-task','purpose-old')")
+                            admin.execute("DELETE FROM "+table+" WHERE "+key+" LIKE 'purpose-%%' AND "+key+" NOT IN ('purpose-parent','EML-purpose-clone','purpose-task','purpose-old')")
                         elif sql.startswith("UPDATE "+table+" SET"):
                             column=sql.split(" SET ",1)[1].split("=",1)[0]
-                            for row in local.execute("SELECT "+key+","+column+" FROM "+table+" WHERE "+key+" LIKE 'purpose%'"):
+                            for row in local.execute("SELECT "+key+","+column+" FROM "+table+" WHERE "+key+" LIKE 'purpose%' OR "+key+"='EML-purpose-clone'"):
                                 admin.execute("UPDATE "+table+" SET "+column+"=%s WHERE "+key+"=%s",(row[1],row[0]))
                 compare(True);checks+=1
             with pool.transaction(read_only=True) as c:
@@ -395,8 +395,8 @@ def run(admin,root,source):
 
 
             with admin.transaction():
-                admin.execute("UPDATE p3_prospect.email_outbox SET review_held_at=NULL WHERE id='purpose-clone'")
-            local.execute("UPDATE email_outbox SET review_held_at=NULL WHERE id='purpose-clone'")
+                admin.execute("UPDATE p3_prospect.email_outbox SET review_held_at=NULL WHERE id='EML-purpose-clone'")
+            local.execute("UPDATE email_outbox SET review_held_at=NULL WHERE id='EML-purpose-clone'")
             with open_runtime(postgres_root=root,postgres_role=seed_role,postgres_password=seed_password,postgres_schema_contract=contract,max_size=1) as seed_pool,patch.object(P,"now_str",return_value=STAMP):
                 # Permission failure must leave the source and task unchanged.
                 with admin.transaction():
@@ -405,7 +405,7 @@ def run(admin,root,source):
                 except PermissionError:checks+=1
                 else:raise AssertionError("Missing audit privilege not detected")
                 with admin.transaction():
-                    assert admin.execute("SELECT review_held_at FROM p3_prospect.email_outbox WHERE id='purpose-clone'").fetchone()[0] is None;checks+=1
+                    assert admin.execute("SELECT review_held_at FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone()[0] is None;checks+=1
                     assert admin.execute("SELECT count(*) FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id='purpose'").fetchone()[0]==0;checks+=1
                     admin.execute("GRANT INSERT (new_value) ON p3_prospect.change_log TO p3_qev_purpose_seed")
                 with patch.object(PurposeSeedPort,"update_seed_task",side_effect=RuntimeError("fixture task failure")):
@@ -414,9 +414,9 @@ def run(admin,root,source):
                         assert str(exc)=="fixture task failure";checks+=1
                     else:raise AssertionError("Partial seed committed")
                 with admin.transaction():
-                    assert admin.execute("SELECT review_held_at FROM p3_prospect.email_outbox WHERE id='purpose-clone'").fetchone()[0] is None;checks+=1
+                    assert admin.execute("SELECT review_held_at FROM p3_prospect.email_outbox WHERE id='EML-purpose-clone'").fetchone()[0] is None;checks+=1
                     assert admin.execute("SELECT count(*) FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id='purpose'").fetchone()[0]==0;checks+=1
-                    assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id='purpose-clone'").fetchone()[0]==0;checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id='EML-purpose-clone'").fetchone()[0]==0;checks+=1
                 with patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
                     assert seed_isolated(seed_pool,customer_ids=["purpose"])==1;checks+=1
                     assert seed_isolated(seed_pool,customer_ids=["purpose"])==0;checks+=1
@@ -424,10 +424,10 @@ def run(admin,root,source):
                 assert P.seed(local,customer_ids=["purpose"])==0;checks+=1
                 with admin.transaction():
                     for table,cols,where in (
-                        ("email_outbox","review_held_at,status,approval_status,content_hash","id='purpose-clone'"),
+                        ("email_outbox","review_held_at,status,approval_status,content_hash","id='EML-purpose-clone'"),
                         ("tasks","processing_state,kind,next_worker_at,note,updated_at","id='purpose-task'"),
                         ("crm_contact_recovery_jobs","customer_id,owner_user_id,failed_contact_id,failed_email,verification_reason,state,last_reason,next_worker_at","customer_id='purpose'"),
-                        ("change_log","entity,entity_id,field,old_value,new_value,actor,reason","entity_id IN ('purpose-clone','purpose-task') ORDER BY entity,field")):
+                        ("change_log","entity,entity_id,field,old_value,new_value,actor,reason","entity_id IN ('EML-purpose-clone','purpose-task') ORDER BY entity,field")):
                         pg=admin.execute("SELECT "+cols+" FROM p3_prospect."+table+" WHERE "+where).fetchall()
                         sq=local.execute("SELECT "+cols+" FROM "+table+" WHERE "+where).fetchall()
                         assert pg and [tuple(x) for x in pg]==[tuple(x) for x in sq],(table,pg,sq);checks+=1
@@ -504,8 +504,102 @@ def run(admin,root,source):
                     pg_audit=c.execute("SELECT field,old_value,new_value,actor,reason FROM change_log WHERE entity='contacts' AND entity_id='purpose-buyer' ORDER BY field").fetchall()
                     sq_audit=local.execute("SELECT field,old_value,new_value,actor,reason FROM change_log WHERE entity='contacts' AND entity_id='purpose-buyer' ORDER BY field").fetchall()
                     assert len(pg_audit)==4 and [tuple(x) for x in pg_audit]==[tuple(x) for x in sq_audit];checks+=1
-                    assert c.execute("SELECT status,approval_status FROM email_outbox WHERE id='purpose-clone'").fetchone()[:]==("awaiting_approval","awaiting_approval");checks+=1
+                    assert c.execute("SELECT status,approval_status FROM email_outbox WHERE id='EML-purpose-clone'").fetchone()[:]==("awaiting_approval","awaiting_approval");checks+=1
                     assert c.execute("SELECT verdict FROM crm_qev_verifications WHERE email='investors@purpose.example.invalid'").fetchone()[0]=="valid";checks+=1
+                # Read-only prewrite role: exercise the original owner and
+                # signed receipt protocol, not an injected successful dict.
+                from postgres_recovery_draft_preflight import GRANTS as DRAFT_READS, inspect_isolated
+                from postgres_qev_gate import RecoveryDraftEvidence
+                import multi_sales_step4_transport as STEP4
+                import multi_sales_employee_transport_protocol as CONTROL
+                import httpx
+                draft_role=RecoveryDraftEvidence.role
+                draft_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,draft_password,role=draft_role,grants={t:{"SELECT":cols} for t,cols in DRAFT_READS.items()})
+                with admin.transaction():
+                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader")
+                def bind_fixture(c,m):
+                    c.execute("UPDATE crm_users SET username="+m+" WHERE id='usr_recovery_fixture'",("fixture-recovery@lanjingchemical.com",))
+                    c.execute("UPDATE channel_accounts SET company_id='LANJING',address_normalized="+m+" WHERE id='mail-fixture'",("fixture-recovery@lanjingchemical.com",))
+                    c.execute("INSERT INTO user_channel_bindings(user_id,account_id,permission,active) VALUES('usr_recovery_fixture','mail-fixture','owner',1)")
+                    c.execute("INSERT INTO mailbox_transport_profiles(mailbox_account_id,transport_key,status) VALUES('mail-fixture',"+m+",'ready')",(STEP4.ENDPOINT,))
+                with admin.transaction():
+                    admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                    bind_fixture(admin,"%s")
+                    jid=admin.execute("SELECT id FROM crm_contact_recovery_jobs WHERE customer_id='purpose'").fetchone()[0]
+                bind_fixture(local,"?");local.commit()
+                key=secrets.token_bytes(32)
+                identity=CONTROL.Identity("usr_recovery_fixture","mail-fixture","fixture-recovery@lanjingchemical.com",STEP4.ENDPOINT)
+                calls=[]
+                response=[404,{"status":"not_found"}]
+                def handler(req):
+                    assert req.method=="GET" and str(req.url)==STEP4.ENDPOINT+CONTROL.target(identity,"receipt","EML-purpose-clone")
+                    verified=CONTROL.verify(identity,req.method,req.url.path,req.headers,req.content,key)
+                    assert verified["actor"]==identity.owner_user_id and verified["operation"]=="receipt"
+                    calls.append(verified["email_id"])
+                    return httpx.Response(response[0],json=response[1])
+                transport=httpx.MockTransport(handler)
+                with open_runtime(postgres_root=root,postgres_role=draft_role,postgres_password=draft_password,postgres_schema_contract=contract,max_size=1) as draft_pool,patch.dict(os.environ,{STEP4.ENABLED:"1"}):
+                    def inspect():return inspect_isolated(draft_pool,jid,transport=transport,key=key)
+                    try:inspect_isolated(draft_pool,jid,transport=None,key=key)
+                    except PermissionError:checks+=1
+                    else:raise AssertionError("Real transport accepted")
+                    try:inspect_isolated(draft_pool,jid,transport=transport,key=secrets.token_bytes(32))
+                    except RuntimeError as exc:
+                        assert str(exc)=="recovery_signed_4193_receipt_unavailable";checks+=1
+                    else:raise AssertionError("Invalid request MAC accepted")
+                    assert not calls
+                    result=inspect()
+                    assert result["local_checks_passed"] and result["signed_mock_not_found"] and result["old_email_id"]=="EML-purpose-clone" and not result["ai_authorized"] and not result["created"];checks+=1
+                    sqjob=dict(local.execute("SELECT * FROM crm_contact_recovery_jobs WHERE customer_id='purpose'").fetchone())
+                    assert R._revalidated_writing_contact(local,sqjob)["id"]==result["selected_contact_id"];checks+=1
+                    sqold=R._old_draft_for_atomic_replacement(local,sqjob,receipt_fn=lambda c,u,e:STEP4.receipt(c,u,e,transport=transport,key=key))
+                    assert sqold["content_hash"]==result["old_content_hash"] and sqold["updated_at"]==result["old_updated_at"] and len(calls)==2;checks+=1
+                    def denied(reason=None):
+                        try:inspect()
+                        except Exception as exc:
+                            if reason:assert reason in str(exc),(reason,type(exc),str(exc))
+                        else:raise AssertionError("Unexpected prewrite pass")
+                    for code,data in ((503,{}),(404,{"status":"unknown"}),(200,{"ok":True,"external_id":"wrong"}),(200,{"ok":True,"external_id":"EML-purpose-clone","request_hash":"wrong"})):
+                        response[:]=[code,data];denied("recovery_signed_4193_receipt_unavailable");checks+=1
+                    for state in ("scheduled","sending","sent","delivery_unknown","cancelled"):
+                        response[:]=[200,{"ok":True,"external_id":"EML-purpose-clone","request_hash":None,"send_at_beijing":None,"status":state}]
+                        denied("recovery_remote_queue_not_confirmed_absent");checks+=1
+                    response[:]=[404,{"status":"not_found"}]
+                    # No-old-draft invalid recovery does not query 4193.
+                    # Approved original and mailbox-full jobs never authorize.
+                    with admin.transaction():
+                        ids={r["customer_id"]:r["id"] for r in admin.execute("SELECT customer_id,id FROM p3_prospect.crm_contact_recovery_jobs WHERE customer_id IN ('protected','full-ready') OR (customer_id='ready' AND selected_contact_id='ready-alt')")}
+                    n=len(calls)
+                    empty=inspect_isolated(draft_pool,ids["ready"],transport=transport,key=key)
+                    assert empty["old_email_id"] is None and not empty["signed_mock_not_found"] and not empty["ai_authorized"] and len(calls)==n;checks+=1
+                    for label in ("protected","full-ready"):
+                        try:inspect_isolated(draft_pool,ids[label],transport=transport,key=key)
+                        except RuntimeError:assert len(calls)==n;checks+=1
+                        else:raise AssertionError("Protected job passed "+label)
+                    for sql,undo in (
+                        ("UPDATE contacts SET is_do_not_send=1 WHERE id='purpose-buyer'","UPDATE contacts SET is_do_not_send=0 WHERE id='purpose-buyer'"),
+                        ("UPDATE crm_qev_verifications SET verdict='invalid' WHERE email='buyer@purpose.example.invalid'","UPDATE crm_qev_verifications SET verdict='valid' WHERE email='buyer@purpose.example.invalid'"),
+                        ("UPDATE email_outbox SET body_text='tampered' WHERE id='EML-purpose-clone'","UPDATE email_outbox SET body_text='Fixture' WHERE id='EML-purpose-clone'"),
+                        ("UPDATE user_channel_bindings SET active=0 WHERE account_id='mail-fixture'","UPDATE user_channel_bindings SET active=1 WHERE account_id='mail-fixture'"),
+                        ("UPDATE mailbox_transport_profiles SET transport_key='http://127.0.0.1:4201' WHERE mailbox_account_id='mail-fixture'","UPDATE mailbox_transport_profiles SET transport_key='http://127.0.0.1:4193' WHERE mailbox_account_id='mail-fixture'"),
+                        ("UPDATE crm_contact_recovery_jobs SET draft_attempts=1,last_draft_date='2026-11-30' WHERE customer_id='purpose'","UPDATE crm_contact_recovery_jobs SET draft_attempts=0,last_draft_date=NULL WHERE customer_id='purpose'")):
+                        with admin.transaction():
+                            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp");admin.execute(sql)
+                        n=len(calls);denied();assert len(calls)==n,sql;checks+=1
+                        with admin.transaction():
+                            admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp");admin.execute(undo)
+                    with admin.transaction():
+                        admin.execute("REVOKE SELECT (body_text) ON p3_prospect.email_outbox FROM p3_qev_draft_reader")
+                    n=len(calls);denied("Missing recovery draft read privileges");assert len(calls)==n;checks+=1
+                    with admin.transaction():
+                        admin.execute("GRANT SELECT (body_text) ON p3_prospect.email_outbox TO p3_qev_draft_reader")
+                    assert inspect()["signed_mock_not_found"];checks+=1
+                    for sql in ("UPDATE email_outbox SET status='cancelled'","UPDATE contacts SET email='other@example.invalid'","UPDATE crm_contact_recovery_jobs SET state='completed'","SELECT credential_ref FROM mailbox_transport_profiles","SELECT credential_ref FROM crm_users","SELECT email FROM crm_qev_api_audit"):
+                        try:
+                            with draft_pool.transaction() as c:c.execute(sql)
+                        except errors.InsufficientPrivilege:checks+=1
+                        else:raise AssertionError("Unexpected prewrite privilege "+sql)
                 # A later human restriction must not be overwritten by a
                 # cached technical result, even with valid address MX proof.
                 with admin.transaction():

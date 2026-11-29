@@ -55,19 +55,20 @@ class ApprovalIn(BaseModel):
     confirm_country_policy_exception:bool=False
 
 
-def _mine(conn,uid,email_id):
-    row=conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone()
+def _mine(conn,uid,email_id,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Draft identity connection mismatch")
+    row=repository.parent(email_id) if repository else conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone()
     if not row:raise HTTPException(404,"邮件不存在")
     data=dict(row)
-    BUSINESS._active_owner(conn,uid,data["customer_id"])
+    BUSINESS._active_owner(conn,uid,data["customer_id"],repository=repository.identity_store if repository else None)
     if not data.get("mailbox_account_id") or data.get("sales_owner_user_id")!=uid:
         raise HTTPException(403,"邮件发件身份未冻结为当前员工本人邮箱")
-    binding=conn.execute("""SELECT permission,active FROM user_channel_bindings
+    binding=repository.binding(uid,data["mailbox_account_id"]) if repository else conn.execute("""SELECT permission,active FROM user_channel_bindings
         WHERE user_id=? AND account_id=?""",(uid,data["mailbox_account_id"])).fetchone()
     if not binding or binding[0]!="owner" or not binding[1]:
         raise HTTPException(403,"只能操作本人独立邮箱，不可代理修改其他员工邮件")
     try:
-        mailbox=MAIL.bound_employee_identity_mailbox(conn,uid,data["mailbox_account_id"])
+        mailbox=MAIL.bound_employee_identity_mailbox(conn,uid,data["mailbox_account_id"],repository=repository.identity_store if repository else None)
     except MAIL.MailboxIdentityError as exc:
         raise HTTPException(403,"当前员工没有此邮箱的独立访问权限") from exc
     return data,mailbox

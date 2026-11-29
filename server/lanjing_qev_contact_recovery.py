@@ -438,9 +438,10 @@ def customer_snapshot(conn,customer_id,*,event_limit=15,repository=None):
     return jobs
 
 
-def _revalidated_writing_contact(conn,job):
+def _revalidated_writing_contact(conn,job,*,repository=None):
     import lanjing_initial_outreach_service as FIRST
-    contact=conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Recovery writing connection mismatch")
+    contact=repository.writing_contact(job) if repository else conn.execute(
         """SELECT * FROM contacts
            WHERE id=? AND customer_id=?""",
         (job["selected_contact_id"],job["customer_id"])).fetchone()
@@ -450,16 +451,16 @@ def _revalidated_writing_contact(conn,job):
     addr=QEV.normalize(person.get("email"))
     if (not addr or addr==job["failed_email"]
             or not PRIORITY.cold_referral_eligible(person)
-            or _hard_bounced(conn,addr)
+            or _hard_bounced(conn,addr,repository=repository.qev_repo if repository else None)
             or FIRST._contact_errors(person)):
         raise RuntimeError("recovery_selected_contact_no_longer_eligible")
-    proof=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(addr,)).fetchone()
-    if not QEV.assess_cached(conn,proof,addr,customer_id=job["customer_id"],contact_id=person["id"])["allowed"]:
+    proof=repository.qev_repo.query("verification",addr).fetchone() if repository else conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(addr,)).fetchone()
+    if not QEV.assess_cached(conn,proof,addr,customer_id=job["customer_id"],contact_id=person["id"],repository=repository.identity if repository else None)["allowed"]:
         raise RuntimeError("recovery_selected_contact_qev_not_passed")
     return person
 
 
-def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None):
+def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None,repository=None):
     """Verify owner, transport and absence of a remote 4193 job BEFORE AI.
 
     Never silently edit/resend a sent, scheduled, approved, or
@@ -468,16 +469,18 @@ def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None):
     import email_outbox_service as EOS
     import multi_sales_original_draft_m632 as EDIT
     import lanjing_initial_outreach_service as FIRST
-    rows=[dict(r) for r in conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Recovery writing connection mismatch")
+    if repository is not None and receipt_fn is None:raise PermissionError("Explicit isolated receipt required")
+    rows=[dict(r) for r in (repository.recent_mail(job["customer_id"]) if repository else conn.execute(
         """SELECT * FROM email_outbox WHERE customer_id=?
            ORDER BY created_at DESC,id DESC LIMIT 30""",
-        (job["customer_id"],))]
+        (job["customer_id"],)))]
     active=[m for m in rows if m["status"] not in
             ("cancelled","failed","sent","sent_archive_failed")]
     if not active:
         if rows and any(m["status"] in ("sent","sent_archive_failed")
                         for m in rows):
-            if FIRST._has_customer_inbound(conn,job["customer_id"]):
+            if FIRST._has_customer_inbound(conn,job["customer_id"],repository=repository.qev_repo if repository else None):
                 raise RuntimeError("recovery_existing_customer_reply_requires_review")
         return None
     if len(active)!=1:
@@ -486,7 +489,7 @@ def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None):
     from qev_delivery_policy import recovery_hold
     import lanjing_recipient_purpose_recovery as PURPOSE
     purpose=job["verification_reason"]==PURPOSE.REASON
-    if purpose and not PURPOSE.current(conn,job):
+    if purpose and not PURPOSE.current(conn,job,repository=repository):
         raise RuntimeError("recovery_original_draft_immutable_or_changed")
     if (old["contact_id"]!=job["failed_contact_id"]
         or QEV.normalize(old["to_addr"])!=job["failed_email"]
@@ -496,14 +499,14 @@ def _old_draft_for_atomic_replacement(conn,job,*,receipt_fn=None):
         or old.get("scheduled_at") or old.get("sent_at")
         or old.get("smtp_message_id") or old.get("email_mcp_msgid")
         or old.get("in_reply_to") or old.get("reply_to_inbound_id")
-        or (old.get("review_held_at") and not purpose and not recovery_hold(conn,old["id"]))
+        or (old.get("review_held_at") and not purpose and not recovery_hold(conn,old["id"],repository=repository))
         or old.get("message_id")
         or old.get("references_json") not in (None,"","[]")
-        or EDIT._has_personal_handoff(conn,old["id"])
+        or (repository.has_handoff(old["id"]) if repository else EDIT._has_personal_handoff(conn,old["id"]))
         or not old.get("task_id")
         or old["content_hash"]!=EOS.compute_content_hash(old)):
         raise RuntimeError("recovery_original_draft_immutable_or_changed")
-    EDIT._mine(conn,job["owner_user_id"],old["id"])
+    EDIT._mine(conn,job["owner_user_id"],old["id"],repository=repository)
     if receipt_fn is None:
         import multi_sales_step4_transport as STEP4
         receipt_fn=STEP4.receipt

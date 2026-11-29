@@ -730,3 +730,11 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 隔离夹具沿用P3专用NOLOGIN reservation trigger definer、固定search_path、撤销PUBLIC执行，未向Seed角色开放预约占位表写权限；对未审批邮件挂起使用夹具RLS，已审批邮件不可挂起。初次测试暴露原active_task_guard调用者权限不足，修复隔离夹具而非放宽Worker权限。原主分支04f1c3b仍待同步。
 - [x] 恢复专项171/171（新增52），原专项987/987、账本30/30、gate53/53、Worker27/27，合计1268项；SQLite147/147。154表，0生产业务行、0真实外部调用，临时集群清理。生产不部署、不重启、不切换、不双写。
 - [ ] 下一阶段：原write_ready_one的重新核验、签名4193回执、AI写稿及原子替换（旧稿/新稿/Intake/任务/审计）和失败回滚；本轮没有生成新稿、没有真实4193查询。正式角色认证/生产RLS与跨非QEV写者竞争仍需综合验收；Seed扫描仍沿用原候选全量扫描语义，规模及并发验收待补。之后完成采购独立Worker及S1/D10综合验收，不扩展业务范围。
+
+#### P3-3D-10 恢复写稿前置证据与4193签名查询（隔离阶段）
+- [x] 原_revalidated_writing_contact、_old_draft_for_atomic_replacement、recovery_hold、原员工归属及冻结邮箱身份检查增加显式同连接证据仓库，保留SQLite默认路径和业务规则。独立p3_qev_draft_reader只读REPEATABLE READ，固定字段、角色/schema/权限预检；不读取邮箱/员工credential_ref、付费核验审计或授予写权限。映射schema无旧message_id列，未来出现该列时失败关闭直至补齐投影。
+- [x] 原Step4 selected/_context/receipt及CONTROL.authorize_current复用，PG显式仓库仅允许receipt；原HMAC请求、冻结账户/员工/邮件ID、原404 not_found与200结果判定不变。只允许CRM_TEST_MODE下真实httpx.MockTransport及临时合成签名key，模拟服务端验证MAC，不接真实4193，不读取正式签名根，不发送。此协议签名的是请求，不声称新增响应签名。
+- [x] 用途恢复原待审稿与SQLite对照联系人、原内容哈希、updated_at及签名查询；错误MAC/无mock、错误账户/绑定/端口、原正文变更、QEV Invalid、DNC、当日写稿次数、缺字段权限、503/未知404/错ID或哈希、远端scheduled/sending/sent/delivery_unknown/cancelled全部拒绝。无旧稿Invalid路径不查询4193；已批准原稿及邮箱满任务拒绝。角色不能改邮件/联系人/任务或读取凭证。只读快照不是生成授权或占位，结果ai_authorized=false。
+- [x] 恢复专项202/202（新增31），原专项987/987、账本30/30、gate53/53、Worker27/27，合计1299项；SQLite核心及签名协议/原稿刷新回归176/176。初次夹具暴露旧message_id列不存在、固定日期不匹配、多来源任务ID选择错误，均修正。154表、0生产业务行、0真实外部调用，隔离集群清理。
+- [ ] 扩展SQLite Step3/4物理投递E2E 46项中38通过、4 failures+4 errors；对未修改的HEAD ba86dd3独立临时源码副本重跑，完全相同8个测试失败（主要合成SMTP连接/投递确认），当前改动未引入新增失败；不标为全量通过、不据此断言生产故障。需在综合验收前定位并修复测试环境/链路原因，未扩大本轮业务范围。
+- [ ] 尚未接入原before_new_cold_draft、采购依赖、审批容量、冻结发送者及AI写稿；尚未实现生成后重验及旧稿CAS、新稿/Intake/任务/审计原子事务和并发/失败回滚；原最近30封邮件检查边界需在综合验收时验证。下一阶段先接通原写稿准入及原子替换事务，再真实隔离AI/4193边界综合验收。主分支最新1fa8656仍待同步。不部署、不切换、不双写。
