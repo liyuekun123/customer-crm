@@ -223,6 +223,10 @@ def active():
     return _SCOPE.get() is not None
 
 
+def current_plan():
+    return _SCOPE.get()
+
+
 def parent_plan(task_name,prompt_version,context,schema):
     """Existing priority parent receipt may only use the isolated namespace."""
     plan=_SCOPE.get()

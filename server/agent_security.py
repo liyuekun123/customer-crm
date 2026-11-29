@@ -20,7 +20,7 @@ VERSION="agent-security-v1"
 MAX_PAYLOAD=256000
 MAX_DEPTH=40
 CATEGORIES=frozenset(("company","recipient","evidence","legacy","history",
-                     "products","specs","skills","public_web","writing"))
+                     "products","specs","skills","public_web","writing","research_frame"))
 TOOL_CATEGORY={"read_communication_history":"history","search_product_catalog":"products",
                "read_skill":"skills","read_product_details":"products",
                "web_search":"public_web","open_webpage":"public_web",
@@ -241,6 +241,8 @@ class SecurityPolicy:
             if not isinstance(value,dict):raise SecurityError("projection_denied")
             if "writing" in self.request.context and value.get("writing")!=self.request.context["writing"]:
                 raise SecurityError("writing_projection_missing")
+            if "research_frame" in self.request.context and value.get("research_frame")!=self.request.context["research_frame"]:
+                raise SecurityError("research_projection_missing")
             self._categories(value.keys())
             if self.knowledge_snapshot:
                 snapshot=self.knowledge_snapshot.data

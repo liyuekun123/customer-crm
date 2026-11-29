@@ -1712,6 +1712,8 @@ def _compatible_request(task_name,prompt_version,context,profile):
         PUP.require_task(task_name)
         try:
             return AGENT_WRITING.invoke(task_name,prompt_version,context,profile,_codex_schema(task_name))
+        except RECEIPTS.OutcomeUncertain as exc:
+            raise EmailAIError("Agent research result uncertain; do not replay") from exc
         except AGENT_WRITING.WritingAdapterError as exc:
             raise EmailAIError(str(exc)) from None
     token=_PINNED_PROFILE.set(profile)
@@ -2069,7 +2071,8 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         pid=pinned["id"] if pinned else "codex"
         routes.sort(key=lambda x:x[0]!=pid)
     eligible=[x for x in routes if x[3]]
-    if task_name=="research_prospect_business_v2" and not context.get("crm_independent_research"):
+    import agent_writing_entrypoints as AGENT_WRITING
+    if task_name=="research_prospect_business_v2" and not context.get("crm_independent_research") and not AGENT_WRITING.active():
         # Native research can use tools; external research requires the
         # worker's separately budgeted prefetch. On quota refusal the next
         # natural round selects the external path and prepares it properly.
