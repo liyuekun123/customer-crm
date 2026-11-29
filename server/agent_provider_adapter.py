@@ -150,6 +150,22 @@ def _usage(raw):
     return result or None
 
 
+def received_usage(raw, route):
+    """Provider-reported accounting only, not business-result admission.
+
+    A valid bound outer envelope can report usage even when its inner
+    tool arguments or business JSON are invalid. Never trust a mismatched
+    model, malformed outer envelope or inconsistent token arithmetic.
+    """
+    try:
+        value = strict_json(raw)
+        if not isinstance(value, dict) or value.get("model") != route.model or value.get("error"):
+            return None
+        return _usage(value.get("usage"))
+    except (ProtocolError, TypeError, ValueError):
+        return None
+
+
 class ProtocolAdapter:
     """Pure message codec. Caller owns authorization and execution; no I/O."""
     def __init__(self, route, tools, final_schema):

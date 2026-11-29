@@ -250,6 +250,27 @@ class ResearchLoopTests(unittest.TestCase):
             backend.search.assert_not_called()
             fetch.fetch.assert_not_called()
 
+    def test_rejected_business_json_preserves_reported_usage_without_replay(self):
+        from test_agent_provider_adapter import envelope
+        for idx,raw in enumerate((
+            envelope({"content":'{"summary":"one","summary":"two"}'}),
+            response(FUNCTION,"a","verify_evidence",evidence_ids=["synthetic"],claim="role",claim_kind="employment",scope="employment"),
+        )):
+            r=req(task_id="TASK-rejected-usage-"+str(idx))
+            tools,backend,fetch=build_tools(r)
+            model=Mock(return_value=raw)
+            result=self.run_loop(r,model,tools)
+            self.assertEqual(result.status,Status.RESULT_UNCERTAIN)
+            self.assertIn(result.error_code,("duplicate_json_key","schema_enum_mismatch"))
+            self.assertEqual(result.usage["round_usage"],[{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}])
+            self.assertTrue(result.usage["usage_complete"])
+            self.assertEqual(result.usage["tool_executions"],0)
+            self.assertIsNone(result.business_result)
+            self.run_loop(r,model,tools)
+            model.assert_called_once()
+            backend.search.assert_not_called()
+            fetch.fetch.assert_not_called()
+
     def test_permission_rechecked_on_cached_read(self):
         r=req()
         allowed=[True]

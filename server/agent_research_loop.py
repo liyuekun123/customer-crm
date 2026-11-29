@@ -18,7 +18,7 @@ import threading
 import time
 
 from agent_contracts import AgentRequest, AgentResult, Capability, Mode, Status, ToolResult, canonical, digest
-from agent_provider_adapter import ProtocolAdapter, ProtocolError, TransportFailure, ToolSpec, validate_value
+from agent_provider_adapter import ProtocolAdapter, ProtocolError, TransportFailure, ToolSpec, validate_value, received_usage
 from agent_web_tools import WEB_SPECS, WebToolError, WebTools
 from agent_knowledge_tools import KNOWLEDGE_SPECS, KnowledgeError, KnowledgeTools
 from agent_evidence import EvidenceLedger, EvidenceError, VERIFY_SPEC, MAX_CLAIMS
@@ -553,7 +553,10 @@ class ResearchLoop:
             try:
                 turn=adapter.decode(raw)
             except ProtocolError as exc:
-                state["usage"].append(None)
+                # A received but malformed business answer is still a model
+                # invocation. Preserve valid reported usage; never admit its
+                # invalid tools or final answer and never replay it.
+                state["usage"].append(received_usage(raw,request.provider_route))
                 return finish(Status.REJECTED if exc.code=="model_refusal" else Status.RESULT_UNCERTAIN,exc.code)
             state["usage"].append(turn.usage)
             state["seen_ids"]=sorted(adapter.seen_ids)
