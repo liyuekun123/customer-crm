@@ -79,7 +79,7 @@ def run(admin, root, source):
         seed(local,"?")
         local.commit()
         with patch.dict(os.environ, {"CRM_DB_ENGINE":"postgresql",Q.KEY_ENV:"synthetic-only"}), patch.object(Q,"required",return_value=True), patch.object(Q,"_now",return_value=datetime.fromisoformat(STAMP)), open_runtime(
-                postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=contract,max_size=1) as pool:
+                postgres_root=root,postgres_role=ROLE,postgres_password=password,postgres_schema_contract=contract,max_size=2) as pool:
             with pool.transaction(read_only=True) as c:
                 e=QEVEvidence(c)
                 assert missing_prerequisites(c,"qev")==[]
@@ -179,6 +179,128 @@ def run(admin, root, source):
                     with pool.transaction() as c:c.execute(sql)
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Unexpected privilege: "+sql)
+            from postgres_qev_worker import run_isolated
+            # Identical fresh pending drafts in both engines. Excluded/held/sent
+            # drafts are not seeded. Only the target is processed per invocation.
+            worker_labels=("paid","nomx","dns-error","timeout","quota","budget","held","excluded","sent","crash","concurrent","new-proof","denied")
+            def seed_worker(c,marker):
+                for label in worker_labels:
+                    address=label+"@"+label+".example.invalid"
+                    c.execute("INSERT INTO customers(id,name,excluded) VALUES("+",".join([marker]*3)+")",
+                        ("WORK-"+label,label,int(label=="excluded")))
+                    c.execute("INSERT INTO email_outbox(id,customer_id,to_addr,status,review_held_at,sent_at) VALUES("+",".join([marker]*6)+")",
+                        ("WORK-"+label,"WORK-"+label,address,"awaiting_approval",STAMP if label=="held" else None,STAMP if label=="sent" else None))
+            with admin.transaction():
+                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                seed_worker(admin,"%s")
+            seed_worker(local,"?")
+            local.commit()
+            worker_checks=0
+            def address(label):return label+"@"+label+".example.invalid"
+            local_path=root/"qev-gate.sqlite"
+            def sqlite_run(**kw):
+                with patch.dict(os.environ,{"CRM_DB_ENGINE":"sqlite"}):
+                    conn=db.get_conn(str(local_path))
+                    with patch.object(db,"get_conn",return_value=conn):
+                        return Q.run_background(**kw)
+            def row_pg(label):
+                with pool.transaction(read_only=True) as c:
+                    return dict(QEVEvidence(c).qev(address(label)))
+            def transport_for(label,pg):
+                def transport(email,key):
+                    # Check independent observer sees committed reservation.
+                    if pg:
+                        with admin.transaction():
+                            row=admin.execute("SELECT status FROM p3_prospect.crm_qev_verifications WHERE email=%s",(email,)).fetchone()
+                            assert row[0]=="verifying"
+                    else:
+                        assert local.execute("SELECT status FROM crm_qev_verifications WHERE email=?",(email,)).fetchone()[0]=="verifying"
+                    if label=="timeout":raise TimeoutError()
+                    if label=="quota":
+                        from urllib.error import HTTPError
+                        raise HTTPError("https://fixture.invalid",429,"fixture",{},None)
+                    return {"success":True,"email":email,"result":"valid","safe_to_send":True,"accept_all":False,"disposable":False,"role":False,"reason":"fixture"}
+                return transport
+            # Both engines start with the same worker draft fixtures but earlier
+            # gate fixtures differ; compare worker counters except seeded.
+            for label,expected in (("paid","passed"),("nomx","mx_blocked"),("dns-error","mx_retry"),("timeout","retry")):
+                def resolver(_):return ("none",0) if label=="nomx" else ("error",0) if label=="dns-error" else ("ok",1)
+                kw=dict(limit=1,only_email=address(label),mx_resolver=resolver)
+                sqlite_result=sqlite_run(**kw,transport=transport_for(label,False))
+                with patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")),patch.object(Q,"_default_transport",side_effect=AssertionError("Real provider")):
+                    pg_result=run_isolated(pool,configured_path=folder,**kw,transport=transport_for(label,True))
+                assert {k:v for k,v in pg_result.items() if k!="seeded"}=={k:v for k,v in sqlite_result.items() if k!="seeded"},(label,pg_result,sqlite_result)
+                worker_checks+=1
+                actual=row_pg(label)
+                expected_row=dict(local.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(address(label),)).fetchone())
+                assert actual==expected_row,(label,actual,expected_row)
+                assert actual["status"]==expected
+                worker_checks+=2
+                if label=="paid":
+                    assert pg_result["seeded"]==sqlite_result["seeded"]
+                    worker_checks+=1
+            with pool.transaction(read_only=True) as c:
+                for label in ("held","excluded","sent"):
+                    assert QEVEvidence(c).qev(address(label)) is None
+                    worker_checks+=1
+            # Quota cap is enforced after DNS, before paid claim.
+            def no_paid(*_):raise AssertionError("Unexpected paid call")
+            with patch.object(Q,"MAX_CALLS_PER_DAY",0):
+                result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("budget"),mx_resolver=lambda _:("ok",1),transport=no_paid)
+            assert result["api_calls"]==0 and row_pg("budget")["next_due_at"]=="2026-12-01 00:05:00"
+            worker_checks+=1
+            # Simulate lost result persistence after a committed paid claim.
+            with patch.object(Q,"_save_api_result_transaction",side_effect=RuntimeError("fixture result write failed")):
+                try:run_isolated(pool,configured_path=folder,limit=1,only_email=address("crash"),mx_resolver=lambda _:("ok",1),transport=transport_for("crash",True))
+                except RuntimeError:worker_checks+=1
+                else:raise AssertionError("Result persistence failure swallowed")
+            assert row_pg("crash")["status"]=="verifying"
+            worker_checks+=1
+            result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("crash"),mx_resolver=lambda _:("ok",1),transport=no_paid)
+            assert result["api_calls"]==0
+            worker_checks+=1
+            # A second worker sees the committed DNS-only claim and cannot
+            # reserve a second call, even while the first resolver is running.
+            def concurrent_dns(_):
+                with pool.transaction(read_only=True) as c:
+                    assert QEVEvidence(c).qev(address("concurrent"))["status"]=="mx_checking"
+                second=run_isolated(pool,configured_path=folder,limit=1,only_email=address("concurrent"),
+                    mx_resolver=lambda _: (_ for _ in ()).throw(AssertionError("Duplicate DNS")),transport=no_paid)
+                assert second["api_calls"]==0 and second["mx_passed"]==0 and second["mx_retry"]==0
+                return "ok",1
+            result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("concurrent"),mx_resolver=concurrent_dns,transport=transport_for("concurrent",True))
+            assert result["verified"]==1 and row_pg("concurrent")["attempts"]==1
+            worker_checks+=1
+            # Evidence arriving during DNS is re-read before paid reservation.
+            def new_proof(_):
+                with admin.transaction():
+                    admin.execute("INSERT INTO p3_prospect.email_inbound(id,customer_id,from_addr,kind,match_status,received_at_bj,message_id,imap_folder,imap_uid) VALUES(%s,%s,%s,'reply','applied',%s,%s,'INBOX','42')",
+                        ("WORK-REPLY","WORK-new-proof",address("new-proof"),STAMP,"<new-proof@fixture.invalid>"))
+                return "ok",1
+            result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("new-proof"),mx_resolver=new_proof,transport=no_paid)
+            assert result["api_calls"]==0 and row_pg("new-proof")["status"]=="historical_reachable"
+            worker_checks+=1
+            # A missing result-write column must fail before DNS/paid I/O.
+            with admin.transaction():
+                admin.execute("REVOKE UPDATE (last_error) ON p3_prospect.crm_qev_verifications FROM p3_qev_worker")
+            try:run_isolated(pool,configured_path=folder,limit=1,only_email=address("denied"),mx_resolver=lambda _:("ok",1),transport=no_paid)
+            except PermissionError:worker_checks+=1
+            else:raise AssertionError("Incomplete worker permission accepted")
+            assert row_pg("denied")["status"]=="queued"
+            worker_checks+=1
+            with admin.transaction():
+                admin.execute("GRANT UPDATE (last_error) ON p3_prospect.crm_qev_verifications TO p3_qev_worker")
+            result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("quota"),mx_resolver=lambda _:("ok",1),transport=transport_for("quota",True))
+            assert result["api_calls"]==1 and row_pg("quota")["reason"]=="http_429"
+            worker_checks+=1
+            dns_calls=[]
+            result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("denied"),mx_resolver=lambda domain:(dns_calls.append(domain) or ("ok",1)),transport=no_paid)
+            assert result["api_calls"]==0 and not dns_calls and row_pg("denied")["status"]=="queued"
+            worker_checks+=1
+            with admin.transaction():
+                assert admin.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE id LIKE 'WORK-%' AND status='awaiting_approval'").fetchone()[0]==len(worker_labels)
+                worker_checks+=1
+            print(json.dumps({"qev_worker_entry_checks":worker_checks}),flush=True)
     print(json.dumps({"qev_gate_role_checks":checks,"ordinary_tables":report["ordinary_tables"],
         "production_rows_loaded":0,"real_external_calls":0,"full_worker_ready":False}),flush=True)
 

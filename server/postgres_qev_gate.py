@@ -20,7 +20,7 @@ READS = {
     "contacts": ",".join(CONTACT_COLUMNS),
     "customers": "id,excluded,merged_into,source_primary,status,exclude_reason",
     "crm_intake_trial_jobs": "customer_id,contact_id,stage,outbox_id,last_error",
-    "email_outbox": "id,customer_id,to_addr,status,sent_at,smtp_message_id,smtp_status,delivery_status,last_bounce_at",
+    "email_outbox": "id,customer_id,to_addr,status,sent_at,smtp_message_id,smtp_status,delivery_status,last_bounce_at,review_held_at,send_at_beijing,updated_at",
     "email_inbound": "id,customer_id,from_addr,kind,match_status,received_at_bj,message_id,ai_ignored_at",
     "email_bounces": "recipient,match_status,bounced_at",
     "email_temporary_delivery_failures": "id,recipient,status_code,occurred_at,outbox_id",

@@ -769,6 +769,11 @@ def seed_existing_pending(conn, *,limit=30):
     ensure_schema(conn)
     from qev_repository import QEVRepository
     repo=QEVRepository(conn)
+    return _seed_existing_pending(conn,limit=limit,repo=repo,admit=lambda addr:gate(conn,addr,lane="existing_review_preverification"))
+
+
+def _seed_existing_pending(conn,*,limit,repo,admit):
+    if repo.conn is not conn:raise ValueError("QEV seed repository connection mismatch")
     tables={r[0] for r in repo.query("seed_tables",*())}
     if tables!={"customers","email_outbox"}:
         return 0
@@ -779,7 +784,7 @@ def seed_existing_pending(conn, *,limit=30):
         if not address:
             continue
         before=repo.query("seed_before",*(address,)).fetchone()
-        gate(conn,address,lane="existing_review_preverification")
+        admit(address)
         if not before:
             created+=1
     return created
@@ -884,108 +889,105 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         except BaseException:
             conn.rollback()
             raise
-    from qev_repository import QEVRepository
-    repo=QEVRepository(conn)
-    counts={"verified":0,"blocked":0,"uncertain":0,"retry":0,
-            "mx_blocked":0,"mx_retry":0,"mx_passed":0,"api_calls":0}
     try:
         ensure_schema(conn)
         import qev_durable_intents as INTENTS
         INTENTS.drain(conn)
         seeded=seed_existing_pending(conn,limit=30)
         conn.commit()
-        for _ in range(max(0,min(int(limit),10))):
-            now=_now()
-            stamp=now.strftime("%Y-%m-%d %H:%M:%S")
-            repo.admission_lock()
-            # A crashed DNS-only claim can be safely rechecked. Unlike an
-            # in-flight QEV request, this state has NOT spent a provider
-            # credit, and can never have submitted a network API call.
-            stale=(now-timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
-            if _provider_pause(conn,stamp):
-                conn.rollback();break
-            row=_select_due(conn,stamp,stale,targeted,repository=repo)
-            if not row:
-                conn.rollback();break
-            addr=row["email"]
-            proof=historical_reachability(conn,addr)
-            if proof:
-                _mark_historical(conn,addr,proof)
-                conn.commit()
-                continue
-            repo.query('mx_claim',*(stamp,addr))
+        def mx(addr):
+            state=_mx_before_api(conn,addr,resolver=mx_resolver)
             conn.commit()
-
-            # MX is free and must be completed BEFORE reserving any QEV
-            # quota or creating an API-call audit record.
-            mx_state=_mx_before_api(conn,addr,resolver=mx_resolver)
-            # MX evidence is committed independently of any later QEV quota
-            # claim. SQLite INSERT opened an implicit transaction.
-            conn.commit()
-            now=_now()
-            checked=now.strftime("%Y-%m-%d %H:%M:%S")
-            if mx_state!="ok":
-                delay=(timedelta(hours=6) if mx_state=="none"
-                       else timedelta(minutes=15))
-                next_due=(now+delay).strftime("%Y-%m-%d %H:%M:%S")
-                status=("mx_blocked" if mx_state=="none" else "mx_retry")
-                repo.query('mx_result',*(status,"mx_no_mail_exchange" if mx_state=="none"
-                     else "mx_dns_inconclusive",checked,next_due,
-                     None if mx_state=="none" else next_due,checked,addr))
-                conn.commit()
-                counts[status]+=1
-                continue
-            counts["mx_passed"]+=1
-
-            # Budget is checked and reserved only AFTER successful MX.
-            # A skipped invalid/uncertain DNS lookup cannot consume quota.
-            repo.admission_lock()
-            # Recheck under the same write lock as the reservation. Even
-            # a stale DNS claim cannot reserve a second paid attempt.
-            policy=_eligible_mx_claim(conn,addr,stamp,checked,repository=repo)
-            if policy is None:
-                conn.rollback();continue
-            pause=_provider_pause(conn,checked)
-            if pause:
-                repo.query('pause_queue',*(pause,checked,addr))
-                conn.commit();break
-            proof=historical_reachability(conn,addr)
-            if proof:
-                _mark_historical(conn,addr,proof)
-                conn.commit()
-                continue
-            date=now.strftime("%Y-%m-%d")
-            used=repo.query('daily_used',*(date+" 00:00:00",)).fetchone()[0]
-            if used>=MAX_CALLS_PER_DAY:
-                tomorrow=(now+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:05:00"
-                repo.query('budget_queue',*(tomorrow,checked,addr))
-                conn.commit()
-                break
-            attempt_id=_persist_api_reservation(conn,addr,checked,repository=repo)
-            conn.commit()
-            counts["api_calls"]+=1
-            status="retry";reason="provider_unavailable";evidence=None;http_status=None
-            try:
-                body=(transport or _default_transport)(addr,key)
-                http_status=200
-                status,reason,evidence=_interpret(body,addr)
-            except urllib.error.HTTPError as exc:
-                http_status=exc.code
-                reason="http_"+str(exc.code)
-            except TimeoutError:
-                reason="api_timeout"
-            except urllib.error.URLError as exc:
-                reason="api_timeout" if isinstance(exc.reason,TimeoutError) else "api_network_error"
-            except (ValueError,TypeError):
-                reason="unreadable_provider_response"
-            except Exception:
-                # No exception string: transport errors may contain the API
-                # key URL and credentials.
-                reason="provider_exception"
-            _save_api_result_transaction(result_transaction,addr,attempt_id,status,reason,evidence,http_status,policy)
-            counts["verified" if status=="passed" else status]+=1
-            if reason in ("http_402","http_429"):break
-        return {"ok":True,"key_configured":True,"seeded":seeded,**counts,
-                "sent":False,"ai_called":False}
+            return state
+        return _run_worker_loop(result_transaction,mx,seeded=seeded,limit=limit,
+            targeted=targeted,key=key,transport=transport or _default_transport)
     finally:
         conn.close()
+
+
+def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None):
+    """Shared original worker decisions; only transaction and evidence ports differ."""
+    from qev_repository import QEVRepository
+    if dialect=="postgresql" and evidence_factory is None:
+        raise ValueError("PostgreSQL QEV evidence port required")
+    counts={"verified":0,"blocked":0,"uncertain":0,"retry":0,
+            "mx_blocked":0,"mx_retry":0,"mx_passed":0,"api_calls":0}
+    for _ in range(max(0,min(int(limit),10))):
+        now=_now()
+        stamp=now.strftime("%Y-%m-%d %H:%M:%S")
+        stale=(now-timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        with transaction() as conn:
+            repo=QEVRepository(conn,dialect=dialect)
+            repo.admission_lock()
+            if _provider_pause(conn,stamp,repository=repo):break
+            row=_select_due(conn,stamp,stale,targeted,repository=repo)
+            if not row:break
+            addr=row["email"]
+            evidence=evidence_factory(conn) if evidence_factory else None
+            proof=historical_reachability(conn,addr,repository=evidence)
+            if proof:
+                _mark_historical(conn,addr,proof,repository=repo)
+                continue
+            repo.query("mx_claim",stamp,addr)
+
+        # DNS-only claim committed before free DNS lookup.
+        mx_state=mx(addr)
+        now=_now()
+        checked=now.strftime("%Y-%m-%d %H:%M:%S")
+        if mx_state!="ok":
+            delay=timedelta(hours=6) if mx_state=="none" else timedelta(minutes=15)
+            next_due=(now+delay).strftime("%Y-%m-%d %H:%M:%S")
+            status="mx_blocked" if mx_state=="none" else "mx_retry"
+            with transaction() as conn:
+                repo=QEVRepository(conn,dialect=dialect)
+                repo.query("mx_result",status,"mx_no_mail_exchange" if mx_state=="none"
+                    else "mx_dns_inconclusive",checked,next_due,
+                    None if mx_state=="none" else next_due,checked,addr)
+            counts[status]+=1
+            continue
+        counts["mx_passed"]+=1
+
+        with transaction() as conn:
+            repo=QEVRepository(conn,dialect=dialect)
+            repo.admission_lock()
+            policy=_eligible_mx_claim(conn,addr,stamp,checked,repository=repo)
+            if policy is None:continue
+            pause=_provider_pause(conn,checked,repository=repo)
+            if pause:
+                repo.query("pause_queue",pause,checked,addr)
+                break
+            evidence=evidence_factory(conn) if evidence_factory else None
+            proof=historical_reachability(conn,addr,repository=evidence)
+            if proof:
+                _mark_historical(conn,addr,proof,repository=repo)
+                continue
+            date=now.strftime("%Y-%m-%d")
+            used=repo.query("daily_used",date+" 00:00:00").fetchone()[0]
+            if used>=MAX_CALLS_PER_DAY:
+                tomorrow=(now+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:05:00"
+                repo.query("budget_queue",tomorrow,checked,addr)
+                break
+            attempt_id=_persist_api_reservation(conn,addr,checked,repository=repo)
+        # Paid claim committed before external I/O; no retry on unknown commit.
+        counts["api_calls"]+=1
+        status="retry";reason="provider_unavailable";evidence=None;http_status=None
+        try:
+            body=transport(addr,key)
+            http_status=200
+            status,reason,evidence=_interpret(body,addr)
+        except urllib.error.HTTPError as exc:
+            http_status=exc.code
+            reason="http_"+str(exc.code)
+        except TimeoutError:
+            reason="api_timeout"
+        except urllib.error.URLError as exc:
+            reason="api_timeout" if isinstance(exc.reason,TimeoutError) else "api_network_error"
+        except (ValueError,TypeError):
+            reason="unreadable_provider_response"
+        except Exception:
+            reason="provider_exception"
+        _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evidence,http_status,policy,dialect=dialect)
+        counts["verified" if status=="passed" else status]+=1
+        if reason in ("http_402","http_429"):break
+    return {"ok":True,"key_configured":True,"seeded":seeded,**counts,
+            "sent":False,"ai_called":False}

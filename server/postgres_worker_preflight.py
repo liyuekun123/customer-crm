@@ -50,6 +50,14 @@ def missing_prerequisites(conn,worker):
             ("crm_qev_api_evidence","SELECT",("audit_id","provider_verdict","technical_error","completed_at")),
             *((table,"SELECT",tuple(cols.split(","))) for table,cols in READS.items()),
         )
+    elif worker=="qev_worker":
+        # Additional columns used by the original paid-result and MX paths.
+        requirements=REQUIREMENTS["qev"]+(
+            ("crm_qev_verifications","UPDATE",("verdict","reason","safe_to_send","accept_all","role_email","disposable","suggestion","checked_at","valid_until","next_due_at","last_error")),
+            ("crm_qev_api_evidence","SELECT",("safe_to_send","accept_all","role_email","disposable","provider_reason")),
+            ("crm_qev_api_evidence","INSERT",("safe_to_send","accept_all","role_email","disposable","provider_reason")),
+            ("crm_qev_mx_domains","SELECT",("checked_at",)),
+        )
     elif worker in REQUIREMENTS:
         requirements=REQUIREMENTS[worker]
     else:
