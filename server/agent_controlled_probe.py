@@ -85,8 +85,10 @@ class Approval:
                 or type(self.max_calls) is not int or not 1<=self.max_calls<=MAX_CALLS
                 or not (priced or unpriced)
                 or (self.diagnostic_reported_model is not None and (
-                    self.model!="agnes-3.0-flash"
-                    or self.diagnostic_reported_model!="agnes-3-0-flash"
+                    not isinstance(self.diagnostic_reported_model,str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}",self.diagnostic_reported_model)
+                    or re.search(r"(?i)(sk-|ghp_|bearer|password|secret|token)",self.diagnostic_reported_model)
+                    or self.diagnostic_reported_model==self.model
                     or not self.owner_approved_unpriced))
                 or not self.protocols or len(set(self.protocols))!=len(self.protocols)
                 or any(p not in PROTOCOLS for p in self.protocols)):

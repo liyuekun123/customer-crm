@@ -129,6 +129,29 @@ class ControlledProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError,"route_changed"):self.run_probe()
             network.assert_not_called()
 
+    def test_future_provider_alias_is_diagnostic_only(self):
+        from agent_provider_adapter import bind_route
+        self.profile["model"]="future-model.v2"
+        r=bind_route(self.profile["id"],self.profile["model"],self.profile["base_url"],FUNCTION)
+        a=replace(self.approval,model=r.model,endpoint_fingerprint=r.endpoint_fingerprint,
+            max_cost_minor=None,per_call_bound_minor=None,max_calls=3,owner_approved_unpriced=True,
+            diagnostic_reported_model="future-model-v2")
+        echo=EchoMock(FUNCTION)
+        def post(profile,raw):
+            payload=json.loads(raw)
+            self.assertEqual(payload["model"],"future-model.v2")
+            payload["model"]="synthetic-model"
+            response=json.loads(echo(payload))
+            response["model"]="future-model-v2"
+            return json.dumps(response)
+        with patch.object(P,"_post",side_effect=post) as network:
+            result=self.run_probe(approval=a)
+            self.assertEqual(result["reason"],"alias_diagnostic_challenge_passed")
+            self.assertEqual(result["capability"],"unknown")
+            self.assertFalse(result["production_admission"])
+            self.assertFalse(result["independent_model_identity_verified"])
+            self.assertEqual(network.call_count,3)
+
     def test_tampered_ledger_refuses_another_protocol(self):
         with patch.object(P,"_post",return_value="not valid json") as network:
             self.assertEqual(self.run_probe()["capability"],"degraded")

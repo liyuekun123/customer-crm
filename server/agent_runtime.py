@@ -20,11 +20,13 @@ class AgentRuntime:
     def __init__(self, *, adapter: Callable[[AgentRequest], AdapterResponse] | None = None,
                  research_loop=None,
                  isolated_test_enabled: bool = False,
-                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 admission_check=None):
         self._adapter = adapter
         self._research_loop = research_loop
         self._enabled = isolated_test_enabled
         self._clock = clock
+        self._admission_check = admission_check
 
     def run(self, request: AgentRequest) -> AgentResult:
         def refused(status, code):
@@ -39,6 +41,17 @@ class AgentRuntime:
             return refused(Status.REJECTED, "capability_not_verified")
         if self._clock() >= request.deadline:
             return refused(Status.BUDGET_EXHAUSTED, "deadline_expired")
+        # Optional explicit isolated qualification path. Existing diagnostic
+        # tests may exercise the transport without quality admission; none of
+        # these paths grant production authorization.
+        if self._admission_check is not None:
+            try:
+                decision=self._admission_check(request)
+                if (not isinstance(decision,dict) or decision.get("eligible") is not True
+                        or decision.get("production_admission") is not False):
+                    return refused(Status.REJECTED,"model_task_not_admitted")
+            except Exception:
+                return refused(Status.REJECTED,"model_task_admission_unavailable")
         # Explicit isolated AG-05 gateway loop. Existing single-call
         # adapters/native behavior are unchanged; AG-09 owns live admission.
         if self._research_loop is not None:
