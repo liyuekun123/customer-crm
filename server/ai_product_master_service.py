@@ -37,11 +37,11 @@ def catalogue_index(items):
             mapping[token]=primary
     return mapping
 
-def load(conn,*,limit=1000):
+def load(conn,*,limit=1000,repository=None):
     if not 1<=limit<=1000:raise ValueError("invalid product count limit")
-    products=[dict(row) for row in conn.execute(
+    products=repository.master_products(limit) if repository else [dict(row) for row in conn.execute(
         "SELECT * FROM products ORDER BY code LIMIT ?",(limit,)).fetchall()]
-    profiles=[dict(row) for row in conn.execute(
+    profiles=repository.discovery_products() if repository else [dict(row) for row in conn.execute(
         "SELECT * FROM discovery_products").fetchall()]
     alias_index=catalogue_index(products)
     profile_by_code={key(x["product_code"]):x for x in profiles}

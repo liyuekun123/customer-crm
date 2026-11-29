@@ -1,0 +1,78 @@
+"""Isolated original Layer-1 context port; no generic SQL translation or writes."""
+import os
+from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoverySwapPort
+from prospect_score_repository import ProspectScoreRepository
+import ai_commercial_context_service as CONTEXT
+import ai_sales_draft_service as SALES
+import ai_draft_integrity_service as REVIEW
+
+CUSTOMER="id,name,domain,aliases,country,customer_type,status,owner_user_id,updated_at,notes,profile_md,excluded,exclude_reason,stop_reason,source_primary,source_ref"
+CONTACT="id,customer_id,name,role,role_class,email,email_type,whatsapp,wechat,verify_result,verified_at,is_do_not_send,is_primary"
+INTAKE="id,customer_id,name,domain,source,status,products_json,evidence_json,notes,created_at"
+CARD="id,customer_id,owner_user_id,source_kind,source_status,confirmed_at,card_excerpt,separate_need"
+SENT="id,customer_id,contact_id,to_addr,subject,body_text,sent_at,smtp_message_id,in_reply_to,references_json,mailbox_account_id,sales_owner_user_id,status,smtp_status,delivery_status,archive_status,email_mcp_msgid,crm_event_id"
+INBOUND="id,imap_folder,imap_uidvalidity,imap_uid,message_id,message_id_norm,in_reply_to,references_json,from_name,from_addr,to_json,cc_json,subject,body_text,body_html,body_truncated,attachments_json,received_at_bj,kind,match_status,match_method,customer_id,contact_id,outbox_id,outbound_event_id,task_id,event_id,ai_ignored_at,ai_ignored_reason,ai_ignored_by,created_at,updated_at,mailbox_account_id"
+PRODUCT="code,name,cas,category,applications,aliases,source"
+DISCOVERY="product_code,category,exact_keywords_json,generic_keywords_json,application_keywords_json,buyer_type_keywords_json,negative_keywords_json,is_active,created_at,updated_at"
+OPP="id,stage,application,product_codes_json,demand_summary,commercial_context,updated_at"
+QUOTE="id,product_code,qty,price,currency,term,incoterm,valid_until,created_at"
+CANDIDATE="id,crm_customer_id,domain,website,buyer_fit,company_name,country,normalized_name,description,company_type"
+READS={"customers":CUSTOMER,"contacts":CONTACT,"crm_customer_intake":INTAKE,
+       "crm_card_application_evidence":CARD,"email_outbox":SENT,"email_inbound":INBOUND,
+       "products":PRODUCT,"discovery_products":DISCOVERY,"sales_opportunities":OPP+",customer_id",
+       "quotes":QUOTE+",customer_id,event_id","crm_intake_research_jobs":"id,customer_id,result_json,status,updated_at",
+       "prospect_product_matches":"id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at","prospect_candidates":CANDIDATE,"prospect_evidence":"id,candidate_id,source_url,evidence_type,source_title,raw_text,confidence,provenance,created_at,metadata_json,observed_at"}
+
+def norm(sql):return " ".join(sql.split())
+
+# Each supported original query has an explicit fixed PG statement.
+QUERIES={
+ "SELECT * FROM customers WHERE id=?":"SELECT "+CUSTOMER+" FROM customers WHERE id=%s",
+ "SELECT * FROM contacts WHERE customer_id=? ORDER BY id LIMIT 30":"SELECT "+CONTACT+' FROM contacts WHERE customer_id=%s ORDER BY id COLLATE "C" LIMIT 30',
+ "SELECT * FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 20":"SELECT "+INTAKE+" FROM crm_customer_intake WHERE customer_id=%s ORDER BY created_at DESC NULLS LAST LIMIT 20",
+ "SELECT * FROM crm_card_application_evidence WHERE customer_id=? ORDER BY confirmed_at DESC LIMIT 25":"SELECT "+CARD+" FROM crm_card_application_evidence WHERE customer_id=%s ORDER BY confirmed_at DESC NULLS LAST LIMIT 25",
+ "SELECT "+OPP+" FROM sales_opportunities WHERE customer_id=? ORDER BY updated_at DESC LIMIT 6":"SELECT "+OPP+" FROM sales_opportunities WHERE customer_id=%s ORDER BY updated_at DESC NULLS LAST LIMIT 6",
+ "SELECT "+QUOTE+" FROM quotes WHERE customer_id=? ORDER BY created_at DESC LIMIT 8":"SELECT "+QUOTE+" FROM quotes WHERE customer_id=%s ORDER BY created_at DESC NULLS LAST LIMIT 8",
+ "SELECT id,result_json,updated_at FROM crm_intake_research_jobs WHERE customer_id=? AND status='done' ORDER BY updated_at DESC LIMIT 2":"SELECT id,result_json,updated_at FROM crm_intake_research_jobs WHERE customer_id=%s AND status='done' ORDER BY updated_at DESC NULLS LAST LIMIT 2",
+ "SELECT * FROM prospect_candidates WHERE id=? AND crm_customer_id=?":"SELECT "+CANDIDATE+" FROM prospect_candidates WHERE id=%s AND crm_customer_id=%s",
+ "SELECT name,customer_type,notes,profile_md FROM customers WHERE id=?":"SELECT name,customer_type,notes,profile_md FROM customers WHERE id=%s",
+ "SELECT products_json FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 8":"SELECT products_json FROM crm_customer_intake WHERE customer_id=%s ORDER BY created_at DESC NULLS LAST LIMIT 8",
+ "SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=? AND status='done' ORDER BY updated_at DESC LIMIT 2":"SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=%s AND status='done' ORDER BY updated_at DESC NULLS LAST LIMIT 2",
+ "SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=? AND status='done' ORDER BY updated_at DESC,id DESC LIMIT 1":'SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=%s AND status=\'done\' ORDER BY updated_at DESC NULLS LAST,id COLLATE "C" DESC LIMIT 1',
+ "SELECT product_code,category,application_keywords_json,buyer_type_keywords_json,negative_keywords_json FROM discovery_products WHERE is_active=1":"SELECT product_code,category,application_keywords_json,buyer_type_keywords_json,negative_keywords_json FROM discovery_products WHERE is_active=1",
+}
+
+class ContextPort:
+    def __init__(self,conn,*,base=None):
+        if base is not None and (type(base) is not RecoverySwapPort or base.conn is not conn):raise PermissionError("Invalid writer context transaction")
+        self.base=base or RecoveryDraftPort(conn)
+        self.conn=conn
+        self.identity_store=self.base.identity_store
+        self.score=ProspectScoreRepository(conn,dialect="postgresql")
+        for t in READS:self.base._relation(t)
+    def cursor(self,sql,args=()):
+        if norm(sql) not in QUERIES:raise PermissionError("Unknown commercial context statement")
+        return self.base._read(QUERIES[norm(sql)],*args)
+    def rows(self,sql,args=()):return [dict(r) for r in self.cursor(sql,args)]
+    def owner(self,cid):return self.base._read("SELECT owner_user_id FROM customers WHERE id=%s",cid).fetchone()
+    def sent(self,cid):return self.base._read("SELECT "+SENT+" FROM email_outbox WHERE customer_id=%s AND status IN ('sent','sent_archive_failed') AND sent_at IS NOT NULL ORDER BY sent_at DESC NULLS LAST,id COLLATE \"C\" DESC",cid)
+    def inbound(self,cid):return self.base._read("SELECT "+INBOUND+" FROM email_inbound WHERE customer_id=%s AND match_status IN ('applied','matched') ORDER BY received_at_bj DESC NULLS LAST,id COLLATE \"C\" DESC",cid)
+    def alex_account(self,account):return self.base._read("SELECT address_normalized,company_id,channel,verification_status,enabled FROM channel_accounts WHERE id=%s",account).fetchone()
+    def message_ids(self,mid):return self.base._read("SELECT id FROM email_outbox WHERE smtp_message_id=%s",mid).fetchall()
+    def quote_ids(self,cid,events):return {r[0] for r in self.base._read("SELECT id FROM quotes WHERE customer_id=%s AND event_id=ANY(%s)",cid,events)}
+    def product_rows(self):return self.base._read("SELECT "+PRODUCT+' FROM products ORDER BY category COLLATE "C" NULLS FIRST,code COLLATE "C"').fetchall()
+    def master_products(self,limit):return [dict(r) for r in self.base._read("SELECT "+PRODUCT+' FROM products ORDER BY code COLLATE "C" LIMIT %s',limit)]
+    def discovery_products(self):return [dict(r) for r in self.base._read("SELECT "+DISCOVERY+" FROM discovery_products")]
+
+def context_isolated(pool,cid,*,owner,contact,as_of):
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer context only")
+    with pool.transaction(read_only=True) as c:
+        from postgres_worker_preflight import missing_prerequisites
+        if missing_prerequisites(c,"qev_writer_context"):raise PermissionError("Missing writer context privileges")
+        return CONTEXT.build(c,cid,owner_user_id=owner,contact_id=contact,as_of=as_of,repository=ContextPort(c))
+
+def exercise_writer_fixture(context,*,result):
+    """Run original Layer 2 and 3 with a fixed in-memory synthetic response."""
+    if os.environ.get("CRM_TEST_MODE")!="1":raise PermissionError("Isolated writer fixture only")
+    proposal=SALES.write(context,provider=lambda payload:result)
+    return proposal,REVIEW.review(context,proposal)

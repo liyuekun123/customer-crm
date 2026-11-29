@@ -110,15 +110,15 @@ def research_only_admission(conn,customer_id):
     customer=conn.execute("SELECT notes FROM customers WHERE id=?",(customer_id,)).fetchone()
     return bool(customer and str(customer["notes"] or "").startswith("Prospect Discovery 官网类别证据入库（继续背调）；"))
 
-def offer_context(conn,candidate):
+def offer_context(conn,candidate,*,repository=None,catalogue_repository=None):
     """Full actual supply range; ranking advice is never a hard shortlist."""
     import luoke_business_context as LBC
     import prospect_purchase_application_evidence as HPE
-    pages=original_pages(conn,candidate)
-    grades=grade_profile(conn,candidate,pages=pages)
-    catalogue=LBC.allowed_products(conn)
-    active={str(x["product_code"]).upper():dict(x) for x in conn.execute("SELECT * FROM discovery_products WHERE is_active=1")}
-    app=HPE._app_profile(conn,candidate,[{"url":p["source_url"],"text":p["text"]} for p in pages])
+    pages=original_pages(conn,candidate,repository=repository)
+    grades=grade_profile(conn,candidate,pages=pages,repository=repository)
+    catalogue=LBC.allowed_products(conn,repository=catalogue_repository)
+    active={str(x["product_code"]).upper():dict(x) for x in (repository.active_products() if repository else conn.execute("SELECT * FROM discovery_products WHERE is_active=1"))}
+    app=HPE._app_profile(conn,candidate,[{"url":p["source_url"],"text":p["text"]} for p in pages],repository=repository)
     ranked=[]
     grade_codes={x.upper() for x in grades["explicit_official_grade_codes"]}
     for product in catalogue:
@@ -135,7 +135,7 @@ def offer_context(conn,candidate):
                        "scope":"official_listing_not_purchase" if code.upper() in grade_codes else "possible_offer_not_purchase",
                        "purchase_proof":False})
     ranked.sort(key=lambda r:(-r["score"],r["code"]))
-    trade=HPE._purchase_profile(conn,candidate,{},[])
+    trade=HPE._purchase_profile(conn,candidate,{},[],repository=repository)
     historical=[x for x in trade["items"] if x.get("level") in {"P2","P3"}
                 and x.get("relation") in {"buyer","importer","consignee","buyer_importer"} and x.get("source_url") and x.get("shipment_date")]
     historical=[{**x,"claim_scope":"historical_recorded_buyer_relation_not_current_purchase"} for x in historical]

@@ -530,7 +530,13 @@ def run(admin,root,source):
                 import httpx
                 draft_role=RecoveryDraftEvidence.role
                 draft_password=secrets.token_urlsafe(32)
-                install_fixture_role(admin,root,draft_password,role=draft_role,grants={t:{"SELECT":cols} for t,cols in DRAFT_READS.items()})
+                from postgres_commercial_context import READS as CONTEXT_READS,context_isolated,exercise_writer_fixture
+                context_grants={t:{"SELECT":cols} for t,cols in DRAFT_READS.items()}
+                for t,cols in CONTEXT_READS.items():
+                    if t not in context_grants:context_grants[t]={"SELECT":cols}
+                    elif context_grants[t]["SELECT"] is not None:
+                        context_grants[t]["SELECT"]=",".join(dict.fromkeys((context_grants[t]["SELECT"]+","+cols).split(",")))
+                install_fixture_role(admin,root,draft_password,role=draft_role,grants=context_grants)
                 from postgres_recovery_draft_preflight import PREWRITE_WRITES,prepare_generic_isolated
                 from postgres_qev_gate import GenericPrewriteEvidence
                 prewrite_role=GenericPrewriteEvidence.role
@@ -684,8 +690,71 @@ def run(admin,root,source):
                                 admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
                                 admin.execute(sql.replace("?","%s"),args)
                             local.execute(sql,args);local.commit()
+                        # Real original three-layer context with synthetic
+                        # same-owner correspondence, quote and catalogue.
+                        import ai_commercial_context_service as CTX
+                        from ai_sales_draft_service import write as original_write
+                        from ai_draft_integrity_service import review as original_review
+                        both("INSERT INTO products(code,name,category,aliases) VALUES('AO-1010','Fixture antioxidant','Antioxidants','[]')")
+                        profile=dict(local.execute("SELECT * FROM discovery_products WHERE product_code='AO-1010'").fetchone())
+                        with admin.transaction():
+                            admin.execute("INSERT INTO p3_prospect.discovery_products("+",".join(profile)+") VALUES("+",".join(["%s"]*len(profile))+")",tuple(profile.values()))
+                        both("UPDATE customers SET notes='Polyethylene antioxidant application AO-1010' WHERE id='ready'")
+                        both("INSERT INTO events(id,customer_id,channel,direction,event_type) VALUES('context-event','ready','email','out','fixture')")
+                        both("INSERT INTO crm_users(id,username,display_name,role) VALUES('usr_other','context_other','Other fixture','sales')")
+                        both("INSERT INTO channel_accounts(id,company_id,channel,address_normalized) VALUES('mail-wrong','LANJING','email','other@example.invalid')")
+                        both("INSERT INTO email_outbox(id,customer_id,contact_id,to_addr,subject,body_text,status,sent_at,sales_owner_user_id,mailbox_account_id,crm_event_id) VALUES('context-sent','ready','ready-old',?,'Fixture offer','Our previous offer','sent',?,'usr_recovery_fixture','mail-fixture','context-event')",(addr("ready"),STAMP))
+                        both("INSERT INTO email_outbox(id,customer_id,to_addr,subject,body_text,status,sent_at,sales_owner_user_id,mailbox_account_id) VALUES('context-other','ready',?,'Other owner','DO NOT SHARE','sent',?,'usr_other','mail-wrong')",(addr("ready"),STAMP))
+                        both("INSERT INTO email_inbound(id,customer_id,contact_id,from_addr,body_text,match_status,mailbox_account_id,received_at_bj,imap_folder,imap_uid,kind) VALUES('context-reply','ready','ready-old',?,'Buyer asks about antioxidant','matched','mail-fixture',?,'INBOX',901,'reply')",(addr("ready"),STAMP))
+                        both("INSERT INTO email_inbound(id,customer_id,from_addr,body_text,match_status,mailbox_account_id,received_at_bj,imap_folder,imap_uid,kind) VALUES('context-other-reply','ready',?,'DO NOT SHARE','matched','mail-wrong',?,'INBOX',902,'reply')",(addr("ready"),STAMP))
+                        both("INSERT INTO quotes(id,customer_id,event_id,product_code,qty,price,currency,created_at) VALUES('context-quote','ready','context-event','AO-1010',1,2,'USD',?)",(STAMP,))
+                        import provider_product_identity as PRODUCT_ID
+                        identity_fixture=root/"fixture_product_identity.json"
+                        identity_fixture.write_text(json.dumps({"records":[]}))
+                        def compare_context(cid="ready",contact="ready-alt"):
+                            with patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                                pg=context_isolated(draft_pool,cid,owner="usr_recovery_fixture",contact=contact,as_of=STAMP)
+                                sq=CTX.build(local,cid,owner_user_id="usr_recovery_fixture",contact_id=contact,as_of=STAMP)
+                            assert pg.context_hash==sq.context_hash,(pg,sq)
+                            return pg,sq
+                        pg,sq=compare_context();checks+=1
+                        assert [x["id"] for x in pg.correspondence["sent_email"]]==["context-sent"];checks+=1
+                        assert [x["id"] for x in pg.correspondence["inbound_email"]]==["context-reply"];checks+=1
+                        assert [x["id"] for x in pg.correspondence["quote_history"]]==["context-quote"];checks+=1
+                        assert any(x.claim_key=="verified_buyer_message" for x in pg.evidence);checks+=1
+                        assert any(x["code"]=="AO-1010" for x in pg.seller_catalogue);checks+=1
+                        assert any(x["code"]=="AO-1010" for x in pg.seller_offer_candidates);checks+=1
+                        for result in ({"suggested_subject":"Antioxidant supply","suggested_body":"Hello Fixture Buyer, we supply AO-1010.","focus_products":["AO-1010"]},
+                                       {"suggested_subject":"Antioxidant supply","suggested_body":"We supply AO-999999.","focus_products":["AO-999999"]}):
+                            proposal,review=exercise_writer_fixture(pg,result=result)
+                            expected=original_write(sq,provider=lambda _:result)
+                            assert proposal==expected and review==original_review(sq,expected);checks+=1
+                            assert review.ready_for_human_review==("999999" not in result["suggested_body"]);checks+=1
+                        try:context_isolated(draft_pool,"ready",owner="usr_other",contact="ready-alt",as_of=STAMP)
+                        except PermissionError:checks+=1
+                        else:raise AssertionError("Wrong owner context")
+                        try:context_isolated(draft_pool,"ready",owner="usr_recovery_fixture",contact="purpose-buyer",as_of=STAMP)
+                        except ValueError:checks+=1
+                        else:raise AssertionError("Wrong customer contact")
+                        with admin.transaction():admin.execute("REVOKE SELECT(body_text) ON p3_prospect.email_inbound FROM "+draft_role)
+                        try:compare_context()
+                        except PermissionError:checks+=1
+                        else:raise AssertionError("Missing evidence privilege silently ignored")
+                        with admin.transaction():admin.execute("GRANT SELECT(body_text) ON p3_prospect.email_inbound TO "+draft_role)
+                        assert compare_context()[0].context_hash==pg.context_hash;checks+=1
+                        # Restore original recovery fixtures before other gates.
+                        for sql in ("DELETE FROM quotes WHERE id='context-quote'","DELETE FROM email_inbound WHERE id IN ('context-reply','context-other-reply')","DELETE FROM email_outbox WHERE id IN ('context-sent','context-other')","DELETE FROM activity_attribution WHERE event_id='context-event'","DELETE FROM events WHERE id='context-event'","DELETE FROM channel_accounts WHERE id='mail-wrong'","DELETE FROM crm_users WHERE id='usr_other'","UPDATE customers SET notes=NULL WHERE id='ready'"):
+                            both(sql)
                         both("UPDATE customers SET source_primary='Prospect Discovery',source_ref='purpose-prospect',domain='purpose.example.invalid' WHERE id='purpose'")
                         both("INSERT INTO prospect_candidates(id,company_name,domain,crm_customer_id,discovery_status) VALUES('purpose-prospect','Fixture','purpose.example.invalid','purpose','promoted_to_crm')")
+                        both("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at) VALUES('context-page','purpose-prospect','website_page','https://purpose.example.invalid/products','Polyethylene compounds and AO-1010 antioxidants',?)",(STAMP,))
+                        both("INSERT INTO prospect_product_matches(id,candidate_id,product_code,match_type,match_score,reason) VALUES('context-match','purpose-prospect','AO-1010','strong',90,'fixture')")
+                        pg,sq=compare_context("purpose","purpose-buyer");checks+=1
+                        assert any(x.claim_key=="official_product_listing_not_purchase" for x in pg.evidence);checks+=1
+                        both("DELETE FROM prospect_product_matches WHERE id='context-match'")
+                        both("DELETE FROM prospect_evidence WHERE id='context-page'")
+                        with admin.transaction():admin.execute("DELETE FROM p3_prospect.discovery_products WHERE product_code='AO-1010'")
+                        both("DELETE FROM products WHERE code='AO-1010'")
                         saved=dict(local.execute("SELECT * FROM contacts WHERE id='purpose-buyer'").fetchone())
                         both("UPDATE contacts SET source=?,verify_note=?,notes=? WHERE id='purpose-buyer'",("External Agent API:public_procurement_research:https://purpose.example.invalid/contact","公开名录采购部门邮箱MX技术通过","证据等级：已读取源页面；buyer@purpose.example.invalid"))
                         def compare_proc():
@@ -1061,8 +1130,25 @@ def run(admin,root,source):
                                 assert permit["original_task_id"]==("reuse-original" if label=="reuse-fixture" else None);checks+=1
                                 eid="EML-fixture-swap-"+label
                                 tid="TSK-fixture-recovery-"+label if label=="new-fixture" else None
-                                def finish():
-                                    return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,new_task_id=tid)
+                                def finish(writer_result=None):
+                                    with patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                                        return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=eid,transport=transport,key=key,new_task_id=tid,writer_result=writer_result)
+                                if label=="reuse-fixture":
+                                    try:finish({"suggested_subject":"Unknown grade","suggested_body":"We supply AO-999999.","focus_products":["AO-999999"]})
+                                    except RuntimeError as exc:assert str(exc)=="recovery_three_layer_fact_review_rejected";checks+=1
+                                    else:raise AssertionError("Unknown grade persisted")
+                                    # Mutate a fact after the model returns, before final transaction.
+                                    import postgres_recovery_draft_swap as SWAP
+                                    original_exercise=SWAP.exercise_writer_fixture
+                                    def changed_context(*args,**kwargs):
+                                        result=original_exercise(*args,**kwargs)
+                                        with admin.transaction():admin.execute("UPDATE p3_prospect.customers SET notes='Changed evidence' WHERE id='reuse-fixture'")
+                                        return result
+                                    with patch.object(SWAP,"exercise_writer_fixture",side_effect=changed_context):
+                                        try:finish({"suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives."})
+                                        except RuntimeError as exc:assert str(exc)=="recovery_writer_context_changed";checks+=1
+                                        else:raise AssertionError("Stale model context persisted")
+                                    with admin.transaction():admin.execute("UPDATE p3_prospect.customers SET notes=NULL WHERE id='reuse-fixture'")
                                 with patch.object(R,"_transition",side_effect=RuntimeError("fixture late write failure")):
                                     try:finish()
                                     except RuntimeError as exc:assert str(exc)=="fixture late write failure";checks+=1
@@ -1083,7 +1169,7 @@ def run(admin,root,source):
                                     outcome=inspect_fixture_outcome(swap_pool,ids[label])
                                     assert outcome=={"outcome":"draft_committed","new_email_id":eid,"retry_allowed":False};checks+=1
                                 else:
-                                    result=finish();assert result["created"] and not result["sent"] and result["old_email_id"] is None and len(calls)==n;checks+=1
+                                    result=finish({"suggested_subject":"Additive supply","suggested_body":"Hello Fixture Buyer, we supply polymer additives."});assert result["created"] and not result["sent"] and result["old_email_id"] is None and len(calls)==n;checks+=1
                                 with admin.transaction():
                                     row=dict(admin.execute("SELECT * FROM p3_prospect.email_outbox WHERE id=%s",(eid,)).fetchone())
                                     assert row["task_id"]==(tid or "reuse-original") and row["ai_provider"]=="fixture" and row["send_at_beijing"] and compute_content_hash(row)==row["content_hash"];checks+=1
@@ -1092,7 +1178,9 @@ def run(admin,root,source):
                                     assert metadata["copy_origin"]=="synthetic_fixture" and metadata["qev_contact_recovery"]["job_id"]==ids[label] and metadata["human_approval_required"];checks+=1
                                     task=dict(admin.execute("SELECT * FROM p3_prospect.tasks WHERE id=%s",(row["task_id"],)).fetchone())
                                     assert task["processing_state"]=="awaiting_email_approval" and not task["is_send"] and task["requires_approval"];checks+=1
-                                    if not tid:assert QDEP.dependency(task)["state"]=="draft_created" and QDEP.dependency(task)["contact_id"]==label+"-alt";checks+=1
+                                    if not tid:
+                                        assert QDEP.dependency(task)["state"]=="draft_created" and QDEP.dependency(task)["contact_id"]==label+"-alt";checks+=1
+                                        assert row["subject"]=="Additive supply" and "we supply polymer additives" in row["body_text"] and row["ai_context_hash"]==metadata["three_layer_context_hash"];checks+=1
                                     else:assert task["task_type"]=="first_touch";checks+=1
                                     assert admin.execute("SELECT outbox_id FROM p3_prospect.active_task_reservations WHERE task_id=%s",(row["task_id"],)).fetchone()[0]==eid;checks+=1
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.recovery_draft_claims WHERE job_id=%s",(ids[label],)).fetchone();checks+=1

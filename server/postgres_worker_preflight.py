@@ -74,6 +74,10 @@ def missing_prerequisites(conn,worker):
             return [("lock_approval_runtime","EXECUTE",None)]
         if conn.execute("SELECT pg_catalog.to_regclass('personal_email_immediate_intents')").fetchone()[0] is not None:
             requirements+=(("personal_email_immediate_intents","SELECT",("email_id",)),)
+    elif worker=="qev_writer_context":
+        from postgres_commercial_context import READS
+        from postgres_recovery_draft_preflight import GRANTS
+        requirements=tuple((t,"SELECT",tuple(cols.split(",")) if cols else None) for mapping in (GRANTS,READS) for t,cols in mapping.items())
     elif worker in ("qev_draft_reader","qev_prewrite"):
         from postgres_recovery_draft_preflight import GRANTS, PREWRITE_WRITES
         requirements=tuple((table,"SELECT",tuple(cols.split(",")) if cols else None) for table,cols in GRANTS.items())

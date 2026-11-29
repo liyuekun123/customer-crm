@@ -19,12 +19,18 @@ import services as AUDIT
 import agent_work_service as AWS
 import prospect_first_touch_qev as QDEP
 import customer_lifecycle_service as CLS
+from postgres_commercial_context import READS as CONTEXT_READS,ContextPort,context_isolated,exercise_writer_fixture
+import ai_commercial_context_service as CONTEXT
 
 FIELDS=tuple("""id customer_id contact_id task_id to_addr cc subject body_text body_html
  attachments_json references_json send_at_beijing status approval_status content_hash created_at updated_at
  sales_owner_user_id mailbox_account_id sender_identity_hash signature_snapshot_hash ai_provider ai_model ai_prompt_version ai_context_hash ai_metadata_json""".split())
 INSERT=_insert_statement("email_outbox",FIELDS)
 GRANTS=deepcopy(CLAIM_GRANTS)
+for table,cols in CONTEXT_READS.items():
+    ops=GRANTS.setdefault(table,{})
+    if "SELECT" not in ops:ops["SELECT"]=cols
+    elif ops["SELECT"] is not None:ops["SELECT"]=",".join(dict.fromkeys((ops["SELECT"]+","+cols).split(",")))
 GRANTS["recovery_draft_claims"].pop("INSERT")
 GRANTS["recovery_draft_claims"]["DELETE"]=None
 GRANTS["email_outbox"]["UPDATE"]="status,approval_status,approved_content_hash,approved_at,approved_by,updated_at"
@@ -36,7 +42,7 @@ GRANTS["crm_contact_recovery_jobs"]["UPDATE"]="state,last_reason,next_worker_at,
 GRANTS["crm_contact_recovery_events"]={"INSERT":"recovery_id,happened_at,old_state,new_state,reason,selected_contact_id,new_email_id,actor"}
 GRANTS["change_log"]["INSERT"]=",".join(AUDIT_COLUMNS)
 
-def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=None):
+def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=None,writer_result=None):
     # Fixed synthetic content, no caller-supplied AI evidence or arbitrary
     # creator. The canonical writer remains a separate integration blocker.
     if not isinstance(new_id,str) or not new_id.startswith("EML-fixture-swap-"):
@@ -47,6 +53,16 @@ def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=N
     with writer.transaction(read_only=True) as c:
         RecoverySwapEvidence(c)
         if missing_prerequisites(c,"qev_draft_swap"):raise PermissionError("Missing recovery swap privileges")
+    proposal=None
+    if writer_result is not None:
+        # Check the durable permit before running the synthetic model adapter.
+        with writer.transaction(read_only=True) as c:
+            claim=c.execute("SELECT claim_token,snapshot FROM recovery_draft_claims WHERE job_id=%s",(job_id,)).fetchone()
+            if not claim or claim[0]!=token or claim[1]!=_stable(before):raise RuntimeError("recovery_generation_claim_mismatch")
+        context=context_isolated(reader,before["customer_id"],owner=before["owner_user_id"],
+                                 contact=before["selected_contact_id"],as_of=before["job_updated_at"])
+        proposal,verdict=exercise_writer_fixture(context,result=writer_result)
+        if not verdict.ready_for_human_review:raise RuntimeError("recovery_three_layer_fact_review_rejected")
     with writer.transaction() as c:
         port=RecoverySwapPort(c)
         approval=PostgresApprovalRepository(c)
@@ -57,6 +73,10 @@ def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=N
         after=inspect_port(port,job_id,admission=True,approval=approval,receipt_fn=lambda conn,uid,eid:receipts[(uid,eid)])
         if _stable(before)!=_stable(after) or claim[1]!=_stable(after):
             raise RuntimeError("recovery_generation_snapshot_changed")
+        if proposal is not None:
+            current_context=CONTEXT.build(c,after["customer_id"],owner_user_id=after["owner_user_id"],
+                contact_id=after["selected_contact_id"],as_of=after["job_updated_at"],repository=ContextPort(c,base=port))
+            if current_context.context_hash!=proposal.context_hash:raise RuntimeError("recovery_writer_context_changed")
         old=dict(port.parent(after["old_email_id"])) if after["old_email_id"] else None
         purpose=after["verification_reason"]==P.REASON
         job=dict(port.job(job_id))
@@ -91,13 +111,16 @@ def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=N
             if not before_new_cold_draft(c,job["customer_id"],person["email"],repository=port)["allowed"]:
                 raise RuntimeError("recovery_canonical_generic_blocked")
         sender=SENDER.ai_sender_context(c,job["customer_id"],repository=port.identity_store)
-        subject="Synthetic recovery fixture"
-        body="Synthetic test only; never send."
+        subject=proposal.subject if proposal else "Synthetic recovery fixture"
+        body=proposal.body if proposal else "Synthetic test only; never send."
         if FIRST.copy_errors(subject,body):raise RuntimeError("fixture_copy_invalid")
         ai=R._recovery_draft_payload(job,person,old,sender,subject,body,
             {"mode":"fixture","effective_model":"fixture"}, {},purpose=purpose)
         # Do not forge a real provider result or receipt in test data.
         ai["metadata"].update(synthetic_fixture=True,copy_origin="synthetic_fixture")
+        if proposal is not None:
+            ai["metadata"]["three_layer_context_hash"]=proposal.context_hash
+            ai["metadata"]["writing_decision"]=proposal.writing_decision
         timing=AWS._safe_send_time(customer,"email")
         text,html=AWS._canonical_email_copy(ai["body"].strip())
         fields=AWS._canonical_email_fields(person,ai,timing,text,html)
@@ -111,9 +134,11 @@ def swap_fixture(reader,writer,job_id,*,token,new_id,transport,key,new_task_id=N
             created_at=stamp,updated_at=stamp,sales_owner_user_id=sender["user_id"],mailbox_account_id=sender["mailbox_account_id"],
             sender_identity_hash=MAIL.sender_snapshot_hash({"id":sender["mailbox_account_id"],"address_normalized":sender["sender_email"]}),
             signature_snapshot_hash=sender["signature_hash"],ai_provider="fixture",ai_model="fixture",
-            ai_prompt_version=ai["prompt_version"],ai_context_hash=None,
+            ai_prompt_version=ai["prompt_version"],ai_context_hash=proposal.context_hash if proposal else None,
             ai_metadata_json=json.dumps(AWS._email_draft_metadata(ai,timing),ensure_ascii=False))
         row["content_hash"]=EOS.compute_content_hash(row)
+        if EOS.outbound_closing_errors(row,conn=c,identity_repository=port.identity_store):
+            raise RuntimeError("recovery_canonical_closing_invalid")
         sql,args=INSERT.bind(row,dialect="postgresql")
         c.execute(sql,args)
         mail=dict(port.parent(new_id))
