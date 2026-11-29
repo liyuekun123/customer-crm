@@ -112,7 +112,7 @@ def research_complete(row):
         for x in coverage if isinstance(x,dict))
     return bool(ai and sources)
 
-def assessment(conn,cid,*,repository=None):
+def assessment(conn,cid,*,repository=None,evidence=None):
     from prospect_promotion_repository import PromotionRepository
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     p=linked(conn,cid,repository=repo)
@@ -126,10 +126,14 @@ def assessment(conn,cid,*,repository=None):
     contacts=[dict(x) for x in repo._lookup("procurement_contacts",*(cid,))]
     import quickemailverification_service as QEV
     verified=[x for x in contacts if technical(x)]
-    if repo.index and verified:
+    if evidence is not None:
+        from postgres_qev_gate import RecoveryDraftEvidence
+        if type(evidence) is not RecoveryDraftEvidence or evidence.conn is not conn or repo.conn is not conn or not repo.index:
+            raise PermissionError("Isolated procurement evidence required")
+    if repo.index and verified and evidence is None:
         raise NotImplementedError("PostgreSQL procurement verified-contact evidence repository not yet integrated")
     from approval_evidence_repository import EvidenceRepository
-    evidence=EvidenceRepository(conn) if not repo.index else None
+    if not repo.index:evidence=EvidenceRepository(conn)
     usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"],repository=evidence)]
     # A terminal address review is NOT a DNC or a role downgrade. Exclude
     # that exact address from automatic route selection only while the
@@ -188,12 +192,12 @@ def assessment(conn,cid,*,repository=None):
         "technical_email_count":len(verified),"qev_eligible_email_count":len(qev_ready),"pending_buyer_count":len(pending_buyer),
         "named_leads_without_ready_email":[{"contact_id":x["id"],"name":x["name"],"role":x.get("role"),"source":x.get("source")} for x in hints if not technical(x) or x not in proved]}
 
-def admission(conn,cid,contact):
+def admission(conn,cid,contact,*,repository=None,evidence=None):
     if not enabled():return {"allowed":True,"scoped":False}
-    a=assessment(conn,cid)
+    a=assessment(conn,cid,repository=repository,evidence=evidence)
     if not a["scoped"]:return {"allowed":True,**a}
     import prospect_post_promotion_v3 as POST
-    if POST.enabled() and POST.blocks_business(conn,cid):
+    if POST.enabled() and POST.blocks_business(conn,cid,repository=repository):
         return {**a,"allowed":False,"reason":"business_evidence_review"}
     allowed=a["ready"] and contact.get("id")==a["selected_contact_id"]
     return {"allowed":allowed,**a,"reason":None if allowed else "procurement_first:"+a["state"]}

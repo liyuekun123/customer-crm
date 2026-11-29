@@ -34,9 +34,10 @@ def mailbox_kind(address: str, *, contact: dict | None = None) -> str:
     return "other"
 
 
-def mailbox_kind_for_customer(conn, customer_id: str, email: str) -> str:
+def mailbox_kind_for_customer(conn, customer_id: str, email: str,*,repository=None) -> str:
     """Use business purpose stored with this customer, not local-part alone."""
-    existing=conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Recipient connection mismatch")
+    existing=repository.recipient(customer_id,email) if repository else conn.execute(
         "SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=? "
         "ORDER BY id LIMIT 1",
         (customer_id,str(email or "").strip().lower())).fetchone()
@@ -278,8 +279,9 @@ def _confirmed_current_named(contact: dict) -> bool:
                 or PRIORITY.MANAGEMENT.search(role))
 
 
-def _recipient_already_used(conn, customer_id: str, email: str) -> bool:
+def _recipient_already_used(conn, customer_id: str, email: str,*,repository=None) -> bool:
     """A sent or active recipient is an existing relationship, not a new first touch."""
+    if repository is not None:return bool(repository.recipient_used(customer_id,email))
     return bool(conn.execute(
         """SELECT 1 FROM email_outbox WHERE customer_id=?
              AND lower(trim(to_addr))=?
@@ -324,9 +326,9 @@ def _personal_role_usable(contact: dict) -> bool:
 
 def evaluate(conn, customer_id: str, email: str, *, today: date | None = None,
              created_at: str | None = None, research_attempts: int = 0,
-             preserve_thread: bool = False) -> dict:
+             preserve_thread: bool = False,repository=None) -> dict:
     today = today or _beijing_today()
-    kind = mailbox_kind_for_customer(conn,customer_id,email)
+    kind = mailbox_kind_for_customer(conn,customer_id,email,repository=repository)
     if kind == "other":
         return {"decision": "not_generic", "kind": kind}
     if preserve_thread:
@@ -335,13 +337,13 @@ def evaluate(conn, customer_id: str, email: str, *, today: date | None = None,
                     "finished":True,"reason":"outbound_thread_is_not_inbound_reply"}
         return {"decision": "preserve_sent_thread", "kind": kind,
                 "finished": True}
-    contacts = [dict(x) for x in conn.execute(
+    contacts = [dict(x) for x in (repository.eligible_contacts(customer_id) if repository else conn.execute(
         "SELECT * FROM contacts WHERE customer_id=? AND is_do_not_send=0",
-        (customer_id,))]
+        (customer_id,)))]
     candidates = [c for c in contacts if _verified(c) and
                   str(c.get("email") or "").casefold() != str(email).casefold()
                   and not _recipient_already_used(
-                      conn,customer_id,str(c.get("email") or ""))]
+                      conn,customer_id,str(c.get("email") or ""),repository=repository)]
     named = sorted((c for c in candidates if _personal_role_usable(c)),
                    key=PRIORITY.priority)
     verified_info = sorted((c for c in candidates
@@ -412,7 +414,7 @@ def scan_pending(conn, *, today: date | None = None, limit: int = 40) -> dict:
 
 
 def before_new_cold_draft(conn, customer_id: str, address: str,
-                          *, today: date | None = None) -> dict:
+                          *, today: date | None = None,repository=None) -> dict:
     """Block unresearched general-mailbox AI generation BEFORE Provider use.
 
     Only NEW autonomous first touch is gated here. Existing sent RFC
@@ -420,19 +422,23 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
     A real customer/recipient ledger makes the research deadline durable
     without first creating and holding a wasted AI-generated EML.
     """
-    if mailbox_kind_for_customer(conn,customer_id,address)=="sales":
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryDraftPort
+        if type(repository) is not RecoveryDraftPort or repository.conn is not conn:
+            raise PermissionError("Isolated recipient admission port required")
+    if mailbox_kind_for_customer(conn,customer_id,address,repository=repository)=="sales":
         return {"allowed":False,"decision":"sales_referral_prohibited",
                 "kind":"sales","reason":"outbound_product_sales_not_buying_route"}
     import prospect_procurement_first_v3 as PROCUREMENT_STAGE
-    if PROCUREMENT_STAGE.enabled() and PROCUREMENT_STAGE.assessment(conn,customer_id)["scoped"]:
-        contact=conn.execute("SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=? ORDER BY id LIMIT 1",
+    if PROCUREMENT_STAGE.enabled() and PROCUREMENT_STAGE.assessment(conn,customer_id,repository=repository.procurement if repository else None,evidence=repository.identity if repository else None)["scoped"]:
+        contact=repository.recipient(customer_id,address) if repository else conn.execute("SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=? ORDER BY id LIMIT 1",
                              (customer_id,str(address or "").strip().lower())).fetchone()
-        gate=PROCUREMENT_STAGE.admission(conn,customer_id,dict(contact) if contact else {})
+        gate=PROCUREMENT_STAGE.admission(conn,customer_id,dict(contact) if contact else {},repository=repository.procurement if repository else None,evidence=repository.identity if repository else None)
         return {**gate,"decision":"procurement_first_ready" if gate["allowed"] else "prewrite_contact_research",
-                "kind":mailbox_kind_for_customer(conn,customer_id,address),
+                "kind":mailbox_kind_for_customer(conn,customer_id,address,repository=repository),
                 "human_approval_required":True,"provider_called":False}
     day=today or _beijing_today()
-    result = evaluate(conn, customer_id, address, today=day)
+    result = evaluate(conn, customer_id, address, today=day,repository=repository)
     if result["decision"] in ("review_named_replacement", "review_info_replacement"):
         return {"allowed": False, **result}
     # 4193 native employee production gets the new research-first rule.
@@ -440,6 +446,10 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
     # never introduce persistent prewrite state in a legacy database.
     import multi_sales_email_policy as SENDER
     if result["kind"]=="info" and SENDER.native_employee_drafts_enabled():
+        if repository is not None:
+            # The original fallback path creates/updates a durable ledger.
+            # A read-only rehearsal cannot pretend that transition occurred.
+            raise NotImplementedError("generic_prewrite_ledger_write_not_integrated")
         ensure_schema(conn)
         addr=str(address or "").strip().lower()
         from db import now_str

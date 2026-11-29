@@ -26,6 +26,14 @@ def run(admin,root,source):
     report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source)
     contract,_,_=source_catalog(source_path=source)
     contract["active_task_reservations"]=[{"name":n,"type":"text","pk":int(n=="task_id"),"notnull":True} for n in ("task_id","channel","outbox_id")]
+    from psycopg.types.json import Jsonb
+    import account_limit_config as LIMITS
+    config={"version":5,"mode":"mixed","modes":{"email":"per_account","whatsapp":"company","procurement_daily":"per_account","prospect_daily":"company"},
+            "defaults":{"email":25,"whatsapp":8,"procurement_daily":12,"prospect_daily":50},"history":[]}
+    with admin.transaction():
+        admin.execute("CREATE TABLE p3_prospect.approval_runtime_config(id integer PRIMARY KEY CHECK(id=1),configured boolean NOT NULL,payload jsonb NOT NULL)")
+        admin.execute("INSERT INTO p3_prospect.approval_runtime_config VALUES(1,true,%s)",(Jsonb(config),))
+    contract["approval_runtime_config"]=[{"name":n,"type":t,"pk":int(n=="id"),"notnull":True} for n,t in (("id","integer"),("configured","boolean"),("payload","jsonb"))]
     password=secrets.token_urlsafe(32)
     from postgres_recipient_purpose_evidence import READS as PURPOSE_READS
     grants=deepcopy(GRANTS)
@@ -508,7 +516,7 @@ def run(admin,root,source):
                     assert c.execute("SELECT verdict FROM crm_qev_verifications WHERE email='investors@purpose.example.invalid'").fetchone()[0]=="valid";checks+=1
                 # Read-only prewrite role: exercise the original owner and
                 # signed receipt protocol, not an injected successful dict.
-                from postgres_recovery_draft_preflight import GRANTS as DRAFT_READS, inspect_isolated
+                from postgres_recovery_draft_preflight import GRANTS as DRAFT_READS, inspect_isolated, inspect_admission_isolated, RecoveryDraftPort
                 from postgres_qev_gate import RecoveryDraftEvidence
                 import multi_sales_step4_transport as STEP4
                 import multi_sales_employee_transport_protocol as CONTROL
@@ -523,6 +531,9 @@ def run(admin,root,source):
                     c.execute("UPDATE channel_accounts SET company_id='LANJING',address_normalized="+m+" WHERE id='mail-fixture'",("fixture-recovery@lanjingchemical.com",))
                     c.execute("INSERT INTO user_channel_bindings(user_id,account_id,permission,active) VALUES('usr_recovery_fixture','mail-fixture','owner',1)")
                     c.execute("INSERT INTO mailbox_transport_profiles(mailbox_account_id,transport_key,status) VALUES('mail-fixture',"+m+",'ready')",(STEP4.ENDPOINT,))
+                    c.execute("UPDATE channel_accounts SET verification_status='verified',enabled=1 WHERE id='mail-fixture'")
+                    c.execute("INSERT INTO crm_user_preferences(user_id,default_email_account_id) VALUES('usr_recovery_fixture','mail-fixture') ON CONFLICT(user_id) DO UPDATE SET default_email_account_id=excluded.default_email_account_id")
+                    c.execute("INSERT INTO email_account_signatures(account_id,signature_text,signature_html) VALUES('mail-fixture','Fixture signature','<p>Fixture signature</p>')")
                 with admin.transaction():
                     admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
                     bind_fixture(admin,"%s")
@@ -595,7 +606,128 @@ def run(admin,root,source):
                     with admin.transaction():
                         admin.execute("GRANT SELECT (body_text) ON p3_prospect.email_outbox TO p3_qev_draft_reader")
                     assert inspect()["signed_mock_not_found"];checks+=1
-                    for sql in ("UPDATE email_outbox SET status='cancelled'","UPDATE contacts SET email='other@example.invalid'","UPDATE crm_contact_recovery_jobs SET state='completed'","SELECT credential_ref FROM mailbox_transport_profiles","SELECT credential_ref FROM crm_users","SELECT email FROM crm_qev_api_audit"):
+                    import multi_sales_email_policy as SENDER
+                    import approval_budget_service as BUDGET
+                    import lanjing_generic_recipient_review as GENERIC
+                    import prospect_procurement_first_v3 as PROC
+                    import prospect_post_promotion_v3 as POST
+                    with patch.dict(os.environ,{"CRM_NATIVE_EMPLOYEE_ROUTING":"1","CRM_ACTIVE_COMPANY":"LANJING",PROC.FLAG:"1"}),patch.object(LIMITS,"read",return_value=config):
+                        def admit(j=jid):return inspect_admission_isolated(draft_pool,j,transport=transport,key=key)
+                        def reject(reason,j=jid):
+                            try:admit(j)
+                            except (RuntimeError,NotImplementedError) as exc:assert reason in str(exc),(reason,str(exc))
+                            else:raise AssertionError("Unexpected admission "+reason)
+                        admission=admit()
+                        assert admission["admission_snapshot_passed"] and not admission["ai_authorized"] and not admission["created"];checks+=1
+                        sender=SENDER.ai_sender_context(local,"purpose")
+                        assert admission["sender_binding"]=={k:sender[k] for k in ("user_id","mailbox_account_id","signature_hash")};checks+=1
+                        assert admission["approval_remaining"]==BUDGET.check(local,"email",customer_id="purpose")["remaining"]["email"];checks+=1
+                        with draft_pool.transaction(read_only=True) as c:
+                            port=RecoveryDraftPort(c)
+                            for address in ("buyer@purpose.example.invalid","sales@purpose.example.invalid","info@purpose.example.invalid"):
+                                assert GENERIC.evaluate(c,"purpose",address,repository=port)==GENERIC.evaluate(local,"purpose",address);checks+=1
+                            from approval_repository import PostgresApprovalRepository
+                            try:PostgresApprovalRepository(c).lock()
+                            except PermissionError:checks+=1
+                            else:raise AssertionError("Read-only capacity reservation accepted")
+                        for sql,undo,reason in (
+                            ("UPDATE email_account_signatures SET signature_text='' WHERE account_id='mail-fixture'","UPDATE email_account_signatures SET signature_text='Fixture signature' WHERE account_id='mail-fixture'","employee_sender_signature_missing"),
+                            ("UPDATE crm_user_preferences SET default_email_account_id=NULL WHERE user_id='usr_recovery_fixture'","UPDATE crm_user_preferences SET default_email_account_id='mail-fixture' WHERE user_id='usr_recovery_fixture'","no binding"),
+                            ("UPDATE customers SET source_primary='Prospect Discovery' WHERE id='purpose'","UPDATE customers SET source_primary=NULL WHERE id='purpose'","recipient_prewrite_research_pending")):
+                            with admin.transaction():
+                                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp");admin.execute(sql)
+                            reject(reason);checks+=1
+                            with admin.transaction():
+                                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp");admin.execute(undo)
+                        # A genuinely linked prospect with current first-party
+                        # department buyer proof and the same QEV verdict on both engines.
+                        def both(sql,args=()):
+                            with admin.transaction():
+                                admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
+                                admin.execute(sql.replace("?","%s"),args)
+                            local.execute(sql,args);local.commit()
+                        both("UPDATE customers SET source_primary='Prospect Discovery',source_ref='purpose-prospect',domain='purpose.example.invalid' WHERE id='purpose'")
+                        both("INSERT INTO prospect_candidates(id,company_name,domain,crm_customer_id,discovery_status) VALUES('purpose-prospect','Fixture','purpose.example.invalid','purpose','promoted_to_crm')")
+                        saved=dict(local.execute("SELECT * FROM contacts WHERE id='purpose-buyer'").fetchone())
+                        both("UPDATE contacts SET source=?,verify_note=?,notes=? WHERE id='purpose-buyer'",("External Agent API:public_procurement_research:https://purpose.example.invalid/contact","公开名录采购部门邮箱MX技术通过","证据等级：已读取源页面；buyer@purpose.example.invalid"))
+                        def compare_proc():
+                            with draft_pool.transaction(read_only=True) as c:
+                                port=RecoveryDraftPort(c)
+                                pg=PROC.assessment(c,"purpose",repository=port.procurement,evidence=port.identity)
+                                sq=PROC.assessment(local,"purpose")
+                                assert pg==sq,(pg,sq)
+                                return pg
+                        result_proc=compare_proc();assert result_proc["selected_contact_id"]=="purpose-buyer",(result_proc,dict(local.execute("SELECT * FROM contacts WHERE id='purpose-buyer'").fetchone()));checks+=1
+                        assert admit()["admission_snapshot_passed"];checks+=1
+                        both("UPDATE crm_qev_verifications SET verdict='invalid' WHERE email='buyer@purpose.example.invalid'")
+                        assert not compare_proc()["ready"];checks+=1
+                        both("UPDATE crm_qev_verifications SET verdict='valid' WHERE email='buyer@purpose.example.invalid'")
+                        with patch.dict(os.environ,{"CRM_PROSPECT_POST_PROMOTION_V3":"1"}):
+                            both("INSERT INTO tasks(id,customer_id,status,task_type,processing_state,is_send) VALUES('purpose-business-review','purpose','open',?,?,0)",(POST.TYPE,POST.REVIEW))
+                            assert not compare_proc()["ready"];checks+=1
+                            reject("recipient_prewrite_research_pending");checks+=1
+                            both("DELETE FROM tasks WHERE id='purpose-business-review'")
+                        # Named official buyer outranks a verified department.
+                        # Original page span is required; metadata alone is not enough.
+                        both("INSERT INTO contacts(id,customer_id,name,role,email,verify_result,email_mx,verified_at,source) VALUES('purpose-named','purpose','Alice Fixture','Procurement Manager','alice@purpose.example.invalid','通过',1,?,'fixture')",(STAMP,))
+                        both("INSERT INTO crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at) VALUES('alice@purpose.example.invalid','passed','valid',1,0,0,?,?)",(STAMP,STAMP))
+                        url="https://purpose.example.invalid/team"
+                        page="Alice Fixture Procurement Manager alice@purpose.example.invalid"
+                        both("INSERT INTO prospect_contacts(id,candidate_id,name,job_title,role_type,email,verification_status,source_type,source_url,source_text) VALUES('purpose-named-proof','purpose-prospect','Alice Fixture','Procurement Manager','procurement','alice@purpose.example.invalid','accepted','company_website',?,?)",(url,page))
+                        assert compare_proc()["selected_contact_id"]=="purpose-buyer";checks+=1
+                        from datetime import datetime as wall_clock
+                        both("INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at) VALUES('purpose-page','purpose-prospect','website_page',?,?,?)",(url,page,wall_clock.now().strftime("%Y-%m-%d %H:%M:%S")))
+                        assert compare_proc()["selected_contact_id"]=="purpose-named";checks+=1
+                        reject("recipient_prewrite_research_pending");checks+=1
+                        both("UPDATE prospect_evidence SET raw_text=? WHERE id='purpose-page'",(page+" another@purpose.example.invalid",))
+                        assert compare_proc()["selected_contact_id"]=="purpose-buyer";checks+=1
+                        both("DELETE FROM prospect_evidence WHERE id='purpose-page'")
+                        both("DELETE FROM prospect_contacts WHERE id='purpose-named-proof'")
+                        both("DELETE FROM crm_qev_verifications WHERE email='alice@purpose.example.invalid'")
+                        both("DELETE FROM contacts WHERE id='purpose-named'")
+                        both("UPDATE contacts SET source=?,verify_note=?,notes=? WHERE id='purpose-buyer'",tuple(saved[k] for k in ("source","verify_note","notes")))
+                        both("UPDATE customers SET source_primary=NULL,source_ref=NULL WHERE id='purpose'")
+                        both("DELETE FROM prospect_candidates WHERE id='purpose-prospect'")
+                        with draft_pool.transaction(read_only=True) as c:
+                            port=RecoveryDraftPort(c)
+                            try:GENERIC.before_new_cold_draft(c,"research","info@research.example.invalid",repository=port)
+                            except NotImplementedError as exc:assert "generic_prewrite_ledger_write_not_integrated" in str(exc);checks+=1
+                            else:raise AssertionError("Unintegrated generic ledger allowed")
+                        # Nonzero real pending count, held drafts excluded,
+                        # another employee consumes only company-mode capacity.
+                        usage=BUDGET.pending_usage(local)
+                        own_count=usage["owners"].get("usr_recovery_fixture",{}).get("email",0)
+                        company_count=usage["company"]["email"]
+                        both("INSERT INTO crm_users(id,username,display_name,role) VALUES('usr_capacity_fixture','capacity-fixture','Capacity fixture','sales')")
+                        both("INSERT INTO customers(id,name,owner_user_id) VALUES('capacity-fixture','Capacity fixture','usr_capacity_fixture')")
+                        both("INSERT INTO email_outbox(id,customer_id,status,approval_status,sales_owner_user_id) VALUES('capacity-mail','capacity-fixture','awaiting_approval','awaiting_approval','usr_capacity_fixture')")
+                        for mode in ("per_account","company"):
+                            capped=deepcopy(config);capped["modes"]["email"]=mode;capped["defaults"]["email"]=(own_count if mode=="per_account" else company_count)+1
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(capped),))
+                            with patch.object(LIMITS,"read",return_value=capped):
+                                with draft_pool.transaction(read_only=True) as c:
+                                    from approval_repository import PostgresApprovalRepository
+                                    pg=BUDGET.check(c,"email",customer_id="purpose",repository=PostgresApprovalRepository(c))
+                                    sq=BUDGET.check(local,"email",customer_id="purpose")
+                                    assert pg==sq,(pg,sq);checks+=1
+                                if mode=="company":reject("approval_cap_reached");checks+=1
+                                else:assert admit()["admission_snapshot_passed"];checks+=1
+                        both("UPDATE email_outbox SET review_held_at=? WHERE id='capacity-mail'",(STAMP,))
+                        assert admit()["admission_snapshot_passed"];checks+=1
+                        both("DELETE FROM email_outbox WHERE id='capacity-mail'")
+                        # Leave synthetic customer and owner to cluster teardown; customer guard stays enabled.
+                        for mode in ("per_account","company"):
+                            capped=deepcopy(config);capped["modes"]["email"]=mode;capped["defaults"]["email"]=0
+                            with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(capped),))
+                            reject("approval_cap_reached");checks+=1
+                        with admin.transaction():admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s",(Jsonb(config),))
+                        assert admit()["admission_snapshot_passed"];checks+=1
+                        with admin.transaction():
+                            admin.execute("INSERT INTO p3_prospect.tasks(id,customer_id,status,task_type,is_send) VALUES('ready-dependency','ready','open','first_touch',0)")
+                        reject("original_first_touch_dependency_write_not_integrated",ids["ready"]);checks+=1
+                        with admin.transaction():admin.execute("DELETE FROM p3_prospect.tasks WHERE id='ready-dependency'")
+                        assert admit(ids["ready"])["admission_snapshot_passed"];checks+=1
+                    for sql in ("UPDATE email_outbox SET status='cancelled'","UPDATE contacts SET email='other@example.invalid'","UPDATE crm_contact_recovery_jobs SET state='completed'","SELECT credential_ref FROM mailbox_transport_profiles","SELECT credential_ref FROM crm_users","SELECT email FROM crm_qev_api_audit","UPDATE approval_runtime_config SET configured=false","UPDATE email_account_signatures SET signature_text='changed'","SELECT phone FROM prospect_contacts"):
                         try:
                             with draft_pool.transaction() as c:c.execute(sql)
                         except errors.InsufficientPrivilege:checks+=1

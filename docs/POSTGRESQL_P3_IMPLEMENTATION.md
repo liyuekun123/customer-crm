@@ -738,3 +738,11 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 恢复专项202/202（新增31），原专项987/987、账本30/30、gate53/53、Worker27/27，合计1299项；SQLite核心及签名协议/原稿刷新回归176/176。初次夹具暴露旧message_id列不存在、固定日期不匹配、多来源任务ID选择错误，均修正。154表、0生产业务行、0真实外部调用，隔离集群清理。
 - [ ] 扩展SQLite Step3/4物理投递E2E 46项中38通过、4 failures+4 errors；对未修改的HEAD ba86dd3独立临时源码副本重跑，完全相同8个测试失败（主要合成SMTP连接/投递确认），当前改动未引入新增失败；不标为全量通过、不据此断言生产故障。需在综合验收前定位并修复测试环境/链路原因，未扩大本轮业务范围。
 - [ ] 尚未接入原before_new_cold_draft、采购依赖、审批容量、冻结发送者及AI写稿；尚未实现生成后重验及旧稿CAS、新稿/Intake/任务/审计原子事务和并发/失败回滚；原最近30封邮件检查边界需在综合验收时验证。下一阶段先接通原写稿准入及原子替换事务，再真实隔离AI/4193边界综合验收。主分支最新1fa8656仍待同步。不部署、不切换、不双写。
+
+#### P3-3D-10 原写稿准入、采购证据、审批容量与冻结发件身份（隔离阶段）
+- [x] 在原只读p3_qev_draft_reader上接入inspect_admission_isolated，复用GENERIC.before_new_cold_draft/evaluate、PROC.assessment/admission、POST.blocks_business、BUDGET.check和SENDER.ai_sender_context；SQLite默认路径不变。PG采购读端口固定查询、最小投影，使用同连接RecoveryDraftEvidence核验真实缓存/历史证据；未迁移的其他PG采购调用仍失败关闭。复用原采购优先级和原官网姓名/职位/邮箱同页证据，不新增业务规则。
+- [x] 真实隔离角色下验证非潜客、未核实晋升关联、已链接潜客采购部门、具名采购优先、官网原文缺失/歧义、QEV Invalid、晋升后商务复核等待，PG/SQLite采购评估完整结果对照；原generic evaluate结果对照。只读阶段遇需写通用邮箱研究账本的分支明确NotImplemented，不假造研究完成。
+- [x] 复用PostgresApprovalRepository只读快照（禁止lock/config写入），原每员工/全公司容量及挂起邮件排除统计；使用原配置结构的隔离approval_runtime_config表，不读取生产配置文件；两个员工真实合成待审记录、非零额度边界、零额度、SQLite完整容量结果对照。RLS测试策略仅在私有夹具中允许该角色读取全量合成行，生产真实RLS/全公司聚合可见性及写入时统一容量锁尚待验收。
+- [x] 原默认邮箱、员工激活、邮箱归属/验证、签名快照哈希及用途恢复冻结账户比对，缺签名/缺默认邮箱拒绝；签名、容量配置、联系人和邮件只读，禁止读取凭证及潜客电话。原4193签名请求mock仍保留。输出admission_snapshot_passed仅代表已接入分支的只读检查，ai_authorized=false，不占位、不生成、不审批、不发送。
+- [x] 恢复专项235/235（新增33），原PG专项987、QEV账本30、gate53、Worker27，合计1332/1332；SQLite扩展核心253/253。扩展SQLite首次发现独立worktree缺未跟踪的provider_product_identity.json，原测试仅验证历史上下文，补充临时空技术注册表夹具并复测通过，不复制生产资料、不修改运行时缺文件行为。PG 154张映射业务表及隔离辅助表，0生产业务行、0真实外部调用，集群清理。原Step3/4物理投递8个既有失败本轮未重验或宣称修复。
+- [ ] 无旧稿且存在原first_touch依赖时明确拒绝，待迁移QDEP._safe/生命周期/任务门禁/原任务复用CAS；通用邮箱研究账本创建/更新、写稿占位和跨worker共享容量锁、原AI Writer及生成后重验、新旧稿/Intake/任务/审计原子事务仍未接通。下一阶段先完成这两条依赖分支及原子写入基础，不能以只读通过替代写稿授权。主分支754ed98待同步；不部署、不切换、不双写。

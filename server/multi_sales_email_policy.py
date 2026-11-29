@@ -59,7 +59,7 @@ def _native_personal_draft(conn: sqlite3.Connection, data: dict) -> bool:
     return bool(owner and (owner!=ID.ALEX_ID or legacy_alex_retired()))
 
 
-def ai_sender_context(conn: sqlite3.Connection, customer_id: str) -> dict | None:
+def ai_sender_context(conn: sqlite3.Connection, customer_id: str,*,repository=None) -> dict | None:
     """Authoritative employee identity for AI prompt and draft, no transport.
 
     Alex retains his old worker prompts. A native employee must have exactly
@@ -68,19 +68,21 @@ def ai_sender_context(conn: sqlite3.Connection, customer_id: str) -> dict | None
     """
     if not native_employee_drafts_enabled() and not multi_mode_enabled():
         return None
-    owner = _new_draft_owner(conn, customer_id)
+    if repository is not None and repository.conn is not conn:raise ValueError("Sender connection mismatch")
+    owner_row=repository.owner(customer_id) if repository else None
+    owner=(owner_row[0] if owner_row else None) if repository else _new_draft_owner(conn, customer_id)
     if not owner or (owner==ID.ALEX_ID and not legacy_alex_retired()):
         return None
-    user = conn.execute(
+    user = repository.sender_user(owner) if repository else conn.execute(
         "SELECT display_name,status FROM crm_users WHERE id=?", (owner,)
     ).fetchone()
     if not user or user["status"] != "active":
         raise MAIL.MailboxIdentityError("employee_sender_inactive")
-    mailbox = MAIL.bound_mailbox(conn, owner, for_send=False)
+    mailbox = MAIL.bound_mailbox(conn, owner, for_send=False,repository=repository)
     if (mailbox["permission"] != "owner" or mailbox["verification_status"] != "verified"
             or mailbox["company_id"] != "LANJING"):
         raise MAIL.MailboxIdentityError("employee_sender_mailbox_not_verified")
-    signature = MAIL.signature_snapshot(conn, mailbox["id"])
+    signature = MAIL.signature_snapshot(conn, mailbox["id"],repository=repository)
     if not signature["signature_text"].strip() or not signature["signature_html"].strip():
         raise MAIL.MailboxIdentityError("employee_sender_signature_missing")
     return {"user_id": owner, "sender_display_name": user["display_name"],

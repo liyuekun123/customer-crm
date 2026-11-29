@@ -29,7 +29,7 @@ class PostgresApprovalRepository:
         self.conn=conn
         self._lock_xid=None
         role=conn.execute("SELECT session_user::text").fetchone()[0]
-        if role=="p3_task_context_reader":
+        if role in ("p3_task_context_reader","p3_qev_draft_reader"):
             if conn.execute("SHOW transaction_read_only").fetchone()[0]!="on":
                 raise PermissionError("Task capacity projection is read-only")
         elif role not in ("p3_budget_worker","p3_budget_config"):
@@ -58,7 +58,7 @@ class PostgresApprovalRepository:
         self._require_snapshot()
         return DB.pending_approval_groups(self.conn,channel)
     def lock(self):
-        if self._role=="p3_task_context_reader":
+        if self._role in ("p3_task_context_reader","p3_qev_draft_reader"):
             raise PermissionError("Task capacity projection cannot reserve approval slots")
         if self.conn.execute("SHOW transaction_isolation").fetchone()[0]!="read committed":
             raise RuntimeError("Admission requires READ COMMITTED")

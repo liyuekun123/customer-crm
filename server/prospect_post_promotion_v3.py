@@ -139,7 +139,10 @@ def reconcile(conn,limit=50):
                 counts["converted_to_first_touch"]+=1;changed+=1
     return {"enabled":True,"counts":dict(counts),"sent":False}
 
-def blocks_business(conn,cid):
+def blocks_business(conn,cid,*,repository=None):
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Post-promotion connection mismatch")
+        return enabled() and bool(repository.row("procurement_business_block",cid,TYPE,DUE,RUNNING,REVIEW))
     return enabled() and bool(conn.execute("""SELECT 1 FROM tasks WHERE customer_id=? AND task_type=?
         AND status='open' AND processing_state IN (?,?,?) LIMIT 1""",(cid,TYPE,DUE,RUNNING,REVIEW)).fetchone())
 

@@ -13,6 +13,11 @@ from postgres_worker_preflight import missing_prerequisites
 import lanjing_qev_contact_recovery as R
 import lanjing_recipient_purpose_recovery as P
 import multi_sales_step4_transport as STEP4
+from prospect_promotion_repository import PromotionRepository, QUERIES
+from approval_repository import PostgresApprovalRepository
+import approval_budget_service as BUDGET
+import multi_sales_email_policy as SENDER
+import lanjing_generic_recipient_review as GENERIC
 
 MAIL_FIELDS=MAIL+",created_at,updated_at"
 GRANTS={t:ops["SELECT"] for t,ops in RECOVERY_GRANTS.items() if "SELECT" in ops}
@@ -20,15 +25,26 @@ for t,cols in READS.items():
     if t not in GRANTS:GRANTS[t]=cols
     elif GRANTS[t] is not None:GRANTS[t]=",".join(dict.fromkeys((GRANTS[t]+","+cols).split(",")))
 GRANTS["email_outbox"]=",".join(dict.fromkeys((GRANTS["email_outbox"]+","+MAIL_FIELDS).split(",")))
-GRANTS["customers"]+=",country"
-GRANTS["crm_users"]="id,username,role,status"
+GRANTS["customers"]+=",country,source_ref"
+GRANTS["contacts"]+=",email_status"
+GRANTS["tasks"]+=",processing_state,next_worker_at,note,created_at,inferred_task_type"
+GRANTS["whatsapp_outbox"]+=",approval_status"
+GRANTS["approval_runtime_config"]="id,configured,payload"
+GRANTS["crm_user_preferences"]="user_id,default_email_account_id"
+GRANTS["email_account_signatures"]="account_id,signature_text,signature_html,version,show_logo"
+GRANTS["prospect_candidates"]="id,company_name,domain,website,country,crm_customer_id,discovery_status"
+GRANTS["prospect_contacts"]="id,candidate_id,email,name,job_title,department,source_type,source_url,source_text,role_type,verification_status,linkedin,is_gateway,gateway_reason,role_reason"
+GRANTS["prospect_evidence"]="id,candidate_id,evidence_type,source_url,created_at,raw_text"
+GRANTS["crm_procurement_research"]="customer_id,status,attempt_count,next_due_at,last_error,queries_json"
+GRANTS["crm_users"]="id,username,role,status,display_name"
 GRANTS["channel_accounts"]="id,company_id,channel,address_normalized,enabled,verification_status"
 GRANTS["user_channel_bindings"]="user_id,account_id,permission,active"
 GRANTS["mailbox_transport_profiles"]="mailbox_account_id,transport_key,status"
 # Not needed for the local preflight: no procurement/notification/event writes,
 # provider secrets, signatures or full account credentials.
-for t in ("crm_notifications","crm_procurement_research","crm_contact_recovery_events","crm_qev_api_evidence","crm_qev_api_audit"):
+for t in ("crm_notifications","crm_contact_recovery_events","crm_qev_api_evidence","crm_qev_api_audit"):
     GRANTS.pop(t,None)
+GRANTS={t:(",".join(dict.fromkeys(cols.split(","))) if cols else cols) for t,cols in GRANTS.items()}
 
 
 class ReceiptIdentityStore(IdentityRepository):
@@ -40,12 +56,39 @@ class ReceiptIdentityStore(IdentityRepository):
         self.port.identity._check()
         return super().execute(statement,**values)
     def account(self,uid,account):
-        if not account:raise ValueError("Frozen account required")
         return self.port._read("""SELECT c.id,c.company_id,c.channel,c.address_normalized,c.enabled,c.verification_status,
           b.permission,b.active binding_active,u.status user_status,p.transport_key endpoint,p.status transport_status
           FROM channel_accounts c JOIN user_channel_bindings b ON b.account_id=c.id AND b.user_id=%s
           JOIN crm_users u ON u.id=b.user_id LEFT JOIN mailbox_transport_profiles p ON p.mailbox_account_id=c.id
-          WHERE c.id=%s AND c.company_id='LANJING' AND c.channel='email'""",uid,account).fetchone()
+          WHERE c.id=COALESCE(CAST(%s AS text),(SELECT default_email_account_id FROM crm_user_preferences WHERE user_id=%s)) AND c.company_id='LANJING' AND c.channel='email'""",uid,account,uid).fetchone()
+
+
+    def sender_user(self,uid):
+        return self.port._read("SELECT display_name,status FROM crm_users WHERE id=%s",uid).fetchone()
+    def signature(self,account):
+        return self.port._read("SELECT "+GRANTS["email_account_signatures"]+" FROM email_account_signatures WHERE account_id=%s",account).fetchone()
+
+
+class ProcurementReadPort(PromotionRepository):
+    """Fixed original procurement queries; no arbitrary writes or allocation."""
+    def __init__(self,port):
+        super().__init__(port.conn,dialect="postgresql")
+        self.port=port
+    def _lookup(self,key,*args):
+        self.port.identity._check()
+        projections={"procurement_row":"crm_procurement_research","procurement_contacts":"contacts",
+                     "official_accepted_contact":"prospect_contacts"}
+        allowed={"post_link_table","post_link","procurement_customer_source","procurement_held_tasks",
+                 "procurement_post","procurement_business_block","official_named_pages",*projections}
+        if key not in allowed:raise PermissionError("Procurement read-only query required")
+        if key=="post_link_table":
+            if args[0] not in ("prospect_candidates","crm_procurement_research","crm_qev_verifications"):
+                raise PermissionError("Unknown procurement relation")
+            self.port._relation(args[0])
+        sql=QUERIES[key][1]
+        if key in projections:sql=sql.replace("SELECT *","SELECT "+GRANTS[projections[key]],1)
+        return self.port._read(sql,*args)
+    def _query(self,key,*args):return self._lookup(key,*args)
 
 
 class RecoveryDraftPort(PurposeEvidence):
@@ -61,7 +104,21 @@ class RecoveryDraftPort(PurposeEvidence):
               AND attname='message_id' AND attnum>0 AND NOT attisdropped""").fetchone():
             raise RuntimeError("Recovery draft projection requires message_id migration")
         self.identity_store=ReceiptIdentityStore(self)
+        self.procurement=ProcurementReadPort(self)
 
+    def recipient(self,cid,email):
+        return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE customer_id=%s AND lower(trim(email))=%s ORDER BY id COLLATE \"C\" LIMIT 1",cid,str(email or "").strip().lower()).fetchone()
+    def eligible_contacts(self,cid):
+        return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE customer_id=%s AND is_do_not_send=0",cid)
+    def recipient_used(self,cid,email):
+        return self._read("""SELECT 1 FROM email_outbox WHERE customer_id=%s AND lower(trim(to_addr))=%s
+          AND status IN ('draft','awaiting_approval','approved','scheduled','sending','sent','sent_archive_failed') LIMIT 1""",cid,str(email).strip().lower()).fetchone()
+    def has_first_touch_dependency(self,cid):
+        # Original PFT.tasks/outboxes scope, without fetching unrelated text.
+        if self._read("SELECT 1 FROM email_outbox WHERE customer_id=%s UNION ALL SELECT 1 FROM whatsapp_outbox WHERE customer_id=%s LIMIT 1",cid,cid).fetchone():
+            return False
+        return bool(self._read("""SELECT 1 FROM tasks WHERE customer_id=%s AND
+          (COALESCE(task_type,inferred_task_type)='first_touch' OR note LIKE 'agent_source=prospect:%%:initial' || chr(10) || '%%') LIMIT 1""",cid).fetchone())
     def job(self,jid):return self._read("SELECT * FROM crm_contact_recovery_jobs WHERE id=%s",jid).fetchone()
     def writing_contact(self,job):
         return self._read("SELECT "+GRANTS["contacts"]+" FROM contacts WHERE id=%s AND customer_id=%s",job["selected_contact_id"],job["customer_id"]).fetchone()
@@ -92,6 +149,15 @@ class RecoveryDraftPort(PurposeEvidence):
 
 
 def inspect_isolated(pool,job_id,*,transport,key):
+    return _inspect(pool,job_id,transport=transport,key=key,admission=False)
+
+
+def inspect_admission_isolated(pool,job_id,*,transport,key):
+    """Original prewrite admission on a snapshot; no AI, reservation or writes."""
+    return _inspect(pool,job_id,transport=transport,key=key,admission=True)
+
+
+def _inspect(pool,job_id,*,transport,key,admission):
     if os.environ.get("CRM_TEST_MODE")!="1" or type(transport) is not httpx.MockTransport or not isinstance(key,bytes) or len(key)<32:
         raise PermissionError("Synthetic signed receipt only")
     with pool.transaction(read_only=True) as c:
@@ -112,9 +178,23 @@ def inspect_isolated(pool,job_id,*,transport,key):
         if job["verification_reason"]==P.REASON and not P.current(c,job,repository=port):
             raise RuntimeError("recipient_purpose_source_or_customer_changed")
         person=R._revalidated_writing_contact(c,job,repository=port)
+        if admission and job["verification_reason"]==P.REASON:
+            gate=GENERIC.before_new_cold_draft(c,job["customer_id"],person["email"],repository=port)
+            if not gate["allowed"]:raise RuntimeError("recipient_prewrite_research_pending")
         old=R._old_draft_for_atomic_replacement(c,job,repository=port,
             receipt_fn=lambda conn,uid,eid:STEP4.receipt(conn,uid,eid,transport=transport,key=key,repository=port))
-        return {"local_checks_passed":True,"job_id":job_id,"selected_contact_id":person["id"],
+        extra={}
+        if admission:
+            if not old and port.has_first_touch_dependency(job["customer_id"]):
+                raise NotImplementedError("original_first_touch_dependency_write_not_integrated")
+            budget=BUDGET.check(c,"email",customer_id=job["customer_id"],repository=PostgresApprovalRepository(c))
+            if not budget["allowed"]:raise RuntimeError("approval_cap_reached")
+            sender=SENDER.ai_sender_context(c,job["customer_id"],repository=port.identity_store)
+            if not sender or sender["user_id"]!=job["owner_user_id"] or (job["verification_reason"]==P.REASON and old and sender["mailbox_account_id"]!=old["mailbox_account_id"]):
+                raise RuntimeError("recovery_frozen_sender_unavailable")
+            extra={"admission_snapshot_passed":True,"sender_binding":{k:sender[k] for k in ("user_id","mailbox_account_id","signature_hash")},
+                   "approval_remaining":budget["remaining"]["email"]}
+        return {**extra,"local_checks_passed":True,"job_id":job_id,"selected_contact_id":person["id"],
             "old_email_id":old["id"] if old else None,"old_content_hash":old["content_hash"] if old else None,
             "old_updated_at":old["updated_at"] if old else None,"signed_mock_not_found":bool(old),
             "ai_authorized":False,"created":False,"approved":False,"sent":False}
