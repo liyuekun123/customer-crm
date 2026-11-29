@@ -1,6 +1,7 @@
 """Operational V2.1 scores: same synthetic evidence on both actual engines."""
 import argparse
 from contextlib import closing
+import os
 from datetime import date,timedelta
 import json
 from pathlib import Path
@@ -66,6 +67,27 @@ def run(admin,root,source):
         admin.execute("GRANT SELECT,INSERT,UPDATE ON prospect_quality_scores TO p3_prospect_score")
         fixtures(admin,"%s")
     checks=0
+    from database_runtime_factory import open_runtime
+    factory_checks=0
+    # Exercise the engine-bound factory with the existing authenticated
+    # score role. This is not a production connection or Worker identity.
+    with patch.dict(os.environ,{"CRM_DB_ENGINE":"postgresql"}),patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")):
+        with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,max_size=1) as factory_pool:
+            service=PrivateProspectScore(factory_pool)
+            assert service.calculate("valid")["contact_score"]>0;factory_checks+=1
+            with factory_pool.transaction(read_only=True) as c:
+                assert tuple(c.execute("SELECT session_user,current_user,current_setting('transaction_read_only')").fetchone())==(ROLE,ROLE,"on");factory_checks+=1
+        assert factory_pool._pool.closed;factory_checks+=1
+        try:
+            with open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=password,max_size=1) as failed_pool:
+                raise ValueError("fixture exit")
+        except ValueError:pass
+        assert failed_pool._pool.closed;factory_checks+=1
+        try:
+            with open_runtime(postgres_root=root,postgres_role="unknown",postgres_password=password):pass
+        except ValueError:factory_checks+=1
+        else:raise AssertionError("Unknown role accepted")
+    print(json.dumps({"engine_runtime_factory_checks":factory_checks}),flush=True)
     with closing(db.get_conn(str(root/"score-fixture.sqlite"))) as local:
         db.init_db(local);fixtures(local,"?");local.commit()
         with RuntimePool(root,ROLE,password,max_size=2,timeout=5) as pool:
@@ -388,7 +410,6 @@ def run(admin,root,source):
         # Exercise the original manual promotion entry (not a second writer).
         # The fixture explicitly enables procurement initialization but not
         # the still-unadapted post-promotion worker.
-        import os
         import multi_sales_identity as MS
         import prospect_procurement_first_v3 as PROCUREMENT
         stamp="2026-11-28 10:00:00"

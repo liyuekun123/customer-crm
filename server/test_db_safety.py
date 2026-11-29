@@ -7,6 +7,25 @@ import db
 
 
 class DatabaseSafetyTests(unittest.TestCase):
+    def test_runtime_factory_sqlite_and_configuration_mismatch(self):
+        from database_runtime_factory import open_runtime
+        with tempfile.TemporaryDirectory() as root:
+            path=os.path.join(root,"factory.sqlite")
+            with patch.dict(os.environ,{"CRM_DB_ENGINE":"sqlite"}):
+                with open_runtime(sqlite_path=path) as c:
+                    c.execute("CREATE TABLE factory_probe(id INTEGER)")
+                    c.commit()
+                import sqlite3
+                with self.assertRaises(sqlite3.ProgrammingError):c.execute("SELECT 1")
+                with self.assertRaises(ValueError):
+                    with open_runtime(sqlite_path=path,postgres_role="p3_prospect_score"):pass
+            with patch("db.get_conn") as sqlite_open:
+                for engine,kwargs in (("postgresql",{"sqlite_path":path}),
+                        ("postgresql",{}),("invalid",{})):
+                    with patch.dict(os.environ,{"CRM_DB_ENGINE":engine}),self.assertRaises((ValueError,RuntimeError)):
+                        with open_runtime(**kwargs):pass
+                sqlite_open.assert_not_called()
+
     def test_legacy_direct_business_connections_fail_closed(self):
         import company_runtime_scope as scope
         import lanjing_workspace_service as ws
