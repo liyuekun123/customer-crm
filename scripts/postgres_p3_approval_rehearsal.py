@@ -339,6 +339,17 @@ def run(root,admin,s,bin_dir,*,source_path=None):
         import prospect_research_continuity as CONT
         procurement_config_checks=0
         prospect_config_checks=0
+        from postgres_worker_preflight import missing_prerequisites
+        with pool.transaction(read_only=True) as p:
+            missing=missing_prerequisites(p,"procurement")
+            assert not any(x[0]=="approval_runtime_config" for x in missing)
+            assert ("provider_call_audit","SELECT","task_name") in missing
+            assert ("crm_procurement_research","UPDATE","status") in missing
+            print(json.dumps({"procurement_worker_missing_prerequisites":missing}),flush=True)
+        with pool.transaction() as p:
+            try:missing_prerequisites(p,"procurement")
+            except RuntimeError:pass
+            else:raise AssertionError("Read-write preflight accepted")
         with pool.transaction(read_only=True) as p:
             assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
             procurement_config_checks+=1

@@ -384,6 +384,14 @@ def run(s,pool,admin,archive):
     counts=dict(qev=0,thread=0,hours=0,form=0,resume=0,card=0,purpose=0,recipient=0,full_initial=0,commercial=0,negative=0)
     with pool.transaction(read_only=True) as p:
         store=EvidenceRepository(p,dialect="postgresql")
+        from postgres_worker_preflight import missing_prerequisites
+        missing=missing_prerequisites(p,"qev")
+        assert ("crm_qev_verifications","SELECT",None) not in missing
+        assert ("crm_qev_api_audit","SELECT","id") not in missing
+        assert ("crm_qev_api_audit","SELECT","result") in missing
+        assert ("crm_qev_verifications","UPDATE","status") in missing
+        assert ("crm_intake_trial_jobs","SELECT","contact_id") in missing
+        print(json.dumps({"qev_worker_missing_prerequisites":missing}),flush=True)
         for addr,verdict in (("mixed-evidence@example.invalid","invalid"),("MIXED-EVIDENCE@EXAMPLE.INVALID","invalid"),("Ä-EVIDENCE@EXAMPLE.INVALID","invalid"),("ä-EVIDENCE@EXAMPLE.INVALID","valid")):
             assert dict(store.qev(addr))==dict(EvidenceRepository(s).qev(addr))
             assert store.qev(addr)["verdict"]==verdict

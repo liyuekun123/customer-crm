@@ -1,0 +1,63 @@
+"""Read-only prerequisite inventory for the original worker entrypoints.
+
+This is a blocker diagnostic, not an authorization or readiness decision.
+It never grants privileges, changes session identity or reads business rows.
+Additional evidence, lifecycle and transaction contracts must be validated
+before either worker can be enabled.
+"""
+from postgres_rehearsal_adapter import require_transaction
+
+
+# Necessary operations from the existing worker ports. None means a full
+# table read (the original SELECT *). Column lists are not proposed grants.
+REQUIREMENTS={
+    "qev":(
+        ("crm_qev_verifications","SELECT",None),
+        ("crm_qev_verifications","UPDATE",("status","updated_at","attempts")),
+        ("crm_qev_verifications","INSERT",("email","status","updated_at","next_due_at")),
+        ("crm_qev_api_audit","SELECT",("id","email","result","reason","requested_at","status_code")),
+        ("crm_qev_api_audit","INSERT",("email","requested_at","result")),
+        ("crm_qev_api_audit","UPDATE",("result","reason","status_code")),
+        ("crm_qev_api_evidence","SELECT",("audit_id","provider_verdict","technical_error","completed_at")),
+        ("crm_qev_api_evidence","INSERT",("audit_id","provider_verdict","technical_error","completed_at")),
+        ("crm_qev_mx_domains","SELECT",("domain","mx_status","record_count","valid_until")),
+        ("crm_qev_mx_domains","INSERT",("domain","mx_status","record_count","checked_at","valid_until")),
+        ("crm_qev_mx_domains","UPDATE",("mx_status","record_count","checked_at","valid_until")),
+        ("crm_qev_mx_audit","INSERT",("email","domain","checked_at","mx_status","source","provider_skipped")),
+        ("crm_intake_trial_jobs","SELECT",("customer_id","contact_id","stage","outbox_id","last_error")),
+    ),
+    "procurement":(
+        ("approval_runtime_config","SELECT",("id","configured","payload")),
+        ("provider_call_audit","SELECT",("id","task_name","started_at","customer_id","skill_routing_json")),
+        ("crm_procurement_research","SELECT",("customer_id","status","attempt_count","next_due_at","updated_at")),
+        ("crm_procurement_research","INSERT",("customer_id","status","attempt_count")),
+        ("crm_procurement_research","UPDATE",("status","attempt_count","updated_at")),
+        ("contacts","SELECT",None),
+    ),
+}
+
+
+def missing_prerequisites(conn,worker):
+    require_transaction(conn)
+    if worker not in REQUIREMENTS:
+        raise ValueError("Unknown worker prerequisite inventory")
+    identity=conn.execute("SELECT session_user::text,current_user::text,current_setting('transaction_read_only')").fetchone()
+    if identity[0]!=identity[1] or identity[2]!="on":
+        raise RuntimeError("Worker prerequisite inventory requires an unchanged read-only session")
+    missing=[]
+    for table,operation,columns in REQUIREMENTS[worker]:
+        oid=conn.execute("SELECT pg_catalog.to_regclass(%s)::oid",(table,)).fetchone()[0]
+        if oid is None:
+            missing.append((table,"MISSING_RELATION",None))
+            continue
+        if columns is None:
+            if not conn.execute("SELECT pg_catalog.has_table_privilege(%s::oid,%s)",(oid,operation)).fetchone()[0]:
+                missing.append((table,operation,None))
+            continue
+        for column in columns:
+            att=conn.execute("SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid=%s::oid AND attname=%s AND attnum>0 AND NOT attisdropped",(oid,column)).fetchone()
+            if not att:
+                missing.append((table,"MISSING_COLUMN",column))
+            elif not conn.execute("SELECT pg_catalog.has_column_privilege(%s::oid,%s::smallint,%s)",(oid,att[0],operation)).fetchone()[0]:
+                missing.append((table,operation,column))
+    return missing
