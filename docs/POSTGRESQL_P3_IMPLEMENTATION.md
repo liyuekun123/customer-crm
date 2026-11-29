@@ -586,3 +586,9 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原assessment的SQLite verified/held/qev_ready路径共用EvidenceRepository，移除重复procurement_qev查询；原技术核验、QEV invalid、终态依赖、来源证明、采购排序与业务门槛保持不变。PG证据仓库QEV读使用ASCII translate匹配原NOCASE；保留完整PG verified联系人评估NotImplementedError及既有证据角色/事务保护，不授予新权限。
 - [x] 现有真实PG证据角色新增5/5（混合ASCII大小写、非ASCII区分、Invalid原判断），证据及审批完整专项回归通过，SQLite采购优先、首封QEV依赖、QEV恢复、历史可达及投递政策73/73；154张映射表、0生产业务行、0生产审批写入，临时集群清理。此前867项潜客专项本轮未重跑。
 - [ ] 原verified联系人PG评估仍需正式同一角色/快照的采购来源与核验证据读取整合，不能以隔离证据查询通过代替完整assessment或Worker验收。运行角色、原run_batch及QEV入口、主分支同步仍待完成。仅数据库适配，不改业务逻辑、不部署、不切换、不双写。
+
+#### P3-3D-10 主分支基线同步及兼容性回归（未整体验收）
+- [x] 合并主分支截至e83b9a6的8项已提交修复/AG-01~04基础设施至隔离迁移分支，merge ae7c582，无文本冲突，保留原主分支业务与迁移改动。未修改主分支，不启用Agent新入口。
+- [x] 合并后潜客/采购/QEV/Provider专项867/867，前端晋升回执5/5；154张映射表，0生产业务行、0真实外部调用，临时集群清理。
+- [ ] 主分支相关后端回归86/87，一项历史档案签名员工读取失败（401 Incomplete signed identity）。定位为迁移分支PG审批扩展的可信头集合与原Native签名入口完整性检查不兼容；本轮仅定位，不修改鉴权、不调整测试预期、不放宽签名规则。必须在切换前按原授权协议完成独立兼容性验收。保留测试ResourceWarning。此合并基线不是可部署验收版本。
+- [ ] 正式运行角色、原采购及QEV完整入口和P3-3D-10整体验收仍未完成。仅数据库适配，不部署、不切换、不双写。
