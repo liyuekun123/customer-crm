@@ -62,6 +62,14 @@ class NaturalFirstTouchTests(unittest.TestCase):
         self.assertIn("shortlist",role["grade_policy"])
         self.assertIn("not a compliance reviewer",role["style"])
 
+    def test_gateway_offer_is_not_just_application_or_contact_collection(self):
+        guidance=STYLE.brief({"email":"info@synthetic.example"},
+                            category_only_families=["antioxidant"])
+        self.assertIn("commercially relevant supplier offer",guidance["single_commercial_goal"])
+        self.assertIn("not a substitute",guidance["primary_call_to_action"])
+        self.assertIn("application alone is not a supply offer",guidance["technical_depth"])
+        self.assertIn("authentic",guidance["grade_policy"])
+
     def test_verified_buyer_and_technical_have_distinct_goals(self):
         buyer=STYLE.brief({"role_class":"采购","role":"BUYER"},
                           recipient_grade_verified=True,

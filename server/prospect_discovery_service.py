@@ -528,7 +528,7 @@ def company_identity_quality(company_name: str | None, domain: str | None = None
     # page happens to sit on the company's actual website.
     page_heading_noise = bool(
         low_name in {
-            "about", "about us", "who we are", "home", "homepage", "welcome",
+            "about", "about us", "who we are", "home", "main home", "homepage", "welcome",
             "contact", "contact us", "products", "our products",
             "company profile", "our company", "services", "our services",
             "chi siamo", "nosotros", "sobre nosotros", "à propos",

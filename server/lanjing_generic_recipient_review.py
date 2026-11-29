@@ -15,6 +15,7 @@ import lanjing_contact_priority as PRIORITY
 WORKDAY_LIMIT = 3
 RESEARCH_ATTEMPT_LIMIT = 2
 POLICY_START = date(2026, 11, 23)
+INCIDENT_RELEASE_AT = "2026-11-30 00:01:09"
 
 
 def _beijing_today() -> date:
@@ -128,31 +129,35 @@ def _procurement_state(conn, customer_id: str) -> tuple[int,str]:
     return (max(0,int(r["attempt_count"] or 0)),str(r["status"] or "")) if r else (0,"")
 
 
-def _completed_ai_research_count(conn, customer_id: str, started_at: str) -> int:
+def _completed_ai_research_receipts(conn, customer_id: str, started_at: str) -> list[str]:
     """Count genuinely completed NEW Provider research, never worker retries.
 
     The procurement attempt_count is an execution cursor: an off-topic free
     search, exhausted model budget, or another deferred task can increment it.
     It is NOT evidence that an AI contact investigation actually happened.
     Missing/legacy audit provenance is conservatively counted as zero, and
-    the independent three-working-day deadline still prevents infinite holds.
+    the deadline alone is never evidence of completed research.
     """
     columns={str(x["name"]) for x in conn.execute(
         "PRAGMA table_info(provider_call_audit)")}
     required={"customer_id","task_name","started_at","status",
               "receipt_source","receipt_id"}
     if not required.issubset(columns):
-        return 0
-    row=conn.execute(
-        """SELECT COUNT(DISTINCT receipt_id)
+        return []
+    rows=conn.execute(
+        """SELECT DISTINCT receipt_id
            FROM provider_call_audit
            WHERE customer_id=? AND task_name='discover_procurement_contacts_v1'
              AND started_at>=?
              AND status='completed'
              AND receipt_source='new_codex_execution'
-             AND COALESCE(receipt_id,'')<>''""",
-        (customer_id,str(started_at or "")[:10])).fetchone()
-    return min(RESEARCH_ATTEMPT_LIMIT,max(0,int(row[0] or 0)))
+             AND COALESCE(receipt_id,'')<>'' ORDER BY receipt_id""",
+        (customer_id,str(started_at or "")[:10])).fetchall()
+    return [str(r[0]) for r in rows]
+
+
+def _completed_ai_research_count(conn, customer_id: str, started_at: str) -> int:
+    return min(RESEARCH_ATTEMPT_LIMIT,len(_completed_ai_research_receipts(conn,customer_id,started_at)))
 
 
 def _close_terminal_original_reviews(conn) -> list[dict]:
@@ -170,7 +175,7 @@ def _close_terminal_original_reviews(conn) -> list[dict]:
            FROM lanjing_generic_draft_reviews g
            JOIN email_outbox m ON m.id=g.email_id
            WHERE g.state IN
-                 ('research','waiting_qualified_contact','ready_for_replacement')
+                 ('research','waiting_qualified_contact','ready_for_replacement','ready_for_fallback_rewrite')
              AND m.status IN ('cancelled','sent','sent_archive_failed')
            ORDER BY g.email_id LIMIT 200""").fetchall()
     for row in rows:
@@ -305,7 +310,7 @@ def _verified(row: dict) -> bool:
         and row.get("email_mx") == 1
         and row.get("verified_at")
         and not row.get("is_do_not_send")
-        and str(row.get("email_status") or "").lower() not in ("bounce", "退信", "封禁")
+        and str(row.get("email_status") or "").lower() not in ("bounce", "hard_bounce", "invalid", "退信", "封禁")
     )
 
 
@@ -361,7 +366,8 @@ def evaluate(conn, customer_id: str, email: str, *, today: date | None = None,
         for c in contacts if str(c.get("email") or "").casefold() != str(email).casefold())
     elapsed = _workdays(_source_date(created_at, today), today)
     count = max(0, int(research_attempts or 0))
-    expired = elapsed >= WORKDAY_LIMIT or count >= RESEARCH_ATTEMPT_LIMIT
+    expired = (count >= RESEARCH_ATTEMPT_LIMIT or
+               (elapsed >= WORKDAY_LIMIT and (count > 0 or kind == "sales")))
     if not expired:
         return {"decision": "bounded_contact_research", "kind": kind,
                 "elapsed_workdays": elapsed, "attempts": count,
@@ -462,9 +468,9 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
                           research_attempts=attempts)
         if decision["decision"]=="review_named_replacement":
             return {"allowed":False,**decision,"provider_called":False}
-        limit_met=(day.isoformat()>=row["deadline_date"] or
-                   attempts>=RESEARCH_ATTEMPT_LIMIT)
-        if not limit_met:
+        limit_met=(attempts>=RESEARCH_ATTEMPT_LIMIT or
+                   (attempts>0 and day.isoformat()>=row["deadline_date"]))
+        if not limit_met or _procurement_state(conn,customer_id)[1]!="done_no_buyer":
             return {"allowed":False,"decision":"prewrite_contact_research",
                     "kind":"info","started_at":row["started_at"],
                     "deadline_date":row["deadline_date"],
@@ -561,6 +567,11 @@ def reconcile_pending(conn, *, today: date | None = None,
         kind=mailbox_kind_for_customer(conn,mail["customer_id"],mail["to_addr"])
         if kind=="other":
             continue
+        if conn.execute(
+                "SELECT 1 FROM lanjing_generic_draft_reviews WHERE replacement_email_id=? AND state='replaced'",
+                (mail["id"],)).fetchone():
+            protected.append(mail["id"])
+            continue
         # A newly-created 4193 draft may be the END of the pre-AI research
         # window. Do not immediately put that paid-for fallback draft through
         # a SECOND three-day hold. It remains unapproved until owner review.
@@ -617,6 +628,35 @@ def reconcile_pending(conn, *, today: date | None = None,
         if mail.get("content_hash") and EOS.compute_content_hash(mail)!=mail["content_hash"]:
             protected.append(mail["id"])
             continue
+        # Repair the documented deadline-release incident through the normal
+        # worker, never by touching approved/scheduled/human-edited drafts.
+        if (kind=="info" and state and state["state"]=="released"
+                and state.get("reason") in ("research_deadline_or_attempt_limit",
+                                           "released_legacy_non_ai_attempts_corrected")
+                and not state.get("replacement_email_id")
+                and not mail.get("review_held_at")
+                and _last_hold_release_was_our_worker(conn,mail["id"])
+                and conn.execute(
+                    """SELECT 1 FROM change_log WHERE entity='email_outbox'
+                       AND entity_id=? AND field='review_held_at'
+                       AND actor='lanjing_generic_review_worker'
+                       AND new_value IS NULL AND changed_at=?""",
+                    (mail["id"],INCIDENT_RELEASE_AT)).fetchone()
+                and not conn.execute(
+                    """SELECT 1 FROM change_log WHERE entity='email_outbox'
+                       AND entity_id=? AND changed_at>=?
+                       AND actor NOT IN ('agent','system','lanjing_generic_review_worker')
+                       LIMIT 1""",(mail["id"],INCIDENT_RELEASE_AT)).fetchone()):
+            conn.execute("""UPDATE lanjing_generic_draft_reviews
+                SET state='research',held_at=NULL,reason='deadline_release_incident_recheck',
+                    updated_at=? WHERE email_id=? AND state='released'""",
+                (now_str(),mail["id"]))
+            SV.log_change(conn,"lanjing_generic_draft_reviews",mail["id"],"state",
+                          "released","research",actor="lanjing_generic_review_worker",
+                          reason="2026-11-30 deadline release incident; fresh decision required")
+            state=dict(conn.execute(
+                "SELECT * FROM lanjing_generic_draft_reviews WHERE email_id=?",
+                (mail["id"],)).fetchone())
         # 2026-11-23 cohort: earlier code mistakenly counted research runs
         # deferred by the daily Provider budget as finished investigations.
         # Reinstate only those prematurely released rows, never ordinary
@@ -688,6 +728,22 @@ def reconcile_pending(conn, *, today: date | None = None,
                    SET base_research_attempts=?,research_attempts=?
                    WHERE email_id=?""",
                 (current_count,attempts,mail["id"]))
+        if (attempts==0 and today.isoformat()>=state["deadline_date"]
+                and current_status=="done_no_buyer"
+                and not str(state.get("reason") or "").startswith("deadline_no_completed_research:")):
+            # One recovery of a misleading terminal result; do not reset
+            # attempts or continuously override worker cooldown.
+            stamp_retry=now_str()
+            changed=conn.execute("""UPDATE crm_procurement_research
+                SET status='retry',next_due_at=?,updated_at=?
+                WHERE customer_id=? AND status='done_no_buyer'""",
+                (stamp_retry,stamp_retry,mail["customer_id"])).rowcount
+            if changed:
+                SV.log_change(conn,"crm_procurement_research",mail["customer_id"],
+                              "status","done_no_buyer","retry",
+                              actor="lanjing_generic_review_worker",
+                              reason="Deadline reached without completed new AI research receipt")
+                current_status="retry"
         decision=evaluate(conn,mail["customer_id"],mail["to_addr"],
                           today=today,created_at=state["started_at"],
                           research_attempts=attempts)
@@ -738,27 +794,20 @@ def reconcile_pending(conn, *, today: date | None = None,
                     WHERE email_id=?""",(now_str(),mail["id"]))
             held.append(mail["id"])
             continue
-        if terminal and (not eligible_replacement or
-                         int(state["generation_attempts"])>=2):
-            if state.get("held_at") and mail["review_held_at"]==state["held_at"]:
-                change=conn.execute(
-                    """UPDATE email_outbox SET review_held_at=NULL,updated_at=?
-                       WHERE id=? AND review_held_at=? AND content_hash=?
-                       AND status='awaiting_approval' AND approved_at IS NULL
-                       AND scheduled_at IS NULL AND sent_at IS NULL""",
-                    (stamp,mail["id"],state["held_at"],mail["content_hash"]))
-                if change.rowcount:
-                    SV.log_change(conn,"email_outbox",mail["id"],"review_held_at",
-                                  state["held_at"],None,
-                                  actor="lanjing_generic_review_worker",
-                                  reason="最多3工作日或2次实际背调已结束；通用邮箱作为最后备选恢复人工审批；没有自动发送")
-            conn.execute(
-                """UPDATE lanjing_generic_draft_reviews
-                   SET state='released',research_attempts=?,reason=?,
-                       updated_at=? WHERE email_id=? AND state!='replaced'""",
-                (attempts,"research_deadline_or_attempt_limit",stamp,mail["id"]))
-            released.append(mail["id"])
-            continue
+        # A deadline permits a fresh decision, never a release of old bytes.
+        # A failed named replacement is NOT proof that the info route is best.
+        fallback_ready=(kind=="info" and terminal and attempts>0
+                        and decision["decision"]=="keep_info_fallback"
+                        and current_status=="done_no_buyer")
+        if fallback_ready:
+            target=conn.execute(
+                "SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=? "
+                "ORDER BY id LIMIT 1",
+                (mail["customer_id"],str(mail["to_addr"]).strip().lower())).fetchone()
+            if target and _verified(dict(target)):
+                new_contact_id=target["id"]
+            else:
+                fallback_ready=False
         if not state.get("held_at"):
             change=conn.execute(
                 """UPDATE email_outbox SET review_held_at=?,updated_at=?
@@ -779,18 +828,23 @@ def reconcile_pending(conn, *, today: date | None = None,
                 (stamp,mail["id"]))
         else:
             stamp=state["held_at"]
-        next_state="ready_for_replacement" if eligible_replacement else "research"
+        next_state=("ready_for_replacement" if eligible_replacement else
+                    "ready_for_fallback_rewrite" if fallback_ready else "research")
         conn.execute(
             """UPDATE lanjing_generic_draft_reviews
                SET state=?,research_attempts=?,proposed_contact_id=?,
                    reason=?,updated_at=? WHERE email_id=?""",
             (next_state,attempts,new_contact_id,
              decision["decision"] if eligible_replacement else
+             "fallback_rewrite_required" if fallback_ready else
              ("named_affiliation_not_verified" if decision["decision"]==
-              "review_named_replacement" else "bounded_contact_research"),
+              "review_named_replacement" else
+              "deadline_no_completed_research:"+ (current_status or "not_executed") if terminal and attempts==0 else
+              "research_outcome_pending:"+ (current_status or "not_executed") if terminal else
+              "bounded_contact_research"),
              now_str(),mail["id"]))
         held.append(mail["id"])
-        if eligible_replacement:
+        if (eligible_replacement or fallback_ready) and int(state["generation_attempts"])<2 and state["generation_last_date"]!=today.isoformat():
             ready.append({"old_id":mail["id"],"contact_id":new_contact_id,
                           "kind":kind})
     conn.commit()
@@ -822,8 +876,9 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
         "SELECT * FROM lanjing_generic_draft_reviews WHERE email_id=?",
         (old_id,)).fetchone()
     review=dict(review) if review else None
-    if not review or review["state"]!="ready_for_replacement":
+    if not review or review["state"] not in ("ready_for_replacement","ready_for_fallback_rewrite"):
         return {"created":False,"reason":"not_ready"}
+    fallback=review["state"]=="ready_for_fallback_rewrite"
     if (int(review["generation_attempts"])>=2 or
             review["generation_last_date"]==day.isoformat()):
         return {"created":False,"reason":"generation_cooldown_or_limit"}
@@ -842,18 +897,37 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
     if not customer_row or not contact_row:
         return {"created":False,"reason":"customer_or_contact_missing"}
     customer,contact=dict(customer_row),dict(contact_row)
-    decision=evaluate(conn,old["customer_id"],old["to_addr"])
-    if decision.get("contact_id")!=contact["id"]:
+    def current_decision():
+        count=_completed_ai_research_count(conn,old["customer_id"],review["started_at"])
+        return evaluate(conn,old["customer_id"],old["to_addr"],today=day,
+                        created_at=review["started_at"],research_attempts=count)
+    def fallback_valid(d):
+        return (fallback and d["decision"]=="keep_info_fallback"
+                and _procurement_state(conn,old["customer_id"])[1]=="done_no_buyer"
+                and str(contact.get("email") or "").casefold()==str(old["to_addr"]).casefold())
+    decision=current_decision()
+    if not fallback_valid(decision) and decision.get("contact_id")!=contact["id"]:
         return {"created":False,"reason":"recipient_priority_changed"}
     if (decision["decision"]=="review_named_replacement"
             and not _confirmed_current_named(contact)):
         return {"created":False,"reason":"named_affiliation_unverified"}
-    if (decision["decision"] not in
-            ("review_named_replacement","review_info_replacement")
+    if ((not fallback_valid(decision) and decision["decision"] not in
+            ("review_named_replacement","review_info_replacement"))
             or not _verified(contact)):
         return {"created":False,"reason":"replacement_not_verified"}
     if customer.get("excluded") or customer.get("merged_into"):
         return {"created":False,"reason":"customer_excluded_or_merged"}
+    if customer.get("source_primary")=="Prospect Discovery":
+        import prospect_discovery_service as DISCOVERY
+        quality=DISCOVERY.company_identity_quality(customer.get("name"),customer.get("domain"))
+        if quality["suspicious"]:
+            return {"created":False,"reason":"customer_identity_research_required",
+                    "original_unchanged":True}
+        import prospect_post_promotion_v3 as POST
+        if POST.blocks_business(conn,customer["id"]):
+            return {"created":False,"reason":"business_evidence_review",
+                    "original_unchanged":True}
+
     if not old.get("task_id"):
         return {"created":False,"reason":"no_original_task"}
     task=conn.execute(
@@ -863,10 +937,10 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
         return {"created":False,"reason":"task_no_longer_open"}
     if conn.execute(
         """SELECT 1 FROM email_outbox
-           WHERE customer_id=? AND lower(trim(to_addr))=?
+           WHERE customer_id=? AND lower(trim(to_addr))=? AND id<>?
              AND status IN ('draft','awaiting_approval','approved',
                             'scheduled','sending','sent','sent_archive_failed')
-           LIMIT 1""",(old["customer_id"],contact["email"].strip().lower())).fetchone():
+           LIMIT 1""",(old["customer_id"],contact["email"].strip().lower(),old_id)).fetchone():
         return {"created":False,"reason":"recipient_already_contacted_or_pending"}
     original_stamp=(old["content_hash"],old["updated_at"],review["held_at"],
                     contact.get("verified_at"),contact.get("verify_result"))
@@ -876,6 +950,11 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                       old.get("sales_owner_user_id") and
                       sender["user_id"]!=old["sales_owner_user_id"]):
         return {"created":False,"reason":"sender_owner_not_verified"}
+    import approval_budget_service as BUDGET
+    capacity=BUDGET.check(conn,"email",customer_id=old["customer_id"],
+                          owner_user_id=old.get("sales_owner_user_id"))
+    if not capacity["allowed"]:
+        return {"created":False,"reason":capacity["block_reason"],"original_unchanged":True}
     diagnostics={}
     # The existing AI copy service does its own historical-context and product
     # truth checks. A callback is provided only for synthetic test fixtures.
@@ -883,7 +962,7 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
         subject,body,origin=(
             author(conn,customer,contact) if author else
             FIRST_COPY._ai_first_touch_copy(
-                conn,customer,contact,parallel_recipient=True,
+                conn,customer,contact,parallel_recipient=not fallback,
                 rejection_info=diagnostics))
     except Exception as exc:
         subject=body=None
@@ -902,8 +981,10 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
             """UPDATE lanjing_generic_draft_reviews SET
                generation_attempts=generation_attempts+1,
                generation_last_date=?,reason=?,updated_at=?
-               WHERE email_id=? AND state='ready_for_replacement'""",
+               WHERE email_id=? AND state IN ('ready_for_replacement','ready_for_fallback_rewrite')""",
             (day.isoformat(),reason,now_str(),old_id))
+        SV.log_change(conn,"lanjing_generic_draft_reviews",old_id,"generation_result",None,reason,
+                      actor="lanjing_generic_review_worker")
         conn.commit()
         return {"created":False,"reason":reason,"original_unchanged":True}
     try:
@@ -929,15 +1010,24 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                 or (fresh.get("content_hash"),fresh.get("updated_at"),
                     fresh.get("review_held_at"),
                     latest.get("verified_at"),latest.get("verify_result"))!=original_stamp
-                or current_review.get("state")!="ready_for_replacement"
+                or current_review.get("state")!=review["state"]
                 or current_review.get("proposed_contact_id")!=contact["id"]
                 or fresh_sender is None or
                 fresh_sender["mailbox_account_id"]!=sender["mailbox_account_id"]
+                or fresh_sender.get("signature_hash")!=sender.get("signature_hash")
                 or (fresh.get("sales_owner_user_id") and
                     fresh_sender["user_id"]!=fresh["sales_owner_user_id"])
                 or (decision["decision"]=="review_named_replacement"
                     and not _confirmed_current_named(latest))):
             raise RuntimeError("original_or_sender_changed")
+        latest_decision=current_decision()
+        if ((fallback and not fallback_valid(latest_decision))
+                or (not fallback and latest_decision.get("contact_id")!=contact["id"])
+                or not _verified(latest)
+                or str(latest.get("email") or "").casefold()!=str(contact["email"]).casefold()):
+            raise RuntimeError("recipient_priority_changed")
+        BUDGET.require_slot(conn,"email",customer_id=old["customer_id"],
+                            owner_user_id=old.get("sales_owner_user_id"))
         stamp=now_str()
         cancelled=conn.execute(
             """UPDATE email_outbox SET status='cancelled',
@@ -968,7 +1058,13 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                               "generic_recipient_replacement":{
                                   "source_email_id":old_id,
                                   "source_recipient":old["to_addr"],
-                                  "target_contact_id":contact["id"]},
+                                  "target_contact_id":contact["id"],
+                                  "same_recipient_fallback":fallback,
+                                  "research_attempts":review["research_attempts"],
+                                  "research_started_at":review["started_at"],
+                                  "research_outcome":_procurement_state(conn,old["customer_id"])[1],
+                                  "previous_content_hash":old["content_hash"],
+                                  "previous_send_at_beijing":old.get("send_at_beijing")},
                               "human_approval_required":True,
                               "new_recipient_new_thread":True,
                               "copy_origin":"ai_provider"}}
@@ -1003,12 +1099,30 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                       "awaiting_approval",
                       actor="lanjing_generic_review_worker",
                       reason="替换旧通用邮箱稿 "+old_id+
-                             "；新收件人重新人工审批，绝不自动发送")
+                             "；重新人工审批，绝不自动发送",
+                      evidence={"source_email_id":old_id,"same_recipient_fallback":fallback,
+                                "research_attempts":review["research_attempts"],
+                                "research_status":_procurement_state(conn,old["customer_id"])[1],
+                                "research_started_at":review["started_at"],
+                                "completed_receipt_ids":_completed_ai_research_receipts(conn,old["customer_id"],review["started_at"]),
+                                "old_subject":old["subject"],"new_subject":new["subject"],
+                                "old_content_hash":old["content_hash"],"new_content_hash":new["content_hash"],
+                                "old_send_at_beijing":old.get("send_at_beijing"),
+                                "new_send_at_beijing":new.get("send_at_beijing")})
         conn.commit()
         return {"created":True,"old_id":old_id,"new_id":new_id,
                 "approved":False,"sent":False}
     except Exception as exc:
         conn.rollback()
+        if isinstance(exc,BUDGET.ApprovalBudgetExceeded):
+            SV.log_change(conn,"lanjing_generic_draft_reviews",old_id,"generation_result",None,
+                          "approval_capacity_changed",actor="lanjing_generic_review_worker")
+            conn.execute("""UPDATE lanjing_generic_draft_reviews SET generation_last_date=?,
+                reason='approval_capacity_changed',updated_at=? WHERE email_id=?
+                AND state IN ('ready_for_replacement','ready_for_fallback_rewrite')""",
+                (day.isoformat(),now_str(),old_id))
+            conn.commit()
+            return {"created":False,"reason":"approval_capacity_changed","original_unchanged":True}
         # Do not retry expensive failed replacement on every 3-minute tick.
         # This counter is NOT the procurement research attempt counter.
         stage=(str(exc)[:90] if isinstance(exc,RuntimeError)
@@ -1017,9 +1131,11 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
             """UPDATE lanjing_generic_draft_reviews SET
                generation_attempts=generation_attempts+1,
                generation_last_date=?,reason=?,updated_at=?
-               WHERE email_id=? AND state='ready_for_replacement'""",
+               WHERE email_id=? AND state IN ('ready_for_replacement','ready_for_fallback_rewrite')""",
             (day.isoformat(),"replacement_transaction_rolled_back_"+stage,
              now_str(),old_id))
+        SV.log_change(conn,"lanjing_generic_draft_reviews",old_id,"generation_result",None,
+                      "atomic_rollback_"+stage,actor="lanjing_generic_review_worker")
         conn.commit()
         return {"created":False,"reason":"atomic_rollback_"+stage,
                 "original_unchanged":True}

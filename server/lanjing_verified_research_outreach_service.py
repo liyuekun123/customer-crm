@@ -683,7 +683,10 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
     # An identifiable director, owner or business contact can answer about
     # the category or redirect voluntarily. Generic switchboard mailboxes
     # alone should receive referral-led copy.
-    gateway=not bool(str(contact.get("name") or "").strip())
+    from contact_identity_policy import recipient_context
+    identity_context=recipient_context(contact)
+    gateway=(identity_context["mailbox_kind"]=="general"
+             or not bool(str(contact.get("name") or "").strip()))
     company_policy=LBC.provider_context(conn,technical=False)
     # A product visible in the seller's catalog plus a documented website
     # application match is a permitted *offer*, NOT evidence of buyer demand.
@@ -856,6 +859,8 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
         "contact":{
             "name":contact.get("name"),"role_class":contact.get("role_class"),
             "role":contact.get("role"),
+            "email":contact.get("email"),
+            "identity_and_greeting":identity_context,
             "source_kind":_source_kind(contact),
         },
         "strategy":{

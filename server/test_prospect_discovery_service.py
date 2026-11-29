@@ -174,6 +174,10 @@ class ProspectDiscoveryServiceTests(unittest.TestCase):
             self.conn,company_name="Other Chemical Ltd",
             website="https://different-official.example")["status"],"new")
 
+    def test_main_home_navigation_title_is_not_company_identity(self):
+        self.assertTrue(PDS.company_identity_quality("Main Home","synthetic-polymer.example")["suspicious"])
+        self.assertFalse(PDS.company_identity_quality("Synthetic Polymer Ltd","synthetic-polymer.example")["suspicious"])
+
     def test_company_identity_quality_blocks_seo_titles_but_keeps_real_entities(self):
         bad1 = PDS.company_identity_quality(
             "UV Stabilizer Masterbatches Manufacturer and Supplier", "kanplas.com"

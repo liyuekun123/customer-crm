@@ -59,6 +59,15 @@ class CategoryFirstTouchTests(ProductionCategoryTests):
         self.assertEqual(result["sender_binding"]["signature_hash"],"synthetic-hash")
         self.assertEqual(model.call_args.args[0]["company_identity"]["sender_name"],"Synthetic Sender")
         self.assertEqual(result["recipient_binding"]["contact_id"],contact["id"])
+        payload=model.call_args.args[0]
+        import ai_product_master_service as MASTER
+        self.assertEqual(payload["seller_catalogue"],MASTER.load(self.conn))
+        self.assertEqual(payload["allowed_products"],payload["seller_catalogue"])
+        self.assertEqual(payload["product_matches"],[])
+        self.assertEqual(payload["contact"]["email"],contact["email"])
+        self.assertIn("worth forwarding",payload["strategy"]["objective"])
+        self.assertNotIn("No SKU,", " ".join(payload["constraints"]))
+        self.assertIn("Do not imply this customer buys", " ".join(payload["constraints"]))
 
     def test_no_draft_before_explicit_human_promotion(self):
         before=self.conn.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0]

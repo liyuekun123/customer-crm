@@ -120,8 +120,11 @@ class GenericMailboxReviewTests(unittest.TestCase):
         self.assertEqual(result["decision"],"bounded_contact_research")
         self.assertTrue(result["known_unverified"])
 
-    def test_three_business_days_is_hard_deadline(self):
+    def test_three_business_days_requires_completed_research(self):
         result=self.check("info@polymer.example",when=date(2026,11,26))
+        self.assertEqual(result["decision"],"bounded_contact_research")
+        self.assertFalse(result["finished"])
+        result=self.check("info@polymer.example",when=date(2026,11,26),attempts=1)
         self.assertEqual(result["decision"],"keep_info_fallback")
         self.assertTrue(result["finished"])
 
@@ -162,9 +165,13 @@ class GenericMailboxReviewTests(unittest.TestCase):
             ).fetchone()[0],1)
             self.assertEqual(self.conn.execute(
                 "SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
-            allowed=REVIEW.before_new_cold_draft(
-                self.conn,"CUS-SYN-R","info@polymer.example",
-                today=date(2026,11,26))
+            blocked=REVIEW.before_new_cold_draft(
+                self.conn,"CUS-SYN-R","info@polymer.example",today=date(2026,11,26))
+            self.assertFalse(blocked["allowed"])
+            with (mock.patch.object(REVIEW,"_completed_ai_research_count",return_value=1),
+                  mock.patch.object(REVIEW,"_procurement_state",return_value=(1,"done_no_buyer"))):
+                allowed=REVIEW.before_new_cold_draft(
+                    self.conn,"CUS-SYN-R","info@polymer.example",today=date(2026,11,26))
             self.assertTrue(allowed["allowed"])
             self.assertEqual(allowed["decision"],"keep_info_fallback")
             self.assertTrue(allowed["human_approval_required"])
@@ -200,9 +207,10 @@ class GenericMailboxReviewTests(unittest.TestCase):
             REVIEW.before_new_cold_draft(
                 self.conn,"CUS-SYN-R","info@polymer.example",
                 today=date(2026,11,23))
-            ready=REVIEW.before_new_cold_draft(
-                self.conn,"CUS-SYN-R","info@polymer.example",
-                today=date(2026,11,26))
+            with (mock.patch.object(REVIEW,"_completed_ai_research_count",return_value=1),
+                  mock.patch.object(REVIEW,"_procurement_state",return_value=(1,"done_no_buyer"))):
+                ready=REVIEW.before_new_cold_draft(
+                    self.conn,"CUS-SYN-R","info@polymer.example",today=date(2026,11,26))
         self.assertTrue(ready["allowed"])
         self.add_review_draft(recipient="info@polymer.example")
         before=self.conn.execute(
@@ -354,39 +362,110 @@ class GenericMailboxReviewTests(unittest.TestCase):
              "2026-11-23 09:00:00","2026-11-23 09:00:00"))
         self.conn.commit()
 
-    def test_hold_and_release_on_workday_deadline_is_idempotent(self):
+    def test_hold_and_rewrite_on_workday_deadline_is_idempotent(self):
+        self.add_contact("CON-INFO","info@polymer.example")
         self.add_review_draft()
         first=REVIEW.reconcile_pending(self.conn,today=date(2026,11,23))
         self.assertEqual(first["held"],["EML-SYN-R"])
-        held=self.conn.execute(
-            "SELECT review_held_at FROM email_outbox WHERE id='EML-SYN-R'"
-        ).fetchone()[0]
-        self.assertTrue(held)
-        again=REVIEW.reconcile_pending(self.conn,today=date(2026,11,23))
-        self.assertEqual(again["released"],[])
-        self.assertEqual(self.conn.execute(
-            "SELECT review_held_at FROM email_outbox WHERE id='EML-SYN-R'"
-        ).fetchone()[0],held)
-        last=REVIEW.reconcile_pending(self.conn,today=date(2026,11,26))
-        self.assertEqual(last["released"],["EML-SYN-R"])
-        self.assertEqual(
-            self.conn.execute(
-                "SELECT reason FROM lanjing_generic_draft_reviews "
-                "WHERE email_id='EML-SYN-R'").fetchone()[0],
-            "research_deadline_or_attempt_limit")
-        record=self.conn.execute(
-            "SELECT status,review_held_at,body_text FROM email_outbox "
-            "WHERE id='EML-SYN-R'").fetchone()
+        held=self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0]
+        blocked=REVIEW.reconcile_pending(self.conn,today=date(2026,11,26))
+        self.assertEqual(blocked["released"],[])
+        self.assertEqual(blocked["replacement_ready"],[])
+        with (mock.patch.object(REVIEW,"_completed_ai_research_count",return_value=1),
+              mock.patch.object(REVIEW,"_procurement_state",return_value=(1,"done_no_buyer"))):
+            for _ in range(2):
+                last=REVIEW.reconcile_pending(self.conn,today=date(2026,11,26))
+                self.assertEqual(last["released"],[])
+                self.assertEqual(last["replacement_ready"][0]["contact_id"],"CON-INFO")
+        record=self.conn.execute("SELECT status,review_held_at,body_text FROM email_outbox").fetchone()
         self.assertEqual(record["status"],"awaiting_approval")
-        self.assertIsNone(record["review_held_at"])
+        self.assertEqual(record["review_held_at"],held)
         self.assertIn("synthetic",record["body_text"])
-        self.assertEqual(
-            REVIEW.reconcile_pending(self.conn,today=date(2026,11,27))["held"],[])
-        self.assertEqual(
-            self.conn.execute(
-                "SELECT reason FROM lanjing_generic_draft_reviews "
-                "WHERE email_id='EML-SYN-R'").fetchone()[0],
-            "research_deadline_or_attempt_limit")
+
+    def test_fallback_real_draft_engine_capacity_and_atomic_swap(self):
+        self.add_contact("CON-INFO","info@polymer.example")
+        self.add_review_draft()
+        sender={"user_id":"usr_alex","mailbox_account_id":"mail-syn",
+                "signature_hash":"synthetic-signature",
+                "sender_email":"alex@lanjingchemical.com","sender_display_name":"Alex Li"}
+        with (mock.patch.object(REVIEW,"_completed_ai_research_count",return_value=1),
+              mock.patch.object(REVIEW,"_procurement_state",return_value=(1,"done_no_buyer")),
+              mock.patch("multi_sales_email_policy.ai_sender_context",return_value=sender),
+              mock.patch("multi_sales_email_policy.native_employee_drafts_enabled",return_value=False),
+              mock.patch("customer_lifecycle_service.automatic_outreach_guard",return_value={"allowed":True}),
+              mock.patch("agent_work_service._safe_send_time",return_value={"send_at_beijing":"2026-11-30 16:00"}),
+              mock.patch("email_ai_provider.provider_status",return_value={"mode":"codex","effective_model":"synthetic"})):
+            REVIEW.reconcile_pending(self.conn,today=date(2026,11,26))
+            author=mock.Mock(return_value=("Antioxidant supply | Qingdao Lanjing Chemical",
+                    "Hello Polymer team,\n\nWe supply polymer antioxidants from China and can provide technical documentation. Could you forward this to your purchasing team?\n\nBest regards,\nAlex Li","ai_provider"))
+            with mock.patch("approval_budget_service.check",return_value={"allowed":False,"block_reason":"email_pending_approval_cap"}):
+                blocked=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
+            self.assertFalse(blocked["created"])
+            author.assert_not_called()
+            import approval_budget_service as BUDGET
+            with mock.patch.object(BUDGET,"require_slot",side_effect=BUDGET.ApprovalBudgetExceeded("email",{"block_reason":"email_pending_approval_cap"})):
+                lost_slot=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
+            self.assertFalse(lost_slot["created"])
+            self.assertTrue(self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0])
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0],1)
+            REVIEW.reconcile_pending(self.conn,today=date(2026,11,27))
+            out=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,27),author=author)
+            self.assertTrue(out["created"],out)
+            old=self.conn.execute("SELECT * FROM email_outbox WHERE id='EML-SYN-R'").fetchone()
+            new=self.conn.execute("SELECT * FROM email_outbox WHERE id=?",(out["new_id"],)).fetchone()
+            self.assertEqual(old["status"],"cancelled")
+            self.assertEqual(new["status"],"awaiting_approval")
+            self.assertEqual(new["to_addr"],old["to_addr"])
+            self.assertEqual(new["send_at_beijing"],"2026-11-30 16:00")
+            self.assertIsNone(new["approved_at"])
+            self.assertIsNone(new["scheduled_at"])
+            self.assertIsNone(new["sent_at"])
+            self.assertIn(out["new_id"],REVIEW.reconcile_pending(self.conn,today=date(2026,11,27))["protected"])
+
+    def test_incident_requeues_only_untouched_worker_release(self):
+        import services as SV
+        import lanjing_procurement_contact_research_service as PROC
+        PROC.ensure_schema(self.conn)
+        self.add_contact("CON-INFO","info@polymer.example")
+        self.add_review_draft()
+        REVIEW.reconcile_pending(self.conn,today=date(2026,11,23))
+        held=self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0]
+        self.conn.execute("UPDATE email_outbox SET review_held_at=NULL")
+        self.conn.execute("""UPDATE lanjing_generic_draft_reviews SET state='released',
+                          reason='research_deadline_or_attempt_limit'""")
+        SV.log_change(self.conn,"email_outbox","EML-SYN-R","review_held_at",held,None,
+                      actor="lanjing_generic_review_worker",reason="synthetic deadline release")
+        self.conn.execute("UPDATE change_log SET changed_at=? WHERE field='review_held_at' AND new_value IS NULL",
+                          (REVIEW.INCIDENT_RELEASE_AT,))
+        self.conn.execute("""INSERT INTO crm_procurement_research
+            (customer_id,version,status,next_due_at,created_at,updated_at)
+            VALUES('CUS-SYN-R','test','done_no_buyer','2026-12-25','2026-11-23','2026-11-25')""")
+        # An approved or scheduled original is outside the repair boundary.
+        self.conn.execute("UPDATE email_outbox SET status='scheduled',approval_status='approved'")
+        self.assertEqual(REVIEW.reconcile_pending(self.conn,today=date(2026,11,30))["held"],[])
+        self.conn.execute("UPDATE email_outbox SET status='awaiting_approval',approval_status='awaiting_approval'")
+        result=REVIEW.reconcile_pending(self.conn,today=date(2026,11,30))
+        self.assertEqual(result["held"],["EML-SYN-R"])
+        self.assertEqual(result["replacement_ready"],[])
+        self.assertEqual(self.conn.execute("SELECT status FROM crm_procurement_research").fetchone()[0],"retry")
+        first=self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0]
+        self.assertTrue(first)
+        second=REVIEW.reconcile_pending(self.conn,today=date(2026,11,30))
+        self.assertEqual(second["released"],[])
+        self.assertEqual(self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0],first)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM change_log WHERE entity='crm_procurement_research' AND field='status'").fetchone()[0],1)
+
+    def test_completed_receipt_with_deferred_or_failed_outcome_stays_held(self):
+        self.add_contact("CON-INFO","info@polymer.example")
+        self.add_review_draft()
+        REVIEW.reconcile_pending(self.conn,today=date(2026,11,23))
+        with mock.patch.object(REVIEW,"_completed_ai_research_count",return_value=1):
+            for status in ("deferred","retry","result_review","identity_hold",""):
+                with mock.patch.object(REVIEW,"_procurement_state",return_value=(1,status)):
+                    out=REVIEW.reconcile_pending(self.conn,today=date(2026,11,30))
+                self.assertEqual(out["released"],[])
+                self.assertEqual(out["replacement_ready"],[])
+                self.assertTrue(self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0])
 
     def test_owner_can_resume_generic_info_but_not_sales_worker_hold(self):
         import lanjing_held_review_policy as POLICY
@@ -470,7 +549,8 @@ class GenericMailboxReviewTests(unittest.TestCase):
             "UPDATE crm_procurement_research SET attempt_count=7,status='done_no_buyer'")
         model_receipt(4)
         after=REVIEW.reconcile_pending(self.conn,today=date(2026,11,24))
-        self.assertEqual(after["released"],["EML-SYN-R"])
+        self.assertEqual(after["released"],[])
+        self.assertEqual(after["held"],["EML-SYN-R"])
         self.assertEqual(self.conn.execute(
             "SELECT research_attempts FROM lanjing_generic_draft_reviews"
         ).fetchone()[0],2)

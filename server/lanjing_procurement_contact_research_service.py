@@ -1247,7 +1247,12 @@ def _next_customer(conn,current):
                   OR EXISTS (
                     SELECT 1 FROM lanjing_generic_prewrite_reviews pw
                     WHERE pw.customer_id=c.id AND pw.state='research'
-                      AND pw.deadline_date>=substr(?,1,10)
+                      AND (pw.deadline_date>=substr(?,1,10) OR NOT EXISTS (
+                          SELECT 1 FROM provider_call_audit pa
+                          WHERE pa.customer_id=c.id
+                            AND pa.task_name='discover_procurement_contacts_v1'
+                            AND pa.started_at>=pw.started_at
+                            AND pa.status='completed' {new_receipt_clause}))
                       AND (SELECT COUNT(DISTINCT pa.id)
                            FROM provider_call_audit pa
                            WHERE pa.customer_id=c.id
@@ -1270,7 +1275,7 @@ def _next_customer(conn,current):
                       AND m.status='awaiting_approval'
                       AND m.approval_status='awaiting_approval'
                       AND m.review_held_at IS NOT NULL
-                      AND g.deadline_date>=substr(?,1,10)
+                      AND (g.deadline_date>=substr(?,1,10) OR g.research_attempts=0)
                       AND g.research_attempts<2
                       AND (r.customer_id IS NULL
                            OR (r.status IN
@@ -1288,7 +1293,12 @@ def _next_customer(conn,current):
                WHEN EXISTS (
                  SELECT 1 FROM lanjing_generic_prewrite_reviews pw
                  WHERE pw.customer_id=c.id AND pw.state='research'
-                   AND pw.deadline_date>=substr(?,1,10)
+                   AND (pw.deadline_date>=substr(?,1,10) OR NOT EXISTS (
+                          SELECT 1 FROM provider_call_audit pa
+                          WHERE pa.customer_id=c.id
+                            AND pa.task_name='discover_procurement_contacts_v1'
+                            AND pa.started_at>=pw.started_at
+                            AND pa.status='completed' {new_receipt_clause}))
                    AND (SELECT COUNT(DISTINCT pa.id)
                         FROM provider_call_audit pa
                         WHERE pa.customer_id=c.id
@@ -1310,7 +1320,7 @@ def _next_customer(conn,current):
                    AND m.status='awaiting_approval'
                    AND m.approval_status='awaiting_approval'
                    AND m.review_held_at IS NOT NULL
-                   AND g.deadline_date>=substr(?,1,10)
+                   AND (g.deadline_date>=substr(?,1,10) OR g.research_attempts=0)
                    AND g.research_attempts<2
                    AND (r.customer_id IS NULL
                         OR (r.status IN
