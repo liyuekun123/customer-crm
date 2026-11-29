@@ -356,7 +356,7 @@ KNOWLEDGE_SPECS=(
 
 
 class KnowledgeTools:
-    def __init__(self,request, snapshot, *, reauthorize, isolated_test_enabled=False):
+    def __init__(self,request, snapshot, *, reauthorize, isolated_test_enabled=False, authorize=None):
         if not isolated_test_enabled:
             raise KnowledgeError("knowledge_gateway_disabled")
         if not isinstance(snapshot,KnowledgeSnapshot) or not snapshot.access.matches(request) or not callable(reauthorize):
@@ -364,6 +364,7 @@ class KnowledgeTools:
         self.request=request
         self.snapshot=snapshot
         self._reauthorize=reauthorize
+        self.authorize=authorize
         self._cursors={}
         self._specs={s.name:s for s in KNOWLEDGE_SPECS}
 
@@ -391,7 +392,12 @@ class KnowledgeTools:
             validate_value(arguments,self._specs[name].parameters)
         except (ProtocolError,ValueError,TypeError):
             raise KnowledgeError("invalid_arguments") from None
-        return getattr(self,"_"+name)(data,**arguments)
+        if self.authorize is not None and self.authorize(self.request,"tool_request",{"name":name,"arguments":arguments}) is not True:
+            raise KnowledgeError("tool_not_authorized")
+        result=getattr(self,"_"+name)(data,**arguments)
+        if self.authorize is not None and self.authorize(self.request,"tool_result",{"name":name,"data":result,"status":"ok","error_code":None}) is not True:
+            raise KnowledgeError("tool_result_not_authorized")
+        return result
 
     def _page(self,rows,scope,cursor="",limit=6,**extra):
         if len(self._cursors)>=MAX_CURSORS and not cursor:
