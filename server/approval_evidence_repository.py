@@ -61,6 +61,29 @@ class EvidenceRepository:
             import lanjing_contact_priority as P
             return P.original_card_route(self.conn,cid,contact)
         return False
+    def linked_official_contact(self,cid,contact):
+        # The isolated PostgreSQL evidence schema does not yet include the
+        # prospect source tables. Fail closed there, never query SQLite.
+        if self.dialect!="sqlite":return False
+        import re
+        import prospect_procurement_first_v3 as P
+        if not P.table(self.conn,"prospect_contacts"):return False
+        prospect=P.linked(self.conn,cid)
+        if not prospect:return False
+        addr=str(contact.get("email") or "").strip().lower()
+        if not P.same_domain(addr.rpartition("@")[2],prospect["domain"]):return False
+        for row in self.conn.execute("""SELECT id,source_type,source_url,source_text
+            FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted'
+            AND lower(trim(email))=?""",(prospect["id"],addr)):
+            r=dict(row)
+            marker=f"Prospect {prospect['id']} / contact {r['id']} /"
+            if marker not in str(contact.get("notes") or ""):continue
+            if not str(r.get("source_type") or "").startswith("company_"):continue
+            if not P.same_domain(r.get("source_url"),prospect["domain"]):continue
+            if re.search(r"(?<![\w@.+-])"+re.escape(addr)+r"(?![\w@.-])",
+                         str(r.get("source_text") or ""),re.I):
+                return True
+        return False
     def parent_rows(self,mid,cid):return self.execute(PARENTS,mid=mid,cid=cid).fetchall()
     def inbound_parent(self,eid):return self.execute(INBOUND,eid=eid).fetchone()
     def alex_account(self,account):return self.execute(ALEX,account=account).fetchone()

@@ -402,6 +402,13 @@ class GenericMailboxReviewTests(unittest.TestCase):
                 blocked=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
             self.assertFalse(blocked["created"])
             author.assert_not_called()
+            with mock.patch("quickemailverification_service.gate",return_value={
+                    "allowed":False,"reason":"qev_uncertain","risk_reason":"exact_address_evidence_missing"}):
+                q=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
+            self.assertEqual(q["reason"],"qev_uncertain")
+            self.assertFalse(q["provider_called"])
+            self.assertEqual(self.conn.execute("SELECT generation_attempts FROM lanjing_generic_draft_reviews").fetchone()[0],0)
+            author.assert_not_called()
             import approval_budget_service as BUDGET
             with mock.patch.object(BUDGET,"require_slot",side_effect=BUDGET.ApprovalBudgetExceeded("email",{"block_reason":"email_pending_approval_cap"})):
                 lost_slot=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
@@ -547,7 +554,7 @@ class GenericMailboxReviewTests(unittest.TestCase):
         ).fetchone()[0],1)
         self.conn.execute(
             "UPDATE crm_procurement_research SET attempt_count=7,status='done_no_buyer'")
-        model_receipt(4)
+        model_receipt(4,source="new_http_execution")
         after=REVIEW.reconcile_pending(self.conn,today=date(2026,11,24))
         self.assertEqual(after["released"],[])
         self.assertEqual(after["held"],["EML-SYN-R"])

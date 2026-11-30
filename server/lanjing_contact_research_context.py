@@ -26,7 +26,7 @@ RISK_WORDS = ("current unverified", "current affiliation unverified",
 
 def suspicious_name(name: str) -> bool:
     value = str(name or "").strip()
-    return not value or bool(GRADE_NAME.fullmatch(value))
+    return not value or value.casefold()=="main home" or bool(GRADE_NAME.fullmatch(value))
 
 
 def domain_match(url: str, domain: str) -> bool:

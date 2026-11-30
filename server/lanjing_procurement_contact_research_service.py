@@ -1176,9 +1176,10 @@ def _next_customer(conn,current):
                        ('cached','verified_prior_provider_receipt_replay',
                         'deduplicated_no_call')"""
         if "receipt_source" in audit_fields else "")
+    receipt_distinct="pa.receipt_id" if "receipt_id" in audit_fields else "pa.id"
     new_receipt_clause=(
-        "AND pa.receipt_source='new_codex_execution'"
-        if "receipt_source" in audit_fields else "")
+        "AND pa.receipt_source IN ('new_codex_execution','new_http_execution') AND COALESCE(pa.receipt_id,'')<>''"
+        if {"receipt_source","receipt_id"}.issubset(audit_fields) else "AND 1=0")
     import account_limit_config as LIMIT
     eligible=[]
     if LIMIT.per_account(conn,"procurement_daily"):
@@ -1253,7 +1254,7 @@ def _next_customer(conn,current):
                             AND pa.task_name='discover_procurement_contacts_v1'
                             AND pa.started_at>=pw.started_at
                             AND pa.status='completed' {new_receipt_clause}))
-                      AND (SELECT COUNT(DISTINCT pa.id)
+                      AND (SELECT COUNT(DISTINCT {receipt_distinct})
                            FROM provider_call_audit pa
                            WHERE pa.customer_id=c.id
                              AND pa.task_name='discover_procurement_contacts_v1'
@@ -1299,7 +1300,7 @@ def _next_customer(conn,current):
                             AND pa.task_name='discover_procurement_contacts_v1'
                             AND pa.started_at>=pw.started_at
                             AND pa.status='completed' {new_receipt_clause}))
-                   AND (SELECT COUNT(DISTINCT pa.id)
+                   AND (SELECT COUNT(DISTINCT {receipt_distinct})
                         FROM provider_call_audit pa
                         WHERE pa.customer_id=c.id
                           AND pa.task_name='discover_procurement_contacts_v1'

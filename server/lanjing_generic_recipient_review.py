@@ -150,7 +150,7 @@ def _completed_ai_research_receipts(conn, customer_id: str, started_at: str) -> 
            WHERE customer_id=? AND task_name='discover_procurement_contacts_v1'
              AND started_at>=?
              AND status='completed'
-             AND receipt_source='new_codex_execution'
+             AND receipt_source IN ('new_codex_execution','new_http_execution')
              AND COALESCE(receipt_id,'')<>'' ORDER BY receipt_id""",
         (customer_id,str(started_at or "")[:10])).fetchall()
     return [str(r[0]) for r in rows]
@@ -828,6 +828,29 @@ def reconcile_pending(conn, *, today: date | None = None,
                 (stamp,mail["id"]))
         else:
             stamp=state["held_at"]
+        if (state.get("generation_attempts")==1
+                and state.get("generation_last_date")==today.isoformat()
+                and conn.execute("""SELECT 1 FROM change_log
+                    WHERE entity='lanjing_generic_draft_reviews' AND entity_id=?
+                      AND field='generation_result'
+                      AND new_value='ai_generation_failed_qev_uncertain'
+                      AND substr(changed_at,1,10)=?
+                    LIMIT 1""",(mail["id"],today.isoformat())).fetchone()
+                and not conn.execute("""SELECT 1 FROM change_log
+                    WHERE entity='lanjing_generic_draft_reviews' AND entity_id=?
+                      AND field='generation_attempts'
+                      AND reason='QEV rejected before Writer; correct false generation charge'
+                    LIMIT 1""",(mail["id"],)).fetchone()):
+            conn.execute("""UPDATE lanjing_generic_draft_reviews
+                SET generation_attempts=0,generation_last_date=NULL,
+                    reason='prewrite_dependency:qev_uncertain'
+                WHERE email_id=? AND generation_attempts=1""",(mail["id"],))
+            SV.log_change(conn,"lanjing_generic_draft_reviews",mail["id"],
+                          "generation_attempts",1,0,actor="lanjing_generic_review_worker",
+                          reason="QEV rejected before Writer; correct false generation charge")
+            state["generation_attempts"]=0
+            state["generation_last_date"]=None
+            state["reason"]="prewrite_dependency:qev_uncertain"
         next_state=("ready_for_replacement" if eligible_replacement else
                     "ready_for_fallback_rewrite" if fallback_ready else "research")
         conn.execute(
@@ -836,7 +859,9 @@ def reconcile_pending(conn, *, today: date | None = None,
                    reason=?,updated_at=? WHERE email_id=?""",
             (next_state,attempts,new_contact_id,
              decision["decision"] if eligible_replacement else
-             "fallback_rewrite_required" if fallback_ready else
+             (state["reason"] if str(state.get("reason") or "").startswith("prewrite_dependency:")
+              and state.get("proposed_contact_id")==new_contact_id else
+              "fallback_rewrite_required") if fallback_ready else
              ("named_affiliation_not_verified" if decision["decision"]==
               "review_named_replacement" else
               "deadline_no_completed_research:"+ (current_status or "not_executed") if terminal and attempts==0 else
@@ -854,6 +879,22 @@ def reconcile_pending(conn, *, today: date | None = None,
             "replacement_ready":ready,"protected":protected,
             "sales_proactive_audit":sales_audit,
             "sent":False,"approved":False}
+
+
+def _record_prewrite_dependency(conn,review,reason,day,*,risk_reason=None):
+    import services as SV
+    from db import now_str
+    marker="prewrite_dependency:"+reason
+    conn.execute("""UPDATE lanjing_generic_draft_reviews
+        SET reason=?,updated_at=? WHERE email_id=?
+        AND state IN ('ready_for_replacement','ready_for_fallback_rewrite')""",
+        (marker,now_str(),review["email_id"]))
+    if review.get("reason")!=marker:
+        SV.log_change(conn,"lanjing_generic_draft_reviews",review["email_id"],
+                      "prewrite_dependency",review.get("reason"),marker,
+                      actor="lanjing_generic_review_worker",
+                      evidence={"risk_reason":risk_reason,"provider_called":False})
+    conn.commit()
 
 
 def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> dict:
@@ -922,7 +963,7 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
         quality=DISCOVERY.company_identity_quality(customer.get("name"),customer.get("domain"))
         if quality["suspicious"]:
             return {"created":False,"reason":"customer_identity_research_required",
-                    "original_unchanged":True}
+                    "provider_called":False,"original_unchanged":True}
         import prospect_post_promotion_v3 as POST
         if POST.blocks_business(conn,customer["id"]):
             return {"created":False,"reason":"business_evidence_review",
@@ -954,7 +995,16 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
     capacity=BUDGET.check(conn,"email",customer_id=old["customer_id"],
                           owner_user_id=old.get("sales_owner_user_id"))
     if not capacity["allowed"]:
-        return {"created":False,"reason":capacity["block_reason"],"original_unchanged":True}
+        return {"created":False,"reason":capacity["block_reason"],"provider_called":False,"original_unchanged":True}
+    import quickemailverification_service as QEV
+    gate=QEV.gate(conn,contact["email"],customer_id=customer["id"],
+                  contact_id=contact["id"],lane="generic_review_recovery")
+    if not gate["allowed"]:
+        reason=str(gate.get("reason") or "qev_verification_pending")
+        _record_prewrite_dependency(conn,review,reason,day,
+                                    risk_reason=gate.get("risk_reason"))
+        return {"created":False,"reason":reason,"provider_called":False,
+                "original_unchanged":True}
     diagnostics={}
     # The existing AI copy service does its own historical-context and product
     # truth checks. A callback is provided only for synthetic test fixtures.
@@ -967,6 +1017,10 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
     except Exception as exc:
         subject=body=None
         origin="provider_exception_"+type(exc).__name__
+    if str(origin or "").startswith("qev_"):
+        _record_prewrite_dependency(conn,review,str(origin),day)
+        return {"created":False,"reason":origin,"provider_called":False,
+                "original_unchanged":True}
     if origin!="ai_provider" or not subject or not body or FIRST.copy_errors(subject,body):
         # Don't erase the useful failure diagnosis and leave the operator
         # guessing why a verified contact never reached review. These are
@@ -1153,8 +1207,13 @@ def run_background(*, limit: int = 1) -> dict:
             result["replacement_generation_skipped"]="test_process"
             return result
         converted=[]
-        for item in result["replacement_ready"][:max(0,min(int(limit),2))]:
-            converted.append(replace_one(conn,item["old_id"]))
+        writer_slots=max(0,min(int(limit),2))
+        for item in result["replacement_ready"][:12] if writer_slots else []:
+            outcome=replace_one(conn,item["old_id"])
+            converted.append(outcome)
+            if outcome.get("provider_called") is not False:
+                writer_slots-=1
+            if writer_slots<=0:break
         result["replacements"]=converted
         return result
     finally:

@@ -353,6 +353,37 @@ class QEVServiceTests(unittest.TestCase):
         self.assertFalse(QEV.gate(self.conn,"jane@example.com",customer_id="CUS-Q",contact_id="CON-Q")["allowed"])
         self.conn.commit()
 
+    def test_linked_official_source_reused_without_duplicate_paid_verification(self):
+        import db
+        db.init_db(self.conn)
+        self.conn.execute("""INSERT INTO customers(id,name,domain,status,source_primary,source_ref)
+            VALUES('CUS-Q','Fictional Polymer','example.com','待开发','Prospect Discovery','PRO-Q')""")
+        self.conn.execute("""INSERT INTO prospect_candidates
+            (id,company_name,normalized_name,domain,discovery_status,crm_customer_id,created_at,updated_at)
+            VALUES('PRO-Q','Fictional Polymer','fictional polymer','example.com','promoted_to_crm','CUS-Q','2026-11-25','2026-11-25')""")
+        self.conn.execute("""INSERT INTO prospect_contacts
+            (id,candidate_id,role_type,email,source_type,source_url,source_text,confidence,verification_status,created_at,updated_at)
+            VALUES('PCO-Q','PRO-Q','general','info@example.com','company_homepage','https://example.com/contact','Contact us: info@example.com',0.7,'accepted','2026-11-25','2026-11-25')""")
+        self.conn.execute("""INSERT INTO contacts(id,customer_id,email,email_type,source,notes,verify_result,email_mx,verified_at)
+            VALUES('CON-Q','CUS-Q','info@example.com','general','Prospect Discovery / company_homepage',
+                   'Prospect PRO-Q / contact PCO-Q / https://example.com/contact','通过',1,'2026-11-25')""")
+        self.conn.commit()
+        self._queue("info@example.com")
+        self._run({**self._body(safe=False),"role":"true"},email="info@example.com")
+        def gate():return QEV.gate(self.conn,"info@example.com",customer_id="CUS-Q",contact_id="CON-Q")
+        self.assertTrue(gate()["allowed"])
+        self.assertEqual(gate()["evidence"],"official_exact_address")
+        self.conn.execute("UPDATE prospect_contacts SET source_url='https://unrelated.test/contact'")
+        self.assertFalse(gate()["allowed"])
+        self.conn.execute("UPDATE prospect_contacts SET source_url='https://example.com/contact',source_text='wrong-info@example.com'")
+        self.assertFalse(gate()["allowed"])
+        self.conn.execute("UPDATE prospect_contacts SET source_text='Contact us: info@example.com',verification_status='rejected'")
+        self.assertFalse(gate()["allowed"])
+        self.conn.execute("UPDATE prospect_contacts SET verification_status='accepted'")
+        self.conn.execute("UPDATE contacts SET notes='unlinked source'")
+        self.assertFalse(gate()["allowed"])
+        self.assertEqual(QEV.status_snapshot(self.conn)["api_calls_today"],1)
+
     def test_role_mailbox_raw_flag_is_not_business_role(self):
         import db
         import sales_recipient_policy as S

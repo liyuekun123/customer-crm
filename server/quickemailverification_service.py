@@ -320,6 +320,12 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None,*,repository=N
         if ("官网独立复核确认公开了相同邮箱" in notes and "官网来源 + 独立 MX 通过" in verify
                 or "personal email printed in official profile" in verify and "current_first_party" in verify):
             return c,"official_independent_exact_verification"
+    # Reuse the immutable accepted first-party source when the formal
+    # contact's shortened notes omit the excerpt. MX alone is insufficient.
+    try:
+        if store.linked_official_contact(c["customer_id"],c):
+            return c,"official_exact_address"
+    except (sqlite3.Error,KeyError,ValueError,TypeError,AttributeError):pass
     try:
         if store.contact_reply(c["customer_id"],normalize(email)):
             return c,"actual_customer_reply"
