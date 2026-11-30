@@ -106,7 +106,7 @@ def one_tick(database:Path,runtime:Path,pool):
         return {'ok':False,'status':'policy_reload_required',
                 'claimed':0,'smtp_accepted':0,'smtp_sent':0}
     counts={'attempted_accounts':0,'claimed':0,'smtp_accepted':0,
-            'held_or_uncommissioned':0}
+            'held_or_uncommissioned':0,'smtp_channel_wait':0}
     for actor,account in identities(database):
         if DRAIN.holding("hub"):
             break
@@ -115,7 +115,9 @@ def one_tick(database:Path,runtime:Path,pool):
             # One durable physical claim per account; receipt and SMTP
             # proof are owned by the existing v2 queue and original engine.
             result=OUTBOUND.dispatch_due(database,runtime,pool,actor,account)
-            if result.get('status')!='no_due_job':
+            if result.get('status')=='smtp_channel_wait':
+                counts['smtp_channel_wait']+=1
+            elif result.get('status')!='no_due_job':
                 counts['claimed']+=1
             if result.get('smtp_accepted'):
                 counts['smtp_accepted']+=1

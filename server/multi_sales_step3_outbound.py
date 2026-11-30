@@ -195,6 +195,12 @@ def dispatch_due(db:Path,root:Path,pool,actor,account,*,
                 and SMTP._owner_active(db,identity))
     if not ready():
         raise Stage3OutboundDenied('Current owner or physical cutover unavailable')
+    if not QUEUE.has_due(identity,queue,now=now):
+        return {'ok':True,'status':'no_due_job','smtp_called':False}
+    if not synthetic and not pool.smtp_ready(actor,account,enabled=True):
+        # Leave the durable job untouched. A circuit is an account outage,
+        # not a failure of the next individual approved email.
+        return {'ok':False,'status':'smtp_channel_wait','smtp_called':False}
     return SMTP.deliver_one(db,queue,identity,
         # Scheduled due job ID is not known until after claim. The sender
         # must use the immutable Message-ID to resolve its one-use job.

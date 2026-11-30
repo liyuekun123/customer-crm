@@ -292,6 +292,14 @@ def cancel(identity,path,verified):
             raise
 
 
+def has_due(identity,path,*,now=None):
+    """Observe without acquiring a physical send claim."""
+    at=_date(now) if now is not None else _stamp()
+    with closing(_open(identity,path)) as c:
+        return bool(c.execute("""SELECT 1 FROM outbox WHERE status='scheduled'
+            AND mode='scheduled' AND send_at_cst<=? LIMIT 1""",(at,)).fetchone())
+
+
 def claim_due(identity,path,*,now=None,email_id=None,mode="scheduled"):
     """One durable SMTP claim, committed BEFORE an external SMTP connection.
 
