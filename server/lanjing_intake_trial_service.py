@@ -2448,6 +2448,48 @@ def _verify_trial_mx(conn,cid,contact,*,card_first,named_redraft=False,named_old
     return contact,None
 
 
+def _trial_warm_context(c,contact,*,history_pack,official,scope,card_first=False,card_note_route=False,
+        preflight_redraft=False,grade_redraft=False,inplace_redraft=False,inplace_natural=False,replay_receipt=False):
+    pack=history_pack
+    if scope.get("target_unit"):
+        official={**official,"application_terms":[],
+            "application_fit_products":[],"source_quality":"group_only"}
+    older=_official_research_excerpt(c.get("profile_md"),c.get("domain"))
+    legacy_evidence=([{"type":"official_website_research",
+                       "source":"official first-party CRM research",
+                       "url":"https://"+PROGRESS._host(c["domain"]),
+                       "summary":older}] if len(older)>35 else [])
+    if scope.get("target_unit"):
+        # A parent-group menu may describe other subsidiaries. Remove
+        # ALL parent-wide product hints rather than letting a model
+        # promote them to the account's specific manufacturing line.
+        legacy_evidence=[]
+        official={**official,"evidence":[]}
+    warm={
+        "card_first_touch_without_official_site":card_first,
+        "exhibition_business_note_context":card_note_route,
+        "card_contact_evidence":({
+            "name":contact.get("name"),"email":contact.get("email"),
+            "source":contact.get("source"),"role_as_printed":contact.get("role"),
+            "verification":"card claim + MX technical check only",
+            "current_purchase_or_employment_proven":False,
+        } if card_first else None),
+        "preflight_redraft_after_verified_no_smtp":preflight_redraft,
+        "grade_fit_redraft_after_bad_weak_match":grade_redraft,
+        "business_scope_quality_redraft":grade_redraft,
+        "inplace_quality_redraft":inplace_redraft,
+        "inplace_natural_rewrite":inplace_natural,
+        "verified_provider_receipt_replay":replay_receipt,
+        "business_scope":scope,
+        "full_historical_relationship":pack,
+        "evidence":official["evidence"]+legacy_evidence,
+        "official_application_terms":official["application_terms"],
+        "application_fit_products":official["application_fit_products"],
+        "official_evidence_quality":official["source_quality"],
+    }
+    return warm
+
+
 def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
     """One bounded customer per periodic cycle; optionally one exact CRM customer.
 
@@ -2987,42 +3029,10 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
         # Example: a parent sells masterbatch in a separate country, while the
         # CRM's selected unit is a woven-sacks business. Do not hand the group
         # keyword to the Provider as if it described the chosen unit.
-        if scope.get("target_unit"):
-            official={**official,"application_terms":[],
-                "application_fit_products":[],"source_quality":"group_only"}
-        older=_official_research_excerpt(c.get("profile_md"),c.get("domain"))
-        legacy_evidence=([{"type":"official_website_research",
-                           "source":"official first-party CRM research",
-                           "url":"https://"+PROGRESS._host(c["domain"]),
-                           "summary":older}] if len(older)>35 else [])
-        if scope.get("target_unit"):
-            # A parent-group menu may describe other subsidiaries. Remove
-            # ALL parent-wide product hints rather than letting a model
-            # promote them to the account's specific manufacturing line.
-            legacy_evidence=[]
-            official={**official,"evidence":[]}
-        warm={
-            "card_first_touch_without_official_site":card_first,
-            "exhibition_business_note_context":card_note_route,
-            "card_contact_evidence":({
-                "name":contact.get("name"),"email":contact.get("email"),
-                "source":contact.get("source"),"role_as_printed":contact.get("role"),
-                "verification":"card claim + MX technical check only",
-                "current_purchase_or_employment_proven":False,
-            } if card_first else None),
-            "preflight_redraft_after_verified_no_smtp":preflight_redraft,
-            "grade_fit_redraft_after_bad_weak_match":grade_redraft,
-            "business_scope_quality_redraft":grade_redraft,
-            "inplace_quality_redraft":inplace_redraft,
-            "inplace_natural_rewrite":inplace_natural,
-            "verified_provider_receipt_replay":replay_receipt,
-            "business_scope":scope,
-            "full_historical_relationship":pack,
-            "evidence":official["evidence"]+legacy_evidence,
-            "official_application_terms":official["application_terms"],
-            "application_fit_products":official["application_fit_products"],
-            "official_evidence_quality":official["source_quality"],
-        }
+        warm=_trial_warm_context(c,contact,history_pack=pack,official=official,scope=scope,
+            card_first=card_first,card_note_route=card_note_route,preflight_redraft=preflight_redraft,
+            grade_redraft=grade_redraft,inplace_redraft=inplace_redraft,inplace_natural=inplace_natural,
+            replay_receipt=replay_receipt)
         rejection_info={}
         if copy_fn is None:
             subject,body,origin=COPY._ai_first_touch_copy(

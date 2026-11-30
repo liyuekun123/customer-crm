@@ -2615,6 +2615,71 @@ def run(admin,root,source):
                             both("DELETE FROM prospect_evidence WHERE id='copy-trade'")
                             both("DELETE FROM prospect_candidates WHERE id='copy-candidate'")
                             both("DELETE FROM crm_customer_intake WHERE id='copy-intake'")
+                        def check_trial_copy_context():
+                            nonlocal checks
+                            import lanjing_intake_trial_service as TRIAL
+                            import first_touch_evidence_brief as BRIEF
+                            import first_touch_business_quality as QUALITY
+                            import first_touch_grade_confidence as CONF
+                            import lanjing_intake_progress_service as PROGRESS
+                            from postgres_commercial_context import ContextPort
+                            cid="trial-copy-fixture";ct="trial-copy-contact"
+                            host="trial-copy.example.invalid"
+                            page="https://"+host+"/products"
+                            payload={"official_evidence":1,"official_findings":[{"site":"https://"+host,
+                                "application_page_excerpts":[{"source_url":page,"excerpt":"We manufacture polyethylene HDPE pipes and extruded fittings for water supply."}],
+                                "product_matches":[{"product_code":"AO-1010","match_type":"medium","evidence":[{"source_url":page,"match_type":"medium","matched_terms":["HDPE","pipes"]}]}]}]}
+                            both("INSERT INTO customers(id,name,domain,owner_user_id,country,source_primary,status,excluded,exclude_reason) VALUES(?,'Fixture Pipe Manufacturer',?,'usr_recovery_fixture','Turkey','Customer Intake','待背调',1,?)",(cid,host,INTAKE.HOLD))
+                            both("INSERT INTO contacts(id,customer_id,name,role,role_class,email,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,'Fixture Buyer','Purchasing Manager','采购',?,?,'通过',1,?,0)",(ct,cid,"buyer@"+host,"Agent官网研究:"+page,STAMP))
+                            both("INSERT INTO crm_customer_intake(id,customer_id,owner_user_id,source,request_key,status,created_at,updated_at,products_json) VALUES('trial-copy-source',?,'usr_recovery_fixture','manual_quick','trial-copy-source','created_hold',?,?,?)",(cid,STAMP,STAMP,json.dumps(['AO-1010'])))
+                            both("INSERT INTO crm_intake_research_jobs(id,intake_id,customer_id,status,attempts,due_at,created_at,updated_at,result_json) VALUES('trial-copy-job','trial-copy-source',?,'done',1,?,?,?,?)",(cid,STAMP,STAMP,STAMP,json.dumps(payload)))
+                            both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,next_attempt_at,updated_at) VALUES(?,'pending',1,?,?)",(cid,STAMP,STAMP))
+                            import lanjing_historical_referral_intelligence as REFERRAL
+                            empty=REFERRAL.provider_history_pack({"restrictions":[],"historical_only":{},"evidence":[],"contacts":[]},company_domain=host)
+                            def compare(**flags):
+                                nonlocal checks
+                                c0=dict(local.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
+                                person=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone())
+                                sqbrief=BRIEF.from_research(local,cid,host)
+                                sqscope=QUALITY.brief(local,c0)
+                                sqwarm=TRIAL._trial_warm_context(c0,person,history_pack=empty,official=sqbrief,scope=sqscope,**flags)
+                                sqtrace={};pgtrace={}
+                                with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(PRODUCT_ID,"PATH",identity_fixture):
+                                    sq=COPY.prepare_copy_context(local,c0,person,historical=empty,warm_context=sqwarm,trial_inquiry_mode=True,rejection_info=sqtrace)
+                                    with draft_pool.transaction(read_only=True) as c:
+                                        repo=ContextPort(c)
+                                        pgbrief=BRIEF.from_research(c,cid,host,repository=repo)
+                                        pgscope=QUALITY.brief(c,c0,repository=repo)
+                                        assert pgbrief==sqbrief and pgscope==sqscope;checks+=1
+                                        assert CONF.evaluate(c,cid,host,pgbrief["application_fit_products"],repository=repo)==CONF.evaluate(local,cid,host,sqbrief["application_fit_products"]);checks+=1
+                                        assert PROGRESS.project(c,cid,repository=repo.trial_progress)["technical_application_opportunities"]==PROGRESS.project(local,cid)["technical_application_opportunities"];checks+=1
+                                        warm=TRIAL._trial_warm_context(c0,person,history_pack=empty,official=pgbrief,scope=pgscope,**flags)
+                                        assert warm==sqwarm;checks+=1
+                                        pg=COPY.prepare_copy_context(c,c0,person,historical=empty,warm_context=warm,trial_inquiry_mode=True,rejection_info=pgtrace,repository=repo)
+                                        assert pg==sq,(pgtrace,sqtrace);checks+=1
+                                        assert COPY.copy_context_digest(c,c0,person,empty,pg,repository=repo)==COPY.copy_context_digest(local,c0,person,empty,sq);checks+=1
+                                        assert pgtrace==sqtrace;checks+=1
+                                        # Same original post-Provider policy; no paid call or yield write.
+                                        proposal={"suggested_subject":"Antioxidant supply for polymer processing","suggested_body":"Dear Fixture Buyer,\n\nWe supply antioxidants for polymer processing. Would your team be interested in discussing relevant grades?","focus_products":[],"confidence":0.96,"risk_flags":[]}
+                                        t1={};t2={}
+                                        a=COPY.review_copy_proposal(c,c0,person,proposal,pg,historical=empty,warm_context=warm,trial_inquiry_mode=True,rejection_info=t1,record_yield=False,repository=repo)
+                                        b=COPY.review_copy_proposal(local,c0,person,proposal,sq,historical=empty,warm_context=sqwarm,trial_inquiry_mode=True,rejection_info=t2,record_yield=False)
+                                        assert a==b and t1==t2,(a,b,t1,t2);checks+=1
+                                return sqwarm,sq
+                            ordinary,_=compare()
+                            assert ordinary["official_evidence_quality"]!="insufficient";checks+=1
+                            both("UPDATE customers SET name='Fixture Group - Woven Sacks' WHERE id=?",(cid,))
+                            group,_=compare()
+                            assert group["official_evidence_quality"]=="group_only" and group["application_fit_products"]==[] and group["evidence"]==[];checks+=1
+                            both("UPDATE customers SET name='Fixture Card Manufacturer' WHERE id=?",(cid,))
+                            both("UPDATE crm_customer_intake SET notes='历史展会名片；主营塑料母粒；关注抗氧剂 AO-1010' WHERE customer_id=?",(cid,))
+                            compare(card_first=True,card_note_route=True)
+                            both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                            both("DELETE FROM crm_intake_research_jobs WHERE customer_id=?",(cid,))
+                            both("DELETE FROM crm_customer_intake WHERE customer_id=?",(cid,))
+                            both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                            both("DELETE FROM customers WHERE id=?",(cid,))
+                        check_trial_copy_context()
                         assert initial_history["full_historical_relationship"]["archived_company_background"]=="Historical fixture profile";checks+=1
                         digest=DIRECTORY._digest(DIRECTORY._contacts(local,"ready"))
                         both("INSERT INTO unified_customer_relationships(customer_id,snapshot_revision,contact_digest,synced_at) VALUES('ready','fixture',?,?)",(digest,STAMP))

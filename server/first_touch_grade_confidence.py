@@ -71,10 +71,11 @@ def _first_party(url,domain):
     root=str(domain or "").lower().removeprefix("www.")
     return bool(host and root and (host==root or host.endswith("."+root)))
 
-def _source_pages(conn,customer_id,domain):
+def _source_pages(conn,customer_id,domain,*,repository=None):
     """Only already stored first-party excerpts, never initial user-provided notes."""
     data={}
-    row=conn.execute("""SELECT result_json FROM crm_intake_research_jobs
+    read=repository.cursor if repository else conn.execute
+    row=read("""SELECT result_json FROM crm_intake_research_jobs
         WHERE customer_id=? AND status='done'
         ORDER BY updated_at DESC,id DESC LIMIT 1""",(customer_id,)).fetchone()
     if row:
@@ -89,7 +90,7 @@ def _source_pages(conn,customer_id,domain):
     # The legacy website research persisted real page excerpts in the profile,
     # marked separately from the *unverified customer intake* section. Never
     # read general notes, initial claims, or a page from another domain.
-    customer=conn.execute("SELECT profile_md FROM customers WHERE id=?",
+    customer=read("SELECT profile_md FROM customers WHERE id=?",
                           (customer_id,)).fetchone()
     profile=str(customer["profile_md"] or "") if customer else ""
     start=profile.find("官网来源摘要（原文截取")
@@ -212,11 +213,12 @@ def judge(code,category,source_url,matched_terms,page_text):
         "source_url":source_url,"version":VERSION,
         "buyer_purchase_confirmed":False}
 
-def evaluate(conn,customer_id,domain,offers):
+def evaluate(conn,customer_id,domain,offers,*,repository=None):
     """Never treat a match grade or catalog entry as proof of chemistry fit."""
-    pages=_source_pages(conn,customer_id,domain)
+    pages=_source_pages(conn,customer_id,domain,repository=repository)
+    read=repository.cursor if repository else conn.execute
     catalog={str(r["product_code"]).upper():r["category"] for r in
-             conn.execute("SELECT product_code,category FROM discovery_products WHERE is_active=1")}
+             read("SELECT product_code,category FROM discovery_products WHERE is_active=1")}
     decisions=[]
     for offer in offers or []:
         code=str(offer.get("code") or "").upper().strip()

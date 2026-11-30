@@ -37,10 +37,38 @@ COPY_READS={"discovery_source_registry":"id,source_type,source_name,entry_url,co
 for table,cols in list(HISTORY.READS.items())+list(COPY_READS.items()):
     READS[table]=",".join(dict.fromkeys((READS.get(table,"")+","+cols).strip(",").split(",")))
 
+# Original trial-only reads, with no extra write privilege.
+TRIAL_READS={"crm_intake_trial_jobs":"customer_id,stage,attempts,next_attempt_at,last_error,contact_id,outbox_id,updated_at",
+    "crm_intake_research_jobs":"created_at,attempts,due_at,last_error",
+    "crm_customer_intake":"official_contact_email,official_contact_url",
+    "customers":"tz,merged_into,stop_note","contacts":"phone,source,email_mx",
+    "crm_card_application_evidence":"product_code",
+    "provider_call_audit":"error",
+    "crm_procurement_research":"status,attempt_count,next_due_at,last_error"}
+for table,cols in TRIAL_READS.items():
+    READS[table]=",".join(dict.fromkeys((READS.get(table,"")+","+cols).strip(",").split(",")))
+
+from prospect_promotion_repository import PromotionRepository,QUERIES as PROMOTION_QUERIES
+class TrialProgressPort(PromotionRepository):
+    def __init__(self,base):
+        super().__init__(base.conn,dialect="postgresql")
+        self.base=base
+    def _lookup(self,key,*args):
+        if not (key.startswith("intake_progress_") or key in ("shared_stored","shared_source_rows","shared_source_table")):
+            raise PermissionError("Unexpected trial progress query")
+        sql=PROMOTION_QUERIES[key][1]
+        projection={"intake_progress_customer":"customers","intake_progress_link":"crm_customer_intake",
+                    "intake_progress_job":"crm_intake_research_jobs","intake_progress_trial":"crm_intake_trial_jobs",
+                    "intake_progress_card":"crm_card_application_evidence"}
+        if key in projection:sql=sql.replace("SELECT *","SELECT "+READS[projection[key]],1)
+        return self.base._read(sql,*args)
+
 def norm(sql):return " ".join(sql.split())
 
 # Each supported original query has an explicit fixed PG statement.
 QUERIES={
+ "SELECT profile_md FROM customers WHERE id=?":"SELECT profile_md FROM customers WHERE id=%s",
+ "SELECT product_code,category FROM discovery_products WHERE is_active=1":"SELECT product_code,category FROM discovery_products WHERE is_active=1",
  "SELECT * FROM customers WHERE id=?":"SELECT "+CUSTOMER+" FROM customers WHERE id=%s",
  "SELECT * FROM contacts WHERE customer_id=? ORDER BY id LIMIT 30":"SELECT "+CONTACT+' FROM contacts WHERE customer_id=%s ORDER BY id COLLATE "C" LIMIT 30',
  "SELECT * FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 20":"SELECT "+INTAKE+" FROM crm_customer_intake WHERE customer_id=%s ORDER BY created_at DESC NULLS LAST LIMIT 20",
@@ -68,6 +96,11 @@ class ContextPort:
     def shared(self):
         from prospect_promotion_repository import PromotionRepository
         return PromotionRepository(self.conn,dialect="postgresql")
+    @property
+    def trial_progress(self):return TrialProgressPort(self.base)
+    def card_business_notes(self,cid):
+        return self.base._read("""SELECT notes FROM crm_customer_intake WHERE customer_id=%s AND status='created_hold'
+            ORDER BY created_at DESC NULLS LAST LIMIT 5""",cid).fetchall()
     def intake_offer_rows(self,cid):
         return self.base._read("""SELECT products_json FROM crm_customer_intake
             WHERE customer_id=%s AND source IN ('external_agent','manual_quick')

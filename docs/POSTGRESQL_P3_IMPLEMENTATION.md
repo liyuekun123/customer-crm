@@ -988,3 +988,8 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 原Intake历史读取适配复用HistoryPort及原FIRST._facts(require_link=False)，显式同私有集群合成历史投影，不新增历史判断。唯一匹配、无匹配、歧义、已关联硬限制及档案不可用沿用原行为；独立历史档案仍为原只读SQLite知识源，不是CRM运行库回退。
 - [x] 私有PG恢复及普通首封专项1270/1270（1246+24）：来源规范化原新增/更新、核验字段保留、人工限制/退信/无MX/未证实来源排除、幂等、审计及回滚、双库字段对照；原_facts实际读取合成档案、无匹配/唯一匹配/歧义、历史硬限制、关联与未关联档案中断双库对照。SQLite原Intake试开发75/75、依赖恢复10/10，共85/85。上一轮历史转介既有失败本轮未重跑，其他历史专项亦未重跑。154张映射表、0生产业务行、0真实外部调用，私有集群清理。
 - [ ] 本轮只接入原来源规范化及历史读取的隔离数据库端口，非完整run_once迁移。原批量名片技术挂起修复、试开发Writer草稿落库与旧稿恢复等现有SQL/事务仍待适配；下一步聚焦原试开发Writer剩余数据库操作及旧稿路径，复用已完成原普通首封Writer适配，不新增业务、调度或基础设施。正式Worker接入、权限、主分支差异及P3-3D退出仍未验收；不部署、不重启、不切换、不双写。
+
+#### P3-3D-10 原Intake试开发Writer专属上下文及原文案审核读取（隔离阶段）
+- [x] 基于76c5baa，仅适配原first_touch_evidence_brief、first_touch_business_quality、first_touch_grade_confidence的现有SQL读取；复用已有ContextPort固定PG语句、原目录推荐、共享证据及原进度投影读取。抽取原run_once warm_context构造，原分公司证据隔离、名片与官网证据边界、型号置信度、原试开发策略及选品/审核判断不变；原SQLite SQL与原调用次序保留。现有只读Writer角色补齐上述原查询所需字段，不新增业务或写权限。
+- [x] 原prepare_copy_context在PG显式只读repository下支持原trial_inquiry_mode，调用原技术假设、原目录推荐及名片备注读取；复用原copy_context_digest与review_copy_proposal，显式合成proposal且record_yield=False，仅验证原审核计算，不写Provider审计或回执。私有PG原恢复及普通首封专项1296/1296（1270+26），普通官网证据、分公司范围、原名片上下文、原研究brief/grade判断/原进度技术机会/完整prepared与digest/模拟proposal审核结果双库对照；技术假设的非空特定产品分支未单独做PG正例。合成测试初次JSON字面量转义及缺intake_id非空字段修复后完整通过。SQLite原试开发75、证据brief15、业务范围6、grade置信度15、目录推荐5、研究写信8、Intake进度12，共136/136；上一轮历史转介既有失败及其他历史专项未重跑。154张映射表、0生产业务行、0真实外部调用，私有集群清理。
+- [ ] 原试开发真实Provider执行/原效率缓存及审核结果审计写入、原_create_email_draft的原准入/额度/身份、解挂+任务+待审草稿+审计+试开发状态同事务落库、历史重写及批量名片修复仍未完整适配。不能用普通V3首封的准入和落库冒充原试开发完成。下一步聚焦原_create_email_draft及原试开发事务的数据库操作，复用已适配原渲染、身份和审批检查，保持原业务规则，不新增业务/调度/基础设施；正式Worker、权限、主分支差异、P3-3D退出条件仍待验收。不部署、不重启、不切换、不双写。

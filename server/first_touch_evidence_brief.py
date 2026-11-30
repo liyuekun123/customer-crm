@@ -82,7 +82,7 @@ def _unique(items,limit):
     return out
 
 
-def from_research(conn,customer_id,domain,*,limit=5):
+def from_research(conn,customer_id,domain,*,limit=5,repository=None):
     """Use latest completed first-party research rows only.
 
     Each term comes from a same-company official URL stored with its match.
@@ -94,9 +94,10 @@ def from_research(conn,customer_id,domain,*,limit=5):
            "origin":"official_research_existing_db","source_quality":"insufficient"}
     if not domain or not customer_id:return empty
     import prospect_business_identity as BUSINESS
-    if BUSINESS.customer_role(conn,customer_id)["equipment_only"]:
+    if BUSINESS.customer_role(conn,customer_id,repository=repository)["equipment_only"]:
         return {**empty, "source_quality":"served_industry_not_buyer_application"}
-    row=conn.execute("""SELECT result_json FROM crm_intake_research_jobs
+    read=repository.cursor if repository else conn.execute
+    row=read("""SELECT result_json FROM crm_intake_research_jobs
         WHERE customer_id=? AND status='done'
         ORDER BY updated_at DESC,id DESC LIMIT 1""",(customer_id,)).fetchone()
     if not row:return empty

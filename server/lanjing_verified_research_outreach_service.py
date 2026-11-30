@@ -565,13 +565,13 @@ def _exhibition_card_business_hints(conn,customer,*,repository=None):
     return hints
 
 
-def _technical_supplier_hypothesis_offers(conn, customer, catalog):
+def _technical_supplier_hypothesis_offers(conn, customer, catalog,*,repository=None):
     """Seller-side hypothesis independently rebuilt from first-party evidence."""
     if not callable(getattr(conn, "execute", None)):
         return []
     try:
         import lanjing_intake_progress_service as PROGRESS
-        snapshot=PROGRESS.project(conn,customer["id"])
+        snapshot=PROGRESS.project(conn,customer["id"],**({"repository":repository.trial_progress} if repository is not None else {}))
     except Exception:
         return []
     out=[]
@@ -597,8 +597,8 @@ def _technical_supplier_hypothesis_offers(conn, customer, catalog):
 from ai_mail_validation_log import audited as _audit_ai_mail
 @_audit_ai_mail("verified_first_touch_copy")
 def prepare_copy_context(conn,customer,contact,*,historical,warm_context,parallel_recipient=False,trial_inquiry_mode=False,rejection_info=None,repository=None):
-    """Shared original COPY strategy; PG recovery uses the non-trial parallel lane."""
-    if repository is not None and (repository.conn is not conn or trial_inquiry_mode):
+    """Shared original COPY strategy with explicitly scoped database reads."""
+    if repository is not None and repository.conn is not conn:
         raise PermissionError("Unsupported COPY strategy repository or trial lane")
     # An old internal product match is not proof of a buyer's demand.
     # Without documented quotation/sample continuity, introduce only broad
@@ -628,7 +628,7 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
         try:
             grade_decisions=GRADE_CONF.evaluate(
                 conn,customer["id"],customer.get("domain"),
-                warm_context.get("application_fit_products") or [])
+                warm_context.get("application_fit_products") or [],**({"repository":repository} if repository is not None else {}))
         except Exception as exc:
             # Missing/stale research is NOT permission to name specific SKUs.
             # Retain a family-level introduction and diagnostic evidence.
@@ -679,11 +679,11 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
             application_options,warm_context.get("official_application_terms") or [])
     preselected_offers=_intake_sellable_offer_hints(conn,customer,catalog,**({"repository":repository} if repository is not None else {}))
     import first_touch_catalog_supply_offers as PORTFOLIO
-    portfolio_offers=(PORTFOLIO.provider_options(conn,customer["id"],catalog)
+    portfolio_offers=(PORTFOLIO.provider_options(conn,customer["id"],catalog,**({"repository":repository} if repository is not None else {}))
                       if trial_inquiry_mode and callable(getattr(conn,"execute",None))
                       else [])
     technical_hypothesis_offers=(
-        _technical_supplier_hypothesis_offers(conn,customer,catalog)
+        _technical_supplier_hypothesis_offers(conn,customer,catalog,**({"repository":repository} if repository is not None else {}))
         if trial_inquiry_mode and not (
             warm_context.get("business_scope") or {}).get("target_unit")
         else [])
@@ -929,7 +929,7 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
                 "copy_strategy_revision":"exhibition_company_notes_official_inbox_v1",
                 "first_contact_mode":"company_card_notes_official_mailbox",
                 "card_business_hints":_exhibition_card_business_hints(
-                    conn,customer),
+                    conn,customer,**({"repository":repository} if repository is not None else {})),
                 "objective":"Write a concise genuine supplier introduction "
                     "to the company's published email address. Choose "
                     "suitable ADDITIVE SUPPLY examples from Lanjing's active "
@@ -969,7 +969,7 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
                     "without referring to an old event or prior meeting."),
                 "card_contact_evidence":warm_context.get("card_contact_evidence"),
                 "card_business_hints":_exhibition_card_business_hints(
-                    conn,customer),
+                    conn,customer,**({"repository":repository} if repository is not None else {})),
             })
             context["constraints"].extend([
                 "Owner-supplied exhibition-card company and product notes are "
