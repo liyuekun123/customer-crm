@@ -178,26 +178,34 @@ class ResultRepository(ProviderAuditRepository):
         return cur
 
 
-def _execution_preflight(pool,search_fn,fetch_fn,provider_fn):
+def _execution_preflight(pool,search_fn,fetch_fn,provider_fn,provider_fixture=None):
     from database_engine_config import selected_engine
-    if selected_engine()!="postgresql" or not all(callable(x) for x in (search_fn,fetch_fn,provider_fn)):
+    if selected_engine()!="postgresql" or not all(callable(x) for x in (search_fn,fetch_fn)):
         raise PermissionError("Explicit isolated research transports required")
+    if provider_fixture is not None:
+        from postgres_recovery_provider import Fixture
+        from postgres_provider_audit import ROLE as AUDIT_ROLE
+        if (provider_fn is not None or type(provider_fixture) is not Fixture or
+            provider_fixture.root!=pool.root or provider_fixture.audit_pool.root!=pool.root or provider_fixture.audit_pool.role!=AUDIT_ROLE):
+            raise PermissionError("Explicit same-cluster procurement Provider fixture required")
+    elif not callable(provider_fn):
+        raise PermissionError("Explicit isolated Provider required")
     preflight_isolated(pool)
     with pool.transaction(read_only=True) as c:
         for name in ("lock_procurement_result(text)","allocate_display_id(text)"):
             if not c.execute("SELECT COALESCE(has_function_privilege(current_user,to_regprocedure(%s)::oid,'EXECUTE'),false)",("p3_prospect."+name,)).fetchone()[0]:
                 raise PermissionError("Missing procurement result function")
 
-def run_selected_isolated(pool,customer_id,now,*,search_fn,fetch_fn,provider_fn,receipt_root=None):
+def run_selected_isolated(pool,customer_id,now,*,search_fn,fetch_fn,provider_fn=None,receipt_root=None,provider_fixture=None):
     """Selected original research path with explicit isolated transports."""
-    _execution_preflight(pool,search_fn,fetch_fn,provider_fn)
+    _execution_preflight(pool,search_fn,fetch_fn,provider_fn,provider_fixture)
     with pool.procurement_worker_session() as session:
         if session is None:return {"action":"worker_busy","sent":False}
         return _run_selected(session,customer_id,now,search_fn=search_fn,fetch_fn=fetch_fn,
-                             provider_fn=provider_fn,receipt_root=receipt_root)
+                             provider_fn=provider_fn,receipt_root=receipt_root,provider_fixture=provider_fixture)
 
 
-def _run_selected(session,customer_id,now,*,search_fn,fetch_fn,provider_fn,receipt_root):
+def _run_selected(session,customer_id,now,*,search_fn,fetch_fn,provider_fn,receipt_root,provider_fixture=None):
     import procurement_schedule_policy as SCHED
     with session.transaction() as c:
         repo=ResultRepository(c)
@@ -240,20 +248,68 @@ def _run_selected(session,customer_id,now,*,search_fn,fetch_fn,provider_fn,recei
                 return {"action":"deferred","provider_budget":budget,"sent":False}
             attempts=PCR._start_research_record(c,customer,original_name,now,repository=repo)
             if attempts is None:return {"action":"superseded","sent":False}
+        completed_report=False
+        if provider_fixture is not None:
+            from postgres_procurement_provider import generate
+            def provider_fn(payload):
+                nonlocal completed_report
+                report=generate(provider_fixture,session,customer,original_name,attempts+1,now,payload)
+                completed_report=True
+                return report
         token=LIMIT.PROCUREMENT_OWNER.set(customer.get("owner_user_id"))
         try:
             result=PCR.investigate(customer,search_fn=search_fn,fetch_fn=fetch_fn,provider_fn=provider_fn,ai_allowed=budget["eligible"],research_context=context)
         finally:LIMIT.PROCUREMENT_OWNER.reset(token)
-        with session.transaction() as c:
-            repo=ResultRepository(c)
-            # Preserve the original advisory-lock order before row locks.
-            c.execute("SELECT pg_advisory_xact_lock(76431004)")
-            # Protect the original running record from stale completion.
-            repo.row("research_result_identity",customer_id)
-            record=c.execute("SELECT status,version,attempt_count,updated_at FROM crm_procurement_research WHERE customer_id=%s FOR UPDATE",(customer_id,)).fetchone()
-            if not record or tuple(record)!=("running",PCR.VERSION,attempts+1,now):
-                raise RuntimeError("Procurement running record changed")
-            return PCR._persist_research_result(c,customer,original_name,result,attempts,now,manual,budget,context,repository=repo)
+        # The original investigator can catch a source-processing error after
+        # receiving a model result. Never turn that already-paid attempt into
+        # a new automatic request just because source validation failed.
+        if completed_report and result.get("ai_fallback_status")!="completed":
+            result={**result,"ai_fallback_status":"result_uncertain"}
+        if provider_fixture is not None and result.get("ai_fallback_status")=="completed":
+            from postgres_procurement_provider import save_checkpoint
+            save_checkpoint(provider_fixture,customer,original_name,attempts+1,now,result,manual,budget,context)
+        return _persist_selected(session,customer,original_name,result,attempts,now,manual,budget,context)
+
+
+def _persist_selected(session,customer,original_name,result,attempts,now,manual,budget,context,*,recovered=False):
+    customer_id=customer["id"]
+    with session.transaction() as c:
+        repo=ResultRepository(c)
+        # Preserve original lock order: shared research, identity, running row.
+        c.execute("SELECT pg_advisory_xact_lock(76431004)")
+        repo.row("research_result_identity",customer_id)
+        record=c.execute("SELECT status,version,attempt_count,updated_at FROM crm_procurement_research WHERE customer_id=%s FOR UPDATE",(customer_id,)).fetchone()
+        if not record or tuple(record)!=("running",PCR.VERSION,attempts+1,now):
+            raise RuntimeError("Procurement running record changed")
+        outcome=PCR._persist_research_result(c,customer,original_name,result,attempts,now,manual,budget,context,repository=repo)
+        if recovered:
+            import services as AUDIT
+            AUDIT.log_change(c,"customers",customer_id,"procurement_research_recovery","running",outcome["action"],
+                actor="procurement_scheduler",reason="completed_checkpoint_reused; no new provider call",write_row=repo.audit_row)
+        return outcome
+
+
+def _resume_completed(session,fixture):
+    """Resume only a fully checkpointed source-verified business result."""
+    from postgres_procurement_provider import load_checkpoint
+    if fixture is None:return []
+    with session.transaction(read_only=True) as c:
+        rows=c.execute("""SELECT r.customer_id,r.attempt_count,r.updated_at,c.owner_user_id
+            FROM crm_procurement_research r JOIN customers c ON c.id=r.customer_id
+            WHERE r.status='running' ORDER BY r.customer_id""").fetchall()
+    recovered=[]
+    for cid,attempt,stamp,owner in rows:
+        try:
+            saved=load_checkpoint(fixture,cid,owner,attempt,stamp)
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+            # No reexecution even if the saved result is incomplete.
+            continue
+        if saved is None:continue
+        outcome=_persist_selected(session,saved["customer"],saved["original_name"],saved["result"],
+            attempt-1,stamp,saved["manual"],saved["budget"],saved["context"],recovered=True)
+        recovered.append({"customer_id":cid,"reason":"completed_checkpoint_reused",
+            "result":outcome["action"],"provider_called":False})
+    return recovered
 
 
 def _automatic_inputs(conn,now,repo):
@@ -277,8 +333,8 @@ def _automatic_inputs(conn,now,repo):
 def _recover_startup(session,now):
     """Original recovery for proven outcomes; quarantine unproven execution.
 
-    The fixture transport is not yet integrated with the durable Provider
-    receipt ledger. Absence of an audit is NOT proof of no execution.
+    A complete checkpoint is recovered before this path; absence of an
+    audit or checkpoint is NOT proof of no execution.
     """
     import procurement_schedule_policy as SCHED
     import provider_efficiency_guard as EFF
@@ -306,16 +362,18 @@ def _recover_startup(session,now):
         return held+recovered,released
 
 
-def run_batch_isolated(pool,*,limit=1,search_fn,fetch_fn,provider_fn,current=None,receipt_root=None):
+def run_batch_isolated(pool,*,limit=1,search_fn,fetch_fn,provider_fn=None,current=None,receipt_root=None,provider_fixture=None):
     """Original bounded batch on one authenticated isolated Worker lease."""
-    _execution_preflight(pool,search_fn,fetch_fn,provider_fn)
+    _execution_preflight(pool,search_fn,fetch_fn,provider_fn,provider_fixture)
     import company_runtime_scope as SCOPE
     if SCOPE.active_company()!="LANJING":
         return {"action":"wrong_company","researched":0,"sent":False}
     now=str(current or PCR.now_str())
     with pool.procurement_worker_session() as session:
         if session is None:return {"ok":True,"action":"worker_busy","researched":0,"sent":False}
+        resumed=_resume_completed(session,provider_fixture)
         recovered,released=_recover_startup(session,now)
+        recovered=resumed+recovered
         items=[]
         for _ in range(max(1,min(int(limit),2))):
             with session.transaction(read_only=True) as c:
@@ -323,7 +381,7 @@ def run_batch_isolated(pool,*,limit=1,search_fn,fetch_fn,provider_fn,current=Non
                 row=PCR._select_customer(c,now,repository=repo,automatic_inputs=lambda:_automatic_inputs(c,now,repo))
                 cid=row["id"] if row else None
             item=(_run_selected(session,cid,now,search_fn=search_fn,fetch_fn=fetch_fn,
-                provider_fn=provider_fn,receipt_root=receipt_root) if cid else
+                provider_fn=provider_fn,receipt_root=receipt_root,provider_fixture=provider_fixture) if cid else
                 {"action":"idle","research_only":True,"sent":False})
             items.append(item)
             if item["action"]=="idle":break

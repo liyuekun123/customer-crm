@@ -48,6 +48,10 @@ def run(admin,root,source):
         admin.execute("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,updated_at) VALUES('proc-intake','pending',%s,%s)",(STAMP,STAMP))
     password=secrets.token_urlsafe(32)
     install_fixture_role(admin,root,password,role=ROLE,grants=GRANTS)
+    from postgres_provider_audit import ROLE as AUDIT_ROLE,GRANTS as AUDIT_GRANTS
+    audit_password=secrets.token_urlsafe(32)
+    install_fixture_role(admin,root,audit_password,role=AUDIT_ROLE,grants=AUDIT_GRANTS)
+
     from postgres_display_ids import CONTRACT as IDS,install as install_ids
     contract["display_id_counters"]=IDS
     with admin.transaction():
@@ -263,6 +267,130 @@ def run(admin,root,source):
             preflight_isolated(pool);checks+=1
             with pool.transaction(read_only=True) as c:
                 assert not any(c.execute("SELECT rolsuper,rolcreaterole,rolcreatedb,rolbypassrls,rolinherit FROM pg_roles WHERE rolname=current_user").fetchone());checks+=1
+            # Original Provider routing, real PG audit, synthetic transport.
+            import httpx
+            import provider_profiles as PROFILES
+            import postgres_procurement_provider as BRIDGE
+            from postgres_recovery_provider import Fixture
+            from contextlib import ExitStack
+            import account_limit_config as LIMIT
+            from postgres_procurement_admission import budget_for_owner
+            settings=root/"procurement_provider_settings.json"
+            external=PROFILES.save(settings,{"name":"Procurement fixture","model":"fixture-model","base_url":"https://example.invalid/v1","api_key":"synthetic-key"})
+            PROFILES.configure_task_routes(settings,{"simple":[external],"reasoning":["codex",external]},True)
+            stamp=PCR.now_str()
+            with admin.transaction():
+                for label in ("routed","interrupted","corrupt-checkpoint","unknown-provider","quota-provider"):
+                    admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,country,owner_user_id,source_primary,status) VALUES(%s,%s,%s,'India','proc-owner','Prospect Discovery','暂停')",
+                        ("proc-"+label,"Synthetic "+label+" Polymers Ltd",label+".example.com"))
+            mode=["success"];calls=[]
+            def response(request):
+                route=request.url.path.rsplit("/",1)[-1];calls.append(route)
+                with closing(PG.connect(root)) as observer:
+                    with observer.transaction():
+                        observer.execute("LOCK TABLE p3_prospect.contacts IN EXCLUSIVE MODE NOWAIT")
+                if mode[0]=="unknown":return httpx.Response(503,json={"error":"synthetic unknown"})
+                if mode[0]=="quota":return httpx.Response(429,json={"error":"synthetic quota"})
+                return httpx.Response(200,json={"summary":"Fixture research","searched_channels":[],"contacts":[],"limitations":[],
+                    "research":{"status":"unavailable","strategy":"fixture","sources":[],"conflicts":[],"limitations":[]}})
+            with open_runtime(postgres_root=root,postgres_role=AUDIT_ROLE,postgres_password=audit_password,postgres_schema_contract=contract,max_size=1) as audit_pool,ExitStack() as stack:
+                for k,v in (("RUNTIME_SETTINGS_PATH",settings),("MODE","codex"),("MODEL","fixture-model"),("CODEX_CWD",str(root))):
+                    stack.enter_context(patch.object(AIP,k,v))
+                stack.enter_context(patch.object(AIP,"resolve_codex_bin",return_value="/nonexistent/fixture-codex"))
+                fixture=Fixture(root,audit_pool,httpx.MockTransport(response))
+                def routed(label):
+                    return run_selected_isolated(pool,"proc-"+label,stamp,search_fn=lambda *_:[],
+                        fetch_fn=lambda _:"",provider_fixture=fixture)
+                original_generate=BRIDGE.generate
+                replay_checks=[]
+                def replay(*args):
+                    before=len(calls)
+                    first=original_generate(*args)
+                    assert len(calls)==before+1
+                    second=original_generate(*args)
+                    assert first==second and len(calls)==before+1
+                    changed={**args[-1],"research_objective":"changed fixture input"}
+                    try:original_generate(*args[:-1],changed)
+                    except AIP.ProviderResultUncertain:pass
+                    else:raise AssertionError("Changed attempt input accepted")
+                    assert len(calls)==before+1
+                    replay_checks.append(True)
+                    return first
+                with patch.object(BRIDGE,"generate",replay):
+                    out=routed("routed")
+                assert out["action"]=="retry" and replay_checks==[True],out;checks+=1
+                assert calls==["codex"],calls;checks+=1
+                result=BRIDGE.inspect_completed(fixture,"proc-routed","proc-owner",1,stamp)
+                audit=result["_provider_audit"]
+                assert audit["provider_profile_id"]=="codex" and audit["synthetic_fixture"];checks+=1
+                with admin.transaction():
+                    row=admin.execute("SELECT customer_id,task_name,status,receipt_source,skill_routing_json FROM p3_prospect.provider_call_audit WHERE id=%s",(audit["audit_id"],)).fetchone()
+                    assert tuple(row[:4])==("proc-routed",BRIDGE.TASK,"completed","synthetic_fixture");checks+=1
+                    assert json.loads(row[4])["procurement_budget_owner"]=="proc-owner";checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.provider_call_audit WHERE customer_id='proc-routed'").fetchone()[0]==1;checks+=1
+                with pool.transaction(read_only=True) as c:
+                    assert budget_for_owner(c,stamp,"proc-owner")["new_or_uncertain_calls"]==1;checks+=1
+                # Simulate failure after confirmed model completion but before
+                # business result persistence. Receipt must survive the rollback.
+                with patch.object(ResultRepository,"_lookup",fail_finish):
+                    try:routed("interrupted")
+                    except RuntimeError as exc:assert str(exc)=="fixture result persistence failure";checks+=1
+                    else:raise AssertionError("Partial procurement result accepted")
+                assert BRIDGE.inspect_completed(fixture,"proc-interrupted","proc-owner",1,stamp)["_provider_audit"]["audit_persisted"];checks+=1
+                before=len(calls)
+                assert routed("interrupted")["action"]=="requires_reconciliation" and len(calls)==before;checks+=1
+                with admin.transaction():
+                    admin.execute("UPDATE p3_prospect.customers SET status='暂停'")
+                def unexpected(*_):raise AssertionError("Unexpected external call during completed checkpoint recovery")
+                with patch.dict(os.environ,{"CRM_ACTIVE_COMPANY":"LANJING"}):
+                    recovered=run_batch_isolated(pool,current=stamp,search_fn=unexpected,fetch_fn=unexpected,provider_fixture=fixture)
+                    assert any(r["customer_id"]=="proc-interrupted" and r["reason"]=="completed_checkpoint_reused" and not r["provider_called"] for r in recovered["startup_recovery"]),recovered;checks+=1
+                    assert len(calls)==before;checks+=1
+                    with admin.transaction():
+                        assert admin.execute("SELECT status,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-interrupted'").fetchone()[:]==("retry",1);checks+=1
+                        assert admin.execute("SELECT count(*) FROM p3_prospect.provider_call_audit WHERE customer_id='proc-interrupted'").fetchone()[0]==1;checks+=1
+                        assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id='proc-interrupted' AND reason LIKE 'completed_checkpoint_reused%%'").fetchone()[0]==1;checks+=1
+                    again=run_batch_isolated(pool,current=stamp,search_fn=unexpected,fetch_fn=unexpected,provider_fixture=fixture)
+                    assert not again["startup_recovery"] and len(calls)==before;checks+=1
+
+                with patch.object(ResultRepository,"_lookup",fail_finish):
+                    try:routed("corrupt-checkpoint")
+                    except RuntimeError as exc:assert str(exc)=="fixture result persistence failure";checks+=1
+                    else:raise AssertionError("Partial result accepted")
+                path=BRIDGE.receipt_path(fixture,"proc-corrupt-checkpoint",1,stamp)
+                cp=path/"research_checkpoint.json"
+                envelope=BRIDGE.RECEIPTS._read_json(cp)
+                envelope["data"]["result"]["findings"]=[{"name":"UNVERIFIED"}]
+                BRIDGE.RECEIPTS._write_atomic(cp,BRIDGE.RECEIPTS._json_bytes(envelope))
+                before=len(calls)
+                with patch.dict(os.environ,{"CRM_ACTIVE_COMPANY":"LANJING"}):
+                    recovered=run_batch_isolated(pool,current=stamp,search_fn=unexpected,fetch_fn=unexpected,provider_fixture=fixture)
+                    assert any(r["customer_id"]=="proc-corrupt-checkpoint" and r["reason"]=="completed_receipt_requires_review" for r in recovered["startup_recovery"]),recovered;checks+=1
+                assert len(calls)==before;checks+=1
+                with admin.transaction():
+                    assert admin.execute("SELECT status,next_due_at FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-corrupt-checkpoint'").fetchone()[:]==("result_review",None);checks+=1
+                    assert not admin.execute("SELECT 1 FROM p3_prospect.contacts WHERE customer_id='proc-corrupt-checkpoint'").fetchone();checks+=1
+                # Unknown transport must not fallback or re-execute.
+                mode[0]="unknown"
+                out=routed("unknown-provider")
+                assert out["action"]=="result_review",out;checks+=1
+                before=len(calls)
+                assert routed("unknown-provider")["action"]=="requires_reconciliation" and len(calls)==before;checks+=1
+                path=BRIDGE.receipt_path(fixture,"proc-unknown-provider",1,stamp)
+                assert BRIDGE.RECEIPTS._read_json(path/"state.json")["status"]=="uncertain";checks+=1
+                # Genuine 429 can use the original configured fallback, never
+                # pretend that an ambiguous 503 is a safe quota refusal.
+                mode[0]="quota"
+                before=len(calls)
+                out=routed("quota-provider")
+                assert out["action"]=="deferred",out;checks+=1
+                assert calls[before:]==["codex",external],calls;checks+=1
+                path=BRIDGE.receipt_path(fixture,"proc-quota-provider",1,stamp)
+                assert BRIDGE.RECEIPTS._read_json(path/"state.json")["status"]=="quota_refused";checks+=1
+                # The original completed receipt audit remains intact.
+                with admin.transaction():
+                    admin.execute("DELETE FROM p3_prospect.provider_prompt_context_audit WHERE audit_id IN (SELECT id FROM p3_prospect.provider_call_audit WHERE customer_id LIKE 'proc-%')")
+                    admin.execute("DELETE FROM p3_prospect.provider_call_audit WHERE customer_id LIKE 'proc-%'")
         assert pool._pool.closed;checks+=1
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_prospect,pg_catalog")
