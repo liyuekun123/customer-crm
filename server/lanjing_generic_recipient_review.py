@@ -1113,6 +1113,12 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                 or not _verified(latest)
                 or str(latest.get("email") or "").casefold()!=str(contact["email"]).casefold()):
             raise RuntimeError("recipient_priority_changed")
+        if fallback:
+            # Coverage/first-party proof may have changed while Writer ran.
+            # Recheck under the original-row lock before cancelling anything.
+            admission=STAGE.admission(conn,customer["id"],latest)
+            if not admission["allowed"]:
+                raise RuntimeError("procurement_admission_changed")
         BUDGET.require_slot(conn,"email",customer_id=old["customer_id"],
                             owner_user_id=old.get("sales_owner_user_id"))
         stamp=now_str()
@@ -1150,6 +1156,7 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                                   "research_attempts":review["research_attempts"],
                                   "research_started_at":review["started_at"],
                                   "research_outcome":_procurement_state(conn,old["customer_id"])[1],
+                                  "coverage_basis":admission.get("coverage_basis") if fallback else None,
                                   "previous_content_hash":old["content_hash"],
                                   "previous_send_at_beijing":old.get("send_at_beijing")},
                               "human_approval_required":True,
@@ -1190,6 +1197,7 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                       evidence={"source_email_id":old_id,"same_recipient_fallback":fallback,
                                 "research_attempts":review["research_attempts"],
                                 "research_status":_procurement_state(conn,old["customer_id"])[1],
+                                "coverage_basis":admission.get("coverage_basis") if fallback else None,
                                 "research_started_at":review["started_at"],
                                 "completed_receipt_ids":_completed_ai_research_receipts(conn,old["customer_id"],review["started_at"]),
                                 "old_subject":old["subject"],"new_subject":new["subject"],

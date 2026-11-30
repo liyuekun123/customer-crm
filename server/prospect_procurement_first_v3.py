@@ -110,6 +110,45 @@ def research_complete(row):
         for x in coverage if isinstance(x,dict))
     return bool(ai and sources)
 
+def _bounded_held_referral(conn,cid,research,contacts):
+    """Reuse an independently verified first-party address after TWO real
+    completed investigations of an already-held first-touch draft.
+
+    This is a limited-coverage referral, not proof of exhaustive purchasing
+    research. Never open new cold outreach on the strength of a deadline,
+    a cached model result, MX alone, or a generic address without source proof.
+    """
+    if not research or research["status"]!="done_no_buyer":return set()
+    coverage=arr(research.get("queries_json"))
+    if not any(isinstance(x,dict) and x.get("category")=="ai_live_public_source"
+               and x.get("status")=="completed" for x in coverage):return set()
+    # A potentially relevant purchasing lead must be resolved, even when
+    # the current research did not yet make it a formal CRM contact.
+    for step in coverage:
+        if not isinstance(step,dict):continue
+        for hint in step.get("unopened_research_hints") or []:
+            if isinstance(hint,dict) and P.BUYER.search(str(hint.get("reported_role") or "")):
+                return set()
+    if not table(conn,"lanjing_generic_draft_reviews"):return set()
+    from approval_evidence_repository import EvidenceRepository
+    import lanjing_generic_recipient_review as G
+    from email_outbox_service import compute_content_hash
+    approved=set()
+    for row in conn.execute("""SELECT m.*,g.started_at AS review_started_at
+         FROM lanjing_generic_draft_reviews g JOIN email_outbox m ON m.id=g.email_id
+         WHERE g.customer_id=? AND g.state IN ('research','ready_for_fallback_rewrite')
+         AND g.held_at=m.review_held_at AND m.review_held_at IS NOT NULL""",(cid,)):
+        mail=dict(row)
+        if not G._unapproved_untouched(mail) or not G._eligible_cold_review(conn,mail):continue
+        if compute_content_hash(mail)!=mail.get("content_hash"):continue
+        if G._completed_ai_research_count(conn,cid,mail["review_started_at"])<G.RESEARCH_ATTEMPT_LIMIT:continue
+        for ct in contacts:
+            if norm(ct.get("email"))!=norm(mail.get("to_addr")):continue
+            if EvidenceRepository(conn).linked_official_contact(cid,ct):
+                approved.add(ct["id"])
+    return approved
+
+
 def assessment(conn,cid):
     p=linked(conn,cid)
     if not p:
@@ -152,11 +191,15 @@ def assessment(conn,cid):
         and (P.BUYER.search(str(x.get("role") or "")) or P.RELATED.search(str(x.get("role") or "")) or P.MANAGEMENT.search(str(x.get("role") or "")))]
     pending_buyer=[x for x in contacts if not x.get("is_do_not_send") and P.classification(x) in BUYER and x.get("email") and x not in buyers and norm(x.get("email_status")) not in {"hard_bounce","invalid","bounce","退信","封禁"}]
     ready=[];state="research_due"
+    complete=research_complete(research)
+    limited=set()
+    if not complete and not buyers and not related and not pending_buyer:
+        limited=_bounded_held_referral(conn,cid,research,[x for x in generic if x in qev_ready])
     if buyers:ready=buyers;state="buyer_route_ready"
-    elif research_complete(research) and not pending_buyer and not any(
+    elif (complete or limited) and not pending_buyer and not any(
             P.BUYER.search(str(x.get("role") or "")) for x in hints):
-        ready=related or generic
-        state=("related_route_ready" if related else "referral_ready" if generic else "human_contact_review")
+        ready=(related or generic) if complete else [x for x in generic if x["id"] in limited]
+        state=("related_route_ready" if related else "referral_ready" if ready else "human_contact_review")
     elif pending_buyer and research and research["status"] in {"done","done_no_buyer"}:state="buyer_verification_pending"
     elif research:
         state={"done":"buyer_evidence_review","done_no_buyer":"coverage_or_contact_review","deferred":"research_deferred","retry":"research_retry","identity_hold":"identity_hold","running":"researching","superseded":"identity_hold"}.get(research["status"],"research_due")
@@ -170,6 +213,8 @@ def assessment(conn,cid):
         "business_reason":str(post["note"] or "").rsplit("V3 post-promotion: ",1)[-1][:200] if post else None,
         "route_ids":[x["id"] for x in ready],"selected_contact_id":ready[0]["id"] if ready else None,
         "purpose":P.classification(ready[0]) if ready else None,
+        "coverage_basis":"completed_research_with_sources" if complete else
+            "bounded_held_referral_with_retained_first_party_source" if ready and limited else None,
         "research_status":research["status"] if research else None,
         "next_due_at":research.get("next_due_at") if research else None,
         "last_error":research.get("last_error") if research else None,
