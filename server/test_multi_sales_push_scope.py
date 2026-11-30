@@ -60,6 +60,18 @@ class MultiSalesPushTests(SalesScopeTests):
             NS.resolve_notification(self.c, 'scheduler-incident:synthetic')
             self.assertFalse(SCOPE.source_visible(self.c, 'usr_alex', key))
 
+    def test_smtp_incident_push_admin_only(self):
+        notice=NS.upsert_notification(self.c,dedupe_key="smtp-channel:synthetic",
+            kind="smtp_channel_failure",severity="error",title="SMTP synthetic incident")
+        with patch.dict(os.environ,{"CRM_MULTI_USER_AUTH":"1"}):
+            PUSH.reconcile_sources(self.c,queue=False)
+            key="p1:system:"+notice["id"]
+            self.assertTrue(SCOPE.source_visible(self.c,"usr_alex",key))
+            self.assertFalse(SCOPE.source_visible(self.c,"usr_b",key))
+            self.assertFalse(SCOPE.source_visible(self.c,"usr_c",key))
+            NS.resolve_notification(self.c,"smtp-channel:synthetic")
+            self.assertFalse(SCOPE.source_visible(self.c,"usr_alex",key))
+
     def test_device_owner_is_signed_user_not_endpoint_string(self):
         with patch.dict(os.environ,{"CRM_MULTI_USER_AUTH":"1"}):
             self.subscribe("usr_b","phone-b")

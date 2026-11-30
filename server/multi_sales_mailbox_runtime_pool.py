@@ -134,7 +134,7 @@ class RuntimePool:
         self.resolve=resolver or SETTINGS.resolve_owner_spec
         self.load=loader or VAULT.load_for_worker
         self.profile=profile or SETTINGS._load
-        self._lock=RLock();self._running={}
+        self._lock=RLock();self._running={};self._smtp_circuit={}
         atexit.register(self.close_all)
 
     def _owner(self,actor,account):
@@ -316,10 +316,15 @@ class RuntimePool:
                     or reply.get('sender')!=worker.ctx.sender
                     or reply.get('smtp_messages_sent')!=0):
                     raise RuntimeDenied('SMTP readiness receipt mismatch')
+                self._smtp_circuit[account]=reply.get('circuit_open') is True
                 return reply.get('ready') is True
             except (OSError,EOFError,BrokenPipeError,RuntimeDenied,ValueError):
+                self._smtp_circuit[account]=False
                 self._retire(account)
                 return False
+
+    def smtp_circuit_open(self,account):
+        with self._lock:return bool(self._smtp_circuit.get(account))
 
     def submit_original_mime(self,actor,account,*,email_id,message,
                              identity,enabled=False,synthetic=False):

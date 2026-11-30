@@ -10,6 +10,7 @@ from typing import Any
 VERSION = "alert-policy-v1"
 
 MUST_ALERT = {
+    "smtp_channel_failure": {"category":"smtp_transport_failure","min_severity":"error"},
     "database_performance_attention": {"category":"database_performance","min_severity":"warning"},
     "acquisition_v3_health_attention": {"category":"acquisition_health","min_severity":"warning"},
     "agent_ai_failure": {"category": "ai_provider_failure", "min_severity": "error"},
@@ -55,6 +56,7 @@ MUST_ALERT = {
 
 # Company-level P0 notifications are visible only to signed administrators.
 ADMIN_P0_PUSH_KINDS = frozenset({
+    "smtp_channel_failure",
     "database_performance_attention",
     "scheduler_codex_quota_wait", "scheduler_followup_stuck", "scheduler_ai_failure_burst",
     "scheduler_ai_zero_yield", "task_state_churn", "worker_transition_loop",

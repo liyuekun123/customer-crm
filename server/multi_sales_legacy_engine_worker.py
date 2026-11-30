@@ -525,7 +525,7 @@ def _child(pipe, context, root):
                                 ready=bool(mailsmtp.probe_transport())
                                 last_probe=time.monotonic()
                                 last_probe_ok=ready
-                            pipe.send({'ok':True,'ready':ready,'account_id':context.account_id,
+                            pipe.send({'ok':True,'ready':ready,'circuit_open':mailsmtp.transport_status()['circuit']=='open','account_id':context.account_id,
                                        'owner_user_id':context.owner_user_id,'sender':context.sender,
                                        'smtp_messages_sent':0})
                         elif command.get('action')=='smtp_delivery':

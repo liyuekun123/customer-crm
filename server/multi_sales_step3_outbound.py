@@ -200,7 +200,8 @@ def dispatch_due(db:Path,root:Path,pool,actor,account,*,
     if not synthetic and not pool.smtp_ready(actor,account,enabled=True):
         # Leave the durable job untouched. A circuit is an account outage,
         # not a failure of the next individual approved email.
-        return {'ok':False,'status':'smtp_channel_wait','smtp_called':False}
+        return {'ok':False,'status':'smtp_channel_wait','smtp_called':False,
+                'circuit_open':pool.smtp_circuit_open(account)}
     return SMTP.deliver_one(db,queue,identity,
         # Scheduled due job ID is not known until after claim. The sender
         # must use the immutable Message-ID to resolve its one-use job.
@@ -290,9 +291,12 @@ async def handle(request,*,database:Path,root:Path,pool,test_key=None,
     try:
         result=await run_in_threadpool(QUEUE.enqueue,identity,queue,verified)
         if op=='immediate' and not result.get('durable_replay'):
-            await run_in_threadpool(
+            outcome=await run_in_threadpool(
                 _send_result,database,queue,identity,pool,eid,
                 synthetic=synthetic,ready=ready)
+            if not synthetic:
+                import smtp_channel_alert_service as ALERT
+                await run_in_threadpool(ALERT.observe,database,root,actor,account,outcome)
             result=await run_in_threadpool(QUEUE.receipt,identity,queue,eid)
         return JSONResponse(result,headers=NO_STORE)
     except (QUEUE.QueueRefused,SMTP.SMTPWorkerRefused,RuntimeDenied,

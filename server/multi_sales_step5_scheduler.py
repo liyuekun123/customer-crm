@@ -16,6 +16,7 @@ from pathlib import Path
 import release_drain as DRAIN
 import multi_sales_mail_hub_m658 as HUB
 import multi_sales_step3_outbound as OUTBOUND
+import smtp_channel_alert_service as SMTP_ALERT
 
 # Python caches imported timezone policy modules. Restarting the 4180 CRM
 # does NOT reload the independent, long-running 4193 sender. If a safety
@@ -115,6 +116,16 @@ def one_tick(database:Path,runtime:Path,pool):
             # One durable physical claim per account; receipt and SMTP
             # proof are owned by the existing v2 queue and original engine.
             result=OUTBOUND.dispatch_due(database,runtime,pool,actor,account)
+            if result.get('status')=='no_due_job' and SMTP_ALERT.needs_probe(runtime,account):
+                # A prior outage remains monitored even without due mail.
+                # AUTH/NOOP only, not a real customer message.
+                if pool.smtp_ready(actor,account,enabled=True):
+                    result_for_alert={'status':'smtp_channel_recovered'}
+                else:
+                    result_for_alert={'status':'smtp_channel_wait','circuit_open':pool.smtp_circuit_open(account)}
+            else:
+                result_for_alert=result
+            SMTP_ALERT.observe(database,runtime,actor,account,result_for_alert)
             if result.get('status')=='smtp_channel_wait':
                 counts['smtp_channel_wait']+=1
             elif result.get('status')!='no_due_job':
