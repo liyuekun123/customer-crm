@@ -751,8 +751,12 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
                                deep_official_channel_recovery: bool = False,
                                rendered_official_recovery: bool = False,
                                shared_transport_recovery: bool = False,
-                               official_page_hints: list[str] | None = None,repository=None,request_only=False) -> dict:
+                               official_page_hints: list[str] | None = None,repository=None,request_only=False,isolated_transport=None) -> dict:
     if repository is not None and repository.conn is not conn:raise ValueError("Contact research connection mismatch")
+    if isolated_transport is not None:
+        from postgres_intake_research_transport import Transport
+        if repository is None or type(isolated_transport) is not Transport or research_fn is None:
+            raise PermissionError("Explicit isolated transport requires isolated repository")
     if request_only and repository is None:raise PermissionError("Explicit isolated request projection required")
     if repository is not None and research_fn is None and not request_only:raise PermissionError("Isolated research requires explicit fixture")
     customer_row = repository.customer(customer_id) if repository else conn.execute(
@@ -922,7 +926,8 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
             # Mocked test research never triggers live network calls.
             corroboration=PWR.confirm_published_mailbox_hints(
                 research,imported_mailbox_hints,
-                extra_pages=(4 if research_fn is None else 0),
+                extra_pages=(4 if research_fn is None or isolated_transport is not None else 0),
+                **({"fetcher":isolated_transport.html,"rendered_fetcher":isolated_transport.rendered} if isolated_transport is not None else {}),
                 allow_any_published=True,
                 allow_rendered=rendered_official_recovery)
             if corroboration["contacts"]:

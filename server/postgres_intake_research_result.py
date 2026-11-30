@@ -5,6 +5,7 @@ parser and original report builder. No live crawler, DNS, MX, Provider,
 historical MX verification or production runtime authority.
 """
 from copy import deepcopy
+from postgres_intake_research_transport import Transport,is_transport
 import os
 from postgres_intake_research_claim import ClaimPort,CUSTOMER as CLAIM_CUSTOMER
 from postgres_display_ids import next_display_id
@@ -294,8 +295,10 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
                 raise PermissionError("Missing Intake result function")
     expected_customer=job["customer_snapshot"]
     fixtures=deepcopy(fixture_pages)
+    transport=Transport(fixtures) if is_transport(fixtures) else None
     missing=[]
     def replay(site,catalogue):
+        if transport is not None:return transport.official(site,catalogue,shared=shared)
         if site not in fixtures:
             missing.append(site)
             raise ValueError("Unprovided synthetic crawl")
@@ -324,7 +327,8 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
             raise PendingMigration("Original special research branch not migrated")
         result=C.research_customer_contacts(c,job["customer_id"],research_fn=replay,
             allow_official_referral=True,allow_intake_hold=True,repository=port,shared_transport_recovery=shared,
-            **R.original_official_options(stored["last_error"]))
+            **R.original_official_options(stored["last_error"]),isolated_transport=transport)
+        if transport is not None:transport.require_complete()
         if missing:raise PendingMigration("Incomplete or invalid synthetic crawl")
         if not result.get("ok") or not result.get("official_evidence"):
             reason=R._official_failure_reason(result)
@@ -377,9 +381,11 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixtur
         customer=dict(customer)
         fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
         if any(customer[k]!=job["customer_snapshot"][k] for k in fields):raise PendingMigration("Intake identity changed before result")
-        resolver=lambda *a,**kw:deepcopy(fixture_resolution)
+        transport=Transport(fixture_resolution) if is_transport(fixture_resolution) else None
+        resolver=transport.resolve if transport is not None else lambda *a,**kw:deepcopy(fixture_resolution)
         if stored["last_error"]=="v3_intake_country_recheck":
             geo=D.recover_known_domain_country(c,customer,resolver=resolver,repository=port)
+            if transport is not None:transport.require_complete()
             port._selected_update({**job,"status":"running"},"status='done',last_error=%s,updated_at=%s",None if geo["ok"] else geo["reason"],R.now_str())
             SV.log_change(c,"crm_intake_research_jobs",job["id"],"v3_intake_country_result","running",geo["reason"],
                 reason="country-only research; existing original evidence retained",actor="lanjing_intake_research_worker",write_row=port.audit_row)
@@ -392,6 +398,7 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixtur
         if receipt is None:SV.log_change(c,"crm_intake_research_jobs",job["id"],"domain_resolution_started",None,R.now_str(),
             reason="记录本轮官网核验开始时间，用于识别研究执行期间到达的新来源证据",actor="lanjing_intake_research_worker",write_row=port.audit_row)
         resolution=R.resolve_missing_domain(c,customer,resolver=resolver,repository=port,strategy=R.original_domain_strategy(stored["last_error"]))
+        if transport is not None:transport.require_complete()
         history=R._persist_domain_resolution(c,job["id"],resolution,repository=port)
         if not resolution.get("ok"):
             if shared:
@@ -444,6 +451,7 @@ def settle_shared_phase_isolated(pool,job,*,phase,adopt,fixture_profiles,created
     if os.environ.get("CRM_TEST_MODE")!="1" or pool.role!=ROLE or R.SCOPE.active_company()!="LANJING" or not SHARED.enabled():
         raise PermissionError("Private enabled shared Intake recovery required")
     profiles=deepcopy(fixture_profiles)
+    transport=Transport(profiles) if is_transport(profiles) else None
     successful=phase["action"]=="researched"
     missing=[]
     def searcher(*args,**kwargs):
@@ -473,8 +481,9 @@ def settle_shared_phase_isolated(pool,job,*,phase,adopt,fixture_profiles,created
         if any(customer[k]!=job["customer_snapshot"][k] for k in fields):raise PendingMigration("Intake identity changed before shared result")
         ready=successful and business_evidence(c,customer["id"],repository=port)["ready"]
         if not ready:
-            result=SHARED.collect(c,customer,searcher=searcher,fetcher=fetcher,
+            result=SHARED.collect(c,customer,searcher=transport.search if transport else searcher,fetcher=transport.html if transport else fetcher,
                 extra_urls=R._shared_source_hints(c,job["id"],customer["id"],repository=port),repository=port)
+            if transport is not None:transport.require_complete()
             if missing:raise PendingMigration("Incomplete synthetic shared originals")
             if not successful:
                 outcome=R._save_shared_fallback(c,job,customer,result,phase["reason"],created,repository=port,adopt=adopt)

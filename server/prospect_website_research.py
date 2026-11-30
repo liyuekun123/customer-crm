@@ -1811,24 +1811,28 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
                      rescue_403: bool = False,
                      exact_official_hint: bool = False,
                      recovery_transport: bool = False,
-                     research_focus: str = "", prior_page_urls=()) -> dict:
+                     research_focus: str = "", prior_page_urls=(),recovery_fetcher=None) -> dict:
     from shared_business_transport import enabled as shared_enabled, fetch as shared_fetch, error_class
-    shared = fetcher is None and shared_enabled()
+    if recovery_fetcher is not None and fetcher is None:
+        raise ValueError("Both isolated transport functions required")
+    shared = (fetcher is None or recovery_fetcher is not None) and shared_enabled()
+    standard_fetch=fetcher or _default_fetch
+    pinned_fetch=recovery_fetcher or shared_fetch
     pinned = bool(recovery_transport)
     fallback_used = False
     def shared_strategy(url):
         nonlocal pinned,fallback_used
-        if pinned:return shared_fetch(url)
-        try:return _default_fetch(url)
+        if pinned:return pinned_fetch(url)
+        try:return standard_fetch(url)
         except Exception as original:
             if fallback_used or not url.startswith("https://") or error_class(original) not in {"tls","certificate","timeout","dns"}:raise
             fallback_used=True
-            try:body=shared_fetch(url)
+            try:body=pinned_fetch(url)
             except Exception as fallback:
                 raise ValueError("standard transport "+error_class(original)+"; pinned recovery: "+str(fallback)[:240]) from fallback
             pinned=True
             return body
-    fetch = fetcher or (shared_strategy if shared else _default_fetch)
+    fetch = shared_strategy if shared else standard_fetch
     cap = max(1, min(int(max_pages), MAX_PAGES))
     home = _canonical_home(website)
     if shared and recovery_transport and home.startswith("http://"):home="https://"+home[7:]

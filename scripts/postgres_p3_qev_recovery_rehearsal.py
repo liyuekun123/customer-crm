@@ -1835,6 +1835,95 @@ def run(admin,root,source):
                                     journal.record(key,{"https://"+shared_host+"/contact":good_official,shared_host:good_official})
                                     assert journal.settle(key)["action"]=="researched";checks+=1
                                     both("UPDATE crm_customer_intake SET evidence_json='[]' WHERE customer_id=?",(cid,))
+                                    # Original resolver/crawler/HTML and shared
+                                    # transport algorithms, not fabricated results.
+                                    from postgres_intake_research_transport import KEY
+                                    import prospect_public_source_crawler as PSC
+                                    import prospect_source_identity_resolver as RES
+                                    import prospect_website_research as WEB
+                                    import shared_business_transport as ST
+                                    import socket
+                                    def raw_transport(**channels):return {KEY:channels}
+                                    root_url="https://"+shared_host+"/"
+                                    homepage="<html><body><h1>Synthetic Film Polymer</h1><p>We manufacture polyethylene films for packaging. Office address: Istanbul, Turkey.</p></body></html>"
+                                    def reject_live(*a,**kw):raise AssertionError("Real external transport forbidden")
+                                    def check_raw_transport():
+                                        nonlocal checks
+                                        with patch.object(socket,"getaddrinfo",side_effect=reject_live) as dns,patch.object(WEB,"_default_fetch",side_effect=reject_live) as live,patch.object(ST,"fetch",side_effect=reject_live) as pinned,patch.object(WEB,"_render_official_page_in_ephemeral_browser",side_effect=reject_live) as browser,patch.object(RES.PWS,"search",side_effect=reject_live) as search:
+                                            claim=route_claim("intake_domain_alias_retry")
+                                            with shared_pool.transaction(read_only=True) as c:
+                                                request=original_request(IRResultPort(c),claim,"identity",False)
+                                            hits=[{"url":root_url,"title":"Synthetic Film Polymer - Official Website","description":"Synthetic Film Polymer manufactures plastic films in Turkey."},{"url":"https://indiamart.com/synthetic-film-polymer","title":"Synthetic Film Polymer directory"}]
+                                            queries=request["options"]["search_queries"]
+                                            inputs=raw_transport(search={q:hits for q in queries},html={root_url:homepage})
+                                            outcome=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"identity":inputs,"official":raw_transport(html={root_url:homepage})})
+                                            assert outcome["action"]=="researched" and outcome["executed"]==["identity","official"],outcome;checks+=1
+                                            with admin.transaction():
+                                                assert admin.execute("SELECT domain FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()[0]==shared_host;checks+=1
+                                                payload=json.loads(admin.execute("SELECT result_json FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0])
+                                                assert payload["domain_resolution_attempts"][0]["search_calls"] in range(1,len(queries)+1);checks+=1
+                                            claim=route_claim("v3_intake_country_recheck",domain=shared_host,country=None)
+                                            outcome=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"identity":raw_transport(html={root_url:homepage})})
+                                            assert outcome["action"]=="country_verified",outcome;checks+=1
+                                            with admin.transaction():
+                                                assert admin.execute("SELECT country FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()[0]=="土耳其";checks+=1
+                                            # Deep supplement follows genuine sitemap,
+                                            # then creates only a pending contact.
+                                            claim=route_claim("intake_gateway_sitemap_retry",domain=shared_host)
+                                            address="info@"+shared_host
+                                            sitemap="<urlset><url><loc>"+root_url+"contact.html</loc></url></urlset>"
+                                            docs={root_url:homepage,root_url+"robots.txt":"Sitemap: "+root_url+"sitemap.xml",root_url+"sitemap.xml":sitemap,root_url+"contact.html":"<html><body>Contact Synthetic Film Polymer: "+address+"</body></html>"}
+                                            outcome=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"official":raw_transport(html=docs)})
+                                            assert outcome["action"]=="researched" and outcome["created_contacts"]==1,outcome;checks+=1
+                                            with admin.transaction():
+                                                contact=admin.execute("SELECT email,verify_result FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                                assert tuple(contact)==(address,"待核验");checks+=1
+                                            both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                                            # Original localized footer recovery:
+                                            # imported hint alone is never proof.
+                                            claim=route_claim("official_rendered_footer_retry",domain=shared_host)
+                                            article=root_url+"en/company/about-us.html"
+                                            locale=root_url+"en/"
+                                            both("UPDATE crm_customer_intake SET official_contact_url=? WHERE customer_id=?",(article,cid))
+                                            both("INSERT INTO contacts(id,customer_id,email,source,verify_note,verify_result,is_do_not_send) VALUES('ir-render-fixture',?,'info@synthetic-film-polymer.com','External Agent API:fixture','external_agent_unverified_needs_research','待核验',1)",(cid,))
+                                            docs={article:homepage,root_url:homepage,locale:"<html><body><div id='footer'></div><script>renderFooterIntoDOM()</script></body></html>",root_url+"robots.txt":"User-agent: *\nDisallow: /"}
+                                            outcome=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"official":raw_transport(html=docs,rendered_html={locale:"<html><body><footer>Contact: "+address+"</footer></body></html>"})})
+                                            assert outcome["action"]=="researched",outcome;checks+=1
+                                            with admin.transaction():
+                                                row=admin.execute("SELECT source,verify_result,is_do_not_send FROM p3_prospect.contacts WHERE id='ir-render-fixture'").fetchone()
+                                                assert row[0].startswith("Agent官网研究") and tuple(row[1:])==("待核验",1),tuple(row);checks+=1
+                                            both("DELETE FROM contacts WHERE id='ir-render-fixture'")
+                                            both("UPDATE crm_customer_intake SET official_contact_url=NULL WHERE customer_id=?",(cid,))
+                                            # Raw standard transport failure -> original pinned fallback.
+                                            claim=route_claim("periodic_official_contact_refresh",domain=shared_host)
+                                            outcome=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"official":raw_transport(html={root_url:{"error":"TLS EOF"}},recovery_html={root_url:homepage})})
+                                            assert outcome["action"]=="researched",outcome;checks+=1
+                                            # Explicit missing response must not be
+                                            # counted as a normal crawler failure.
+                                            claim=route_claim("intake_gateway_sitemap_retry",domain=shared_host)
+                                            broken_key=journal.reserve(claim,"official",current=now)
+                                            journal.record(broken_key,raw_transport(html={root_url:homepage}))
+                                            try:journal.settle(broken_key)
+                                            except ValueError as exc:assert "Incomplete explicit synthetic transport" in str(exc);checks+=1
+                                            else:raise AssertionError("Missing transport accepted")
+                                            with admin.transaction():
+                                                assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]=="running";checks+=1
+                                            (journal.root/(broken_key+".json")).unlink()
+                                            # Original shared search receives actual
+                                            # explicit result rows, not fabricated hints.
+                                            claim,_=shared_claim_fixture()
+                                            with shared_pool.transaction(read_only=True) as c:
+                                                request=original_request(IRResultPort(c),claim,"identity",True)
+                                            from postgres_intake_research_receipt import original_request as project_request
+                                            phase=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"identity":raw_transport(search={q:[] for q in ["Synthetic Film Polymer Turkey","Synthetic Film Polymer official website"]})})
+                                            assert phase["action"]=="fixture_required" and phase["phase"]=="shared",phase;checks+=1
+                                            with shared_pool.transaction(read_only=True) as c:
+                                                plan=project_request(IRResultPort(c),claim,"shared",True)
+                                            rows=[{"url":url,"title":"Synthetic Film Polymer"} for url in originals]
+                                            outcome=execute_claim_isolated(shared_pool,claim,current=now,fixtures={"shared":raw_transport(search={q:rows for q in plan["search_queries"]},html=originals)})
+                                            assert outcome["action"]=="independent_business_ready",outcome;checks+=1
+                                            assert dns.call_count==live.call_count==pinned.call_count==browser.call_count==search.call_count==0;checks+=1
+                                    check_raw_transport()
                                 both("DELETE FROM discovery_source_registry WHERE id LIKE ?",("IR-SRC-%",))
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))
