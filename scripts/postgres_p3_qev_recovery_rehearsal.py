@@ -605,6 +605,32 @@ def run(admin,root,source):
                         AND verified_at IS NULL AND email_mx IS NULL AND email_status IS NULL
                         AND source LIKE 'Agent官网研究:https://%' AND EXISTS(SELECT 1 FROM p3_prospect.customers c
                             WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))""")
+                    admin.execute("""CREATE POLICY ir_result_fixture_identity ON p3_prospect.contacts FOR UPDATE TO p3_intake_research_result
+                        USING(EXISTS(SELECT 1 FROM p3_prospect.customers c WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))
+                        WITH CHECK(EXISTS(SELECT 1 FROM p3_prospect.customers c WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))""")
+                    admin.execute("CREATE ROLE p3_intake_source_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
+                    admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_intake_source_guard")
+                    admin.execute("GRANT SELECT(id,customer_id,email,source,verify_result,is_do_not_send,verify_note,notes),UPDATE(source,verify_note,notes,verified_at,email_mx) ON p3_prospect.contacts TO p3_intake_source_guard")
+                    admin.execute("GRANT SELECT(id,excluded,status,source_primary,exclude_reason,merged_into) ON p3_prospect.customers TO p3_intake_source_guard")
+                    admin.execute("GRANT SELECT(entity,entity_id,field,actor) ON p3_prospect.change_log TO p3_intake_source_guard")
+                    definer(admin,SCHEMA,"restore_intake_contact_source","ct text,cid text,addr text,prior text,new_source text,note text,append_note text","integer","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_intake_research_result' OR current_setting('transaction_read_only') <> 'off'
+                            OR current_setting('transaction_isolation') <> 'read committed'
+                            OR prior NOT LIKE 'External Agent API:%' OR new_source NOT LIKE 'Agent官网研究:https://%'
+                            OR note <> 'Agent官网研究候选；自动核验通过前禁止外发' THEN
+                            RAISE EXCEPTION 'invalid source recovery' USING ERRCODE='42501';
+                        END IF;
+                        UPDATE contacts t SET source=new_source,verify_note=note,notes=COALESCE(t.notes,'')||append_note,verified_at=NULL,email_mx=NULL
+                        WHERE t.id=ct AND t.customer_id=cid AND lower(t.email)=addr AND t.source=prior
+                        AND t.verify_result='待核验' AND t.is_do_not_send IN (0,1)
+                        AND t.verify_note='external_agent_unverified_needs_research'
+                        AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.excluded=1 AND c.status='待背调'
+                        AND c.source_primary='Customer Intake' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除' AND COALESCE(c.merged_into,'')='')
+                        AND NOT EXISTS(SELECT 1 FROM change_log l WHERE l.entity='contacts' AND l.entity_id=ct
+                        AND l.field IN ('is_do_not_send','verify_result','email') AND l.actor NOT IN ('system','agent','lanjing_research_verifier','lanjing_contact_dnd_reclass_v1'));
+                        GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed;
+                        END""","p3_intake_source_guard",(IR_RESULT_ROLE,))
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
                     install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE,intake_result_grantee=IR_RESULT_ROLE)
@@ -1066,14 +1092,10 @@ def run(admin,root,source):
                                 try:finish()
                                 except RuntimeError as exc:assert str(exc)=="Intake research selection superseded";checks+=1
                                 else:raise AssertionError("Duplicate settlement accepted")
-                                # Existing exact contact requires the original
-                                # historical/provenance mutation path, not a
-                                # silently simplified substitute.
+                                # Existing exact contact reuses original no-op and
+                                # provenance/identity branches without a new CON.
                                 both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
                                 pg,sq=parity_claim("claimed")
-                                try:finish()
-                                except PendingMigration as exc:assert "Existing contact" in str(exc);checks+=1
-                                else:raise AssertionError("Existing contact silently skipped")
                                 both("INSERT INTO crm_users(id,username,display_name,role) VALUES('usr_ir_changed','ir_changed_fixture','Fixture changed owner','sales')")
                                 both("UPDATE customers SET owner_user_id='usr_ir_changed' WHERE id=?",(cid,))
                                 try:finish()
@@ -1081,6 +1103,64 @@ def run(admin,root,source):
                                 else:raise AssertionError("Changed owner accepted")
                                 both("UPDATE customers SET owner_user_id='usr_recovery_fixture' WHERE id=?",(cid,))
                                 both("DELETE FROM crm_users WHERE id='usr_ir_changed'")
+                                assert finish()["created_contacts"]==0;checks+=1
+                                sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda site,products:deepcopy(raw),allow_official_referral=True,allow_intake_hold=True)
+                                IR._persist_official_result(local,sq,IR._valid_customer(local,cid),sq_result,[],current=now);local.commit()
+                                with admin.transaction():
+                                    assert admin.execute("SELECT count(*) FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()[0]==1;checks+=1
+                                    assert admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='contacts'").fetchone()[0]==counter_before+1;checks+=1
+                                # Original external-source exact mailbox recovery:
+                                # no permission/verified-state upgrade and no extra network.
+                                both("UPDATE contacts SET source='External Agent API:fixture',verify_note='external_agent_unverified_needs_research',is_do_not_send=1,email_mx=1,verified_at=?,notes='Original external clue' WHERE customer_id=?",(STAMP,cid))
+                                both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
+                                pg,sq=parity_claim("claimed")
+                                with patch.object(IRResultPort,"audit_row",side_effect=RuntimeError("fixture source audit rollback")):
+                                    try:finish()
+                                    except RuntimeError as exc:assert str(exc)=="fixture source audit rollback";checks+=1
+                                    else:raise AssertionError("Source changed without audit")
+                                with admin.transaction():
+                                    assert tuple(admin.execute("SELECT source,is_do_not_send,email_mx,verified_at FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone())==("External Agent API:fixture",1,1,STAMP);checks+=1
+                                assert finish()["created_contacts"]==0;checks+=1
+                                sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda site,products:deepcopy(raw),allow_official_referral=True,allow_intake_hold=True)
+                                IR._persist_official_result(local,sq,IR._valid_customer(local,cid),sq_result,[],current=now);local.commit()
+                                with admin.transaction():
+                                    fields="source,verify_note,is_do_not_send,verify_result,email_mx,verified_at,notes"
+                                    row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                    assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=?",(cid,)).fetchone());checks+=1
+                                    assert tuple(row[2:6])==(1,"待核验",None,None) and row[0].startswith("Agent官网研究:");checks+=1
+                                    assert json.loads(admin.execute("SELECT result_json FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()[0])["imported_mailbox_source_recovered"]==1;checks+=1
+                                # Human restriction prevents source recovery;
+                                # named identity evidence is independently
+                                # handled by the original same-mailbox rule.
+                                named="fixture.buyer@"+host
+                                both("UPDATE contacts SET email=?,name=NULL,role=NULL,role_class=NULL,email_type='unknown',source='External Agent API:fixture',verify_note='external_agent_unverified_needs_research' WHERE customer_id=?",(named,cid))
+                                both("INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) SELECT 'contacts',id,'is_do_not_send','0','1','web','fixture operator hold',? FROM contacts WHERE customer_id=?",(STAMP,cid))
+                                both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
+                                pg,sq=parity_claim("claimed")
+                                named_raw=deepcopy(raw)
+                                excerpt="Fixture Buyer · Purchasing Manager · "+named
+                                named_raw["pages"]=[{"url":"https://"+host+"/team","text":excerpt,"links":[]}]
+                                named_raw["contacts"]=[{"name":"Fixture Buyer","job_title":"Purchasing Manager","email":named,"source_url":"https://"+host+"/team","source_type":"company_team_page","source_text":excerpt,"role_type":"procurement","verification_status":"discovered"}]
+                                assert finish(named_raw)["created_contacts"]==0;checks+=1
+                                sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda site,products:deepcopy(named_raw),allow_official_referral=True,allow_intake_hold=True)
+                                IR._persist_official_result(local,sq,IR._valid_customer(local,cid),sq_result,[],current=now);local.commit()
+                                with admin.transaction():
+                                    fields="name,role,role_class,email_type,source,verify_result,is_do_not_send,verified_at,email_mx,notes"
+                                    row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                    assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=?",(cid,)).fetchone());checks+=1
+                                    assert tuple(row[:4])==("Fixture Buyer","Purchasing Manager","采购","named"),row;checks+=1
+                                    assert tuple(row[4:9])==("External Agent API:fixture","待核验",1,None,None);checks+=1
+                                    assert admin.execute("SELECT count(*) FROM p3_prospect.change_log l JOIN p3_prospect.contacts t ON l.entity_id=t.id WHERE t.customer_id=%s AND l.actor='crm_contact_research' AND l.field='name'",(cid,)).fetchone()[0]==1;checks+=1
+                                both("UPDATE contacts SET email=? WHERE customer_id=?",(buyer,cid))
+                                # Exact historical-contact branch still fails
+                                # closed until original cross-database MX gate.
+                                from lanjing_legacy_card_contact_sync import PREFIX as LEGACY_PREFIX,HOLD as LEGACY_HOLD
+                                both("UPDATE contacts SET source=?,verify_note=? WHERE customer_id=?",(LEGACY_PREFIX+"fixture",LEGACY_HOLD,cid))
+                                both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
+                                pg,sq=parity_claim("claimed")
+                                try:finish()
+                                except PendingMigration as exc:assert "Historical MX" in str(exc);checks+=1
+                                else:raise AssertionError("Unmigrated historical verification accepted")
                                 # Keep previously stored evidence after an
                                 # unsuccessful category supplement.
                                 both("UPDATE crm_intake_research_jobs SET status='retry',last_error='official_sector_catalogue_retry',due_at=? WHERE customer_id=?",(STAMP,cid))
@@ -1090,7 +1170,7 @@ def run(admin,root,source):
                                 with admin.transaction():
                                     row=admin.execute("SELECT status,last_error,result_json FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()
                                     assert row[0]=="done" and row[1].startswith("category_supplement_failed:") and json.loads(row[2])["official_evidence"]==1;checks+=1
-                                for stmt in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_research_jobs SET attempts=0","SELECT allocate_display_id('email_outbox')"):
+                                for stmt in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE contacts SET email_mx=1","UPDATE contacts SET verified_at='fixture'","UPDATE contacts SET verify_result='通过'","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_research_jobs SET attempts=0","SELECT allocate_display_id('email_outbox')"):
                                     try:
                                         with result_pool.transaction() as c:c.execute(stmt)
                                     except errors.InsufficientPrivilege:checks+=1
@@ -1100,6 +1180,7 @@ def run(admin,root,source):
                                         c.execute("INSERT INTO contacts(id,customer_id,source,verify_result,is_do_not_send,is_primary,is_fallback) VALUES('ir-invalid-write',%s,'Agent官网研究:https://fixture.invalid','通过',0,0,0)",(cid,))
                                 except errors.InsufficientPrivilege:checks+=1
                                 else:raise AssertionError("Verified insert permitted")
+                                both("DELETE FROM change_log WHERE entity='contacts' AND entity_id IN (SELECT id FROM contacts WHERE customer_id=?)",(cid,))
                                 both("DELETE FROM contacts WHERE customer_id=?",(cid,))
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 with admin.transaction():

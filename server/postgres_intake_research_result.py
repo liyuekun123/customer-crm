@@ -2,7 +2,7 @@
 
 Replays explicit synthetic crawler responses through the original contact
 parser and original report builder. No live crawler, DNS, MX, Provider,
-historical-contact mutations or production runtime authority.
+historical MX verification or production runtime authority.
 """
 from copy import deepcopy
 import os
@@ -19,11 +19,11 @@ CONTACT=",".join(dict.fromkeys((P["contacts"]+",phone,whatsapp,level,email_statu
 INSERT="id,customer_id,name,role,role_class,level,email,email_type,phone,whatsapp,email_status,is_primary,is_fallback,is_do_not_send,source,verified_at,email_mx,verify_result,verify_note,notes"
 GRANTS={
     "customers":{"SELECT":CUSTOMER,"UPDATE":"profile_md,updated_at"},
-    "contacts":{"SELECT":CONTACT,"INSERT":INSERT},
+    "contacts":{"SELECT":CONTACT,"INSERT":INSERT,"UPDATE":"name,role,role_class,email_type,notes"},
     "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,official_contact_url,evidence_json"},
     "crm_intake_research_jobs":{"SELECT":None,"UPDATE":"status,due_at,last_error,updated_at,result_json"},
     "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,next_attempt_at","UPDATE":"next_attempt_at"},
-    "change_log":{"SELECT":"entity,entity_id,field,actor"},
+    "change_log":{"SELECT":"entity,entity_id,field,actor","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
     "discovery_products":{"SELECT":P["discovery_products"]},
 }
 
@@ -72,10 +72,27 @@ class ResultPort(ClaimPort):
             JOIN customers cu ON cu.id=c.customer_id WHERE COALESCE(cu.merged_into,'')=''""").fetchall()
         return [dict(row) for row in rows if C._same_channel(dict(row),email=email,phone=phone,whatsapp=whatsapp)]
 
-    def existing_contact_requires_migration(self,matches):
-        # Preserve the original branch; it can change provenance or invoke
-        # historical verification, so it cannot be silently skipped.
-        raise PendingMigration("Existing contact research mutation not migrated")
+    def historical_verification_required(self):
+        raise PendingMigration("Historical MX verification dependencies not migrated")
+
+    def update_identity(self,old,changes):
+        if not changes or not set(changes)<=set(("name","role","role_class","email_type","notes")):
+            raise ValueError("Unexpected contact identity fields")
+        changed=self._query("UPDATE contacts SET "+",".join(k+"=%s" for k in changes)+
+            " WHERE id=%s AND customer_id=%s AND email IS NOT DISTINCT FROM %s",
+            *changes.values(),old["id"],old["customer_id"],old.get("email")).rowcount
+        if changed!=1:raise RuntimeError("Intake contact changed")
+
+    def restore_source(self,old,cid,email,source,note,append):
+        return self._query("SELECT restore_intake_contact_source(%s,%s,%s,%s,%s,%s,%s)",
+            old["id"],cid,email,old["source"],source,note,append).fetchone()[0]
+
+    def audit_row(self,record):
+        if record["entity"]!="contacts" or (record["actor"],record["field"]) not in {
+            ("lanjing_research_verifier","source"),*(("crm_contact_research",k) for k in ("name","role","role_class","email_type","notes"))}:
+            raise PermissionError("Unexpected Intake contact audit")
+        cols=GRANTS["change_log"]["INSERT"].split(",")
+        self._query("INSERT INTO change_log ("+",".join(cols)+") VALUES ("+",".join(["%s"]*len(cols))+")",*(record[k] for k in cols))
 
     def allocate_contact(self):
         return next_display_id(self.conn,"contacts")
@@ -132,7 +149,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current):
     with pool.transaction(read_only=True) as c:
         ResultPort(c)
         if missing_prerequisites(c,"intake_research_result"):raise PermissionError("Missing Intake result privileges")
-        for signature in ("lock_recovery_writer_facts()","allocate_display_id(text)"):
+        for signature in ("lock_recovery_writer_facts()","allocate_display_id(text)","restore_intake_contact_source(text,text,text,text,text,text,text)"):
             if not c.execute("SELECT has_function_privilege(current_user,%s,'EXECUTE')",("p3_prospect."+signature,)).fetchone()[0]:
                 raise PermissionError("Missing Intake result function")
     expected_customer=job["customer_snapshot"]
@@ -162,8 +179,6 @@ def settle_official_isolated(pool,job,*,fixture_pages,current):
         if any(customer[k]!=expected_customer[k] for k in fields):raise PendingMigration("Intake identity changed before result")
         if not customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","official_sector_catalogue_retry"):
             raise PendingMigration("Original special research branch not migrated")
-        if C._existing_unverified_company_mailboxes(c,customer,repository=port):
-            raise PendingMigration("Imported mailbox corroboration branch not migrated")
         result=C.research_customer_contacts(c,job["customer_id"],research_fn=replay,
             allow_official_referral=True,allow_intake_hold=True,repository=port)
         if missing:raise PendingMigration("Incomplete or invalid synthetic crawl")

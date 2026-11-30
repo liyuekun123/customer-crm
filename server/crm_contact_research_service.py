@@ -230,7 +230,7 @@ def _candidate_note(contact: dict) -> str:
 
 def _refresh_archived_contact_from_official_evidence(
     conn, customer: dict, matched: dict, *, email: str, source_url: str,
-    candidate: dict, verifier=None,
+    candidate: dict, verifier=None,repository=None,
 ) -> dict:
     """Upgrade only a historical machine-hold, with new official and MX evidence.
 
@@ -248,6 +248,7 @@ def _refresh_archived_contact_from_official_evidence(
     if (not _official_source_for_domain(source_url,customer.get("domain"))
             or _host(email.split("@")[-1])!=_host(customer.get("domain"))):
         return result
+    if repository:repository.historical_verification_required()
     try:
         from lanjing_country_release_service import has_owner_release
         from lanjing_initial_outreach_service import _restriction_errors
@@ -349,7 +350,7 @@ def _corroborated_first_party_page(research: dict, *, email: str,
 
 def _upgrade_imported_contact_with_official_proof(
     conn, customer: dict, matched: dict, *, email: str,
-    source_url: str, research: dict,
+    source_url: str, research: dict,repository=None,
 ) -> dict:
     """Upgrade third-party PROVENANCE, not send permission or verified state."""
     outcome={"contact_id":matched["id"],"source_recovered":False}
@@ -364,17 +365,18 @@ def _upgrade_imported_contact_with_official_proof(
                 research,email=email,source_url=source_url,
                 customer_domain=customer.get("domain"))):
         return outcome
-    if conn.execute(
+    if (repository.operator_restricted(matched['id']) if repository else conn.execute(
         """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=?
            AND field IN ('is_do_not_send','verify_result','email')
            AND actor NOT IN ('system','agent','lanjing_research_verifier','lanjing_contact_dnd_reclass_v1')
            LIMIT 1""",(matched["id"],)
-    ).fetchone():
+    ).fetchone()):
         return outcome
     # The stored third-party note remains for audit. The research source
     # changes only after an exact hit on independently fetched official HTML.
     new_source=f"{SOURCE_PREFIX}:{source_url}"
-    updated=conn.execute(
+    note="\\n官网独立复核确认公开了相同邮箱："+source_url+"；待CRM自动MX及历史禁联核验，仍不可发信。"
+    updated=repository.restore_source(matched,customer["id"],email,new_source,PENDING_VERIFY_NOTE,note) if repository else conn.execute(
         """UPDATE contacts SET source=?,verify_note=?,
            notes=COALESCE(notes,'') || ?,
            verified_at=NULL,email_mx=NULL
@@ -394,7 +396,7 @@ def _upgrade_imported_contact_with_official_proof(
             matched["source"],new_source,
             reason="外部线索邮箱在官网独立抓取页面出现；仅恢复一手来源，"
                    "保留待核验门禁，后续MX、禁联和人工审批另行执行",
-            actor="lanjing_research_verifier")
+            actor="lanjing_research_verifier",write_row=repository.audit_row if repository else None)
         outcome["source_recovered"]=True
     return outcome
 
@@ -458,7 +460,7 @@ _NONCOMMERCIAL_EMAIL_LOCAL = re.compile(
 )
 
 
-def _fill_official_identity(conn,old,candidate,source_url):
+def _fill_official_identity(conn,old,candidate,source_url,*,repository=None):
     from services import log_changes
     evidence=IDENTITY.candidate_identity(candidate)
     name=IDENTITY.person_name(candidate.get("name"))
@@ -484,11 +486,12 @@ def _fill_official_identity(conn,old,candidate,source_url):
     if old.get("email_type")!="named":changes["email_type"]="named"
     if not changes:return
     changes["notes"]=(str(old.get("notes") or "")+"\n【官网身份补全】"+source_url+"；"+excerpt[:500]).strip()
-    conn.execute("UPDATE contacts SET "+",".join(k+"=?" for k in changes)+" WHERE id=?",
+    if repository:repository.update_identity(old,changes)
+    else:conn.execute("UPDATE contacts SET "+",".join(k+"=?" for k in changes)+" WHERE id=?",
                  (*changes.values(),old["id"]))
     log_changes(conn,"contacts",old["id"],old,changes,
                 reason="精确官网同邮箱身份补全；不改变验证、禁联或发送权限",
-                actor="crm_contact_research")
+                actor="crm_contact_research",write_row=repository.audit_row if repository else None)
     
 def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains: set[str] | None = None,
                        allow_official_referral: bool = False, verifier=None,repository=None) -> dict:
@@ -574,15 +577,14 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
         if email:
             same_customer=[x for x in same_customer if _email(x.get("email"))==email]
         if same_customer:
-            if repository:repository.existing_contact_requires_migration(same_customer)
             for old in same_customer:
                 upgrade=_refresh_archived_contact_from_official_evidence(
                     conn,customer,old,email=email,source_url=source_url,
-                    candidate=candidate,verifier=verifier)
+                    candidate=candidate,verifier=verifier,repository=repository)
                 if upgrade.get("promoted"):promoted.append(upgrade)
                 provenance=_upgrade_imported_contact_with_official_proof(
                     conn,customer,old,email=email,source_url=source_url,
-                    research=research)
+                    research=research,repository=repository)
                 if provenance["source_recovered"]:
                     provenance_recovered.append(provenance)
                 prospect_source=_recover_prospect_homepage_mailbox_provenance(
@@ -591,7 +593,7 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                 if prospect_source['source_recovered']:
                     provenance_recovered.append(prospect_source)
                 if email and len(same_customer)==1:
-                    fresh=dict(conn.execute("SELECT * FROM contacts WHERE id=?",(old["id"],)).fetchone())
+                    fresh=dict(repository.contact(old["id"],customer["id"]) if repository else conn.execute("SELECT * FROM contacts WHERE id=?",(old["id"],)).fetchone())
                     if purpose:
                         from services import log_changes
                         note=_candidate_note(candidate)
@@ -600,12 +602,13 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                         if not fresh.get("role"):
                             changes["role"]="Non-procurement contact"
                         if any(fresh.get(k)!=v for k,v in changes.items()):
-                            conn.execute("UPDATE contacts SET "+",".join(k+"=?" for k in changes)+" WHERE id=? AND customer_id=?",
+                            if repository:repository.update_identity(fresh,changes)
+                            else:conn.execute("UPDATE contacts SET "+",".join(k+"=?" for k in changes)+" WHERE id=? AND customer_id=?",
                                          (*changes.values(),fresh["id"],customer["id"]))
                             log_changes(conn,"contacts",fresh["id"],fresh,changes,
-                                        reason="官网明确邮箱用途；保留投递核验及禁联状态",actor="crm_contact_research")
+                                        reason="官网明确邮箱用途；保留投递核验及禁联状态",actor="crm_contact_research",write_row=repository.audit_row if repository else None)
                     else:
-                        _fill_official_identity(conn,fresh,candidate,source_url)
+                        _fill_official_identity(conn,fresh,candidate,source_url,repository=repository)
             existing.append({
                 "contact_id": same_customer[0]["id"],
                 "email": email,

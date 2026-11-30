@@ -82,7 +82,7 @@ def log_change(
 def log_changes(
     conn, entity: str, entity_id: str, before: Dict, after: Dict,
     reason: Optional[str] = None, actor: str = "web",
-    *, worker_run_id: str | None = None, evidence: dict | None = None,
+    *, worker_run_id: str | None = None, evidence: dict | None = None,write_row=None,
 ) -> int:
     """按字段批量比对并记录，返回记录条数。"""
     n = 0
@@ -91,7 +91,7 @@ def log_changes(
         if (old or "") != (new or ""):
             log_change(
                 conn, entity, entity_id, k, old, new, reason, actor,
-                worker_run_id=worker_run_id, evidence=evidence,
+                worker_run_id=worker_run_id, evidence=evidence,write_row=write_row,
             )
             n += 1
     return n
