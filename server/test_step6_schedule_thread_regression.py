@@ -280,6 +280,52 @@ class Migrated4193ScheduleAndReplyTests(unittest.TestCase):
         self.assertTrue(held['outbound_parent_verified'])
         self.assertTrue(held['needs_attention_display'])
 
+    def test_reconciled_provider_delivery_is_real_parent_without_fake_smtp_ack(self):
+        import services as AUDIT
+        from multi_sales_original_approval_m634 import thread_errors
+        self.create_true_outbound_followup()
+        eid='EML-FAKE-PARENT'
+        original=dict(self.conn.execute("SELECT * FROM email_outbox WHERE id=?",(eid,)).fetchone())
+        mid=original["smtp_message_id"]
+        proof={"version":"hostinger-owner-delivery-reconcile-v1","provider":"Hostinger",
+               "provider_result":"delivered","owner_attested_same_message":True,
+               "smtp_final_250_observed":False,"sent_copy_in_imap_verified":True,
+               "delivered_at_beijing":original["sent_at"],"screenshot_sha256":"a"*64}
+        archive={"message_id":mid,"folder":"INBOX.Sent","uid":"42","verified_mime_sha256":"b"*64,
+                 "smtp_reinvoked":False,"verified_at":"2020-11-03T00:00:00+00:00"}
+        self.conn.execute("""INSERT INTO events(id,customer_id,contact_id,channel,direction,message_id,occurred_at_bj)
+             VALUES('EVT-SYN-PARENT','CUS-FAKE','CON-FAKE','email','out',?,'2020-11-02 09:25:00')""",(mid,))
+        self.conn.execute("""UPDATE email_outbox SET sales_owner_user_id='usr_alex',
+             mailbox_account_id='mail_alex_lanjing',transport_job_account_id='mail_alex_lanjing',
+             smtp_status='delivery_unknown',delivery_status='provider_delivered_correlated',
+             email_mcp_msgid=?,crm_event_id='EVT-SYN-PARENT',ai_metadata_json=? WHERE id=?""",
+             (mid,json.dumps({"provider_delivery_reconciliation":proof,"sent_archive_recovery":archive}),eid))
+        current=dict(self.conn.execute("SELECT * FROM email_outbox WHERE id=?",(eid,)).fetchone())
+        digest=EOS.compute_content_hash(current)
+        self.conn.execute("UPDATE email_outbox SET content_hash=?,approved_content_hash=? WHERE id=?",(digest,digest,eid))
+        AUDIT.log_change(self.conn,"email_outbox",eid,"provider_delivery_reconciliation",None,"provider_delivered_correlated",
+                         actor="hostinger_owner_log_reconciler",evidence=proof)
+        # No archive audit yet: metadata alone does not establish proof.
+        self.assertIsNone(PARENT.exact_parent(self.conn,self.f.row()))
+        AUDIT.log_change(self.conn,"email_outbox",eid,"archive_status","unverified","archived",
+                         actor="sent_archive_recovery",evidence=archive)
+        self.assertEqual(PARENT.exact_parent(self.conn,self.f.row())["id"],eid)
+        self.assertEqual(thread_errors(self.conn,self.f.row()),[])
+        self.assertTrue(next(x for x in VIEWS.approvals(self.conn,'usr_alex')['items'] if x['id']=='EML-FAKE')['outbound_parent_verified'])
+        for sql in (
+            "UPDATE email_outbox SET archive_status='failed' WHERE id='EML-FAKE-PARENT'",
+            "UPDATE email_outbox SET body_text='tampered' WHERE id='EML-FAKE-PARENT'",
+            "UPDATE events SET message_id='<other@example.test>' WHERE id='EVT-SYN-PARENT'",
+            "DELETE FROM change_log WHERE entity_id='EML-FAKE-PARENT' AND field='provider_delivery_reconciliation'",
+            "DELETE FROM change_log WHERE entity_id='EML-FAKE-PARENT' AND field='archive_status'",
+            "UPDATE email_outbox SET transport_job_account_id=NULL WHERE id='EML-FAKE-PARENT'"):
+            self.conn.execute("SAVEPOINT reject_reconciliation")
+            self.conn.execute(sql)
+            self.assertIsNone(PARENT.exact_parent(self.conn,self.f.row()),sql)
+            self.conn.execute("ROLLBACK TO SAVEPOINT reject_reconciliation")
+            self.conn.execute("RELEASE SAVEPOINT reject_reconciliation")
+        self.assertEqual(self.conn.execute("SELECT smtp_status FROM email_outbox WHERE id=?",(eid,)).fetchone()[0],"delivery_unknown")
+
     def test_wrong_parent_recipient_sender_or_missing_smtp_proof_rejected(self):
         self.create_true_outbound_followup()
         self.conn.execute("""INSERT INTO crm_users

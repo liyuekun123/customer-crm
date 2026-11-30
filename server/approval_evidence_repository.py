@@ -132,6 +132,8 @@ class EvidenceRepository:
                          str(r.get("source_text") or ""),re.I):
                 return True
         return False
+    def sent_reconciliation_audit(self,eid):
+        return self.execute(SENT_RECONCILIATION_AUDIT,eid=eid).fetchall()
     def parent_rows(self,mid,cid):return self.execute(PARENTS,mid=mid,cid=cid).fetchall()
     def inbound_parent(self,eid):return self.execute(INBOUND,eid=eid).fetchone()
     def alex_account(self,account):return self.execute(ALEX,account=account).fetchone()
@@ -185,6 +187,13 @@ for cid in (False,True):
             ("addr",)+(("cid",) if cid else ())+(("contact",) if contact else ()))
 CONTACT_REPLY=Statement("SELECT 1 FROM email_inbound WHERE customer_id=:cid AND lower(trim(from_addr))=:addr AND kind='reply' AND match_status='applied' AND received_at_bj IS NOT NULL LIMIT 1",
  "SELECT 1 FROM email_inbound WHERE customer_id=%(cid)s AND lower(trim(from_addr))=%(addr)s AND kind='reply' AND match_status='applied' AND received_at_bj IS NOT NULL LIMIT 1",("cid","addr"))
+SENT_RECONCILIATION_AUDIT=Statement(
+ """SELECT field,actor,new_value,evidence_json FROM change_log WHERE entity='email_outbox' AND entity_id=:eid AND
+ ((field='provider_delivery_reconciliation' AND actor='hostinger_owner_log_reconciler' AND new_value='provider_delivered_correlated') OR
+ (field='archive_status' AND actor='sent_archive_recovery' AND new_value='archived'))""",
+ """SELECT field,actor,new_value,evidence_json FROM change_log WHERE entity='email_outbox' AND entity_id=%(eid)s AND
+ ((field='provider_delivery_reconciliation' AND actor='hostinger_owner_log_reconciler' AND new_value='provider_delivered_correlated') OR
+ (field='archive_status' AND actor='sent_archive_recovery' AND new_value='archived'))""",("eid",))
 PARENTS=Statement("SELECT * FROM email_outbox WHERE smtp_message_id=:mid AND customer_id=:cid",
  "SELECT * FROM email_outbox WHERE smtp_message_id=%(mid)s AND customer_id=%(cid)s",("mid","cid"))
 INBOUND=Statement("SELECT * FROM email_inbound WHERE id=:eid","SELECT * FROM email_inbound WHERE id=%(eid)s",("eid",))
