@@ -253,7 +253,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None):
         customer=dict(customer)
         fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
         if any(customer[k]!=expected_customer[k] for k in fields):raise PendingMigration("Intake identity changed before result")
-        if not customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","official_sector_catalogue_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry"):
+        if not customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","official_sector_catalogue_retry","intake_domain_country_conflict_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry"):
             raise PendingMigration("Original special research branch not migrated")
         result=C.research_customer_contacts(c,job["customer_id"],research_fn=replay,
             allow_official_referral=True,allow_intake_hold=True,repository=port)
@@ -313,7 +313,7 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current):
                 reason="country-only research; existing original evidence retained",actor="lanjing_intake_research_worker",write_row=port.audit_row)
             if geo["ok"]:port.wake_trial(job["customer_id"],R.now_str())
             return {"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}
-        if customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry"):
+        if customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","intake_domain_country_conflict_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry"):
             raise PendingMigration("Original domain strategy not migrated")
         SV.log_change(c,"crm_intake_research_jobs",job["id"],"domain_resolution_started",None,R.now_str(),
             reason="记录本轮官网核验开始时间，用于识别研究执行期间到达的新来源证据",actor="lanjing_intake_research_worker",write_row=port.audit_row)

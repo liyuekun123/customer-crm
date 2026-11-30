@@ -281,7 +281,7 @@ def _blocked_country_conflict_hosts(conn,cid: str,*,repository=None) -> list[str
         for row in rows if row["old_value"]))
 
 
-def requeue_wrong_country_official_domains(conn, *, limit=3):
+def requeue_wrong_country_official_domains(conn, *, limit=3,repository=None):
     """One-shot correction of *worker-chosen* cross-country same-name sites.
 
     Read only the saved first-party snippets from the autonomous research
@@ -292,8 +292,9 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
     remains in the historical profile (visibly invalidated) and change log.
     No human-supplied site, reply, draft or other customer state is touched.
     """
+    if repository is not None and repository.conn is not conn:raise ValueError('Intake recovery connection mismatch')
     import prospect_source_identity_resolver as RESOLVER
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_wrong_country_official_domains_0",(INTAKE.HOLD,REPORT_MARKER,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT c.id,c.name,c.country,c.domain,c.profile_md,
                   j.id job_id,j.result_json
            FROM customers c JOIN crm_intake_research_jobs j
@@ -323,15 +324,15 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
                    AND l.field='country_identity_conflict_autorepair')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,REPORT_MARKER,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         cid,domain=row["id"],str(row["domain"] or "").strip().lower()
-        last=conn.execute(
+        last=(repository.recovery_query("requeue_wrong_country_official_domains_1",(cid,)) if repository else conn.execute(
             """SELECT actor,new_value FROM change_log
                WHERE entity='customers' AND entity_id=?
                  AND field='domain' ORDER BY id DESC LIMIT 1""",
-            (cid,)).fetchone()
+            (cid,))).fetchone()
         if (not last or last["actor"]!="lanjing_intake_research_worker"
                 or str(last["new_value"] or "").strip().lower()!=domain):
             continue
@@ -355,29 +356,29 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
         invalidated=str(row["profile_md"]).replace(
             REPORT_MARKER,INVALIDATED_COUNTRY_REPORT_MARKER,1)
         stamp=now_str()
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_wrong_country_official_domains_2",(invalidated,stamp,cid,domain,INTAKE.HOLD)) if repository else conn.execute(
             """UPDATE customers SET domain=NULL,profile_md=?,updated_at=?
                WHERE id=? AND domain=? AND excluded=1
                  AND status='待背调' AND source_primary='Customer Intake'
                  AND exclude_reason=? AND IFNULL(merged_into,'')=''""",
             (invalidated,stamp,cid,domain,INTAKE.HOLD)
-        ).rowcount
+        )).rowcount
         if not updated:
             continue
-        conn.execute(
+        (repository.recovery_query("requeue_wrong_country_official_domains_3",(stamp,stamp,row["job_id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='intake_domain_country_conflict_retry',updated_at=?
                WHERE id=? AND status='done'""",
-            (stamp,stamp,row["job_id"]))
-        conn.execute(
+            (stamp,stamp,row["job_id"])))
+        (repository.recovery_query("requeue_wrong_country_official_domains_4",(stamp,stamp,cid)) if repository else conn.execute(
             """UPDATE crm_intake_trial_jobs SET
                stage='auto_deferred_no_domain',
                last_error='company_category_not_established',
                next_attempt_at=?,updated_at=?
                WHERE customer_id=? AND stage='needs_human'
                  AND outbox_id IS NULL""",
-            (stamp,stamp,cid))
+            (stamp,stamp,cid)))
         import services as SV
         SV.log_change(
             conn,"customers",cid,"domain",domain,None,
@@ -386,7 +387,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
                     +str(mismatch["site_country"])
                     +"; original research retained as invalidated audit; "
                     "company website must be reverified autonomously"),
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         SV.log_change(
             conn,"crm_intake_research_jobs",row["job_id"],
             "country_identity_conflict_autorepair",domain,
@@ -394,7 +395,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
             reason="原Worker误将跨国英文同名公司认作官网；仅自动纠正尚无联系人/"
                    "邮件且为系统自行识别的软暂挂客户。保留失败记录与次数，"
                    "禁止沿用错误网站，重新核验目标国家企业；不能自动发送。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(cid)
     return recovered
 

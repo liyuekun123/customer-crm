@@ -1,6 +1,7 @@
 """Isolated original Intake research scheduling/claim/failure persistence.
 
-No research transport, no customer/contact writes and no send authority.
+No research transport, contact writes or send authority.
+Only original worker-owned domain invalidation writes customer identity.
 The historical recovery-strategy sweep and actual research execution are
 separate dependencies, not implied by this claim interface.
 """
@@ -12,14 +13,14 @@ import customer_intake as INTAKE
 ROLE="p3_intake_research_claim"
 CUSTOMER="id,name,domain,country,tz,owner_user_id,source_primary,excluded,status,exclude_reason,merged_into,updated_at"
 GRANTS={
-    "customers":{"SELECT":CUSTOMER+",profile_md"},
+    "customers":{"SELECT":CUSTOMER+",profile_md,notes,stop_reason,stop_note","UPDATE":"domain,profile_md,updated_at"},
     "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,notes,source,evidence_json"},
     "crm_intake_research_jobs":{"SELECT":None,"INSERT":"id,intake_id,customer_id,status,due_at,created_at,updated_at",
         "UPDATE":"status,due_at,last_error,updated_at,attempts"},
     "email_outbox":{"SELECT":"customer_id,status,approved_at,sent_at,scheduled_at,smtp_message_id"},
-    "change_log":{"SELECT":"entity,entity_id,field,actor,reason,changed_at","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
+    "change_log":{"SELECT":"id,entity,entity_id,field,actor,reason,changed_at,new_value,old_value","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
     "contacts":{"SELECT":"id,customer_id,email,source,notes,verify_note,verify_result,is_do_not_send,email_mx"},
-    "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,last_error,outbox_id,next_attempt_at,updated_at","UPDATE":"stage,next_attempt_at,updated_at"},
+    "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,last_error,outbox_id,next_attempt_at,updated_at","UPDATE":"stage,last_error,next_attempt_at,updated_at"},
 }
 
 class ClaimPort:
@@ -51,10 +52,40 @@ class ClaimPort:
 
     def recovery_audit(self,record):
         from postgres_intake_recovery_queries import AUDIT_FIELDS
-        if record["entity"]!="crm_intake_research_jobs" or record["actor"]!="lanjing_intake_research_worker" or record["field"] not in AUDIT_FIELDS:
+        allowed=(record["entity"]=="crm_intake_research_jobs" and record["actor"]=="lanjing_intake_research_worker" and record["field"] in AUDIT_FIELDS)
+        allowed=allowed or (record["entity"]=="customers" and record["actor"]=="lanjing_intake_research_worker" and record["field"]=="domain" and str(record["reason"]).startswith("country_identity_conflict_autorepair:"))
+        allowed=allowed or (record["entity"]=="crm_intake_research_jobs" and record["actor"]=="shared_business_evidence_v1" and record["field"]=="shared_business_recovery_queued")
+        if not allowed:
             raise PermissionError("Unexpected Intake recovery audit")
         cols=GRANTS["change_log"]["INSERT"].split(",")
         self._query("INSERT INTO change_log ("+",".join(cols)+") VALUES ("+",".join(["%s"]*len(cols))+")",*(record[k] for k in cols))
+
+    def entry(self,cid):
+        row=self._query("""SELECT c.id,c.notes,c.stop_reason,c.stop_note,i.created_at AS intake_created_at
+            FROM customers c JOIN crm_customer_intake i ON i.customer_id=c.id AND i.status='created_hold'
+            WHERE c.id=%s AND c.excluded=1 AND c.status='待背调' AND c.exclude_reason=%s
+            AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+            ORDER BY i.created_at NULLS FIRST LIMIT 1""",cid,INTAKE.HOLD).fetchone()
+        return dict(row) if row else None
+
+    def shared_waiting(self,marker):
+        return self._query("SELECT count(*) FROM crm_intake_research_jobs WHERE status IN ('retry','running') AND last_error=%s",marker).fetchone()[0]
+
+    def shared_queue_rows(self,hold,actor,limit):
+        return self._query("""SELECT r.id,r.customer_id,r.last_error,r.status,c.domain,c.country
+            FROM crm_intake_research_jobs r JOIN customers c ON c.id=r.customer_id
+            JOIN crm_intake_trial_jobs j ON j.customer_id=c.id
+            WHERE c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
+              AND c.exclude_reason=%s AND COALESCE(c.merged_into,'')='' AND j.outbox_id IS NULL
+              AND j.stage='category_evidence_waiting' AND trim(COALESCE(c.country,''))<>''
+              AND r.status IN ('needs_human','auto_deferred','evidence_exhausted')
+              AND NOT EXISTS(SELECT 1 FROM change_log l WHERE l.entity='crm_intake_research_jobs'
+                  AND l.entity_id=r.id AND l.field='shared_business_recovery_queued' AND l.actor=%s)
+            ORDER BY CASE WHEN lower(COALESCE(r.last_error,'')) LIKE '%%ssl%%' OR lower(COALESCE(r.last_error,'')) LIKE '%%tls%%' OR lower(COALESCE(r.last_error,'')) LIKE '%%certificate%%' THEN 0 ELSE 1 END,r.updated_at NULLS FIRST,r.id COLLATE "C" LIMIT %s""",hold,actor,limit).fetchall()
+
+    def shared_queue_row(self,row,stamp,marker):
+        return self._query("""UPDATE crm_intake_research_jobs SET status='retry',due_at=%s,last_error=%s,updated_at=%s
+            WHERE id=%s AND status=%s""",stamp,marker,stamp,row["id"],row["status"]).rowcount
 
     def domain_history(self,cid):
         return self._query("SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=%s",cid).fetchone()
@@ -179,9 +210,7 @@ def settle_failure_isolated(pool,job,reason,*,current):
         return R._mark_failure(c,job,reason,current=current,repository=port)
 
 def recover_strategies_isolated(pool,*,current):
-    """Run only the migrated subset in original relative order.
-    Do not claim this is the complete startup recovery sweep.
-    """
+    """Original historical strategy sweep, without actual research execution."""
     _preflight(pool)
     if R.SCOPE.active_company()!="LANJING":raise PermissionError("Wrong company")
     from postgres_writer_consistency import acquire
@@ -190,3 +219,24 @@ def recover_strategies_isolated(pool,*,current):
         acquire(c)
         port=ClaimPort(c)
         return {name:getattr(R,name)(c,repository=port,**({"current":current} if name in ("requeue_periodic_domain_refresh","requeue_automatic_contact_refresh") else {})) for name in STRATEGIES}
+
+
+def startup_and_claim_isolated(pool,*,current):
+    """Original startup scan + shared queue, commit, then claim; no transport."""
+    _preflight(pool)
+    if R.SCOPE.active_company()!="LANJING":return {"action":"wrong_company","enqueued":0}
+    from postgres_writer_consistency import acquire
+    from postgres_intake_recovery_queries import STRATEGIES
+    import shared_business_evidence as SHARED
+    with pool.transaction() as c:
+        acquire(c)
+        port=ClaimPort(c)
+        stamp,created=R._prepare_due(c,current,repository=port)
+        recovered={name:getattr(R,name)(c,repository=port,**({"current":current} if name in ("requeue_periodic_domain_refresh","requeue_automatic_contact_refresh") else {})) for name in STRATEGIES}
+        shared=SHARED.queue_intake(c,limit=3,now=stamp,repository=port)
+    with pool.transaction() as c:
+        acquire(c)
+        port=ClaimPort(c)
+        found=R._select_due(c,stamp,repository=port)
+        job=R._claim_due(c,found,repository=port) if found else None
+        return {"action":"claimed" if job else "cancelled" if found else "idle","enqueued":created,"recovered":recovered,"shared":shared,"job":job}

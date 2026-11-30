@@ -285,17 +285,18 @@ def record(conn,customer,result):
            "publisher_review_candidates":result.get("publisher_review_candidates",[])[:2]}
     SV.log_change(conn,"customers",customer["id"],FIELD,None,stamp+":"+str(result.get("reason")),reason="fetched public independent originals; not purchase/mailbox proof",actor=ACTOR,evidence=proof)
 
-def queue_intake(conn,*,limit=3,now=None):
+def queue_intake(conn,*,limit=3,now=None,repository=None):
     """At most three terminal gaps per normal Intake cycle. Audit one attempt
     per version/job. No reset of prior attempts or silent replacement of proof.
     Existing ready jobs and country/category-only recovery keep their lanes."""
+    if repository is not None and repository.conn is not conn:raise ValueError('Intake shared queue connection mismatch')
     if not enabled():return []
     import customer_intake as I
     now=now or now_str()
-    waiting=conn.execute("SELECT count(*) FROM crm_intake_research_jobs WHERE status IN ('retry','running') AND last_error=?",(QUEUED,)).fetchone()[0]
+    waiting=repository.shared_waiting(QUEUED) if repository else conn.execute("SELECT count(*) FROM crm_intake_research_jobs WHERE status IN ('retry','running') AND last_error=?",(QUEUED,)).fetchone()[0]
     limit=min(limit,max(0,6-waiting))
     if not limit:return []
-    rows=conn.execute("""SELECT r.id,r.customer_id,r.last_error,r.status,c.domain,c.country
+    rows=repository.shared_queue_rows(I.HOLD,ACTOR,limit*8) if repository else conn.execute("""SELECT r.id,r.customer_id,r.last_error,r.status,c.domain,c.country
         FROM crm_intake_research_jobs r JOIN customers c ON c.id=r.customer_id
         JOIN crm_intake_trial_jobs j ON j.customer_id=c.id
         WHERE c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
@@ -309,12 +310,12 @@ def queue_intake(conn,*,limit=3,now=None):
     from lanjing_intake_dependency_recovery import _soft_customer
     for r in rows:
         if len(queued)>=limit:break
-        if not r["country"] or not _soft_customer(conn,r["customer_id"]):continue
-        n=conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,last_error=?,updated_at=?
+        if not r["country"] or not _soft_customer(conn,r["customer_id"],repository=repository):continue
+        n=repository.shared_queue_row(r,now,QUEUED) if repository else conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,last_error=?,updated_at=?
             WHERE id=? AND status=?""",(now,QUEUED,now,r["id"],r["status"])).rowcount
         if n:
             SV.log_change(conn,"crm_intake_research_jobs",r["id"],"shared_business_recovery_queued",r["status"],QUEUED,
-                reason="one bounded shared transport / independent originals pass",actor=ACTOR,evidence={"prior_error":str(r["last_error"] or "")[:450],"customer_id":r["customer_id"]})
+                reason="one bounded shared transport / independent originals pass",actor=ACTOR,evidence={"prior_error":str(r["last_error"] or "")[:450],"customer_id":r["customer_id"]},write_row=repository.recovery_audit if repository else None)
             queued.append(r["customer_id"])
     return queued
 

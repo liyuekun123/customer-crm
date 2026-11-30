@@ -925,3 +925,54 @@ QUERIES.update({
                WHERE id=%s AND status='done'
                  AND COALESCE((CASE WHEN pg_input_is_valid(result_json,'jsonb') THEN 1 ELSE 0 END),0)=0""",
 })
+
+STRATEGIES=('requeue_wrong_country_official_domains',)+STRATEGIES
+AUDIT_FIELDS= AUDIT_FIELDS | frozenset(('country_identity_conflict_autorepair',))
+QUERIES.update({
+    'requeue_wrong_country_official_domains_0': """SELECT c.id,c.name,c.country,c.domain,c.profile_md,
+                  j.id job_id,j.result_json
+           FROM customers c JOIN crm_intake_research_jobs j
+             ON j.customer_id=c.id
+           JOIN crm_intake_trial_jobs t ON t.customer_id=c.id
+           WHERE c.excluded=1 AND c.status='待背调'
+             AND c.source_primary='Customer Intake'
+             AND c.exclude_reason=%s
+             AND COALESCE(c.merged_into,'')=''
+             AND COALESCE(trim(c.domain),'')<>''
+             AND j.status='done'
+             AND pg_input_is_valid(j.result_json,'jsonb')
+             AND COALESCE((substring((CASE WHEN pg_input_is_valid(j.result_json,'jsonb') THEN j.result_json::jsonb END)->>'official_evidence' from '^[[:space:]]*[+-]?[0-9]+'))::numeric,0)>0
+             AND t.stage='needs_human'
+             AND t.last_error='company_category_not_established'
+             AND t.outbox_id IS NULL
+             AND strpos(COALESCE(c.profile_md,''),%s)>0
+             AND NOT EXISTS(
+                 SELECT 1 FROM contacts x WHERE x.customer_id=c.id)
+             AND NOT EXISTS(
+                 SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id)
+             AND NOT EXISTS(
+                 SELECT 1 FROM change_log l
+                 WHERE l.entity='crm_intake_research_jobs'
+                   AND l.entity_id=j.id
+                   AND l.field='country_identity_conflict_autorepair')
+           ORDER BY j.updated_at NULLS FIRST,j.id COLLATE "C" LIMIT %s""",
+    'requeue_wrong_country_official_domains_1': """SELECT actor,new_value FROM change_log
+               WHERE entity='customers' AND entity_id=%s
+                 AND field='domain' ORDER BY id DESC LIMIT 1""",
+    'requeue_wrong_country_official_domains_2': """UPDATE customers SET domain=NULL,profile_md=%s,updated_at=%s
+               WHERE id=%s AND domain=%s AND excluded=1
+                 AND status='待背调' AND source_primary='Customer Intake'
+                 AND exclude_reason=%s AND COALESCE(merged_into,'')=''
+                 AND NOT EXISTS(SELECT 1 FROM contacts x WHERE x.customer_id=customers.id)
+                 AND NOT EXISTS(SELECT 1 FROM email_outbox m WHERE m.customer_id=customers.id)""",
+    'requeue_wrong_country_official_domains_3': """UPDATE crm_intake_research_jobs SET
+               status='retry',due_at=%s,
+               last_error='intake_domain_country_conflict_retry',updated_at=%s
+               WHERE id=%s AND status='done'""",
+    'requeue_wrong_country_official_domains_4': """UPDATE crm_intake_trial_jobs SET
+               stage='auto_deferred_no_domain',
+               last_error='company_category_not_established',
+               next_attempt_at=%s,updated_at=%s
+               WHERE customer_id=%s AND stage='needs_human'
+                 AND outbox_id IS NULL""",
+})

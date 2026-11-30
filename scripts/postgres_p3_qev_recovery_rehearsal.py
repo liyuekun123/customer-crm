@@ -1471,6 +1471,100 @@ def run(admin,root,source):
                             both("DELETE FROM contacts WHERE id='ir-recovery-json'")
                             both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                             both("DELETE FROM change_log WHERE entity_id=?",(recovery_jid,))
+                            # Final original cross-country recovery. The original
+                            # resolver must see foreign first-party legal identity.
+                            conflict_domain="synthetic-example.jp"
+                            conflict_profile="Original retained notes\n\n"+IR.REPORT_MARKER+"\n任务："+recovery_jid+"；官网调查摘要：\n- https://synthetic-example.jp/：FAKE MB LTD 株式会社 東京都千代田区 会社概要 化粧品製造\n"
+                            conflict_payload={"official_evidence":2,"official_findings":[{"site":conflict_domain,"company_type":None,"application_keywords":[],"product_matches":[],"pages_read":3}]}
+                            both("UPDATE customers SET domain=?,profile_md=?,country='South Korea' WHERE id=?",(conflict_domain,conflict_profile,cid))
+                            both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,last_error,next_attempt_at,updated_at) VALUES(?,'needs_human','company_category_not_established',?,?)",(cid,future,STAMP))
+                            recovery_seed("done",None,2,conflict_payload)
+                            def conflict_audit(actor):
+                                both("INSERT INTO change_log(entity,entity_id,field,new_value,actor,reason,changed_at) VALUES('customers',?,'domain',?,?,'fixture original domain',?)",(cid,conflict_domain,actor,STAMP))
+                            conflict_audit("web")
+                            checks+=recover_one("requeue_wrong_country_official_domains",[])
+                            conflict_audit("lanjing_intake_research_worker")
+                            both("INSERT INTO contacts(id,customer_id,email,source) VALUES('ir-conflict-contact',?,'fake@synthetic-example.jp','External Agent API:fixture')",(cid,))
+                            checks+=recover_one("requeue_wrong_country_official_domains",[])
+                            both("DELETE FROM contacts WHERE id='ir-conflict-contact'")
+                            both("INSERT INTO email_outbox(id,customer_id,to_addr,status) VALUES('ir-conflict-draft',?,'fixture@example.invalid','awaiting_approval')",(cid,))
+                            checks+=recover_one("requeue_wrong_country_official_domains",[])
+                            both("DELETE FROM email_outbox WHERE id='ir-conflict-draft'")
+                            with patch.object(IRPort,"recovery_audit",side_effect=RuntimeError("fixture domain conflict audit rollback")):
+                                try:
+                                    with ir_pool.transaction() as c:
+                                        fact_fence(c)
+                                        IR.requeue_wrong_country_official_domains(c,repository=IRPort(c))
+                                except RuntimeError as exc:assert str(exc)=="fixture domain conflict audit rollback";checks+=1
+                                else:raise AssertionError("Domain correction without audit committed")
+                            with admin.transaction():
+                                assert tuple(admin.execute("SELECT domain,profile_md FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone())==(conflict_domain,conflict_profile);checks+=1
+                                assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]=="done";checks+=1
+                            checks+=recover_one("requeue_wrong_country_official_domains",[cid])
+                            checks+=recover_one("requeue_wrong_country_official_domains",[])
+                            with admin.transaction():
+                                fields="domain,profile_md,country,excluded,status"
+                                cr=admin.execute("SELECT "+fields+" FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()
+                                assert tuple(cr)==tuple(local.execute("SELECT "+fields+" FROM customers WHERE id=?",(cid,)).fetchone());checks+=1
+                                assert cr[0] is None and IR.INVALIDATED_COUNTRY_REPORT_MARKER in cr[1] and IR.REPORT_MARKER not in cr[1] and "東京都" in cr[1] and cr[2:]==("South Korea",1,"待背调");checks+=1
+                                assert tuple(admin.execute("SELECT stage,last_error FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(cid,)).fetchone())==("auto_deferred_no_domain","company_category_not_established");checks+=1
+                                assert admin.execute("SELECT attempts FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]==2;checks+=1
+                                assert admin.execute("SELECT old_value FROM p3_prospect.change_log WHERE entity_id=%s AND field='domain' ORDER BY id DESC LIMIT 1",(cid,)).fetchone()[0]==conflict_domain;checks+=1
+                            # Original shared queue priority, bounded waiting
+                            # capacity, hard stops and original claim order.
+                            import shared_business_evidence as IRSHARED
+                            from postgres_intake_research_claim import startup_and_claim_isolated
+                            both("UPDATE crm_intake_trial_jobs SET stage='category_evidence_waiting',last_error='insufficient_verified_business_category' WHERE customer_id=?",(cid,))
+                            recovery_seed("needs_human","SSL EOF",3)
+                            def shared_run(expected):
+                                with ir_pool.transaction() as c:
+                                    fact_fence(c)
+                                    got=IRSHARED.queue_intake(c,now=STAMP,repository=IRPort(c))
+                                want=IRSHARED.queue_intake(local,now=STAMP);local.commit()
+                                assert got==want==expected,(got,want,expected)
+                            with patch.dict(os.environ,{"CRM_SHARED_EVIDENCE_RECOVERY_V1":"0"}):
+                                shared_run([]);checks+=1
+                            with patch.dict(os.environ,{"CRM_SHARED_EVIDENCE_RECOVERY_V1":"1"}):
+                                both("UPDATE customers SET stop_reason='fixture stop' WHERE id=?",(cid,))
+                                shared_run([]);checks+=1
+                                both("UPDATE customers SET stop_reason=NULL WHERE id=?",(cid,))
+                                with patch.object(IRPort,"recovery_audit",side_effect=RuntimeError("fixture shared audit rollback")):
+                                    try:
+                                        with ir_pool.transaction() as c:
+                                            fact_fence(c)
+                                            IRSHARED.queue_intake(c,now=STAMP,repository=IRPort(c))
+                                    except RuntimeError as exc:assert str(exc)=="fixture shared audit rollback";checks+=1
+                                    else:raise AssertionError("Shared queue audit failure committed")
+                                with admin.transaction():
+                                    assert tuple(admin.execute("SELECT status,attempts,last_error FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone())==("needs_human",3,"SSL EOF");checks+=1
+                                # Other synthetic jobs provide the existing waiting
+                                # count, including retry and running rows.
+                                for n in ("priority","retry","stale","exhausted","bad-date"):
+                                    both("UPDATE crm_intake_research_jobs SET status='retry',last_error=?,due_at=? WHERE customer_id=?",(IRSHARED.QUEUED,future,"ir-claim-"+n))
+                                both("UPDATE crm_intake_research_jobs SET status='running',last_error=?,updated_at=? WHERE customer_id='ir-claim-shared'",(IRSHARED.QUEUED,STAMP))
+                                shared_run([]);checks+=1
+                                both("UPDATE crm_intake_research_jobs SET status='done' WHERE customer_id='ir-claim-shared'")
+                                shared_run([cid]);checks+=1
+                                shared_run([]);checks+=1
+                                with admin.transaction():
+                                    assert tuple(admin.execute("SELECT status,attempts,last_error FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone())==("retry",3,IRSHARED.QUEUED);checks+=1
+                                    pg_audit=admin.execute("SELECT field,actor,reason,evidence_json FROM p3_prospect.change_log WHERE entity_id=%s AND field='shared_business_recovery_queued'",(recovery_jid,)).fetchone()
+                                    assert tuple(pg_audit)==tuple(local.execute("SELECT field,actor,reason,evidence_json FROM change_log WHERE entity_id=? AND field='shared_business_recovery_queued'",(recovery_jid,)).fetchone());checks+=1
+                                # Complete original startup sweep then claim,
+                                # with fixed explicit decision clock and no IO.
+                                both("UPDATE crm_intake_research_jobs SET status='done' WHERE customer_id<>? AND customer_id LIKE ?",(cid,"ir-claim-%"))
+                                pg_start=startup_and_claim_isolated(ir_pool,current=now)
+                                stamp,created=IR._prepare_due(local,now)
+                                sq_recovered={name:getattr(IR,name)(local,**({"current":now} if name in ("requeue_periodic_domain_refresh","requeue_automatic_contact_refresh") else {})) for name in STRATEGIES}
+                                sq_shared=IRSHARED.queue_intake(local,now=stamp);local.commit()
+                                found=IR._select_due(local,stamp)
+                                sq_claim=IR._claim_due(local,found) if found else None;local.commit()
+                                assert len(STRATEGIES)==31 and pg_start["recovered"]==sq_recovered and pg_start["shared"]==sq_shared and pg_start["enqueued"]==created;checks+=1
+                                assert pg_start["action"]=="claimed" and pg_start["job"]["id"]==sq_claim["id"]==recovery_jid and pg_start["job"]["attempts"]==sq_claim["attempts"]==4;checks+=1
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                            both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                            both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))
                             # Delete only synthetic fixtures before later tests.
                             both("DELETE FROM email_outbox WHERE id='ir-priority-draft'")
                             both("DELETE FROM crm_intake_research_jobs WHERE customer_id LIKE ?",("ir-claim-%",))
