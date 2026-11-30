@@ -23,6 +23,9 @@ def run_isolated(pool, *, configured_path, transport, mx_resolver, limit=4, only
             raise PermissionError("Missing isolated QEV worker privileges")
     replay_intents(pool,configured_path=root)
     with pool.worker_session() as session:
+        from postgres_qev_receipt import ReceiptStore
+        journal=ReceiptStore(pool,session)
+        journal.replay()
         with session.transaction() as conn:
             repo=QEVRepository(conn,dialect="postgresql")
             repo.admission_lock()
@@ -30,6 +33,6 @@ def run_isolated(pool, *, configured_path, transport, mx_resolver, limit=4, only
             seeded=Q._seed_existing_pending(conn,limit=30,repo=repo,
                 admit=lambda addr:_replay_gate(conn,addr,None,None,repo=repo,evidence=evidence,root=root)) if Q.required() else 0
         return Q._run_worker_loop(session.transaction,
-            lambda addr:Q._mx_session_phase(session,addr,resolver=mx_resolver),
+            lambda addr,stamp:Q._mx_session_phase(session,addr,resolver=mx_resolver,claim_stamp=stamp),
             seeded=seeded,limit=limit,targeted=targeted,key="synthetic-only",
-            transport=transport,dialect="postgresql",evidence_factory=QEVEvidence)
+            transport=transport,dialect="postgresql",evidence_factory=QEVEvidence,result_writer=journal.record)

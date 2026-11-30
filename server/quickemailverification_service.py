@@ -265,11 +265,11 @@ def _mx_phase(email,*,resolver,read_cache,save_observation):
              timedelta(minutes=15))
         expiry=(now+ttl).strftime("%Y-%m-%d %H:%M:%S")
         cache=(domain,state,count,stamp,expiry)
-    save_observation(cache,(email,domain,stamp,state,source,int(state!="ok")))
-    return state
+    saved=save_observation(cache,(email,domain,stamp,state,source,int(state!="ok")))
+    return "superseded" if saved is False else state
 
 
-def _mx_session_phase(session,email,*,resolver=None):
+def _mx_session_phase(session,email,*,resolver=None,claim_stamp=None):
     """Explicit isolated worker lease; DNS runs between short transactions."""
     from qev_repository import QEVRepository
     def read_cache(domain,stamp):
@@ -278,7 +278,12 @@ def _mx_session_phase(session,email,*,resolver=None):
             return dict(row) if row else None
     def save_observation(cache,audit):
         with session.transaction() as conn:
-            _persist_mx_observation(QEVRepository(conn,dialect="postgresql"),cache,audit)
+            repo=QEVRepository(conn,dialect="postgresql")
+            if claim_stamp is not None:
+                repo.admission_lock()
+                if not repo.current_mx_claim(email,claim_stamp):return False
+            _persist_mx_observation(repo,cache,audit)
+            return True
     return _mx_phase(email,resolver=resolver,read_cache=read_cache,save_observation=save_observation)
 
 
@@ -812,18 +817,23 @@ def _persist_api_reservation(conn,addr,checked,*,repository=None):
     """Original write after quota/claim checks; caller owns write lock."""
     from qev_repository import QEVRepository
     repo=repository or QEVRepository(conn)
-    repo.query('api_claim',*(checked,addr))
+    claimed=repo.query('api_claim',*(checked,addr))
+    if repo.index and claimed.rowcount!=1:raise RuntimeError("QEV paid claim superseded")
     reserved=repo.query("api_reserve",addr,checked)
     attempt_id=(reserved if repo.index else repo.query("last_id")).fetchone()[0]
     return attempt_id
 
 
-def _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,policy,*,repository=None):
+def _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,policy,*,repository=None,completed_at=None):
     """Original result write body; caller owns the transaction."""
     from qev_repository import QEVRepository
     repo=repository or QEVRepository(conn)
-    now=_now()
+    now=datetime.fromisoformat(completed_at) if completed_at is not None else _now()
     checked=now.strftime("%Y-%m-%d %H:%M:%S")
+    if repo.index:
+        repo.admission_lock()
+        if not repo.current_api_claim(addr,attempt_id):
+            raise RuntimeError("QEV paid result claim mismatch")
     # Keep historical age metadata for display only; completed
     # verdicts never expire into a new paid call.
     ttl=(14 if status=="passed" else 7 if status=="blocked" else
@@ -910,7 +920,7 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         conn.close()
 
 
-def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None):
+def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None,result_writer=None):
     """Shared original worker decisions; only transaction and evidence ports differ."""
     from qev_repository import QEVRepository
     if dialect=="postgresql" and evidence_factory is None:
@@ -936,7 +946,8 @@ def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialec
             repo.query("mx_claim",stamp,addr)
 
         # DNS-only claim committed before free DNS lookup.
-        mx_state=mx(addr)
+        mx_state=mx(addr,stamp) if dialect=="postgresql" else mx(addr)
+        if mx_state=="superseded":continue
         now=_now()
         checked=now.strftime("%Y-%m-%d %H:%M:%S")
         if mx_state!="ok":
@@ -945,18 +956,22 @@ def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialec
             status="mx_blocked" if mx_state=="none" else "mx_retry"
             with transaction() as conn:
                 repo=QEVRepository(conn,dialect=dialect)
+                if repo.index:
+                    repo.admission_lock()
+                    if not repo.current_mx_claim(addr,stamp):continue
                 repo.query("mx_result",status,"mx_no_mail_exchange" if mx_state=="none"
                     else "mx_dns_inconclusive",checked,next_due,
                     None if mx_state=="none" else next_due,checked,addr)
             counts[status]+=1
             continue
-        counts["mx_passed"]+=1
+        if dialect!="postgresql":counts["mx_passed"]+=1
 
         with transaction() as conn:
             repo=QEVRepository(conn,dialect=dialect)
             repo.admission_lock()
             policy=_eligible_mx_claim(conn,addr,stamp,checked,repository=repo)
             if policy is None:continue
+            if repo.index:counts["mx_passed"]+=1
             pause=_provider_pause(conn,checked,repository=repo)
             if pause:
                 repo.query("pause_queue",pause,checked,addr)
@@ -991,7 +1006,10 @@ def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialec
             reason="unreadable_provider_response"
         except Exception:
             reason="provider_exception"
-        _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evidence,http_status,policy,dialect=dialect)
+        if result_writer is not None:
+            result_writer(addr,attempt_id,checked,status,reason,evidence,http_status,policy)
+        else:
+            _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evidence,http_status,policy,dialect=dialect)
         counts["verified" if status=="passed" else status]+=1
         if reason in ("http_402","http_429"):break
     return {"ok":True,"key_configured":True,"seeded":seeded,**counts,

@@ -182,7 +182,7 @@ def run(admin, root, source):
             from postgres_qev_worker import run_isolated
             # Identical fresh pending drafts in both engines. Excluded/held/sent
             # drafts are not seeded. Only the target is processed per invocation.
-            worker_labels=("paid","nomx","dns-error","timeout","quota","budget","held","excluded","sent","crash","concurrent","new-proof","denied")
+            worker_labels=("paid","nomx","dns-error","timeout","quota","budget","held","excluded","sent","crash","concurrent","new-proof","denied","stale-dns","receipt-crash","receipt-commit","receipt-corrupt")
             def seed_worker(c,marker):
                 for label in worker_labels:
                     address=label+"@"+label+".example.invalid"
@@ -250,7 +250,8 @@ def run(admin, root, source):
             assert result["api_calls"]==0 and row_pg("budget")["next_due_at"]=="2026-12-01 00:05:00"
             worker_checks+=1
             # Simulate lost result persistence after a committed paid claim.
-            with patch.object(Q,"_save_api_result_transaction",side_effect=RuntimeError("fixture result write failed")):
+            from postgres_qev_receipt import ReceiptStore
+            with patch.object(ReceiptStore,"record",side_effect=RuntimeError("fixture result write failed")):
                 try:run_isolated(pool,configured_path=folder,limit=1,only_email=address("crash"),mx_resolver=lambda _:("ok",1),transport=transport_for("crash",True))
                 except RuntimeError:worker_checks+=1
                 else:raise AssertionError("Result persistence failure swallowed")
@@ -280,6 +281,103 @@ def run(admin, root, source):
             result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("new-proof"),mx_resolver=new_proof,transport=no_paid)
             assert result["api_calls"]==0 and row_pg("new-proof")["status"]=="historical_reachable"
             worker_checks+=1
+            # A real second Worker reclaims expired DNS while the first
+            # resolver is still active. Its interrupted new lease stays
+            # authoritative; late no-MX must not overwrite it or cache.
+            from datetime import timedelta
+            later=datetime.fromisoformat(STAMP)+timedelta(minutes=16)
+            later_stamp=later.strftime("%Y-%m-%d %H:%M:%S")
+            def stale_dns(_):
+                with patch.object(Q,"_now",return_value=later):
+                    try:
+                        run_isolated(pool,configured_path=folder,limit=1,only_email=address("stale-dns"),
+                            mx_resolver=lambda _:(_ for _ in ()).throw(KeyboardInterrupt("fixture DNS worker exit")),transport=no_paid)
+                    except KeyboardInterrupt:pass
+                    else:raise AssertionError("New DNS lease did not run")
+                return "none",0
+            result=run_isolated(pool,configured_path=folder,limit=1,only_email=address("stale-dns"),mx_resolver=stale_dns,transport=no_paid)
+            assert result["api_calls"]==0 and result["mx_blocked"]==0 and result["mx_retry"]==0;worker_checks+=1
+            assert row_pg("stale-dns")["status"]=="mx_checking" and row_pg("stale-dns")["updated_at"]==later_stamp;worker_checks+=1
+            with admin.transaction():
+                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_qev_mx_domains WHERE domain='stale-dns.example.invalid'").fetchone();worker_checks+=1
+                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_qev_mx_audit WHERE email=%s",(address("stale-dns"),)).fetchone();worker_checks+=1
+                wrong=admin.execute("SELECT id FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(address("paid"),)).fetchone()[0]
+                right=admin.execute("SELECT id FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(address("crash"),)).fetchone()[0]
+            # The exact paid attempt, not just verifying status, is the
+            # authority for settling. Another address/duplicate cannot write.
+            status,reason,evidence=Q._interpret({"success":True,"email":address("crash"),"result":"valid","safe_to_send":True,"accept_all":False,"disposable":False,"role":False,"reason":"fixture"},address("crash"))
+            def settle(aid):
+                with pool.transaction() as c:
+                    Q._persist_api_result(c,address("crash"),aid,status,reason,evidence,200,{"technical_attempts":0},repository=QEVRepository(c,dialect="postgresql"))
+            try:settle(wrong)
+            except RuntimeError as exc:assert str(exc)=="QEV paid result claim mismatch";worker_checks+=1
+            else:raise AssertionError("Cross-address attempt settled")
+            assert row_pg("crash")["status"]=="verifying";worker_checks+=1
+            settle(right)
+            assert row_pg("crash")["status"]=="passed";worker_checks+=1
+            try:settle(right)
+            except RuntimeError as exc:assert str(exc)=="QEV paid result claim mismatch";worker_checks+=1
+            else:raise AssertionError("Completed attempt settled twice")
+            with admin.transaction():
+                assert admin.execute("SELECT count(*) FROM p3_prospect.crm_qev_api_evidence WHERE audit_id=%s",(right,)).fetchone()[0]==1;worker_checks+=1
+            # Shared-domain cache cannot regress to an older observation.
+            with pool.transaction() as c:
+                repo=QEVRepository(c,dialect="postgresql")
+                repo.query("mx_save","cache-fence.example.invalid","ok",1,later_stamp,"2026-12-02 00:00:00")
+                repo.query("mx_save","cache-fence.example.invalid","none",0,STAMP,"2026-12-01 00:00:00")
+                assert tuple(repo.query("mx_cache","cache-fence.example.invalid",STAMP).fetchone())==("ok",1);worker_checks+=1
+            # Confirmed response survives a rollback after all DB writes.
+            original_persist=Q._persist_api_result
+            def fail_after_write(*args,**kwargs):
+                original_persist(*args,**kwargs)
+                raise RuntimeError("fixture receipt transaction rolled back")
+            def run_receipt(label,transport):
+                return run_isolated(pool,configured_path=folder,limit=1,only_email=address(label),mx_resolver=lambda _:("ok",1),transport=transport)
+            with patch.object(Q,"_persist_api_result",fail_after_write):
+                try:run_receipt("receipt-crash",transport_for("receipt-crash",True))
+                except RuntimeError as exc:assert str(exc)=="fixture receipt transaction rolled back";worker_checks+=1
+                else:raise AssertionError("Result rollback swallowed")
+            receipt_root=root/"qev_result_receipts"
+            with admin.transaction():
+                aid=admin.execute("SELECT id FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(address("receipt-crash"),)).fetchone()[0]
+                assert admin.execute("SELECT result FROM p3_prospect.crm_qev_api_audit WHERE id=%s",(aid,)).fetchone()[0]=="in_flight";worker_checks+=1
+                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_qev_api_evidence WHERE audit_id=%s",(aid,)).fetchone();worker_checks+=1
+            path=receipt_root/(str(aid)+".json")
+            assert path.is_file() and row_pg("receipt-crash")["status"]=="verifying";worker_checks+=1
+            with patch.object(Q,"_now",return_value=later):
+                result=run_receipt("receipt-crash",no_paid)
+            assert result["api_calls"]==0 and row_pg("receipt-crash")["status"]=="passed" and row_pg("receipt-crash")["checked_at"]==STAMP;worker_checks+=1
+            assert not path.exists();worker_checks+=1
+            with admin.transaction():
+                assert admin.execute("SELECT count(*) FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(address("receipt-crash"),)).fetchone()[0]==1;worker_checks+=1
+                assert admin.execute("SELECT completed_at FROM p3_prospect.crm_qev_api_evidence WHERE audit_id=%s",(aid,)).fetchone()[0]==STAMP;worker_checks+=1
+            # Commit happened, but receipt deletion failed: next worker
+            # verifies immutable result and removes the file without rewriting.
+            original_unlink=Path.unlink
+            def fail_delete(path,*args,**kwargs):
+                if path.parent==receipt_root:raise OSError("fixture lost cleanup")
+                return original_unlink(path,*args,**kwargs)
+            with patch.object(Path,"unlink",fail_delete):
+                try:run_receipt("receipt-commit",transport_for("receipt-commit",True))
+                except OSError as exc:assert str(exc)=="fixture lost cleanup";worker_checks+=1
+                else:raise AssertionError("Fixture cleanup failure swallowed")
+            assert row_pg("receipt-commit")["status"]=="passed" and len(list(receipt_root.glob("*.json")))==1;worker_checks+=1
+            result=run_receipt("receipt-commit",no_paid)
+            assert result["api_calls"]==0 and not list(receipt_root.glob("*.json"));worker_checks+=1
+            # Corrupt receipt is a startup blocker, not a paid retry.
+            with patch.object(Q,"_persist_api_result",fail_after_write):
+                try:run_receipt("receipt-corrupt",transport_for("receipt-corrupt",True))
+                except RuntimeError:worker_checks+=1
+                else:raise AssertionError("Fixture rollback failed")
+            path=next(receipt_root.glob("*.json"))
+            original_bytes=path.read_bytes()
+            path.write_text('{"invalid":true}')
+            try:run_receipt("receipt-corrupt",no_paid)
+            except (KeyError,ValueError):worker_checks+=1
+            else:raise AssertionError("Corrupt receipt accepted")
+            assert path.exists() and row_pg("receipt-corrupt")["status"]=="verifying";worker_checks+=1
+            path.write_bytes(original_bytes)
+            assert run_receipt("receipt-corrupt",no_paid)["api_calls"]==0 and row_pg("receipt-corrupt")["status"]=="passed";worker_checks+=1
             # A missing result-write column must fail before DNS/paid I/O.
             with admin.transaction():
                 admin.execute("REVOKE UPDATE (last_error) ON p3_prospect.crm_qev_verifications FROM p3_qev_worker")
