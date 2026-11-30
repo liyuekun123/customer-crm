@@ -2490,6 +2490,53 @@ def _trial_warm_context(c,contact,*,history_pack,official,scope,card_first=False
     return warm
 
 
+def _release_trial_hold(conn,cid,now,*,repository=None):
+    changed=repository.release_trial_hold(cid,now,INTAKE.HOLD) if repository else conn.execute(
+        """UPDATE customers SET status='待开发',excluded=0,exclude_reason=NULL,
+           updated_at=? WHERE id=? AND status='待背调'
+             AND excluded=1 AND exclude_reason=?""",
+        (now,cid,INTAKE.HOLD)).rowcount
+    return changed
+
+
+def _audit_trial_release(conn,cid,card_first,*,repository=None):
+    SV.log_change(conn,"customers",cid,"excluded","1","0",
+                  reason=("名片个人邮箱仅通过MX技术检查；官网及个人归属尚未核实；只准待审草稿"
+                          if card_first else
+                          "官网类别吻合+官方邮箱 MX 通过；仅放行人审首封草稿，非自动发送"),
+                  actor="lanjing_intake_trial_worker",write_row=repository.trial_draft_audit if repository else None)
+
+
+def _insert_trial_task(conn,cid,current,now,card_first,*,repository=None):
+    tid=repository.allocate_trial_task() if repository else IdGen(conn,"tasks","TSK").next()
+    note=(("名片具名联系人优先；官网/邮箱归属/在职未核验，仅人工审批草稿"
+           if card_first else
+           "优先具名同域名联系人；在职及采购职责未证实；仍须人审，未证明采购需求")
+          if current.get("name") else
+          "仅依据官网品类与通用邮箱；未证明采购需求；任何发送必须人工审批")
+    if repository:
+        repository.insert_trial_task(tid,cid,now,note)
+        return tid
+    conn.execute(
+        """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,
+           status,is_send,task_type,processing_state,requires_approval,
+           note,created_at,updated_at)
+           VALUES(?,?,?,?,'waiting','B','open',0,'first_touch',
+                   'awaiting_email_approval',1,?,?,?)""",
+        (tid,cid,"审核澜晶新接入客户试探性首封邮件",now,
+         note,
+         now,now))
+    return tid
+
+
+def _complete_trial_draft(conn,cid,contact_id,outbox_id,manually_authorized,*,repository=None):
+    if not manually_authorized:
+        SV.log_change(conn,"customers",cid,"status","待背调","待开发",
+                      reason="官网试探首封邮件仅进入待人工审批队列",
+                      actor="lanjing_intake_trial_worker",write_row=repository.trial_draft_audit if repository else None)
+    _mark(conn,cid,"awaiting_approval","",contact_id,outbox_id,repository=repository)
+
+
 def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
     """One bounded customer per periodic cycle; optionally one exact CRM customer.
 
@@ -3128,11 +3175,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
         # send. Existing approval, mailbox, and scheduling guards still apply.
         now=now_str()
         if not manually_authorized:
-            changed=conn.execute(
-                """UPDATE customers SET status='待开发',excluded=0,exclude_reason=NULL,
-                   updated_at=? WHERE id=? AND status='待背调'
-                     AND excluded=1 AND exclude_reason=?""",
-                (now,cid,INTAKE.HOLD)).rowcount
+            changed=_release_trial_hold(conn,cid,now)
             if changed!=1:
                 conn.rollback()
                 _mark(conn,cid,"needs_human","intake_technical_hold_changed",
@@ -3140,11 +3183,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                 conn.commit()
                 return {"ok":True,"action":"needs_human",
                         "reason":"intake_hold_changed","sent":False}
-            SV.log_change(conn,"customers",cid,"excluded","1","0",
-                          reason=("名片个人邮箱仅通过MX技术检查；官网及个人归属尚未核实；只准待审草稿"
-                                  if card_first else
-                                  "官网类别吻合+官方邮箱 MX 通过；仅放行人审首封草稿，非自动发送"),
-                          actor="lanjing_intake_trial_worker")
+            _audit_trial_release(conn,cid,card_first)
         prior_named_task=None
         if named_redraft:
             old=_old_general_review_still_untouched(conn,cid,named_old_ref)
@@ -3181,20 +3220,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
 
                              (inplace_ref,)).fetchone()["task_id"]
         else:
-            tid=IdGen(conn,"tasks","TSK").next()
-            conn.execute(
-                """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,
-                   status,is_send,task_type,processing_state,requires_approval,
-                   note,created_at,updated_at)
-                   VALUES(?,?,?,?,'waiting','B','open',0,'first_touch',
-                           'awaiting_email_approval',1,?,?,?)""",
-                (tid,cid,"审核澜晶新接入客户试探性首封邮件",now,
-                 (("名片具名联系人优先；官网/邮箱归属/在职未核验，仅人工审批草稿"
-                   if card_first else
-                   "优先具名同域名联系人；在职及采购职责未证实；仍须人审，未证明采购需求")
-                  if current.get("name") else
-                  "仅依据官网品类与通用邮箱；未证明采购需求；任何发送必须人工审批"),
-                 now,now))
+            tid=_insert_trial_task(conn,cid,current,now,card_first)
         # Explicit owner request to replace exactly one deleted, unapproved
         # initial EML. Canonical draft constructor re-verifies the old ID,
         # signed ownership, state and audit before any approval-cap exception.
@@ -3302,11 +3328,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
             _mark(conn,cid,"needs_human","draft_approval_gate:"+",".join(errors),contact["id"])
             conn.commit()
             return {"ok":True,"action":"needs_human","reason":"draft_approval_gate","sent":False}
-        if not manually_authorized:
-            SV.log_change(conn,"customers",cid,"status","待背调","待开发",
-                          reason="官网试探首封邮件仅进入待人工审批队列",
-                          actor="lanjing_intake_trial_worker")
-        _mark(conn,cid,"awaiting_approval","",contact["id"],result["outbox_id"])
+        _complete_trial_draft(conn,cid,contact["id"],result["outbox_id"],manually_authorized)
         if named_redraft:
             if prior_named_task:
                 conn.execute(

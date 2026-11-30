@@ -270,6 +270,151 @@ class RecoverySwapPort(RecoveryClaimPort):
     evidence_type=RecoverySwapEvidence
     customer_fields=GRANTS["customers"]
 
+    # Private original ordinary Intake constructor, sharing existing writer
+    # identity, budget and generic recipient evidence reads.
+    def check_trial_draft(self,customer,contact,task_id,draft):
+        if os.environ.get("CRM_TEST_MODE")!="1" or not customer["id"].startswith("trial-draft-fixture-"):
+            raise PermissionError("Explicit isolated Intake draft required")
+        self.identity._check()
+        meta=draft.get("metadata") or {}
+        if meta.get("synthetic_fixture") is not True or any(meta.get(k) for k in (
+                "owner_requested_preflight_recovery_source","owner_requested_deleted_first_touch_source",
+                "owner_requested_grade_fit_recovery_source","inplace_quality_policy","replaces_unapproved_general_review")):
+            raise PermissionError("Original ordinary Intake fixture required")
+        row=self._read("SELECT customer_id,task_type,status,is_send,requires_approval FROM tasks WHERE id=%s",task_id).fetchone()
+        if not row or tuple(row)!=(customer["id"],"first_touch","open",0,1):
+            raise PermissionError("Intake draft task mismatch")
+        fresh=self._read("SELECT customer_id,email FROM contacts WHERE id=%s",contact["id"]).fetchone()
+        if not fresh or tuple(fresh)!=(customer["id"],contact["email"]):
+            raise PermissionError("Intake draft contact mismatch")
+
+    def existing_task_draft(self,tid):
+        return self._read("SELECT id FROM email_outbox WHERE task_id=%s AND status NOT IN ('sent','cancelled') ORDER BY updated_at DESC NULLS LAST LIMIT 1",tid).fetchone()
+
+    def customer_sent(self,cid):
+        return self._read("SELECT 1 FROM email_outbox WHERE customer_id=%s AND status IN ('sent','sent_archive_failed') LIMIT 1",cid).fetchone()
+
+    def manual_trial(self,cid):
+        return self._read("SELECT 1 FROM crm_intake_trial_jobs WHERE customer_id=%s AND stage='manual_first_touch_authorized'",cid).fetchone()
+
+    def allocate_trial_email(self):
+        from postgres_display_ids import next_display_id
+        return next_display_id(self.conn,"email_outbox")
+
+    def insert_trial_email(self,eid,customer,contact,tid,draft,provider,ai,metadata,now):
+        import json
+        from postgres_recovery_draft_swap import INSERT
+        row=dict(draft,id=eid,customer_id=customer["id"],contact_id=contact["id"],task_id=tid,
+            references_json="[]",status="awaiting_approval",approval_status="awaiting_approval",
+            created_at=now,updated_at=now,sales_owner_user_id=None,mailbox_account_id=None,
+            sender_identity_hash=None,signature_snapshot_hash=None,
+            ai_provider=provider.get("mode"),ai_model=provider.get("effective_model") or provider.get("model"),
+            ai_prompt_version=ai.get("prompt_version") or provider.get("initial_outreach_prompt_version"),
+            ai_context_hash=ai.get("context_hash"),ai_metadata_json=json.dumps(metadata,ensure_ascii=False))
+        sql,args=INSERT.bind(row,dialect="postgresql")
+        self.conn.execute(sql,args)
+
+    def trial_parent(self,eid):
+        return self._read("SELECT "+MAIL_FIELDS+",ai_provider FROM email_outbox WHERE id=%s",eid).fetchone()
+
+    def freeze_copy(self,eid,text,html):
+        self._read("SELECT freeze_trial_fixture(%s,'copy',%s,%s,NULL,NULL,NULL)",eid,text,html)
+
+    def freeze_owner(self,eid,uid):
+        self._read("SELECT freeze_trial_fixture(%s,'owner',%s,NULL,NULL,NULL,NULL)",eid,uid)
+
+    def freeze_identity(self,eid,uid,account,sender_hash,sig_hash,content_hash):
+        self._read("SELECT freeze_trial_fixture(%s,'identity',%s,%s,%s,%s,%s)",eid,uid,account,sender_hash,sig_hash,content_hash)
+
+    def entry(self,cid,*,manually_authorized=False):
+        from postgres_intake_dependency import IntakePort
+        return IntakePort.entry(self,cid,manually_authorized=manually_authorized)
+
+    def trial_duplicate(self,customer):
+        from postgres_intake_dependency import IntakePort
+        return IntakePort.trial_duplicate(self,customer)
+
+    def trial_shared_recipient(self,cid,email):
+        from postgres_intake_dependency import IntakePort
+        return IntakePort.trial_shared_recipient(self,cid,email)
+
+    def trial_active_draft(self,cid):
+        from postgres_intake_dependency import IntakePort
+        return IntakePort.trial_active_draft(self,cid)
+
+    def trial_pending_whatsapp(self,cid):
+        from postgres_intake_dependency import IntakePort
+        return IntakePort.trial_pending_whatsapp(self,cid)
+
+    def history_store(self):
+        from postgres_recovery_history import HistoryPort
+        return HistoryPort(self)
+
+    def release_trial_hold(self,cid,stamp,hold):
+        return self._read("SELECT release_trial_fixture(%s,%s,%s)",cid,stamp,hold).fetchone()[0]
+
+    def allocate_trial_task(self):
+        from postgres_display_ids import next_display_id
+        return next_display_id(self.conn,"tasks")
+
+    def insert_trial_task(self,tid,cid,stamp,note):
+        self._read("""INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,
+            task_type,processing_state,requires_approval,note,created_at,updated_at)
+            VALUES(%s,%s,'审核澜晶新接入客户试探性首封邮件',%s,'waiting','B','open',0,
+            'first_touch','awaiting_email_approval',1,%s,%s,%s)""",tid,cid,stamp,note,stamp,stamp)
+
+    def mark_trial(self,cid,stage,error,ct,outbox,due,stamp):
+        return self._read("SELECT finish_trial_fixture(%s,%s,%s,%s,%s,%s,%s)",cid,stage,error,ct,outbox,due,stamp).fetchone()[0]
+
+    def trial_draft_audit(self,record):
+        if record["actor"]!="lanjing_intake_trial_worker" or (record["entity"],record["field"]) not in (("email_outbox","created"),("customers","excluded"),("customers","status")):
+            raise PermissionError("Unexpected trial draft audit")
+        from postgres_recipient_purpose_worker import AUDIT_COLUMNS
+        self.conn.execute("INSERT INTO change_log ("+",".join(AUDIT_COLUMNS)+") VALUES ("+",".join(["%s"]*len(AUDIT_COLUMNS))+")",tuple(record[k] for k in AUDIT_COLUMNS))
+
+
+def settle_trial_draft_isolated(pool,cid,ct,*,draft,knowledge):
+    """Original ordinary trial write transaction, explicit synthetic proposal only.
+
+    Not the production Worker or the Provider entry. On rejection, roll back
+    the original draft transaction; existing failure-stage logic remains in
+    the original Worker until its full database integration.
+    """
+    import lanjing_intake_trial_service as TRIAL
+    import lanjing_initial_outreach_service as FIRST
+    import agent_work_service as AWS
+    import email_outbox_service as EOS
+    from postgres_recovery_history import IsolatedKnowledge
+    from postgres_writer_consistency import acquire
+    import postgres_recovery_final_review as FINAL
+    if os.environ.get("CRM_TEST_MODE")!="1" or type(knowledge) is not IsolatedKnowledge or not cid.startswith("trial-draft-fixture-"):
+        raise PermissionError("Explicit isolated trial settlement required")
+    with pool.transaction() as c:
+        port=RecoverySwapPort(c)
+        port.approval_store().lock();port.qev_repo.admission_lock();acquire(c)
+        job=port._read("SELECT stage,outbox_id FROM crm_intake_trial_jobs WHERE customer_id=%s",cid).fetchone()
+        if not job or job[0] not in ("pending","retry") or job[1]:
+            raise RuntimeError("Original ordinary trial stage required")
+        fresh=TRIAL._entry(c,cid,repository=port)
+        row=port.writing_contact({"customer_id":cid,"selected_contact_id":ct})
+        current=dict(row) if row else None
+        if not fresh or not current or str(current.get("source") or "").startswith(("Customer Intake business card:","External Agent API:")):
+            raise RuntimeError("Original ordinary official contact path required")
+        _,history=FIRST._facts(c,cid,current["email"],require_link=False,repository=port.history_store(),knowledge=knowledge)
+        errors=TRIAL._hard_errors(c,fresh,current,history,repository=port)
+        if errors:raise FINAL.Rejected(errors)
+        stamp=TRIAL.now_str()
+        if TRIAL._release_trial_hold(c,cid,stamp,repository=port)!=1:raise RuntimeError("intake_hold_changed")
+        TRIAL._audit_trial_release(c,cid,False,repository=port)
+        tid=TRIAL._insert_trial_task(c,cid,current,stamp,False,repository=port)
+        result=AWS._create_email_draft(c,{**fresh,"excluded":0,"status":"待开发"},current,tid,ct,"not_contacted",draft,actor="lanjing_intake_trial_worker",repository=port)
+        if not result.get("created"):raise FINAL.Rejected([str(result.get("blocked") or "canonical_draft_guard")])
+        mail=dict(port.trial_parent(result["outbox_id"]))
+        FINAL.review(port,mail,knowledge=knowledge)
+        if EOS.compute_content_hash(mail)!=mail["content_hash"]:raise FINAL.Rejected(["draft_content_hash_mismatch"])
+        TRIAL._complete_trial_draft(c,cid,ct,result["outbox_id"],False,repository=port)
+        return {"ok":True,"action":"draft_waiting_approval","customer_id":cid,"outbox_id":result["outbox_id"],"sent":False,"approved":False}
+
 
 def prepare_generic_isolated(pool,job_id,*,today=None):
     """Commit the original prewrite ledger only; no draft or external call."""

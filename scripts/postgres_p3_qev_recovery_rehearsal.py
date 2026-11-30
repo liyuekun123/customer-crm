@@ -777,6 +777,49 @@ def run(admin,root,source):
                         RETURN 1;
                     END""","p3_ordinary_claim_guard",(claim_role,))
                     admin.execute("CREATE POLICY fixture_swap_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK((id LIKE 'EML-fixture-swap-%' OR id ~ '^EML-[0-9]+$') AND ai_provider='fixture' AND "+eligible+")")
+                    # Only explicitly synthetic ordinary trial rows in this private cluster.
+                    admin.execute("GRANT SELECT(requires_approval) ON p3_prospect.tasks TO p3_qev_draft_swap")
+                    # The existing writer cannot directly overwrite body/identity fields.
+                    trial_scope="customer_id LIKE 'trial-draft-fixture-%' AND ai_provider IN ('codex','http') AND ai_metadata_json::jsonb->>'synthetic_fixture'='true' AND "+eligible
+                    admin.execute("CREATE POLICY fixture_trial_insert ON p3_prospect.email_outbox FOR INSERT TO p3_qev_draft_swap WITH CHECK("+trial_scope+")")
+                    admin.execute("GRANT SELECT(id,customer_id,ai_provider,ai_metadata_json,status,approval_status,approved_at,approved_content_hash,scheduled_at,sent_at,smtp_message_id,email_mcp_msgid),UPDATE(body_text,body_html,sales_owner_user_id,mailbox_account_id,sender_identity_hash,signature_snapshot_hash,content_hash) ON p3_prospect.email_outbox TO p3_purpose_guard")
+                    admin.execute("CREATE POLICY fixture_trial_freeze ON p3_prospect.email_outbox TO p3_purpose_guard USING("+trial_scope+") WITH CHECK("+trial_scope+")")
+                    definer(admin,SCHEMA,"freeze_trial_fixture","eid text,mode text,a text,b text,c text,d text,e text","void","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_qev_draft_swap' THEN RAISE EXCEPTION 'invalid trial freeze role' USING ERRCODE='42501'; END IF;
+                        IF mode='copy' THEN
+                            UPDATE email_outbox SET body_text=a,body_html=b WHERE id=eid AND customer_id LIKE 'trial-draft-fixture-%' AND ai_metadata_json::jsonb->>'synthetic_fixture'='true';
+                        ELSIF mode='owner' THEN
+                            UPDATE email_outbox SET sales_owner_user_id=a WHERE id=eid AND customer_id LIKE 'trial-draft-fixture-%' AND ai_metadata_json::jsonb->>'synthetic_fixture'='true';
+                        ELSIF mode='identity' THEN
+                            UPDATE email_outbox SET sales_owner_user_id=a,mailbox_account_id=b,sender_identity_hash=c,signature_snapshot_hash=d,content_hash=e WHERE id=eid AND customer_id LIKE 'trial-draft-fixture-%' AND ai_metadata_json::jsonb->>'synthetic_fixture'='true';
+                        ELSE RAISE EXCEPTION 'invalid freeze mode'; END IF;
+                        GET DIAGNOSTICS changed=ROW_COUNT;
+                        IF changed<>1 THEN RAISE EXCEPTION 'trial draft changed'; END IF;
+                        END""","p3_purpose_guard",(swap_role,))
+                    admin.execute("GRANT SELECT(norm_name) ON p3_prospect.customers TO p3_qev_draft_swap")
+                    admin.execute("GRANT SELECT(id,excluded,status,exclude_reason),UPDATE(status,excluded,exclude_reason,updated_at) ON p3_prospect.customers TO p3_purpose_guard")
+                    admin.execute("GRANT SELECT(customer_id,contact_id,outbox_id),UPDATE(stage,last_error,contact_id,outbox_id,next_attempt_at,updated_at) ON p3_prospect.crm_intake_trial_jobs TO p3_purpose_guard")
+                    definer(admin,SCHEMA,"release_trial_fixture","cid text,stamp text,hold text","integer","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_qev_draft_swap' OR cid NOT LIKE 'trial-draft-fixture-%'
+                            OR hold <> '新接入客户待核验，禁止自动发信；人工确认准入后方可解除'
+                            THEN RAISE EXCEPTION 'invalid trial scope' USING ERRCODE='42501'; END IF;
+                        UPDATE customers SET status='待开发',excluded=0,exclude_reason=NULL,updated_at=stamp
+                            WHERE id=cid AND status='待背调' AND excluded=1 AND exclude_reason=hold;
+                        GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed;
+                        END""","p3_purpose_guard",(swap_role,))
+                    definer(admin,SCHEMA,"finish_trial_fixture","cid text,new_stage text,new_error text,ct text,eid text,due text,stamp text","integer","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_qev_draft_swap' OR cid NOT LIKE 'trial-draft-fixture-%'
+                            OR new_stage <> 'awaiting_approval' OR new_error <> ''
+                            OR NOT EXISTS(SELECT 1 FROM email_outbox WHERE id=eid AND customer_id=cid
+                              AND status='awaiting_approval' AND approval_status='awaiting_approval' AND ai_metadata_json::jsonb->>'synthetic_fixture'='true')
+                            THEN RAISE EXCEPTION 'invalid trial completion' USING ERRCODE='42501'; END IF;
+                        UPDATE crm_intake_trial_jobs SET stage=new_stage,last_error=new_error,
+                            contact_id=COALESCE(ct,contact_id),outbox_id=COALESCE(eid,outbox_id),next_attempt_at=due,updated_at=stamp WHERE customer_id=cid;
+                        GET DIAGNOSTICS changed=ROW_COUNT; IF changed<>1 THEN RAISE EXCEPTION 'trial job changed'; END IF; RETURN changed;
+                        END""","p3_purpose_guard",(swap_role,))
                     for table in ("email_outbox","whatsapp_outbox","customers","crm_users"):
                         admin.execute("CREATE TRIGGER budget_lock BEFORE INSERT OR UPDATE OR DELETE ON p3_prospect."+table+" FOR EACH STATEMENT EXECUTE FUNCTION p3_prospect.serialize_occupancy()")
                 def bind_fixture(c,m):
@@ -2680,6 +2723,121 @@ def run(admin,root,source):
                             both("DELETE FROM contacts WHERE customer_id=?",(cid,))
                             both("DELETE FROM customers WHERE id=?",(cid,))
                         check_trial_copy_context()
+                        def check_trial_canonical_draft():
+                            nonlocal checks
+                            import agent_work_service as AWS
+                            import multi_sales_email_policy as SENDER
+                            import email_outbox_service as EOS
+                            from postgres_recovery_draft_preflight import RecoverySwapPort
+                            from postgres_writer_consistency import acquire
+                            cid="trial-draft-fixture-canonical";ct="trial-draft-fixture-contact";tid="trial-draft-fixture-task"
+                            host="trial-draft-fixture.com"
+                            both("INSERT INTO customers(id,name,domain,country,tz,owner_user_id,source_primary,status,excluded) VALUES(?,'Fixture Buyer',?,'Turkey','Europe/Istanbul','usr_recovery_fixture','Customer Intake','待开发',0)",(cid,host))
+                            both("INSERT INTO contacts(id,customer_id,name,role,role_class,email,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,'Fixture Buyer','Purchasing Manager','采购',?,'Agent官网研究:https://trial-draft-fixture.com/contact','通过',1,?,0)",(ct,cid,"buyer@"+host,STAMP))
+                            both("INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,note,created_at,updated_at) VALUES(?,?,'审核澜晶新接入客户试探性首封邮件',?,'waiting','B','open',0,'first_touch','awaiting_email_approval',1,'fixture',?,?)",(tid,cid,STAMP,STAMP,STAMP))
+                            customer=dict(local.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
+                            contact=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone())
+                            with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"),patch.object(AWS,"now_str",return_value=STAMP),patch.object(AWS,"_safe_send_time",return_value={"send_at_beijing":STAMP,"note":""}),open_runtime(postgres_root=root,postgres_role=swap_role,postgres_password=swap_password,postgres_schema_contract=contract,max_size=1) as pool:
+                                sender=SENDER.ai_sender_context(local,cid)
+                                draft={"subject":"Antioxidant supply","body":"Dear Fixture Buyer,\n\nWe supply antioxidants for polymer processing. Would your team be interested in relevant grades?","provider":{"mode":"codex","model":"fixture"},"sender_binding":SENDER.writer_identity(sender),"prompt_version":"fixture","metadata":{"synthetic_fixture":True,"trial_inquiry_only":True,"human_approval_required":True}}
+                                # writer_identity nests sender_identity; the constructor expects raw binding.
+                                draft["sender_binding"]={k:sender[k] for k in ("user_id","mailbox_account_id","signature_hash")}
+                                def call(d,*,fail=False):
+                                    with pool.transaction() as c:
+                                        port=RecoverySwapPort(c)
+                                        port.approval_store().lock();port.qev_repo.admission_lock();acquire(c)
+                                        result=AWS._create_email_draft(c,customer,contact,tid,ct,"not_contacted",d,actor="lanjing_intake_trial_worker",repository=port)
+                                        if fail:raise RuntimeError("fixture rollback")
+                                        return result
+                                bad={**draft,"sender_binding":{}}
+                                pg=call(bad)
+                                sq=AWS._create_email_draft(local,customer,contact,tid,ct,"not_contacted",bad,actor="lanjing_intake_trial_worker")
+                                assert pg==sq and not pg["created"],(pg,sq);checks+=1
+                                try:call(draft,fail=True)
+                                except RuntimeError as exc:assert str(exc)=="fixture rollback";checks+=1
+                                else:raise AssertionError("Expected fixture rollback")
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                pg=call(draft)
+                                sq=AWS._create_email_draft(local,customer,contact,tid,ct,"not_contacted",draft,actor="lanjing_intake_trial_worker");local.commit()
+                                assert pg["created"] and sq["created"],(pg,sq);checks+=1
+                                fields="customer_id,contact_id,task_id,to_addr,cc,subject,body_text,body_html,attachments_json,send_at_beijing,status,approval_status,content_hash,sales_owner_user_id,mailbox_account_id,sender_identity_hash,signature_snapshot_hash,ai_provider,ai_model,ai_prompt_version,ai_metadata_json,approved_at,scheduled_at,sent_at"
+                                with admin.transaction():
+                                    a=admin.execute("SELECT "+fields+" FROM p3_prospect.email_outbox WHERE id=%s",(pg["outbox_id"],)).fetchone()
+                                    b=local.execute("SELECT "+fields+" FROM email_outbox WHERE id=?",(sq["outbox_id"],)).fetchone()
+                                    assert tuple(a)==tuple(b),(tuple(a),tuple(b));checks+=1
+                                    assert tuple(a[-3:])==(None,None,None);checks+=1
+                                    assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity='email_outbox' AND entity_id=%s AND field='created'",(pg["outbox_id"],)).fetchone()[0]==1;checks+=1
+                                again=call(draft)
+                                assert not again["created"] and again["outbox_id"]==pg["outbox_id"];checks+=1
+                                with admin.transaction():
+                                    admin.execute("DELETE FROM p3_prospect.change_log WHERE entity='email_outbox' AND entity_id=%s",(pg["outbox_id"],))
+                                    admin.execute("DELETE FROM p3_prospect.email_outbox WHERE id=%s",(pg["outbox_id"],))
+                                local.execute("DELETE FROM change_log WHERE entity='email_outbox' AND entity_id=?",(sq["outbox_id"],))
+                                local.execute("DELETE FROM email_outbox WHERE id=?",(sq["outbox_id"],));local.commit()
+                                # Full ordinary trial write transaction: original
+                                # final gates run against actual private database.
+                                import lanjing_intake_trial_service as TRIAL
+                                import postgres_recovery_final_review as FINAL
+                                from postgres_recovery_draft_preflight import settle_trial_draft_isolated
+                                cid2="trial-draft-fixture-held";ct2=cid2+"-contact";email="buyer@trial-draft-held.com"
+                                both("INSERT INTO customers(id,name,domain,country,tz,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,'Fixture Held Buyer','trial-draft-held.com','Turkey','Europe/Istanbul','usr_recovery_fixture','Customer Intake','待背调',1,?)",(cid2,INTAKE.HOLD))
+                                both("INSERT INTO contacts(id,customer_id,name,role,role_class,email,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,'Fixture Buyer','Purchasing Manager','采购',?,'Agent官网研究:https://trial-draft-held.com/contact','通过',1,?,0)",(ct2,cid2,email,STAMP))
+                                both("INSERT INTO crm_customer_intake(id,customer_id,owner_user_id,source,request_key,status,created_at,updated_at) VALUES('trial-draft-fixture-source',?,'usr_recovery_fixture','manual_quick','trial-draft-fixture-source','created_hold',?,?)",(cid2,STAMP,STAMP))
+                                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,next_attempt_at,updated_at) VALUES(?,'pending',1,?,?)",(cid2,STAMP,STAMP))
+                                both("INSERT INTO crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(?,'passed','valid',1,0,0,?,?,'2026-12-14 00:00:00')",(email,STAMP,STAMP))
+                                def untouched():
+                                    nonlocal checks
+                                    with admin.transaction():
+                                        assert tuple(admin.execute("SELECT excluded,status,exclude_reason FROM p3_prospect.customers WHERE id=%s",(cid2,)).fetchone())==(1,"待背调",INTAKE.HOLD);checks+=1
+                                        assert tuple(admin.execute("SELECT stage,attempts,outbox_id FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(cid2,)).fetchone())==("pending",1,None);checks+=1
+                                        for t in ("tasks","email_outbox"):
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect."+t+" WHERE customer_id=%s",(cid2,)).fetchone();checks+=1
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.change_log WHERE entity='customers' AND entity_id=%s",(cid2,)).fetchone();checks+=1
+                                with patch.object(TRIAL,"now_str",return_value=STAMP),patch.object(TRIAL,"_time",return_value=datetime.fromisoformat(STAMP)):
+                                    try:settle_trial_draft_isolated(pool,cid2,ct2,draft={**draft,"subject":"Re: Antioxidant supply"},knowledge=knowledge)
+                                    except FINAL.Rejected as exc:assert "首次开发不能伪造 Re/Fw 邮件线程" in exc.reasons,exc.reasons;checks+=1
+                                    else:raise AssertionError("Original final review rejected draft committed")
+                                    untouched()
+                                    with patch.object(TRIAL,"_complete_trial_draft",side_effect=RuntimeError("late trial failure")):
+                                        try:settle_trial_draft_isolated(pool,cid2,ct2,draft=draft,knowledge=knowledge)
+                                        except RuntimeError as exc:assert str(exc)=="late trial failure",str(exc);checks+=1
+                                        else:raise AssertionError("Partial trial committed")
+                                    untouched()
+                                    result=settle_trial_draft_isolated(pool,cid2,ct2,draft=draft,knowledge=knowledge)
+                                    assert result["action"]=="draft_waiting_approval" and not result["sent"] and not result["approved"];checks+=1
+                                    # Exact SQLite original sequence, including its own final gates.
+                                    fresh=TRIAL._entry(local,cid2)
+                                    current=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct2,)).fetchone())
+                                    _,hist=FIRST._facts(local,cid2,email,require_link=False,knowledge=knowledge)
+                                    assert not TRIAL._hard_errors(local,fresh,current,hist);checks+=1
+                                    assert TRIAL._release_trial_hold(local,cid2,STAMP)==1
+                                    TRIAL._audit_trial_release(local,cid2,False)
+                                    tid2=TRIAL._insert_trial_task(local,cid2,current,STAMP,False)
+                                    sq=AWS._create_email_draft(local,{**fresh,"excluded":0,"status":"待开发"},current,tid2,ct2,"not_contacted",draft,actor="lanjing_intake_trial_worker")
+                                    assert sq["created"],sq
+                                    mail=dict(local.execute("SELECT * FROM email_outbox WHERE id=?",(sq["outbox_id"],)).fetchone())
+                                    assert not (FIRST.approval_errors(local,mail,knowledge=knowledge)+EOS.outbound_closing_errors(mail,conn=local)+EOS.mandatory_ai_source_errors(mail,local));checks+=1
+                                    TRIAL._complete_trial_draft(local,cid2,ct2,sq["outbox_id"],False);local.commit()
+                                with admin.transaction():
+                                    for t,cols,where,key in (("customers","status,excluded,exclude_reason,updated_at","id",cid2),("crm_intake_trial_jobs","stage,last_error,attempts,next_attempt_at,updated_at,contact_id","customer_id",cid2),("tasks","action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,note,created_at,updated_at","customer_id",cid2),("email_outbox","subject,body_text,body_html,content_hash,status,approval_status,approved_at,scheduled_at,sent_at,mailbox_account_id,signature_snapshot_hash,ai_metadata_json","customer_id",cid2)):
+                                        a=admin.execute("SELECT "+cols+" FROM p3_prospect."+t+" WHERE "+where+"=%s",(key,)).fetchone()
+                                        b=local.execute("SELECT "+cols+" FROM "+t+" WHERE "+where+"=?",(key,)).fetchone()
+                                        assert tuple(a)==tuple(b),(t,tuple(a),tuple(b));checks+=1
+                                    assert admin.execute("SELECT outbox_id FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(cid2,)).fetchone()[0]==result["outbox_id"];checks+=1
+                                    assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity='customers' AND entity_id=%s AND actor='lanjing_intake_trial_worker'",(cid2,)).fetchone()[0]==2;checks+=1
+                                    admin.execute("DELETE FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid2,))
+                                    admin.execute("DELETE FROM p3_prospect.tasks WHERE customer_id=%s",(cid2,))
+                                local.execute("DELETE FROM email_outbox WHERE customer_id=?",(cid2,));local.execute("DELETE FROM tasks WHERE customer_id=?",(cid2,));local.commit()
+                                both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid2,))
+                                both("DELETE FROM crm_customer_intake WHERE customer_id=?",(cid2,))
+                                both("DELETE FROM crm_qev_verifications WHERE email=?",(email,))
+                                both("DELETE FROM contacts WHERE id=?",(ct2,))
+                            both("DELETE FROM tasks WHERE id=?",(tid,))
+                            both("DELETE FROM contacts WHERE id=?",(ct,))
+                            # keep open synthetic account until cluster teardown, respecting customer delete protection.
+                        check_trial_canonical_draft()
+
                         assert initial_history["full_historical_relationship"]["archived_company_background"]=="Historical fixture profile";checks+=1
                         digest=DIRECTORY._digest(DIRECTORY._contacts(local,"ready"))
                         both("INSERT INTO unified_customer_relationships(customer_id,snapshot_revision,contact_digest,synced_at) VALUES('ready','fixture',?,?)",(digest,STAMP))
@@ -3888,8 +4046,8 @@ def run(admin,root,source):
                                 n=len(calls)
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                 assert permit["original_task_id"]==("reuse-original" if label=="reuse-fixture" else None);checks+=1
-                                eid="EML-10011" if label=="new-fixture" else "EML-fixture-swap-"+label
-                                tid="TSK-10020" if label=="new-fixture" else None
+                                eid="EML-10013" if label=="new-fixture" else "EML-fixture-swap-"+label
+                                tid="TSK-10021" if label=="new-fixture" else None
                                 def finish(writer_result=None):
                                     with patch.object(PRODUCT_ID,"PATH",identity_fixture),patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"):
                                         return swap_fixture(draft_pool,swap_pool,ids[label],token=permit["claim_token"],new_id=None if tid else eid,transport=transport,key=key,new_task_id=None,writer_result=writer_result,knowledge=knowledge)
@@ -3928,8 +4086,8 @@ def run(admin,root,source):
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE id=%s",(eid,)).fetchone();checks+=1
                                     if tid:
                                         assert not admin.execute("SELECT 1 FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone();checks+=1
-                                        assert dict(admin.execute("SELECT entity,n FROM p3_prospect.display_id_counters").fetchall())["email_outbox"]==10010;checks+=1
-                                        assert dict(admin.execute("SELECT entity,n FROM p3_prospect.display_id_counters").fetchall())["tasks"]==10019;checks+=1
+                                        assert dict(admin.execute("SELECT entity,n FROM p3_prospect.display_id_counters").fetchall())["email_outbox"]==10012;checks+=1
+                                        assert dict(admin.execute("SELECT entity,n FROM p3_prospect.display_id_counters").fetchall())["tasks"]==10020;checks+=1
                                     else:assert admin.execute("SELECT note FROM p3_prospect.tasks WHERE id='reuse-original'").fetchone()[0]==reuse_note;checks+=1
                                 if label=="new-fixture":
                                     class LostSwapAck:
