@@ -12,14 +12,14 @@ import customer_intake as INTAKE
 ROLE="p3_intake_research_claim"
 CUSTOMER="id,name,domain,country,tz,owner_user_id,source_primary,excluded,status,exclude_reason,merged_into,updated_at"
 GRANTS={
-    "customers":{"SELECT":CUSTOMER},
-    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,notes"},
+    "customers":{"SELECT":CUSTOMER+",profile_md"},
+    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,notes,source,evidence_json"},
     "crm_intake_research_jobs":{"SELECT":None,"INSERT":"id,intake_id,customer_id,status,due_at,created_at,updated_at",
         "UPDATE":"status,due_at,last_error,updated_at,attempts"},
     "email_outbox":{"SELECT":"customer_id,status,approved_at,sent_at,scheduled_at,smtp_message_id"},
-    "change_log":{"SELECT":"entity,entity_id,field,actor,reason","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
+    "change_log":{"SELECT":"entity,entity_id,field,actor,reason,changed_at","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
     "contacts":{"SELECT":"id,customer_id,email,source,notes,verify_note,verify_result,is_do_not_send,email_mx"},
-    "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,last_error,outbox_id"},
+    "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,last_error,outbox_id,next_attempt_at,updated_at","UPDATE":"stage,next_attempt_at,updated_at"},
 }
 
 class ClaimPort:
@@ -55,6 +55,20 @@ class ClaimPort:
             raise PermissionError("Unexpected Intake recovery audit")
         cols=GRANTS["change_log"]["INSERT"].split(",")
         self._query("INSERT INTO change_log ("+",".join(cols)+") VALUES ("+",".join(["%s"]*len(cols))+")",*(record[k] for k in cols))
+
+    def domain_history(self,cid):
+        return self._query("SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=%s",cid).fetchone()
+
+    def imported_rows(self,cid):
+        return self._query("""SELECT id,email FROM contacts WHERE customer_id=%s AND email IS NOT NULL
+            AND source ILIKE %s AND verify_result='待核验' AND is_do_not_send IN (0,1)
+            AND verify_note='external_agent_unverified_needs_research'
+            ORDER BY CASE WHEN lower(email) LIKE %s THEN 0 ELSE 1 END,id COLLATE "C" LIMIT 12""",cid,"External Agent API:%","info@%").fetchall()
+
+    def operator_restricted(self,ct):
+        return self._query("""SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=%s
+            AND field IN ('is_do_not_send','verify_result','email')
+            AND actor NOT IN ('system','agent','lanjing_research_verifier','lanjing_contact_dnd_reclass_v1') LIMIT 1""",ct).fetchone()
 
     def card_rows(self,cid,limit):
         return self._query("""SELECT id,email,source,notes FROM contacts WHERE customer_id=%s
@@ -175,4 +189,4 @@ def recover_strategies_isolated(pool,*,current):
     with pool.transaction() as c:
         acquire(c)
         port=ClaimPort(c)
-        return {name:getattr(R,name)(c,repository=port,**({"current":current} if name=="requeue_periodic_domain_refresh" else {})) for name in STRATEGIES}
+        return {name:getattr(R,name)(c,repository=port,**({"current":current} if name in ("requeue_periodic_domain_refresh","requeue_automatic_contact_refresh") else {})) for name in STRATEGIES}

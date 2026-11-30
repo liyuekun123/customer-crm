@@ -1316,7 +1316,7 @@ def run(admin,root,source):
                                 both("UPDATE crm_intake_research_jobs SET status=?,last_error=?,attempts=?,due_at=?,result_json=?,updated_at=? WHERE id=?",(status,error,attempts,due,json.dumps(payload or {}),STAMP,recovery_jid))
                             def recover_one(name,expected):
                                 fn=getattr(IR,name)
-                                kw={"current":now} if name=="requeue_periodic_domain_refresh" else {}
+                                kw={"current":now} if name in ("requeue_periodic_domain_refresh","requeue_automatic_contact_refresh") else {}
                                 with ir_pool.transaction() as c:
                                     fact_fence(c)
                                     got=fn(c,repository=IRPort(c),**kw)
@@ -1394,13 +1394,81 @@ def run(admin,root,source):
                             # Run the integrated subset; all one-time budgets
                             # have already been exhausted for these fixtures.
                             actual=recover_strategies_isolated(ir_pool,current=now)
-                            expected={name:getattr(IR,name)(local,**({"current":now} if name=="requeue_periodic_domain_refresh" else {})) for name in STRATEGIES};local.commit()
+                            expected={name:getattr(IR,name)(local,**({"current":now} if name in ("requeue_periodic_domain_refresh","requeue_automatic_contact_refresh") else {})) for name in STRATEGIES};local.commit()
                             assert actual==expected and not any(actual.values()),(actual,expected);checks+=1
                             with admin.transaction():
                                 assert tuple(admin.execute("SELECT excluded,status FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone())==(1,"待背调");checks+=1
                                 assert tuple(admin.execute("SELECT verify_result,is_do_not_send FROM p3_prospect.contacts WHERE id='ir-recovery-render'").fetchone())==("待核验",1);checks+=1
                                 assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
                             both("DELETE FROM contacts WHERE id='ir-recovery-render'")
+                            both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                            both("DELETE FROM change_log WHERE entity_id=?",(recovery_jid,))
+                            # Positive and repeated-settlement cases for the JSON
+                            # strategies. Keep the same fixed source/time in both DBs.
+                            both("UPDATE customers SET domain=NULL,country='South Korea',name='Korea ABC Co., Ltd.' WHERE id=?",(cid,))
+                            candidate={"domain_resolution_attempts":[{"rejected":[{"url":"https://korabc.co.kr/","reason":"weak_search_identity_match"}]}]}
+                            recovery_seed("auto_deferred","official_company_domain_unverified",6,candidate)
+                            checks+=recover_one("requeue_localized_weak_domain_candidate",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",6,candidate)
+                            checks+=recover_one("requeue_localized_weak_domain_candidate",[])
+                            checks+=recover_one("requeue_short_company_name_site_path_recovery",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",7,candidate)
+                            checks+=recover_one("requeue_country_tld_prior_candidate_once",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",7,candidate)
+                            checks+=recover_one("requeue_country_tld_prior_candidate_once",[])
+                            both("UPDATE crm_customer_intake SET evidence_json=? WHERE customer_id=?",(json.dumps(["https://korabc.co.kr/"]),cid))
+                            source_id="source-"+cid
+                            both("INSERT INTO change_log(entity,entity_id,field,new_value,actor,reason,changed_at) VALUES('crm_customer_intake',?,'evidence_urls','fixture','test','fixture',?)",(source_id,STAMP))
+                            recovery_seed("needs_human","official_company_domain_unverified",7)
+                            checks+=recover_one("requeue_corrected_intake_inputs",[cid])
+                            recovery_seed("needs_human","official_company_domain_unverified",7)
+                            checks+=recover_one("requeue_corrected_intake_inputs",[])
+                            both("INSERT INTO change_log(entity,entity_id,field,new_value,actor,reason,changed_at) VALUES('crm_customer_intake',?,'evidence_urls','fixture2','test','fixture',?)",(source_id,"2099-01-01 00:00:00"))
+                            recovery_seed("auto_deferred","official_company_domain_unverified",7)
+                            checks+=recover_one("requeue_late_enrichment_evidence",[cid])
+                            both("DELETE FROM change_log WHERE entity='crm_customer_intake' AND entity_id=?",(source_id,))
+                            korean_fixture_report=IR.REPORT_MARKER+"\n任务："+recovery_jid+"；完成时间：2026-11-12 09:18；研究状态：non_actionable_contact_only\n官网来源摘要（原文截取，非采购结论）：\n- https://synthetic-chemical.kr/： 코리아 화학 고품질 제품생산 MA BDO THF PTMEG 제58회 무역의 날\n联系人：新增待核验候选 0 个"
+                            both("UPDATE customers SET domain='synthetic-chemical.kr',profile_md=? WHERE id=?",(korean_fixture_report,cid))
+                            recovery_seed("done",None,8,{"official_evidence":2,"official_findings":[{"site":"synthetic-chemical.kr","company_type":"trader","product_matches":[],"application_keywords":[]}]})
+                            checks+=recover_one("requeue_false_korean_trade_day_type_once",[cid])
+                            both("UPDATE customers SET domain='fixture-recovery.example.invalid',country='Turkey' WHERE id=?",(cid,))
+                            both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,last_error,next_attempt_at,updated_at) VALUES(?,'auto_deferred_no_contact','official_contact_missing_or_suppressed',?,?)",(cid,future,STAMP))
+                            official={"official_evidence":5,"official_findings":[{"site":"https://fixture-recovery.example.invalid/en/about","product_matches":[],"application_keywords":[]}]}
+                            recovery_seed("done",None,1,official)
+                            checks+=recover_one("requeue_official_gateway_after_contact_gap",[cid])
+                            recovery_seed("done",None,2,official)
+                            checks+=recover_one("requeue_official_deep_navigation_after_gateway_gap",[cid])
+                            recovery_seed("done",None,3,official)
+                            checks+=recover_one("requeue_exhausted_official_gateway_discovery",[cid])
+                            recovery_seed("done",None,4,official)
+                            checks+=recover_one("requeue_automatic_contact_refresh",[cid])
+                            with admin.transaction():
+                                fields="stage,next_attempt_at,updated_at"
+                                assert tuple(admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(cid,)).fetchone())==tuple(local.execute("SELECT "+fields+" FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone());checks+=1
+                            both("INSERT INTO contacts(id,customer_id,email,source,verify_note,verify_result,is_do_not_send) VALUES('ir-recovery-json',?,'info@fixture-recovery.example.invalid','External Agent API:fixture','external_agent_unverified_needs_research','待核验',1)",(cid,))
+                            recovery_seed("done",None,7,official)
+                            checks+=recover_one("requeue_imported_mailbox_evidence",[cid])
+                            recovery_seed("done",None,8,official)
+                            checks+=recover_one("requeue_imported_mailbox_sitemap_recovery",[cid])
+                            recovery_seed("done",None,9,official)
+                            checks+=recover_one("requeue_locale_footer_contact_gap",[cid])
+                            both("INSERT INTO change_log(entity,entity_id,field,new_value,actor,reason,changed_at) VALUES('crm_intake_research_jobs',?,'official_rendered_footer_recovery','fixture','test','fixture',?)",(recovery_jid,STAMP))
+                            recovery_seed("done",None,9,{"imported_mailbox_attempts":[{"rendered_browser_errors":[{"error":"ValueError:official browser target has non-public DNS address"}]}]})
+                            checks+=recover_one("requeue_fake_ip_render_recovery",[cid])
+                            recovery_seed("done",None,10,{"imported_mailbox_attempts":[{"rendered_browser_errors":[{"error":"TimeoutError:isolated Chromium startup timeout"}]}]})
+                            checks+=recover_one("requeue_browser_startup_timeout_recovery",[cid])
+                            both("UPDATE crm_intake_trial_jobs SET stage='needs_human',last_error='company_category_not_established' WHERE customer_id=?",(cid,))
+                            recovery_seed("done",None,10,official)
+                            checks+=recover_one("requeue_official_sector_evidence_gap",[cid])
+                            recovery_seed("done",None,10,official)
+                            checks+=recover_one("requeue_official_sector_evidence_gap",[])
+                            broken='{"status":"researched","evidence":"'+("x"*15000)
+                            both("UPDATE crm_intake_research_jobs SET result_json=? WHERE id=?",(broken[:15000],recovery_jid))
+                            checks+=recover_one("requeue_official_sector_evidence_gap",[])
+                            checks+=recover_one("requeue_invalid_research_json",[cid])
+                            both("UPDATE crm_intake_research_jobs SET status='done' WHERE id=?",(recovery_jid,))
+                            checks+=recover_one("requeue_invalid_research_json",[])
+                            both("DELETE FROM contacts WHERE id='ir-recovery-json'")
                             both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                             both("DELETE FROM change_log WHERE entity_id=?",(recovery_jid,))
                             # Delete only synthetic fixtures before later tests.
