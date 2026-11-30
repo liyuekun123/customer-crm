@@ -1171,6 +1171,47 @@ def run(admin,root,source):
                                 both("DELETE FROM crm_customer_intake WHERE customer_id LIKE ?",(prefix+"%",))
                                 both("DELETE FROM customers WHERE id LIKE ?",(prefix+"%",))
                             check_trial_sql()
+                            def check_trial_copy_failure():
+                                nonlocal checks
+                                import lanjing_intake_trial_service as TRIAL
+                                import lanjing_intake_dependency_recovery as DEP
+                                from postgres_writer_consistency import acquire
+                                cid="trial-failure-fixture";ctid=cid+"-contact";email="buyer@trial-failure.com"
+                                both("INSERT INTO customers(id,name,domain,country,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,'Fixture failure','trial-failure.com','Turkey','usr_recovery_fixture','Customer Intake','待背调',1,?)",(cid,INTAKE.HOLD))
+                                both("INSERT INTO crm_customer_intake(id,customer_id,owner_user_id,source,request_key,status,created_at,updated_at) VALUES('trial-failure-source',?,'usr_recovery_fixture','manual_quick','trial-failure-source','created_hold',?,?)",(cid,STAMP,STAMP))
+                                both("INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,'Fixture Buyer','Purchasing Manager',?,'Agent官网研究:https://trial-failure.com/contact','通过',1,?,0)",(ctid,cid,email,STAMP))
+                                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,contact_id,next_attempt_at,updated_at) VALUES(?,'pending',0,?,?,?)",(cid,ctid,STAMP,STAMP))
+                                customer=dict(local.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())
+                                person=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ctid,)).fetchone())
+                                with patch.object(TRIAL,"now_str",return_value=STAMP),patch.object(TRIAL,"_time",return_value=datetime.fromisoformat(STAMP)),patch.object(DEP,"now_str",return_value=STAMP):
+                                    for origin,attempts,expired,expected,spent in (
+                                        ("provider_receipt_unsettled",1,False,"retry",0),
+                                        ("provider_receipt_unsettled",2,True,"needs_human",0),
+                                        ("qev_verification_pending",2,True,DEP.WAIT,0),
+                                        ("qev_uncertain",1,False,DEP.REVIEW,0),
+                                        ("provider_result_evidence_review",1,False,"needs_human",0),
+                                        ("provider_copy_rejected_cached",0,False,"retry",1),
+                                        ("provider_error",2,False,"needs_human",1),
+                                        ("provider_copy_rejected",0,True,"needs_human",1)):
+                                        both("UPDATE crm_intake_trial_jobs SET stage='pending',last_error=NULL,attempts=?,next_attempt_at=?,updated_at=? WHERE customer_id=?",(attempts,STAMP,STAMP,cid))
+                                        trace={"reasons":["synthetic detail"],"provider_hard_risks":["fixture risk"]}
+                                        job=dict(local.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone())
+                                        with intake_pool.transaction() as c:
+                                            port=IntakePort(c,intents);port.qev_repo.admission_lock();acquire(c)
+                                            a=TRIAL._settle_copy_failure(c,job,customer,person,origin,trace,expired=expired,repository=port)
+                                        b=TRIAL._settle_copy_failure(local,job,customer,person,origin,trace,expired=expired)
+                                        assert a==b and a["action"]==expected,(a,b);checks+=1
+                                        fields="stage,attempts,last_error,contact_id,next_attempt_at,updated_at"
+                                        with admin.transaction():
+                                            pg=tuple(admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(cid,)).fetchone())
+                                        sq=tuple(local.execute("SELECT "+fields+" FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone())
+                                        assert pg==sq and pg[1]==attempts+spent,(pg,sq);checks+=1
+                                both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                                both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                                both("DELETE FROM crm_customer_intake WHERE customer_id=?",(cid,))
+                                both("DELETE FROM customers WHERE id=?",(cid,))
+                            check_trial_copy_failure()
+
                             def check_trial_mx():
                                 nonlocal checks
                                 import lanjing_intake_trial_service as TRIAL
@@ -3891,6 +3932,53 @@ def run(admin,root,source):
                                     stack.enter_context(patch.object(PRODUCT_ID,"PATH",identity_fixture))
                                     stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
                                     yield Fixture(root,ap,httpx.MockTransport(model_response))
+                            def check_trial_provider():
+                                nonlocal checks
+                                import lanjing_intake_trial_service as TRIAL
+                                from postgres_recovery_provider import exercise_trial_provider, YIELD_TASK
+                                from provider_audit_repository import ProviderAuditRepository
+                                cid="trial-draft-fixture-provider";ct=cid+"-contact";email="buyer@trial-provider.com"
+                                both("INSERT INTO customers(id,name,domain,country,tz,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,'Fixture Pipe Manufacturer','trial-provider.com','Turkey','Europe/Istanbul','usr_recovery_fixture','Customer Intake','待背调',1,?)",(cid,INTAKE.HOLD))
+                                both("INSERT INTO contacts(id,customer_id,name,role,role_class,email,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,'Fixture Buyer','Purchasing Manager','采购',?,'Agent官网研究:https://trial-provider.com/contact','通过',1,?,0)",(ct,cid,email,STAMP))
+                                both("INSERT INTO crm_customer_intake(id,customer_id,owner_user_id,source,request_key,status,created_at,updated_at) VALUES('trial-provider-source',?,'usr_recovery_fixture','manual_quick','trial-provider-source','created_hold',?,?)",(cid,STAMP,STAMP))
+                                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,next_attempt_at,updated_at) VALUES(?,'pending',0,?,?)",(cid,STAMP,STAMP))
+                                both("INSERT INTO crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(?,'passed','valid',1,0,0,?,?,'2026-12-14 00:00:00')",(email,STAMP,STAMP))
+                                with model_fixture() as fixture:
+                                    start=len(mock_calls)
+                                    result,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
+                                    assert result[2]=="ai_provider",(result,trace);checks+=1
+                                    assert mock_calls[start:]==["/codex"];checks+=1
+                                    with admin.transaction():
+                                        audit=admin.execute("SELECT id,status,receipt_source,receipt_id FROM p3_prospect.provider_call_audit WHERE customer_id=%s AND task_name=%s",(cid,"generate_initial_outreach_v1")).fetchall()
+                                        assert len(audit)==1 and tuple(audit[0][1:3])==("completed","synthetic_fixture") and audit[0][3];checks+=1
+                                        assert admin.execute("SELECT 1 FROM p3_prospect.provider_prompt_context_audit WHERE audit_id=%s",(audit[0][0],)).fetchone();checks+=1
+                                        row=admin.execute("SELECT evidence_hash,last_outcome,attempt_count,accepted_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid,YIELD_TASK)).fetchone()
+                                        assert row and tuple(row[1:])==("accepted",1,1),row;checks+=1
+                                        digest=row[0]
+                                    with swap_pool.transaction() as c:
+                                        EFF.mark(c,cid,digest,"provider_copy_rejected",reason="fixture central reject",task_name=YIELD_TASK,repository=ProviderAuditRepository(c,dialect="postgresql"))
+                                    result,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
+                                    assert result[2]=="provider_copy_rejected_cached" and len(mock_calls)==start+1;checks+=1
+                                    # New isolated attempt tests the original receipt uncertainty path.
+                                    both("UPDATE crm_intake_trial_jobs SET attempts=1 WHERE customer_id=?",(cid,))
+                                    both("UPDATE customers SET profile_md=? WHERE id=?",("New synthetic independent source",cid))
+                                    with admin.transaction():
+                                        admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,))
+                                    response_mode[0]="unknown"
+                                    first,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
+                                    assert first[2] in ("provider_error","provider_receipt_unsettled"),(first,trace);checks+=1
+                                    assert len(mock_calls)==start+2;checks+=1
+                                    with admin.transaction():
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                        admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,))
+                                    second,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
+                                    assert second[2]=="provider_receipt_unsettled" and len(mock_calls)==start+2,(second,trace);checks+=1
+                                    response_mode[0]="ok"
+                                both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                                both("DELETE FROM crm_customer_intake WHERE customer_id=?",(cid,))
+                                both("DELETE FROM crm_qev_verifications WHERE email=?",(email,))
+                                both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                            check_trial_provider()
                             for label in ("provider-unknown","provider-quota","provider-paused","provider-audit-failure","provider-final-reject","provider-layer-reject","provider-fence-busy","provider-source-change"):
                                 permit=claim_isolated(draft_pool,claim_pool,ids[label],transport=transport,key=key)
                                 response_mode[0]="unknown" if label=="provider-unknown" else "quota" if label=="provider-quota" else "layer_reject" if label=="provider-layer-reject" else "ok"

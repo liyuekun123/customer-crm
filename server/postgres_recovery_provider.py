@@ -215,3 +215,138 @@ def _generate(scope,context,*,copy_digest,source_revision):
         RECEIPTS.uncertain(path,"recovery_provider_unsettled")
         raise
     finally:_SCOPE.reset(mark)
+
+# Private ordinary Intake Provider exercise. Reuse the original transport,
+# audit and receipt implementation without creating a new Worker or claim.
+def _trial_prepared(conn,cid,ct,knowledge,*,base=None):
+    import lanjing_intake_trial_service as TRIAL
+    import lanjing_verified_research_outreach_service as COPY
+    import lanjing_initial_outreach_service as FIRST
+    import lanjing_historical_referral_intelligence as REFERRAL
+    import first_touch_evidence_brief as BRIEF
+    import first_touch_business_quality as QUALITY
+    import email_generation_preflight as PRE
+    import lanjing_generic_recipient_review as GENERIC
+    import approval_budget_service as BUDGET
+    from postgres_recovery_draft_preflight import RecoverySwapPort
+    from postgres_commercial_context import ContextPort
+    base=base or RecoverySwapPort(conn);repo=ContextPort(conn,base=base)
+    customer=TRIAL._entry(conn,cid,repository=base)
+    job=base._read("SELECT customer_id,stage,attempts,updated_at,contact_id,outbox_id,next_attempt_at,last_error FROM crm_intake_trial_jobs WHERE customer_id=%s",cid).fetchone()
+    person=base.writing_contact({"customer_id":cid,"selected_contact_id":ct})
+    if not customer or not job or job["stage"] not in ("pending","retry") or job["outbox_id"] or not person:
+        raise RuntimeError("Original ordinary trial context required")
+    person=dict(person)
+    if not str(person.get("source") or "").startswith("Agent官网研究:"):
+        raise RuntimeError("Original official contact required")
+    _,history=FIRST._facts(conn,cid,person["email"],require_link=False,repository=base.history_store(),knowledge=knowledge)
+    errors=TRIAL._hard_errors(conn,customer,person,history,repository=base)
+    if errors:raise RuntimeError("trial_hard_errors:"+",".join(errors))
+    if not GENERIC.before_new_cold_draft(conn,cid,person["email"],repository=base)["allowed"]:
+        raise RuntimeError("better_contact_requires_review")
+    if not BUDGET.check(conn,"email",customer_id=cid,repository=base.approval_store())["allowed"]:
+        raise RuntimeError("approval_cap_reached")
+    admission=PRE.new_first_touch(conn,customer,person,parallel=True,check_generic=False,
+        check_capacity=False,check_lifecycle=False,repository=base)
+    if not admission["allowed"]:raise R.QEV.VerificationBlocked(admission["blocked"])
+    pack=REFERRAL.provider_history_pack(history,company_domain=customer.get("domain") or "")
+    scope=QUALITY.brief(conn,customer,repository=repo)
+    if scope.get("commercial_role")=="industry_service_provider_research_first":
+        raise RuntimeError("industrial_equipment_no_verified_additives_business")
+    warm=TRIAL._trial_warm_context(customer,person,history_pack=pack,
+        official=BRIEF.from_research(conn,cid,customer.get("domain"),repository=repo),scope=scope)
+    prepared=COPY.prepare_copy_context(conn,customer,person,historical=pack,warm_context=warm,
+        trial_inquiry_mode=True,repository=repo)
+    if not prepared:raise RuntimeError("employee_sender_identity_not_ready")
+    digest=COPY.copy_context_digest(conn,customer,person,pack,prepared,repository=repo)
+    return customer,person,dict(job),warm,prepared,digest
+
+class TrialScope(Scope):
+    def __init__(self,fixture,writer,snapshot,bundle,knowledge):
+        super().__init__(fixture,writer,writer,snapshot,str(snapshot["attempts"]))
+        self.bundle=bundle;self.knowledge=knowledge
+    def receipt_path(self):
+        key=hashlib.sha256(("trial:"+self.snapshot["customer_id"]+":"+self.token).encode()).hexdigest()
+        return self.fixture.root/"trial_provider_fixture_receipts"/key
+    def recipient(self,task,context):
+        self.check()
+        from multi_sales_email_policy import writer_identity
+        s=self.snapshot
+        with self.bundle.verify_current(),self.writer.transaction() as c:
+            from postgres_recovery_draft_preflight import RecoverySwapPort
+            from postgres_writer_consistency import acquire
+            port=RecoverySwapPort(c);port.approval_store().lock();port.qev_repo.admission_lock();acquire(c)
+            customer,person,job,warm,prepared,digest=_trial_prepared(c,s["customer_id"],s["selected_contact_id"],self.knowledge,base=port)
+            if job!=s["job"] or digest!=s["copy_digest"]:
+                raise RuntimeError("trial_provider_context_changed")
+            who=context.get("contact") or {};company=context.get("customer") or context.get("prospect") or {}
+            if (task!=TASK or (company.get("id") or context.get("customer_id"))!=customer["id"]
+                or ((who.get("id") or context.get("contact_id")) not in (None,person["id"]))
+                or (who.get("email") and R.QEV.normalize(who.get("email"))!=R.QEV.normalize(person["email"]))
+                or (not (who.get("id") or context.get("contact_id")) and who!=prepared[0]["contact"])
+                or context.get("sender_identity")!=writer_identity(prepared[1])["sender_identity"]):
+                raise RuntimeError("trial_provider_context_mismatch")
+        self.context=context
+
+def exercise_trial_provider(fixture,writer,cid,ct,*,knowledge):
+    """Explicit ordinary synthetic Provider execution and original review.
+    Not an automatic Worker: no production claim, draft settlement or retry.
+    """
+    import email_ai_provider as A
+    import lanjing_verified_research_outreach_service as COPY
+    import ai_writing_first_touch_adapter as ADAPTER
+    import provider_efficiency_guard as EFF
+    from provider_audit_repository import ProviderAuditRepository
+    from postgres_recovery_history import IsolatedKnowledge
+    from postgres_writer_source_versions import SourceBundle
+    from postgres_recovery_draft_preflight import RecoverySwapPort
+    from postgres_commercial_context import ContextPort,prepare_first_touch
+    if type(fixture) is not Fixture or type(knowledge) is not IsolatedKnowledge or knowledge.path.parent!=fixture.root or not cid.startswith("trial-draft-fixture-"):
+        raise PermissionError("Explicit private trial Provider fixture required")
+    bundle=SourceBundle(knowledge);trace={}
+    with bundle.pin():
+        with bundle.verify_current(),writer.transaction() as c:
+            from postgres_writer_consistency import acquire
+            port=RecoverySwapPort(c);port.approval_store().lock();port.qev_repo.admission_lock();acquire(c)
+            customer,person,job,warm,prepared,digest=_trial_prepared(c,cid,ct,knowledge,base=port)
+            repo=ProviderAuditRepository(c,dialect="postgresql")
+            if A.quota_wait_state(TASK):return (None,None,"provider_quota_wait"),trace
+            if not A.provider_status().get("callable"):return (None,None,"provider_unavailable"),trace
+            # Preserve original central cache semantics.
+            if not EFF.can_attempt(c,cid,digest,task_name=YIELD_TASK,repository=repo):
+                trace["reasons"]=["identical_source_rejected_by_central_gate"]
+                return (None,None,"provider_copy_rejected_cached"),trace
+            mode=ADAPTER.FLAGS.mode("first_touch",owner_user_id=customer["owner_user_id"],customer_id=cid)
+            trace["three_layer_mode"]=mode
+            ctx=signals=None
+            if mode!="legacy":
+                ctx,signals=prepare_first_touch(c,ContextPort(c,base=RecoverySwapPort(c)),cid,owner=customer["owner_user_id"],contact=ct,
+                    as_of=prepared[0].get("as_of") or prepared[0].get("execution_at") or R.nowstr())
+        scope=TrialScope(fixture,writer,{"customer_id":cid,"selected_contact_id":ct,"attempts":job["attempts"],"job":job,"copy_digest":digest},bundle,knowledge)
+        def provider(payload):return _generate(scope,payload,copy_digest=digest,source_revision=bundle.revision)
+        try:
+            if mode=="legacy" or mode=="shadow":
+                if ctx is not None:trace["three_layer_context_hash"]=ctx.context_hash
+                proposal=provider(prepared[0])
+            else:
+                proposal=ADAPTER.generate_prepared(ctx,prepared[0],legacy_provider=provider,engagement=lambda:signals,trace=trace)
+        except CachedRejection:
+            trace["reasons"]=["identical_source_rejected_by_central_gate"]
+            return (None,None,"provider_copy_rejected_cached"),trace
+        except Exception as exc:
+            with bundle.verify_current(),writer.transaction() as c:
+                result=COPY._copy_provider_failure(c,customer,digest,exc,trace,True,
+                    yield_repository=ProviderAuditRepository(c,dialect="postgresql"))
+            return result,trace
+        with bundle.verify_current(),writer.transaction() as c:
+            base=RecoverySwapPort(c)
+            base.approval_store().lock();base.qev_repo.admission_lock()
+            from postgres_writer_consistency import acquire
+            acquire(c)
+            current=_trial_prepared(c,cid,ct,knowledge,base=base)
+            if current[2]!=job or current[-1]!=digest:raise RuntimeError("trial_provider_context_changed")
+            result=COPY.review_copy_proposal(c,current[0],current[1],proposal,current[4],
+                historical=current[3]["full_historical_relationship"],warm_context=current[3],
+                trial_inquiry_mode=True,rejection_info=trace,copy_digest=digest,
+                repository=ContextPort(c,base=base),yield_repository=ProviderAuditRepository(c,dialect="postgresql"))
+        return result,trace

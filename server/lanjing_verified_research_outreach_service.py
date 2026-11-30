@@ -1203,7 +1203,7 @@ def copy_context_digest(conn,customer,contact,historical,prepared,*,repository=N
             AIP.LBC.SKILL_PATHS))
 
 
-def review_copy_proposal(conn,customer,contact,proposal,prepared,*,historical,warm_context,trial_inquiry_mode=False,rejection_info=None,copy_digest=None,record_yield=True,repository=None):
+def review_copy_proposal(conn,customer,contact,proposal,prepared,*,historical,warm_context,trial_inquiry_mode=False,rejection_info=None,copy_digest=None,record_yield=True,repository=None,yield_repository=None):
     """Original COPY post-Provider review; caller may own the yield transaction."""
     (context, sender, binding, catalog, intro_only, offerable_products, preselected_offers, portfolio_offers, application_options, technical_hypothesis_offers, grade_decisions, recipient_grade_verified, category_only_families, allowed_codes, priority_codes, product_decision, gateway)=prepared
     company_policy=context["luoke_business_context"]
@@ -1346,7 +1346,7 @@ def review_copy_proposal(conn,customer,contact,proposal,prepared,*,historical,wa
         if guard_active:
             EFFICIENCY.mark(conn,customer["id"],copy_digest,
                 "provider_copy_rejected",reason=",".join(violations[:9]),
-                task_name=shared_task)
+                task_name=shared_task,repository=yield_repository)
         return None,None,"provider_copy_rejected"
     # Actual provider output may correctly supersede a tie in the
     # pre-model ranking. Freeze the true drafted product and a clearly
@@ -1429,7 +1429,7 @@ def review_copy_proposal(conn,customer,contact,proposal,prepared,*,historical,wa
     if guard_active:
         EFFICIENCY.mark(conn,customer["id"],copy_digest,
             "accepted",reason="copy_gate_passed_pending_crm_approval_checks",
-            task_name=shared_task)
+            task_name=shared_task,repository=yield_repository)
     return subject,body,"ai_provider"
 
 
@@ -1557,31 +1557,37 @@ def _ai_first_touch_copy(conn, customer, contact, *, warm_context=None,
         return review_copy_proposal(conn,customer,contact,proposal,prepared,historical=historical,
             warm_context=warm_context,trial_inquiry_mode=trial_inquiry_mode,rejection_info=rejection_info,copy_digest=copy_digest)
     except Exception as exc:
-        # A Provider outage is not permission to bypass evidence/approval.
-        # Durable receipt is a PAID-CALL uncertainty, not a copy-policy
-        # rejection or an unqualified buyer. Never claim a new invocation,
-        # erase receipt records, or spend another request for the same key.
-        if ("Identical Provider request already in flight or interrupted" in str(exc)
-                or "Previous Provider call has uncertain receipt" in str(exc)):
-            if rejection_info is not None:
-                rejection_info["reasons"]=["provider_receipt_unsettled"]
-            return None,None,"provider_receipt_unsettled"
-        if isinstance(exc,AIP.ProviderQuotaError):
-            return None,None,"provider_quota_wait"
-        from ai_mail_validation_log import safe
+        return _copy_provider_failure(conn,customer,copy_digest,exc,rejection_info,guard_active)
+
+
+def _copy_provider_failure(conn,customer,copy_digest,exc,rejection_info,guard_active,*,yield_repository=None):
+    import provider_efficiency_guard as EFFICIENCY
+    shared_task="generate_initial_outreach_v1:central_copy_gate"
+    # A Provider outage is not permission to bypass evidence/approval.
+    # Durable receipt is a PAID-CALL uncertainty, not a copy-policy
+    # rejection or an unqualified buyer. Never claim a new invocation,
+    # erase receipt records, or spend another request for the same key.
+    if ("Identical Provider request already in flight or interrupted" in str(exc)
+            or "Previous Provider call has uncertain receipt" in str(exc)):
         if rejection_info is not None:
-            rejection_info["reasons"]=[type(exc).__name__+": "+safe(exc,250)]
-        if (rejection_info is not None and rejection_info.get("three_layer_result_received")
-                and rejection_info.get("three_layer_writer_failure")):
-            if guard_active:
-                EFFICIENCY.mark(conn,customer["id"],copy_digest,
-                    "provider_copy_rejected",reason=safe(exc,250),task_name=shared_task)
-            return None,None,"provider_result_evidence_review"
+            rejection_info["reasons"]=["provider_receipt_unsettled"]
+        return None,None,"provider_receipt_unsettled"
+    if isinstance(exc,AIP.ProviderQuotaError):
+        return None,None,"provider_quota_wait"
+    from ai_mail_validation_log import safe
+    if rejection_info is not None:
+        rejection_info["reasons"]=[type(exc).__name__+": "+safe(exc,250)]
+    if (rejection_info is not None and rejection_info.get("three_layer_result_received")
+            and rejection_info.get("three_layer_writer_failure")):
         if guard_active:
             EFFICIENCY.mark(conn,customer["id"],copy_digest,
-                "provider_error",reason=type(exc).__name__+": "+safe(exc,200),
-                task_name=shared_task)
-        return None,None,"provider_error"
+                "provider_copy_rejected",reason=safe(exc,250),task_name=shared_task,repository=yield_repository)
+        return None,None,"provider_result_evidence_review"
+    if guard_active:
+        EFFICIENCY.mark(conn,customer["id"],copy_digest,
+            "provider_error",reason=type(exc).__name__+": "+safe(exc,200),
+            task_name=shared_task,repository=yield_repository)
+    return None,None,"provider_error"
 
 
 def reconcile_missing_review_drafts(conn, *, apply=False):

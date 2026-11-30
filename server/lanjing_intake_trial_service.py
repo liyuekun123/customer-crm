@@ -2537,6 +2537,52 @@ def _complete_trial_draft(conn,cid,contact_id,outbox_id,manually_authorized,*,re
     _mark(conn,cid,"awaiting_approval","",contact_id,outbox_id,repository=repository)
 
 
+def _settle_copy_failure(conn,job,c,contact,origin,rejection_info,*,expired,manually_authorized=False,repository=None):
+    import lanjing_intake_dependency_recovery as DEP
+    cid=c["id"]
+    if origin=="provider_receipt_unsettled":
+        # Never consume an additional *copy-quality* retry for an
+        # ambiguous upstream billable call. Human review is required
+        # once the time box has expired, unless a validated receipt
+        # later becomes available through the normal Provider path.
+        stage="needs_human" if expired else "retry"
+        _mark(conn,cid,stage,
+              "provider_receipt_unsettled:no_safe_duplicate_paid_call",
+              contact["id"],repository=repository)
+        if repository is None:conn.commit()
+        return {"ok":True,"action":stage,
+                "reason":"provider_receipt_unsettled","sent":False}
+    if str(origin).startswith("qev_") and not manually_authorized:
+        # A verification dependency is not a copy failure and must
+        # never spend the writing retry allowance or the SLA.
+        if origin in DEP.INVALID:
+            result=DEP._alternative(conn,job,c,contact["id"],repository=repository)
+            action="pending" if result=="alternative_ready" else "contact_research_pending"
+        else:
+            action=DEP.WAIT if origin in DEP.WAIT_REASONS else DEP.REVIEW
+            _mark(conn,cid,action,str(origin),contact["id"],repository=repository)
+        if repository is None:conn.commit()
+        return {"ok":True,"action":action,"reason":origin,"provider_called":False,"sent":False}
+    if origin=="provider_result_evidence_review":
+        _mark(conn,cid,"needs_human","copy_generation:provider_result_evidence_review:"+",".join(rejection_info.get("reasons") or [])[:240],contact["id"],repository=repository)
+        if repository is None:conn.commit()
+        return {"ok":True,"action":"needs_human","reason":origin,"sent":False}
+    stage="needs_human" if expired or job["attempts"]>=MAX_ATTEMPTS-1 else "retry"
+    # The central identical-source cache is intentional: no repeated
+    # billing until input/evidence/policy actually changes. Surface
+    # the blocked copy reason instead of hiding it behind "research".
+    detail=(":"+",".join(rejection_info.get("reasons") or [])[:190]
+            if rejection_info.get("reasons") else "")
+    if rejection_info.get("provider_hard_risks"):
+        detail+=(":actual_model_risk="+
+                 "|".join(rejection_info["provider_hard_risks"])[:155])
+    _mark(conn,cid,stage,"copy_generation:"+str(origin)+detail,contact["id"],repository=repository)
+    if repository:repository.trial_mx_attempt(cid)
+    else:conn.execute("UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=?",(cid,))
+    if repository is None:conn.commit()
+    return {"ok":True,"action":stage,"reason":"copy_generation:"+str(origin),"sent":False}
+
+
 def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
     """One bounded customer per periodic cycle; optionally one exact CRM customer.
 
@@ -3095,46 +3141,8 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                 _restore_general_review(conn,cid,named_old_ref,"provider_copy_unavailable")
                 conn.commit()
                 return {"ok":True,"action":"awaiting_approval","sent":False}
-            if origin=="provider_receipt_unsettled":
-                # Never consume an additional *copy-quality* retry for an
-                # ambiguous upstream billable call. Human review is required
-                # once the time box has expired, unless a validated receipt
-                # later becomes available through the normal Provider path.
-                stage="needs_human" if expired else "retry"
-                _mark(conn,cid,stage,
-                      "provider_receipt_unsettled:no_safe_duplicate_paid_call",
-                      contact["id"])
-                conn.commit()
-                return {"ok":True,"action":stage,
-                        "reason":"provider_receipt_unsettled","sent":False}
-            if str(origin).startswith("qev_") and not manually_authorized:
-                # A verification dependency is not a copy failure and must
-                # never spend the writing retry allowance or the SLA.
-                if origin in DEP.INVALID:
-                    result=DEP._alternative(conn,job,c,contact["id"])
-                    action="pending" if result=="alternative_ready" else "contact_research_pending"
-                else:
-                    action=DEP.WAIT if origin in DEP.WAIT_REASONS else DEP.REVIEW
-                    _mark(conn,cid,action,str(origin),contact["id"])
-                conn.commit()
-                return {"ok":True,"action":action,"reason":origin,"provider_called":False,"sent":False}
-            if origin=="provider_result_evidence_review":
-                _mark(conn,cid,"needs_human","copy_generation:provider_result_evidence_review:"+",".join(rejection_info.get("reasons") or [])[:240],contact["id"])
-                conn.commit()
-                return {"ok":True,"action":"needs_human","reason":origin,"sent":False}
-            stage="needs_human" if expired or job["attempts"]>=MAX_ATTEMPTS-1 else "retry"
-            # The central identical-source cache is intentional: no repeated
-            # billing until input/evidence/policy actually changes. Surface
-            # the blocked copy reason instead of hiding it behind "research".
-            detail=(":"+",".join(rejection_info.get("reasons") or [])[:190]
-                    if rejection_info.get("reasons") else "")
-            if rejection_info.get("provider_hard_risks"):
-                detail+=(":actual_model_risk="+
-                         "|".join(rejection_info["provider_hard_risks"])[:155])
-            _mark(conn,cid,stage,"copy_generation:"+str(origin)+detail,contact["id"])
-            conn.execute("UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=?",(cid,))
-            conn.commit()
-            return {"ok":True,"action":stage,"reason":"copy_generation:"+str(origin),"sent":False}
+            return _settle_copy_failure(conn,job,c,contact,origin,rejection_info,expired=expired,manually_authorized=manually_authorized)
+
 
         conn.commit()  # AI result may have persisted immutable copy diagnostics
         conn.execute("BEGIN IMMEDIATE")
