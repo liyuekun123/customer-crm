@@ -908,8 +908,9 @@ def _record_prewrite_dependency(conn,review,reason,day,*,risk_reason=None):
                 (review["email_id"],)).fetchone():
             stamp=now_str()
             changed=conn.execute("""UPDATE crm_procurement_research SET
-                status='retry',next_due_at=?,updated_at=?
-                WHERE customer_id=? AND status='done_no_buyer' AND attempt_count<3""",
+                status=CASE WHEN attempt_count<3 THEN 'retry' ELSE 'deferred' END,
+                next_due_at=?,updated_at=?
+                WHERE customer_id=? AND status='done_no_buyer'""",
                 (stamp,stamp,review["customer_id"])).rowcount
             if changed:
                 SV.log_change(conn,"lanjing_generic_draft_reviews",review["email_id"],

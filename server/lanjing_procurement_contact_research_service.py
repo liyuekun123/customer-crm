@@ -1333,6 +1333,17 @@ def _next_customer(conn,current):
                             AND r.updated_at < g.started_at
                             AND g.research_attempts=0))
                ) THEN -1
+               WHEN r.status IN ('retry','deferred') AND EXISTS (
+                 SELECT 1 FROM lanjing_generic_draft_reviews g
+                 JOIN email_outbox m ON m.id=g.email_id
+                 JOIN change_log cl ON cl.entity='lanjing_generic_draft_reviews'
+                   AND cl.entity_id=g.email_id AND cl.field='dependency_research_reopened'
+                 WHERE g.customer_id=c.id AND g.state='research'
+                   AND g.research_attempts<2
+                   AND m.status='awaiting_approval'
+                   AND m.approval_status='awaiting_approval'
+                   AND m.review_held_at IS NOT NULL
+               ) THEN -1
                -- Phone-only cards with completed first-party identity are
                -- otherwise trapped in intake research-deferred. Prioritize
                -- their bounded independent buyer search over generic leads;
