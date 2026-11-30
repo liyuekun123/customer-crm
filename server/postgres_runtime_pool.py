@@ -33,6 +33,7 @@ ROLES={
     "p3_qev_draft_reader":"p3_prospect",
     "p3_first_touch_dependency":"p3_prospect",
     "p3_intake_dependency":"p3_prospect",
+    "p3_intake_research_claim":"p3_prospect",
     "p3_qev_prewrite":"p3_prospect",
     "p3_qev_draft_claim":"p3_prospect",
     "p3_qev_draft_swap":"p3_prospect",

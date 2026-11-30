@@ -52,7 +52,10 @@ def _now():
     return dt.datetime.now(ZoneInfo("Asia/Shanghai"))
 
 
-def _valid_customer(conn, cid):
+def _valid_customer(conn, cid,*,repository=None):
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+        return repository.valid_customer(cid)
     row = conn.execute(
         """SELECT * FROM customers c
            WHERE c.id=? AND c.source_primary='Customer Intake'
@@ -141,10 +144,11 @@ def _original_card_business_domain(conn, customer_id):
     return next(iter(hosts)) if len(hosts)==1 else None
 
 
-def enqueue(conn, *, limit=40, due_at=None):
+def enqueue(conn, *, limit=40, due_at=None,repository=None):
     """Idempotent backlog reconciliation (also picks up pre-release customers)."""
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
     created = 0
-    rows = conn.execute(
+    rows = repository.enqueue_rows(max(1,min(int(limit),200))) if repository else conn.execute(
         """SELECT i.id intake_id,i.customer_id FROM crm_customer_intake i
            JOIN customers c ON c.id=i.customer_id
            WHERE i.status='created_hold' AND c.excluded=1
@@ -157,7 +161,7 @@ def enqueue(conn, *, limit=40, due_at=None):
     ).fetchall()
     for row in rows:
         now = now_str()
-        created += conn.execute(
+        created += repository.enqueue_row(row,due_at or now,now) if repository else conn.execute(
             """INSERT OR IGNORE INTO crm_intake_research_jobs
                (id,intake_id,customer_id,status,due_at,created_at,updated_at)
                VALUES(?,?,?,'pending',?,?,?)""",
@@ -2568,7 +2572,8 @@ def _summary_md(result: dict, *, job_id: str, date: str):
     return "\n".join(lines)
 
 
-def _mark_failure(conn, job, reason, *, current):
+def _mark_failure(conn, job, reason, *, current,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
     attempts=int(job["attempts"])
     # Missing essential identity or a confirmed domain collision will not
     # improve by repeating the same provider call with unchanged inputs.
@@ -2590,12 +2595,12 @@ def _mark_failure(conn, job, reason, *, current):
     exhausted_periodic=(
         recoverable_no_domain
         and job.get("last_error")=="intake_domain_periodic_retry"
-        and conn.execute(
+        and (repository.periodic_count(job["id"]) if repository else conn.execute(
             """SELECT COUNT(*) FROM change_log
                WHERE entity='crm_intake_research_jobs' AND entity_id=?
                  AND field='periodic_official_domain_refresh'""",
             (job["id"],)
-        ).fetchone()[0]>=2)
+        ).fetchone()[0])>=2)
     if exhausted_periodic:
         # Exit the active research queue; fresh external source evidence can
         # independently reactivate it. Never poll a failed exact query forever.
@@ -2611,7 +2616,8 @@ def _mark_failure(conn, job, reason, *, current):
         state="retry"
         minutes=RETRY_MINUTES[min(attempts-1,len(RETRY_MINUTES)-1)]
         due=(current+dt.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
+    if repository:repository.fail(job,state,due,str(reason)[:450],now_str())
+    else:conn.execute(
         """UPDATE crm_intake_research_jobs SET status=?,due_at=?,last_error=?,
            updated_at=? WHERE id=? AND status='running'""",
         (state,due,str(reason)[:450],now_str(),job["id"])
@@ -2949,16 +2955,15 @@ def _finish_shared_intake(conn,job,customer,result,original_reason,created):
     return {"ok":True,"action":basis if ready else "business_evidence_review","customer_id":customer["id"],"enqueued":created,"outbound_created":False,"sent":False}
 
 
-def run_once(*, research_fn=None, current=None):
-    if SCOPE.active_company() != "LANJING":
-        return {"ok":True,"action":"wrong_company","outbound_created":False}
-    explicit_current=current is not None
-    current=current or _now()
-    conn=get_conn()
-    job=None
-    created=0
-    domain_resolution_history=[]
-    try:
+def _prepare_due(conn,current,*,repository=None):
+    """Original startup normalization and backlog seed, before recovery strategies."""
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+    stale=(current-dt.timedelta(minutes=60)).strftime("%Y-%m-%d %H:%M:%S")
+    stamp=current.strftime("%Y-%m-%d %H:%M:%S")
+    if repository:
+        repository.recover_stale(MAX_ATTEMPTS,now_str(),stale)
+        repository.normalize_due(stamp,now_str())
+    else:
         # Startup recovery only for abandoned claims. Never retry immediately.
         stale=(current-dt.timedelta(minutes=60)).strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
@@ -2982,9 +2987,71 @@ def run_once(*, research_fn=None, current=None):
                       FROM crm_customer_intake i WHERE i.id=intake_id)<=?""",
             (stamp,now_str(),stamp,stamp)
         )
-        # Use the same decision-clock timestamp for a newly queued job and
-        # the immediate due-job SELECT; prevent one-second boundary idles.
-        created=enqueue(conn,due_at=current.strftime("%Y-%m-%d %H:%M:%S"))
+    return stamp,enqueue(conn,due_at=stamp,repository=repository)
+
+
+def _select_due(conn,cutoff,*,repository=None):
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+        return repository.select_due(cutoff)
+    return conn.execute(
+        """SELECT j.* FROM crm_intake_research_jobs j
+           WHERE j.status IN ('pending','retry') AND j.due_at<=?
+           ORDER BY
+             CASE
+               -- A genuine review draft with no country/local IANA zone
+               -- is a live approval blocker. Finish its independent
+               -- company-identity investigation before repeating old,
+               -- repeatedly failed site lookups.
+               WHEN EXISTS (
+                   SELECT 1 FROM email_outbox e
+                   JOIN customers c ON c.id=e.customer_id
+                   WHERE e.customer_id=j.customer_id
+                     AND e.status IN ('draft','awaiting_approval')
+                     AND e.approved_at IS NULL
+                     AND e.sent_at IS NULL
+                     AND (trim(ifnull(c.country,''))=''
+                          OR trim(ifnull(c.tz,''))='')
+               ) THEN 0
+               WHEN j.status='pending' THEN 1
+               WHEN j.last_error='shared_business_recovery_v1' THEN 2
+               ELSE 3
+             END,
+             j.due_at,j.created_at,j.id LIMIT 1""",
+        (cutoff,)
+        ).fetchone()
+
+
+def _claim_due(conn,found,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+    job=dict(found)
+    if not _valid_customer(conn,job["customer_id"],repository=repository):
+        if repository:repository.cancel_claim(job,now_str())
+        else:conn.execute("""UPDATE crm_intake_research_jobs
+            SET status='cancelled',last_error='hold_or_identity_changed',
+                updated_at=? WHERE id=?""",(now_str(),job["id"]))
+        return None
+    stamp=now_str()
+    if repository:repository.claim(job,stamp)
+    else:conn.execute("""UPDATE crm_intake_research_jobs
+        SET status='running',attempts=attempts+1,updated_at=?
+        WHERE id=? AND status IN ('pending','retry')""",(stamp,job["id"]))
+    job["attempts"]+=1
+    if repository:job["updated_at"]=stamp
+    return job
+
+
+def run_once(*, research_fn=None, current=None):
+    if SCOPE.active_company() != "LANJING":
+        return {"ok":True,"action":"wrong_company","outbound_created":False}
+    explicit_current=current is not None
+    current=current or _now()
+    conn=get_conn()
+    job=None
+    created=0
+    domain_resolution_history=[]
+    try:
+        stamp,created=_prepare_due(conn,current)
         recovered_country_conflicts=requeue_wrong_country_official_domains(conn)
         recovered_korean_local=requeue_korean_local_registry_strategy(conn)
         recovered_korean_card=requeue_korean_card_context_once(conn)
@@ -3027,32 +3094,7 @@ def run_once(*, research_fn=None, current=None):
         cutoff=(current.strftime("%Y-%m-%d %H:%M:%S")
                 if explicit_current else
                 max(current.strftime("%Y-%m-%d %H:%M:%S"),now_str()))
-        found = conn.execute(
-            """SELECT j.* FROM crm_intake_research_jobs j
-               WHERE j.status IN ('pending','retry') AND j.due_at<=?
-               ORDER BY
-                 CASE
-                   -- A genuine review draft with no country/local IANA zone
-                   -- is a live approval blocker. Finish its independent
-                   -- company-identity investigation before repeating old,
-                   -- repeatedly failed site lookups.
-                   WHEN EXISTS (
-                       SELECT 1 FROM email_outbox e
-                       JOIN customers c ON c.id=e.customer_id
-                       WHERE e.customer_id=j.customer_id
-                         AND e.status IN ('draft','awaiting_approval')
-                         AND e.approved_at IS NULL
-                         AND e.sent_at IS NULL
-                         AND (trim(ifnull(c.country,''))=''
-                              OR trim(ifnull(c.tz,''))='')
-                   ) THEN 0
-                   WHEN j.status='pending' THEN 1
-                   WHEN j.last_error='shared_business_recovery_v1' THEN 2
-                   ELSE 3
-                 END,
-                 j.due_at,j.created_at,j.id LIMIT 1""",
-            (cutoff,)
-        ).fetchone()
+        found = _select_due(conn,cutoff)
         if not found:
             conn.commit()
             return {"ok":True,"action":"idle","enqueued":created,
@@ -3088,19 +3130,11 @@ def run_once(*, research_fn=None, current=None):
                     "recovered_sector_catalogue":len(recovered_sector_catalogue),
                     "recovered_invalid_json":len(recovered_invalid_json),
                     "outbound_created":False,"sent":False}
-        job=dict(found)
-        if not _valid_customer(conn,job["customer_id"]):
-            conn.execute("""UPDATE crm_intake_research_jobs
-                SET status='cancelled',last_error='hold_or_identity_changed',
-                    updated_at=? WHERE id=?""",(now_str(),job["id"]))
-            conn.commit()
+        job=_claim_due(conn,found)
+        conn.commit()
+        if job is None:
             return {"ok":True,"action":"cancelled","enqueued":created,
                     "outbound_created":False,"sent":False}
-        conn.execute("""UPDATE crm_intake_research_jobs
-            SET status='running',attempts=attempts+1,updated_at=?
-            WHERE id=? AND status IN ('pending','retry')""",(now_str(),job["id"]))
-        job["attempts"]+=1
-        conn.commit()
 
         # Name-card/Agent imports often have company+country but no website.
         # Discover an exact-match first-party domain BEFORE invoking the

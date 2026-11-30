@@ -564,6 +564,9 @@ def run(admin,root,source):
                 from postgres_intake_dependency import ROLE as INTAKE_ROLE,GRANTS as INTAKE_GRANTS,reconcile_isolated as intake_reconcile
                 intake_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,intake_password,role=INTAKE_ROLE,grants=INTAKE_GRANTS)
+                from postgres_intake_research_claim import ROLE as IR_ROLE,GRANTS as IR_GRANTS,ClaimPort as IRPort,claim_isolated as ir_claim,settle_failure_isolated as ir_fail
+                ir_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,ir_password,role=IR_ROLE,grants=IR_GRANTS)
                 from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
                 from postgres_provider_audit import ROLE as AUDIT_ROLE,GRANTS as AUDIT_GRANTS,audit_scope
                 audit_password=secrets.token_urlsafe(32)
@@ -574,7 +577,7 @@ def run(admin,root,source):
                 install_fixture_role(admin,root,swap_password,role=swap_role,grants=SWAP_GRANTS)
                 from postgres_p3_permissions import definer
                 with admin.transaction():
-                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap,p3_first_touch_dependency,p3_intake_dependency")
+                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap,p3_first_touch_dependency,p3_intake_dependency,p3_intake_research_claim")
                     admin.execute("GRANT SELECT(id),UPDATE(configured) ON p3_prospect.approval_runtime_config TO p3_purpose_guard")
                     definer(admin,SCHEMA,"lock_approval_runtime","","void","""BEGIN
                         PERFORM 1 FROM approval_runtime_config WHERE id=1 FOR UPDATE;
@@ -593,7 +596,7 @@ def run(admin,root,source):
                     contract["display_id_counters"]=ID_CONTRACT
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
-                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE)
+                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE)
                     admin.execute("CREATE ROLE p3_ordinary_claim_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_ordinary_claim_guard")
                     admin.execute("GRANT SELECT(id,customer_id,status,is_send,processing_state,updated_at,note,opportunity_id,lease_until,next_worker_at),UPDATE(processing_state,updated_at) ON p3_prospect.tasks TO p3_ordinary_claim_guard")
@@ -903,6 +906,110 @@ def run(admin,root,source):
                                     with intake_pool.transaction() as c:c.execute(statement)
                                 except errors.InsufficientPrivilege:checks+=1
                                 else:raise AssertionError("Intake role exceeded scope")
+                        # Original Intake research scheduling, before the
+                        # historical recovery sweep and network stages.
+                        import lanjing_intake_research_service as IR
+                        now=datetime.fromisoformat(STAMP)
+                        older="2026-11-29 00:00:00"
+                        future="2099-01-01 00:00:00"
+                        labels_ir=("new","priority","shared","retry","stale","exhausted","cancel","bad-date")
+                        with open_runtime(postgres_root=root,postgres_role=IR_ROLE,postgres_password=ir_password,postgres_schema_contract=contract,max_size=2) as ir_pool,patch.dict(os.environ,{"CRM_ACTIVE_COMPANY":"LANJING"}),patch.object(IR,"now_str",return_value=STAMP):
+                            for n in labels_ir:
+                                cid="ir-claim-"+n
+                                both("INSERT INTO customers(id,name,source_primary,owner_user_id,status,excluded,exclude_reason,country,tz) VALUES(?,?,'Customer Intake','usr_recovery_fixture','待背调',1,?,'Turkey','Europe/Istanbul')",(cid,"Synthetic "+n,INTAKE.HOLD))
+                                both("INSERT INTO crm_customer_intake(id,customer_id,owner_user_id,source,request_key,status,created_at,updated_at) VALUES(?,?,'usr_recovery_fixture','manual_quick',?,'created_hold',?,?)",("source-"+cid,cid,cid,"bad-date" if n=="bad-date" else older,STAMP))
+                                if n=="new":continue
+                                status="running" if n in ("stale","exhausted") else "retry"
+                                attempts=3 if n=="exhausted" else 1
+                                error="shared_business_recovery_v1" if n=="shared" else "fixture"
+                                due=future if n in ("priority","bad-date") else older
+                                both("INSERT INTO crm_intake_research_jobs(id,intake_id,customer_id,status,attempts,due_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",("job-"+cid,"source-"+cid,cid,status,attempts,due,error,older,older))
+                            both("UPDATE customers SET country=NULL WHERE id='ir-claim-priority'")
+                            both("INSERT INTO email_outbox(id,customer_id,to_addr,status) VALUES('ir-priority-draft','ir-claim-priority','fixture@example.invalid','awaiting_approval')")
+                            both("UPDATE customers SET status='暂停' WHERE id='ir-claim-cancel'")
+                            def parity_claim(expected):
+                                got=ir_claim(ir_pool,current=now)
+                                stamp,created=IR._prepare_due(local,now)
+                                found=IR._select_due(local,stamp)
+                                job=IR._claim_due(local,found) if found else None
+                                local.commit()
+                                assert got["action"]==expected and got["enqueued"]==created,(got,expected)
+                                if job:
+                                    assert got["job"]["id"]==job["id"] and got["job"]["attempts"]==job["attempts"],(got,job)
+                                return got.get("job"),job
+                            def parity_fail(pg,sq,reason,expected):
+                                assert ir_fail(ir_pool,pg,reason,current=now)==IR._mark_failure(local,sq,reason,current=now)==expected
+                                local.commit()
+                                with admin.transaction():
+                                    fields="status,attempts,due_at,last_error,updated_at"
+                                    row=admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(pg["id"],)).fetchone()
+                                    assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM crm_intake_research_jobs WHERE id=?",(pg["id"],)).fetchone())
+                                return 2
+                            # The original approval blocker is prioritized even
+                            # over new pending; future legacy retry normalizes.
+                            pg,sq=parity_claim("claimed")
+                            assert pg["customer_id"]=="ir-claim-priority";checks+=2
+                            checks+=parity_fail(pg,sq,"fixture timeout","retry")
+                            try:ir_fail(ir_pool,pg,"duplicate late result",current=now)
+                            except RuntimeError as exc:assert str(exc)=="Intake research selection superseded";checks+=1
+                            else:raise AssertionError("Old failure overwrote settled job")
+                            with admin.transaction():
+                                assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE customer_id='ir-claim-exhausted'").fetchone()[0]=="needs_human";checks+=1
+                                assert tuple(admin.execute("SELECT status,attempts,last_error FROM p3_prospect.crm_intake_research_jobs WHERE customer_id='ir-claim-stale'").fetchone())==("retry",1,"worker_interrupted");checks+=1
+                                assert admin.execute("SELECT due_at FROM p3_prospect.crm_intake_research_jobs WHERE customer_id='ir-claim-bad-date'").fetchone()[0]==future;checks+=1
+                            # Prior failure is rescheduled by original startup
+                            # normalization when beyond the original deadline;
+                            # make it done here to isolate the next priorities.
+                            both("UPDATE crm_intake_research_jobs SET status='done' WHERE customer_id='ir-claim-priority'")
+                            pg,sq=parity_claim("claimed")
+                            assert pg["customer_id"]=="ir-claim-new";checks+=2
+                            checks+=parity_fail(pg,sq,"country_missing","needs_human")
+                            pg,sq=parity_claim("claimed")
+                            assert pg["customer_id"]=="ir-claim-shared";checks+=2
+                            checks+=parity_fail(pg,sq,"fixture timeout","retry")
+                            both("UPDATE crm_intake_research_jobs SET status='done' WHERE customer_id='ir-claim-shared'")
+                            # Original selection may pick a no-longer eligible
+                            # customer, but claims cancel it without increment.
+                            pg,sq=parity_claim("cancelled")
+                            assert pg is None and sq is None;checks+=1
+                            with admin.transaction():
+                                assert tuple(admin.execute("SELECT status,attempts FROM p3_prospect.crm_intake_research_jobs WHERE customer_id='ir-claim-cancel'").fetchone())==("cancelled",1);checks+=1
+                            pg,sq=parity_claim("claimed")
+                            assert pg["customer_id"]=="ir-claim-retry";checks+=2
+                            # Stale result cannot settle a different claim.
+                            forged={**pg,"updated_at":older}
+                            try:ir_fail(ir_pool,forged,"late result",current=now)
+                            except RuntimeError as exc:assert str(exc)=="Intake research selection superseded";checks+=1
+                            else:raise AssertionError("Stale attempt accepted")
+                            checks+=parity_fail(pg,sq,"fixture timeout","retry")
+                            both("UPDATE crm_intake_research_jobs SET status='done' WHERE customer_id='ir-claim-retry'")
+                            pg,sq=parity_claim("claimed")
+                            assert pg["customer_id"]=="ir-claim-stale" and pg["attempts"]==2;checks+=2
+                            checks+=parity_fail(pg,sq,"fixture timeout","retry")
+                            both("UPDATE crm_intake_research_jobs SET status='done' WHERE customer_id='ir-claim-stale'")
+                            pg,sq=parity_claim("idle");checks+=1
+                            with patch.dict(os.environ,{"CRM_ACTIVE_COMPANY":"LUOKE"}):
+                                assert ir_claim(ir_pool,current=now)["action"]=="wrong_company";checks+=1
+                            for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_research_jobs SET result_json='{}'"):
+                                try:
+                                    with ir_pool.transaction() as c:c.execute(statement)
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Intake research claim role exceeded scope")
+                            both("UPDATE crm_intake_research_jobs SET status='retry',last_error='intake_domain_periodic_retry',due_at=? WHERE customer_id='ir-claim-stale'",(STAMP,))
+                            pg,sq=parity_claim("claimed")
+                            assert pg["customer_id"]=="ir-claim-stale";checks+=1
+                            checks+=parity_fail(pg,sq,"official_company_domain_unverified","auto_deferred")
+                            both("UPDATE crm_intake_research_jobs SET status='retry',last_error='intake_domain_periodic_retry',due_at=? WHERE customer_id='ir-claim-stale'",(STAMP,))
+                            for _ in range(2):
+                                both("INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) VALUES('crm_intake_research_jobs','job-ir-claim-stale','periodic_official_domain_refresh',NULL,'fixture','lanjing_intake_research_worker','fixture',?)",(STAMP,))
+                            pg,sq=parity_claim("claimed")
+                            checks+=parity_fail(pg,sq,"official_company_domain_unverified","evidence_exhausted")
+                            both("DELETE FROM change_log WHERE entity_id='job-ir-claim-stale' AND field='periodic_official_domain_refresh'")
+                            # Delete only synthetic fixtures before later tests.
+                            both("DELETE FROM email_outbox WHERE id='ir-priority-draft'")
+                            both("DELETE FROM crm_intake_research_jobs WHERE customer_id LIKE ?",("ir-claim-%",))
+                            both("DELETE FROM crm_customer_intake WHERE customer_id LIKE ?",("ir-claim-%",))
+                            both("DELETE FROM customers WHERE id LIKE ?",("ir-claim-%",))
                         # Real original three-layer context with synthetic
                         # same-owner correspondence, quote and catalogue.
                         import ai_commercial_context_service as CTX
