@@ -13,11 +13,13 @@ ROLE="p3_intake_research_claim"
 CUSTOMER="id,name,domain,country,tz,owner_user_id,source_primary,excluded,status,exclude_reason,merged_into,updated_at"
 GRANTS={
     "customers":{"SELECT":CUSTOMER},
-    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at"},
+    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,notes"},
     "crm_intake_research_jobs":{"SELECT":None,"INSERT":"id,intake_id,customer_id,status,due_at,created_at,updated_at",
         "UPDATE":"status,due_at,last_error,updated_at,attempts"},
-    "email_outbox":{"SELECT":"customer_id,status,approved_at,sent_at"},
-    "change_log":{"SELECT":"entity,entity_id,field"},
+    "email_outbox":{"SELECT":"customer_id,status,approved_at,sent_at,scheduled_at,smtp_message_id"},
+    "change_log":{"SELECT":"entity,entity_id,field,actor,reason","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
+    "contacts":{"SELECT":"id,customer_id,email,source,notes,verify_note,verify_result,is_do_not_send,email_mx"},
+    "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,last_error,outbox_id"},
 }
 
 class ClaimPort:
@@ -42,6 +44,25 @@ class ClaimPort:
     def _query(self,sql,*args):
         self._check()
         return self.conn.execute(sql,args)
+
+    def recovery_query(self,key,args):
+        from postgres_intake_recovery_queries import QUERIES
+        return self._query(QUERIES[key],*args)
+
+    def recovery_audit(self,record):
+        from postgres_intake_recovery_queries import AUDIT_FIELDS
+        if record["entity"]!="crm_intake_research_jobs" or record["actor"]!="lanjing_intake_research_worker" or record["field"] not in AUDIT_FIELDS:
+            raise PermissionError("Unexpected Intake recovery audit")
+        cols=GRANTS["change_log"]["INSERT"].split(",")
+        self._query("INSERT INTO change_log ("+",".join(cols)+") VALUES ("+",".join(["%s"]*len(cols))+")",*(record[k] for k in cols))
+
+    def card_rows(self,cid,limit):
+        return self._query("""SELECT id,email,source,notes FROM contacts WHERE customer_id=%s
+            AND trim(COALESCE(email,''))<>'' ORDER BY id COLLATE "C" LIMIT %s""",cid,limit).fetchall()
+
+    def card_import_audit(self,ct):
+        return self._query("""SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=%s
+            AND field='email' AND actor='web' AND reason LIKE %s LIMIT 1""",ct,"历史展会名片联系人逐条导入%").fetchone()
 
     def valid_customer(self,cid):
         row=self._query("SELECT "+CUSTOMER+""" FROM customers c
@@ -142,3 +163,16 @@ def settle_failure_isolated(pool,job,reason,*,current):
         acquire(c)
         port=ClaimPort(c)
         return R._mark_failure(c,job,reason,current=current,repository=port)
+
+def recover_strategies_isolated(pool,*,current):
+    """Run only the migrated subset in original relative order.
+    Do not claim this is the complete startup recovery sweep.
+    """
+    _preflight(pool)
+    if R.SCOPE.active_company()!="LANJING":raise PermissionError("Wrong company")
+    from postgres_writer_consistency import acquire
+    from postgres_intake_recovery_queries import STRATEGIES
+    with pool.transaction() as c:
+        acquire(c)
+        port=ClaimPort(c)
+        return {name:getattr(R,name)(c,repository=port,**({"current":current} if name=="requeue_periodic_domain_refresh" else {})) for name in STRATEGIES}

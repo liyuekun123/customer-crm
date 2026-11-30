@@ -1303,6 +1303,106 @@ def run(admin,root,source):
                                     assert json.loads(admin.execute("SELECT result_json FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()[0])["official_evidence"]==1;checks+=1
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
                                 both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(cid,pg["id"]))
+                            # Original 13 bounded requeue strategies, with
+                            # positive transitions, duplicate audit and parity.
+                            from postgres_intake_research_claim import recover_strategies_isolated
+                            from postgres_writer_consistency import acquire as fact_fence
+                            from postgres_intake_recovery_queries import STRATEGIES
+                            cid="ir-claim-new"
+                            recovery_jid=pg["id"]
+                            both("UPDATE crm_customer_intake SET notes='Business card 名片. 候选联系人：P3；姓名：S.J.LEE / fixture；岗位：Manager；masterbatch' WHERE customer_id=?",(cid,))
+                            both("UPDATE customers SET domain=NULL,country='South Korea',tz=NULL WHERE id=?",(cid,))
+                            def recovery_seed(status,error,attempts=3,payload=None,due=future):
+                                both("UPDATE crm_intake_research_jobs SET status=?,last_error=?,attempts=?,due_at=?,result_json=?,updated_at=? WHERE id=?",(status,error,attempts,due,json.dumps(payload or {}),STAMP,recovery_jid))
+                            def recover_one(name,expected):
+                                fn=getattr(IR,name)
+                                kw={"current":now} if name=="requeue_periodic_domain_refresh" else {}
+                                with ir_pool.transaction() as c:
+                                    fact_fence(c)
+                                    got=fn(c,repository=IRPort(c),**kw)
+                                want=fn(local,**kw);local.commit()
+                                assert got==want==expected,(name,got,want,expected)
+                                with admin.transaction():
+                                    fields="status,attempts,last_error,due_at,result_json,updated_at"
+                                    assert tuple(admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone())==tuple(local.execute("SELECT "+fields+" FROM crm_intake_research_jobs WHERE id=?",(recovery_jid,)).fetchone())
+                                    fields="field,old_value,new_value,actor,reason"
+                                    assert [tuple(r) for r in admin.execute("SELECT "+fields+" FROM p3_prospect.change_log WHERE entity_id=%s ORDER BY id",(recovery_jid,))]==[tuple(r) for r in local.execute("SELECT "+fields+" FROM change_log WHERE entity_id=? ORDER BY id",(recovery_jid,))]
+                                return 3
+                            recovery_seed("auto_deferred","official_company_domain_unverified",5)
+                            with patch.object(IRPort,"recovery_audit",side_effect=RuntimeError("fixture recovery audit rollback")):
+                                try:recover_strategies_isolated(ir_pool,current=now)
+                                except RuntimeError as exc:assert str(exc)=="fixture recovery audit rollback";checks+=1
+                                else:raise AssertionError("Recovery audit failed without rollback")
+                            with admin.transaction():
+                                assert tuple(admin.execute("SELECT status,attempts FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone())==("auto_deferred",5);checks+=1
+                            checks+=recover_one("requeue_korean_local_registry_strategy",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",5)
+                            checks+=recover_one("requeue_korean_local_registry_strategy",[])
+                            checks+=recover_one("requeue_korean_card_context_once",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",5)
+                            checks+=recover_one("requeue_korean_card_context_once",[])
+                            both("UPDATE customers SET country=NULL WHERE id=?",(cid,))
+                            both("INSERT INTO contacts(id,customer_id,email,source) VALUES('ir-recovery-card',?,'buyer@synthetic-recovery.co.kr','Customer Intake business card:fixture')",(cid,))
+                            recovery_seed("needs_human","country_missing",1)
+                            checks+=recover_one("requeue_card_country_hint_once",[cid])
+                            recovery_seed("needs_human","country_missing",1)
+                            checks+=recover_one("requeue_card_country_hint_once",[])
+                            checks+=recover_one("requeue_unresearched_country_once",[cid])
+                            recovery_seed("needs_human","country_missing",1)
+                            checks+=recover_one("requeue_unresearched_country_once",[])
+                            data={"domain_resolution_attempts":[{"reason":"country_missing"},{"reason":"official_company_domain_unverified","source_fetches":0}]}
+                            recovery_seed("needs_human","official_company_domain_unverified",3,data)
+                            checks+=recover_one("requeue_card_direct_site_once",[cid])
+                            data["domain_resolution_attempts"].append({"source_evidence":[{"url":"https://synthetic-recovery.co.kr/","error_code":"evidence_dns_resolved_non_public_address"}]})
+                            recovery_seed("needs_human","official_company_domain_unverified",4,data)
+                            checks+=recover_one("requeue_card_fakeip_doh_once",[cid])
+                            recovery_seed("needs_human","official_company_domain_unverified",4,data)
+                            checks+=recover_one("requeue_card_fakeip_doh_once",[])
+                            both("DELETE FROM contacts WHERE id='ir-recovery-card'")
+                            recovery_seed("needs_human","official_company_domain_unverified",4)
+                            checks+=recover_one("requeue_alternate_domain_search",[cid])
+                            recovery_seed("needs_human","official_company_domain_unverified",4)
+                            checks+=recover_one("requeue_alternate_domain_search",[])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",4)
+                            checks+=recover_one("requeue_periodic_domain_refresh",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",5,due=older)
+                            checks+=recover_one("requeue_periodic_domain_refresh",[cid])
+                            recovery_seed("auto_deferred","official_company_domain_unverified",6,due=older)
+                            checks+=recover_one("requeue_periodic_domain_refresh",[])
+                            both("UPDATE customers SET domain='fixture-recovery.example.invalid',country='Turkey' WHERE id=?",(cid,))
+                            recovery_seed("needs_human","needs_manual_review:403 Forbidden")
+                            checks+=recover_one("requeue_official_403_www_recovery",[cid])
+                            recovery_seed("needs_human","needs_manual_review:403 Forbidden",4)
+                            checks+=recover_one("requeue_official_403_www_recovery",[])
+                            checks+=recover_one("requeue_official_sitemap_recovery",[cid])
+                            recovery_seed("needs_human","403 Forbidden",5)
+                            checks+=recover_one("requeue_official_sitemap_recovery",[])
+                            recovery_seed("needs_human","official document exceeds size cap",3)
+                            checks+=recover_one("requeue_official_oversize_recovery",[cid])
+                            recovery_seed("needs_human","official document exceeds size cap",4)
+                            checks+=recover_one("requeue_official_oversize_recovery",[])
+                            checks+=recover_one("requeue_official_semantic_extraction_recovery",[cid])
+                            recovery_seed("needs_human","official document exceeds size cap",5)
+                            checks+=recover_one("requeue_official_semantic_extraction_recovery",[])
+                            recovery_seed("done",None,8)
+                            both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,last_error,next_attempt_at,updated_at) VALUES(?,'auto_deferred_no_contact','official_contact_missing_or_suppressed',?,?)",(cid,future,STAMP))
+                            both("INSERT INTO contacts(id,customer_id,email,source,verify_note,verify_result,is_do_not_send) VALUES('ir-recovery-render',?,'info@fixture-recovery.example.invalid','External Agent API:fixture','external_agent_unverified_needs_research','待核验',1)",(cid,))
+                            both("INSERT INTO change_log(entity,entity_id,field,new_value,actor,reason,changed_at) VALUES('crm_intake_research_jobs',?,'official_locale_homepage_recovery','fixture','test','fixture',?)",(recovery_jid,STAMP))
+                            checks+=recover_one("requeue_rendered_locale_footer_gap",[cid])
+                            recovery_seed("done",None,9)
+                            checks+=recover_one("requeue_rendered_locale_footer_gap",[])
+                            # Run the integrated subset; all one-time budgets
+                            # have already been exhausted for these fixtures.
+                            actual=recover_strategies_isolated(ir_pool,current=now)
+                            expected={name:getattr(IR,name)(local,**({"current":now} if name=="requeue_periodic_domain_refresh" else {})) for name in STRATEGIES};local.commit()
+                            assert actual==expected and not any(actual.values()),(actual,expected);checks+=1
+                            with admin.transaction():
+                                assert tuple(admin.execute("SELECT excluded,status FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone())==(1,"待背调");checks+=1
+                                assert tuple(admin.execute("SELECT verify_result,is_do_not_send FROM p3_prospect.contacts WHERE id='ir-recovery-render'").fetchone())==("待核验",1);checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                            both("DELETE FROM contacts WHERE id='ir-recovery-render'")
+                            both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                            both("DELETE FROM change_log WHERE entity_id=?",(recovery_jid,))
                             # Delete only synthetic fixtures before later tests.
                             both("DELETE FROM email_outbox WHERE id='ir-priority-draft'")
                             both("DELETE FROM crm_intake_research_jobs WHERE customer_id LIKE ?",("ir-claim-%",))
