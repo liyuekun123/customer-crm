@@ -52,8 +52,8 @@ def _soft_customer(conn,cid,*,repository=None):
     if not c or c.get("stop_reason") or c.get("stop_note") or TRIAL.HARD_STOP.search(str(c.get("notes") or "")):return None
     return c
 
-def _qev_job(conn,cid):
-    r=conn.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone()
+def _qev_job(conn,cid,*,repository=None):
+    r=repository.trial_job(cid) if repository else conn.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone()
     return dict(r) if r else None
 
 def _alternative(conn,j,c,invalid_contact_id=None,*,repository=None):
@@ -125,8 +125,9 @@ def reconcile_qev(conn,limit=200,*,repository=None):
                 else:Q.gate(conn,addr,customer_id=cid,contact_id=ct["id"],lane="intake_dependency_recovery")
     return dict(counts)
 
-def category_audit(conn,owner=None,*,due_only=False,limit=None):
-    rows=conn.execute("""SELECT j.customer_id,c.owner_user_id,c.country,c.domain,r.id research_id,
+def category_audit(conn,owner=None,*,due_only=False,limit=None,repository=None,receipt_root=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake dependency connection mismatch")
+    rows=repository.category_rows(owner,due_only=due_only,limit=limit,stamp=now_str()) if repository else conn.execute("""SELECT j.customer_id,c.owner_user_id,c.country,c.domain,r.id research_id,
         r.status research_status,r.attempts,r.last_error research_error
         FROM crm_intake_trial_jobs j JOIN customers c ON c.id=j.customer_id
         LEFT JOIN crm_intake_research_jobs r ON r.customer_id=c.id
@@ -139,61 +140,65 @@ def category_audit(conn,owner=None,*,due_only=False,limit=None):
         (INTAKE.HOLD,owner,owner,*([now_str()] if due_only else []),*([limit] if limit is not None else []))).fetchall()
     result=[]
     for raw in rows:
-        r=dict(raw);e=business_evidence(conn,r["customer_id"]);m=e["missing"]
+        r=dict(raw);e=business_evidence(conn,r["customer_id"],repository=repository,receipt_root=receipt_root) if repository else business_evidence(conn,r["customer_id"]);m=e["missing"]
         reason="ready" if e["ready"] else "official_evidence_missing" if "official" in m else "industry_evidence_missing" if "industry" in m else "identity_fields_missing"
         result.append({**r,**e,"route":reason})
     return result
 
-def reconcile_business(conn,limit=3):
+def reconcile_business(conn,limit=3,*,repository=None,receipt_root=None):
     """Recover ready rows on *all* saved evidence, then bounded official
     category recrawl only for actual first-party category gaps. Other
     identity/domain failures remain explicit, with their own research worker.
     """
     counts=Counter();stamp=now_str()
-    for r in category_audit(conn,due_only=True,limit=30):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake dependency connection mismatch")
+    audit_kw={"write_row":repository.audit_row} if repository else {}
+    for r in (category_audit(conn,due_only=True,limit=30,repository=repository,receipt_root=receipt_root) if repository else category_audit(conn,due_only=True,limit=30)):
         cid=r["customer_id"]
         if r["ready"]:
-            j=_qev_job(conn,cid)
-            if _move(conn,j,"pending","business_evidence_ready_resume"):
+            j=_qev_job(conn,cid,repository=repository)
+            if _move(conn,j,"pending","business_evidence_ready_resume",repository=repository):
                 counts["resumed"]+=1
-                if table(conn,"crm_procurement_research"):
+                if repository:repository.wake_procurement(cid,stamp)
+                elif table(conn,"crm_procurement_research"):
                     conn.execute("""UPDATE crm_procurement_research SET next_due_at=?,last_error='intake_business_evidence_ready',updated_at=?
                         WHERE customer_id=? AND status='deferred' AND last_error LIKE 'intake_business_%_missing'""",(stamp,stamp,cid))
         elif r["route"]=="identity_fields_missing" and not r["country"] and r["domain"] and r["research_status"]=="done" and counts["country_recheck"]<limit:
-            seen=conn.execute("""SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
+            seen=repository.category_seen(r["research_id"],"country") if repository else conn.execute("""SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
                 AND entity_id=? AND field='v3_intake_country_recheck'""",(r["research_id"],)).fetchone()
             if not seen:
-                changed=conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,updated_at=?,
+                changed=repository.category_retry(r["research_id"],stamp,"country") if repository else conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,updated_at=?,
                     last_error='v3_intake_country_recheck' WHERE id=? AND status='done'""",(stamp,stamp,r["research_id"])).rowcount
                 if changed:
                     SV.log_change(conn,"crm_intake_research_jobs",r["research_id"],"v3_intake_country_recheck",None,"one_exact_site_office_geo_check",
-                        reason="existing official business evidence; verify only missing country using same company website",actor=ACTOR)
+                        reason="existing official business evidence; verify only missing country using same company website",actor=ACTOR,**audit_kw)
                     counts["country_recheck"]+=1
         elif r["route"]=="industry_evidence_missing" and r["research_status"]=="done" and r["research_id"] and counts["recrawl"]<limit:
-            seen=conn.execute("""SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
+            seen=repository.category_seen(r["research_id"],"industry") if repository else conn.execute("""SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
                AND entity_id=? AND field IN ('v3_intake_category_refresh','official_sector_catalogue_recovery')""",(r["research_id"],)).fetchone()
             if seen:
-                _category_checkpoint(conn,cid,stamp);continue
-            changed=conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,updated_at=?,
+                _category_checkpoint(conn,cid,stamp,repository=repository);continue
+            changed=repository.category_retry(r["research_id"],stamp,"industry") if repository else conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,updated_at=?,
                 last_error='official_sector_catalogue_retry' WHERE id=? AND status='done'""",(stamp,stamp,r["research_id"])).rowcount
             if changed:
                 SV.log_change(conn,"crm_intake_research_jobs",r["research_id"],"v3_intake_category_refresh",None,"one_bounded_category_recrawl",
-                    reason="saved first-party evidence lacks business classification; reuse production catalogue crawler once",actor=ACTOR)
+                    reason="saved first-party evidence lacks business classification; reuse production catalogue crawler once",actor=ACTOR,**audit_kw)
                 counts["recrawl"]+=1
         if not r["ready"]:
             if r["research_status"]=="done" and ((r["route"]=="identity_fields_missing" and counts["country_recheck"]>=limit) or (r["route"]=="industry_evidence_missing" and counts["recrawl"]>=limit)):
                 # Only still unqueued jobs remain due; already scheduled
                 # rows have the durable one-off marker.
-                if not conn.execute("SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=? AND field IN ('v3_intake_country_recheck','v3_intake_category_refresh','official_sector_catalogue_recovery')",(r["research_id"],)).fetchone():
+                if not (repository.category_seen(r["research_id"],"any") if repository else conn.execute("SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=? AND field IN ('v3_intake_country_recheck','v3_intake_category_refresh','official_sector_catalogue_recovery')",(r["research_id"],)).fetchone()):
                     continue
-            _category_checkpoint(conn,cid,stamp)
+            _category_checkpoint(conn,cid,stamp,repository=repository)
     return dict(counts)
 
-def _category_checkpoint(conn,cid,stamp):
+def _category_checkpoint(conn,cid,stamp,*,repository=None):
     # Rotate genuinely unresolved customers; any newer saved evidence
     # overrides the checkpoint. Do not spin over the same first 60 rows.
     next_at=(dt.datetime.fromisoformat(stamp)+dt.timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute("""UPDATE crm_intake_trial_jobs SET next_attempt_at=?,updated_at=?
+    if repository:repository.category_checkpoint(cid,next_at,stamp)
+    else:conn.execute("""UPDATE crm_intake_trial_jobs SET next_attempt_at=?,updated_at=?
         WHERE customer_id=? AND stage='category_evidence_waiting'""",(next_at,stamp,cid))
 
 def recover_known_domain_country(conn,c,*,resolver=None):

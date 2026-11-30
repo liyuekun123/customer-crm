@@ -13,19 +13,29 @@ import lanjing_intake_dependency_recovery as D
 import customer_intake as INTAKE
 
 ROLE=IntakeDependencyEvidence.role
-CUSTOMER=PROJECTIONS["customers"]
-CONTACT=PROJECTIONS["contacts"]
+CUSTOMER=",".join(dict.fromkeys((PROJECTIONS["customers"]+",profile_md,updated_at").split(",")))
+CONTACT=",".join(dict.fromkeys((PROJECTIONS["contacts"]+",phone,wechat,is_primary").split(",")))
+PROGRESS_FIELDS={"intake_progress_customer":CUSTOMER,"intake_progress_link":"created_at,source,official_contact_email,official_contact_url","intake_progress_job":"id,status,attempts,due_at,last_error,result_json,updated_at"}
+PROGRESS_KEYS=frozenset(k for k in QUERIES if k.startswith("intake_progress_"))
+SHARED_KEYS=frozenset(("shared_stored","shared_source_rows","shared_source_table"))
 GRANTS={t:{"SELECT":cols} for t,cols in READS.items()}
 GRANTS.update({
     "customers":{"SELECT":CUSTOMER},
     "contacts":{"SELECT":CONTACT},
     "events":{"SELECT":"bounce_addr"},
     "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"stage,last_error,contact_id,next_attempt_at,updated_at"},
-    "crm_intake_research_jobs":{"SELECT":"id,customer_id,created_at,status","UPDATE":"status,due_at,last_error,updated_at"},
+    "crm_intake_research_jobs":{"SELECT":"id,customer_id,created_at,status,attempts,due_at,last_error,result_json,updated_at","UPDATE":"status,due_at,last_error,updated_at"},
     "crm_qev_verifications":{"SELECT":None,"INSERT":"email,status,next_due_at,updated_at,reason,checked_at","UPDATE":"status,next_due_at,updated_at,reason,checked_at"},
     "crm_qev_api_audit":{"SELECT":"id,email,requested_at,result,reason,status_code"},
     "crm_qev_api_evidence":{"SELECT":"audit_id,provider_verdict,technical_error,completed_at"},
 })
+GRANTS["crm_customer_intake"]["SELECT"]+=",official_contact_email,official_contact_url"
+GRANTS["crm_procurement_research"]={"SELECT":"customer_id,status,attempt_count,next_due_at,last_error,updated_at","UPDATE":"next_due_at,last_error,updated_at"}
+GRANTS["crm_card_application_evidence"]={"SELECT":None}
+GRANTS["discovery_source_registry"]={"SELECT":PROJECTIONS["discovery_source_registry"]}
+GRANTS["products"]={"SELECT":"code"}
+GRANTS["discovery_products"]={"SELECT":"product_code,is_active"}
+GRANTS["provider_call_audit"]={"SELECT":"customer_id,task_name,started_at,error,receipt_source,receipt_id"}
 GRANTS["change_log"]["SELECT"]+=",old_value"
 GRANTS["change_log"]["INSERT"]="entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"
 
@@ -42,10 +52,52 @@ class IntakePort(PromotionRepository):
         self.identity._check()
         return self.conn.execute(sql,args)
 
-    def _query(self,key,*args):
-        if key not in ("original_material_rows","original_card_email_rows"):
+    def _lookup(self,key,*args):
+        if key not in PROGRESS_KEYS|SHARED_KEYS|{"original_material_rows","original_card_email_rows"}:
             raise PermissionError("Unexpected Intake dependency query")
-        return self._read(QUERIES[key][1],*args)
+        sql=QUERIES[key][1]
+        if key in PROGRESS_FIELDS:sql=sql.replace("SELECT *","SELECT "+PROGRESS_FIELDS[key],1)
+        return self._read(sql,*args)
+
+    def _query(self,key,*args):return self._lookup(key,*args)
+
+    def category_rows(self,owner,*,due_only,limit,stamp):
+        sql="""SELECT j.customer_id,c.owner_user_id,c.country,c.domain,r.id research_id,
+            r.status research_status,r.attempts,r.last_error research_error
+            FROM crm_intake_trial_jobs j JOIN customers c ON c.id=j.customer_id
+            LEFT JOIN crm_intake_research_jobs r ON r.customer_id=c.id
+            WHERE j.stage='category_evidence_waiting' AND j.outbox_id IS NULL
+            AND c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
+            AND c.exclude_reason=%s AND COALESCE(c.merged_into,'')=''"""
+        args=(INTAKE.HOLD,)
+        if owner is not None:sql+=" AND c.owner_user_id=%s";args+=(owner,)
+        if self.only_customer is not None:sql+=" AND j.customer_id=%s";args+=(self.only_customer,)
+        if due_only:
+            sql+=" AND (j.next_attempt_at<=%s OR c.updated_at>j.updated_at OR r.updated_at>j.updated_at)"
+            args+=(stamp,)
+        sql+=' ORDER BY j.next_attempt_at NULLS FIRST,j.customer_id COLLATE "C"'
+        if limit is not None:sql+=" LIMIT %s";args+=(limit,)
+        return self._read(sql,*args).fetchall()
+
+    def trial_job(self,cid):return self._read("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=%s",cid).fetchone()
+
+    def wake_procurement(self,cid,stamp):
+        return self._read("""UPDATE crm_procurement_research SET next_due_at=%s,last_error='intake_business_evidence_ready',updated_at=%s
+            WHERE customer_id=%s AND status='deferred' AND last_error LIKE %s""",stamp,stamp,cid,"intake_business_%_missing").rowcount
+
+    def category_seen(self,rid,kind):
+        fields={"country":["v3_intake_country_recheck"],"industry":["v3_intake_category_refresh","official_sector_catalogue_recovery"],
+                "any":["v3_intake_country_recheck","v3_intake_category_refresh","official_sector_catalogue_recovery"]}[kind]
+        return self._read("SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs' AND entity_id=%s AND field=ANY(%s)",rid,fields).fetchone()
+
+    def category_retry(self,rid,stamp,kind):
+        reason={"country":"v3_intake_country_recheck","industry":"official_sector_catalogue_retry"}[kind]
+        return self._read("""UPDATE crm_intake_research_jobs SET status='retry',due_at=%s,updated_at=%s,last_error=%s
+            WHERE id=%s AND status='done'""",stamp,stamp,reason,rid).rowcount
+
+    def category_checkpoint(self,cid,next_at,stamp):
+        return self._read("""UPDATE crm_intake_trial_jobs SET next_attempt_at=%s,updated_at=%s
+            WHERE customer_id=%s AND stage='category_evidence_waiting'""",next_at,stamp,cid).rowcount
 
     def available(self,table):return self.identity.available(table)
     def card_rows(self,cid):return self.identity.card_rows(cid)
@@ -108,7 +160,8 @@ class IntakePort(PromotionRepository):
 
     def audit_row(self,record):
         if record["actor"]!=D.ACTOR or (record["entity"],record["field"]) not in (
-                ("crm_intake_trial_jobs","dependency_state"),("crm_intake_research_jobs","qev_invalid_replacement")):
+                ("crm_intake_trial_jobs","dependency_state"),("crm_intake_research_jobs","qev_invalid_replacement"),
+                ("crm_intake_research_jobs","v3_intake_country_recheck"),("crm_intake_research_jobs","v3_intake_category_refresh")):
             raise ValueError("Unexpected Intake dependency audit")
         super().audit_row(record)
 
@@ -116,7 +169,7 @@ class IntakePort(PromotionRepository):
         return _replay_gate(self.conn,addr,cid,ct,repo=self.qev_repo,evidence=self.identity,root=self.root)
 
 
-def reconcile_isolated(pool,*,configured_path,limit=200,only_customer=None):
+def reconcile_isolated(pool,*,configured_path,limit=200,only_customer=None,business=False,receipt_root=None):
     if os.environ.get("CRM_TEST_MODE")!="1" or pool.role!=ROLE:raise PermissionError("Private Intake dependency role required")
     from postgres_worker_preflight import missing_prerequisites
     from postgres_writer_consistency import acquire
@@ -130,4 +183,5 @@ def reconcile_isolated(pool,*,configured_path,limit=200,only_customer=None):
         port=IntakePort(c,root,only_customer)
         port.qev_repo.admission_lock()
         acquire(c)
+        if business:return D.reconcile_business(c,limit=max(1,min(int(limit),3)),repository=port,receipt_root=receipt_root)
         return D.reconcile_qev(c,limit=max(1,min(int(limit),200)),repository=port)

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 FUNCTION="lock_recovery_writer_facts"
-EXTRA=("active_task_reservations","display_id_counters","crm_intake_research_jobs","crm_qev_api_audit","crm_qev_api_evidence")
+EXTRA=("active_task_reservations","display_id_counters","crm_intake_research_jobs","crm_qev_api_audit","crm_qev_api_evidence","crm_card_application_evidence")
 OPTIONAL=("personal_email_immediate_intents",)
 
 def relations(conn,schema):

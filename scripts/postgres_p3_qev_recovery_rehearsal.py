@@ -836,6 +836,68 @@ def run(admin,root,source):
                             with admin.transaction():
                                 assert admin.execute("SELECT count(*) FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(alt_email,)).fetchone()[0]==1;checks+=1
                                 assert admin.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone()[0]==0;checks+=1
+                            # Original commercial evidence projection: no
+                            # mocked decision or fabricated ready flag.
+                            def business_job(category,site=host,country="Turkey"):
+                                both("UPDATE customers SET country=?,updated_at=? WHERE id=?",(country,STAMP,label))
+                                findings=json.dumps({"official_evidence":1,"official_findings":[{"site":site,"company_type":category,"application_keywords":[],"product_matches":[]}]})
+                                both("UPDATE crm_intake_research_jobs SET status='done',result_json=?,updated_at=? WHERE id=?",(findings,STAMP,ir))
+                                both("UPDATE crm_intake_trial_jobs SET stage='category_evidence_waiting',last_error='insufficient_verified_business_category',next_attempt_at=?,updated_at=? WHERE customer_id=?",(STAMP,STAMP,label))
+                            def business_run(expected):
+                                with patch.object(INDEP,"now_str",return_value=STAMP):
+                                    got=intake_reconcile(intake_pool,configured_path=intents,only_customer=label,business=True,limit=3)
+                                    want=INDEP.reconcile_business(local,limit=3);local.commit()
+                                assert got==expected and want==expected,(got,want,expected)
+                                with admin.transaction():
+                                    for table,key,ident,fields in (
+                                        ("crm_intake_trial_jobs","customer_id",label,"stage,last_error,attempts,next_attempt_at,updated_at"),
+                                        ("crm_intake_research_jobs","id",ir,"status,last_error,attempts,due_at,updated_at")):
+                                        pg=admin.execute("SELECT "+fields+" FROM p3_prospect."+table+" WHERE "+key+"=%s",(ident,)).fetchone()
+                                        sq=local.execute("SELECT "+fields+" FROM "+table+" WHERE "+key+"=?",(ident,)).fetchone()
+                                        assert tuple(pg)==tuple(sq) and pg[2]==3,(table,pg,sq)
+                                return 3
+                            business_job("compounder","unrelated.example.invalid")
+                            with intake_pool.transaction(read_only=True) as c:
+                                port=IntakePort(c,intents,label)
+                                actual=INDEP.category_audit(c,repository=port)
+                                assert actual==INDEP.category_audit(local) and actual[0]["route"]=="official_evidence_missing",actual;checks+=1
+                                assert INDEP.category_audit(c,owner="usr_other",repository=port)==[];checks+=1
+                            checks+=business_run({})
+                            with admin.transaction():
+                                assert admin.execute("SELECT next_attempt_at FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(label,)).fetchone()[0]==(datetime.fromisoformat(STAMP)+__import__("datetime").timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S");checks+=1
+                            business_job("unknown")
+                            checks+=business_run({"recrawl":1})
+                            # A done result after the original one-off recheck
+                            # cannot request another identical recrawl.
+                            business_job("unknown")
+                            checks+=business_run({})
+                            business_job("compounder",country=None)
+                            checks+=business_run({"country_recheck":1})
+                            business_job("compounder",country=None)
+                            checks+=business_run({})
+                            business_job("compounder")
+                            import lanjing_procurement_contact_research_service as PCR
+                            both("INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at) VALUES(?,?,'deferred',2,'2099-01-01 00:00:00','intake_business_industry_missing',?,?)",(label,PCR.VERSION,STAMP,STAMP))
+                            with patch.object(INDEP,"now_str",return_value=STAMP),patch.object(IntakePort,"wake_procurement",side_effect=RuntimeError("fixture business transaction rollback")):
+                                try:intake_reconcile(intake_pool,configured_path=intents,only_customer=label,business=True)
+                                except RuntimeError as exc:assert str(exc)=="fixture business transaction rollback";checks+=1
+                                else:raise AssertionError("Business recovery committed partial state")
+                            with admin.transaction():
+                                assert admin.execute("SELECT stage FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(label,)).fetchone()[0]=="category_evidence_waiting";checks+=1
+                            checks+=business_run({"resumed":1})
+                            with admin.transaction():
+                                pg=admin.execute("SELECT status,attempt_count,next_due_at,last_error FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(label,)).fetchone()
+                                assert tuple(pg)==("deferred",2,STAMP,"intake_business_evidence_ready");checks+=1
+                                assert tuple(pg)==tuple(local.execute("SELECT status,attempt_count,next_due_at,last_error FROM crm_procurement_research WHERE customer_id=?",(label,)).fetchone());checks+=1
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id=%s AND field IN ('v3_intake_country_recheck','v3_intake_category_refresh')",(ir,)).fetchone()[0]==2;checks+=1
+                            checks+=business_run({})
+                            business_job("compounder")
+                            both("UPDATE crm_procurement_research SET next_due_at='2099-01-01 00:00:00',last_error='manual_budget_reserved' WHERE customer_id=?",(label,))
+                            checks+=business_run({"resumed":1})
+                            with admin.transaction():
+                                assert tuple(admin.execute("SELECT next_due_at,last_error,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(label,)).fetchone())==("2099-01-01 00:00:00","manual_budget_reserved",2);checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                            both("DELETE FROM crm_procurement_research WHERE customer_id=?",(label,))
                             for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_trial_jobs SET attempts=0"):
                                 try:
                                     with intake_pool.transaction() as c:c.execute(statement)
