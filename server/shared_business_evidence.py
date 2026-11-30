@@ -184,10 +184,11 @@ def stored(conn,customer,*,repository=None):
     if not row:return {"ready":False,"sources":[],"categories":[],"reason":"independent_evidence_not_available"}
     return assess(conn,customer,obj(row[0]).get("sources") or [],repository=repo)
 
-def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
+def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=(),repository=None):
     """Bounded public source discovery. Existing registered trust is required;
     unknown search hosts remain hints, never promoted by the search result."""
-    allowed=sources(conn,customer.get("country"))
+    if repository is not None and (repository.conn is not conn or searcher is None or fetcher is None):raise ValueError('Explicit isolated shared research transport required')
+    allowed=sources(conn,customer.get("country"),repository=repository)
     if not customer.get("country"):
         return {"ready":False,"sources":[],"categories":[],"reason":"no_registered_source_or_identity","search_calls":0,"fetch_calls":0}
     from prospect_web_search import search
@@ -201,7 +202,7 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
                 return bool((target and h==target) or (cname and len(cname)>=5 and cname in label))
             return search(q,limit,relevance=match)
     fetcher=fetcher or T.fetch
-    saved=stored(conn,customer)
+    saved=stored(conn,customer,repository=repository)
     if saved["ready"]:
         return {**saved,"search_calls":0,"fetch_calls":0,"attempts":[],"reused_source_count":len(saved["sources"]),"new_source_count":0}
     urls=list(dict.fromkeys(extra_urls))
@@ -250,8 +251,8 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
                 unreviewed.append({"source_url":url,"source_name":source["source_name"],"company_name":proof["company_name"],"domain":proof["domain"],"country":proof["country"],"heading":proof["heading"],"original_text":proof["original_text"][:3000],"content_sha256":proof["content_sha256"],"operations":proof["operations"],"observed_at":proof["observed_at"],"verification":"publisher_review_required"})
         except Exception as exc:
             attempts.append({"url":url,"status":"fetch_failed","reason":T.error_class(exc),"publisher_review_required":bool(rank)})
-        if (a:=assess(conn,customer,rows))["ready"] or a.get("domain_candidate"):break
-    result=assess(conn,customer,rows)
+        if (a:=assess(conn,customer,rows,repository=repository))["ready"] or a.get("domain_candidate"):break
+    result=assess(conn,customer,rows,repository=repository)
     result["publisher_review_candidates"]=unreviewed
     if not result["ready"] and unreviewed:result["reason"]="publisher_review_required"
     reused=len({x["source_url"] for x in previous}&{x["source_url"] for x in result["sources"]})
@@ -259,22 +260,22 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
                   reused_source_count=reused,new_source_count=len(result["sources"])-reused)
     return result
 
-def adopt_domain(conn,customer,result):
+def adopt_domain(conn,customer,result,*,repository=None):
     """Only a normal Intake worker, with two original corroborating profiles.
     Existing company/domain collisions remain a human identity question.
     No first-party claim, no country/timezone invention."""
     import customer_intake as I
-    checked=assess(conn,customer,result.get("sources",[]))
+    checked=assess(conn,customer,result.get("sources",[]),repository=repository)
     domain=checked.get("domain_candidate")
     if customer.get("domain") or not domain or not checked.get("categories"):return False
-    if conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND (lower(trim(domain))=? OR (IFNULL(norm_name,'')<>'' AND norm_name=(SELECT norm_name FROM customers WHERE id=?))) LIMIT 1",(customer["id"],domain,customer["id"])).fetchone():return False
-    changed=conn.execute("""UPDATE customers SET domain=?,updated_at=? WHERE id=? AND trim(IFNULL(domain,''))=''
+    if (repository.shared_collision(customer["id"],domain) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND (lower(trim(domain))=? OR (IFNULL(norm_name,'')<>'' AND norm_name=(SELECT norm_name FROM customers WHERE id=?))) LIMIT 1",(customer["id"],domain,customer["id"])).fetchone()):return False
+    changed=repository.adopt_shared_domain(customer,domain,now_str()) if repository else conn.execute("""UPDATE customers SET domain=?,updated_at=? WHERE id=? AND trim(IFNULL(domain,''))=''
         AND country=? AND name=? AND source_primary='Customer Intake' AND excluded=1 AND status='待背调'
         AND exclude_reason=? AND IFNULL(merged_into,'')=''""",(domain,now_str(),customer["id"],customer["country"],customer["name"],I.HOLD)).rowcount
-    if changed:SV.log_change(conn,"customers",customer["id"],"domain",None,domain,reason="two independent fetched company profiles corroborate exact domain; not first-party verification",actor=ACTOR,evidence={"sources":[x["source_url"] for x in checked["sources"]],"domain_evidence_kind":"independent_original_profiles"})
+    if changed:SV.log_change(conn,"customers",customer["id"],"domain",None,domain,reason="two independent fetched company profiles corroborate exact domain; not first-party verification",actor=ACTOR,evidence={"sources":[x["source_url"] for x in checked["sources"]],"domain_evidence_kind":"independent_original_profiles"},write_row=repository.audit_row if repository else None)
     return bool(changed)
 
-def record(conn,customer,result):
+def record(conn,customer,result,*,repository=None):
     # Source payload remains separate from official pages. No fake website
     # proof, no contact persistence, no approval changes.
     stamp=now_str()
@@ -283,7 +284,7 @@ def record(conn,customer,result):
            "attempts":result.get("attempts",[])[:MAX_PROFILES],"ready":bool(result.get("ready")),"reason":result.get("reason"),
            "reused_source_count":int(result.get("reused_source_count") or 0),"new_source_count":int(result.get("new_source_count") or 0),
            "publisher_review_candidates":result.get("publisher_review_candidates",[])[:2]}
-    SV.log_change(conn,"customers",customer["id"],FIELD,None,stamp+":"+str(result.get("reason")),reason="fetched public independent originals; not purchase/mailbox proof",actor=ACTOR,evidence=proof)
+    SV.log_change(conn,"customers",customer["id"],FIELD,None,stamp+":"+str(result.get("reason")),reason="fetched public independent originals; not purchase/mailbox proof",actor=ACTOR,evidence=proof,write_row=repository.audit_row if repository else None)
 
 def queue_intake(conn,*,limit=3,now=None,repository=None):
     """At most three terminal gaps per normal Intake cycle. Audit one attempt
@@ -327,10 +328,11 @@ def context(conn,customer,*,repository=None):
           for x in p.get("sources",[])],
       "website_verified":False,"purchase_proven":False,"contact_proven":False}
 
-def finish(conn,job,customer,*,ready,reason,official=False):
+def finish(conn,job,customer,*,ready,reason,official=False,repository=None):
     SV.log_change(conn,"crm_intake_research_jobs",job["id"],"shared_business_recovery_finished",None,now_str()+":"+reason,
-        reason=reason,actor=ACTOR,evidence={"customer_id":customer["id"],"ready":bool(ready),"official":bool(official)})
-    conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),customer["id"]))
+        reason=reason,actor=ACTOR,evidence={"customer_id":customer["id"],"ready":bool(ready),"official":bool(official)},write_row=repository.audit_row if repository else None)
+    if repository:repository.wake_trial(customer["id"],now_str())
+    else:conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),customer["id"]))
 
 def metrics(conn):
     rows=conn.execute("""SELECT entity_id,evidence_json FROM change_log WHERE entity='customers' AND actor=? AND field=?

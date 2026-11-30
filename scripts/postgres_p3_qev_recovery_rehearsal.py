@@ -1565,6 +1565,129 @@ def run(admin,root,source):
                                     assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
                             both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                             both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))
+                            def check_shared_execution():
+                                nonlocal checks
+                                # Original shared fallback: real parser and trust
+                                # registry, synthetic original HTML, never live IO.
+                                from postgres_intake_research_result import run_shared_isolated
+                                from lanjing_intake_dependency_recovery import business_evidence as ir_business
+                                import lanjing_intake_progress_service as IRPROGRESS
+                                shared_host="synthetic-film-polymer.com"
+                                both("UPDATE customers SET name='Synthetic Film Polymer',domain=NULL,country='Turkey',tz='Europe/Istanbul',profile_md='Original retained notes' WHERE id=?",(cid,))
+                                both("UPDATE crm_customer_intake SET evidence_json='[]' WHERE customer_id=?",(cid,))
+                                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,last_error,next_attempt_at,attempts,updated_at) VALUES(?,'category_evidence_waiting','insufficient_verified_business_category',?,2,?)",(cid,future,STAMP))
+                                for sid,typ,host in (("IR-SRC-A","association","association.example"),("IR-SRC-B","exhibition","expo.example")):
+                                    both("INSERT INTO discovery_source_registry(id,source_name,source_type,provider_type,country,entry_url,is_enabled,is_public,source_only) VALUES(?,?,?,?,?,?,1,1,1)",(sid,sid,typ,"directory","Turkey","https://"+host+"/members"))
+                                originals={u:"<html><h1>Synthetic Film Polymer</h1><p>Synthetic Film Polymer in Turkey. "+sentence+".</p><a href='https://"+shared_host+"/'>Company website</a></html>"
+                                    for u,sentence in (("https://association.example/profile/synthetic","Manufactures plastic films"),("https://expo.example/exhibitors/synthetic","Produces polyethylene films for packaging"))}
+                                resolver_result={"status":"unresolved","diagnostics":{}}
+                                def local_collect(customer,pages):
+                                    return IRSHARED.collect(local,customer,searcher=lambda *a,**k:[{"url":u,"title":"synthetic navigation hint"} for u in pages],fetcher=lambda u:pages[u],extra_urls=IR._shared_source_hints(local,recovery_jid,cid))
+                                def shared_claim_fixture(domain=None,payload=None):
+                                    both("UPDATE customers SET domain=? WHERE id=?",(domain,cid))
+                                    both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(cid,recovery_jid))
+                                    both("UPDATE crm_intake_trial_jobs SET stage='category_evidence_waiting',next_attempt_at=? WHERE customer_id=?",(future,cid))
+                                    recovery_seed("retry",IRSHARED.QUEUED,3,payload,due=STAMP)
+                                    return parity_claim("claimed")
+                                def shared_parity():
+                                    with admin.transaction():
+                                        for table,key,fields in (("customers","id","domain,country,tz,excluded,status,profile_md"),
+                                            ("crm_intake_research_jobs","id","status,attempts,last_error,result_json,updated_at"),
+                                            ("crm_intake_trial_jobs","customer_id","stage,next_attempt_at,attempts")):
+                                            value=recovery_jid if key=="id" and table=="crm_intake_research_jobs" else cid
+                                            assert tuple(admin.execute("SELECT "+fields+" FROM p3_prospect."+table+" WHERE "+key+"=%s",(value,)).fetchone())==tuple(local.execute("SELECT "+fields+" FROM "+table+" WHERE "+key+"=?",(value,)).fetchone()),table
+                                        fields="entity,entity_id,field,old_value,new_value,actor,reason,evidence_json"
+                                        actual=[tuple(x) for x in admin.execute("SELECT "+fields+" FROM p3_prospect.change_log WHERE actor=%s AND entity_id IN (%s,%s) ORDER BY id",(IRSHARED.ACTOR,cid,recovery_jid))]
+                                        expected=[tuple(x) for x in local.execute("SELECT "+fields+" FROM change_log WHERE actor=? AND entity_id IN (?,?) ORDER BY id",(IRSHARED.ACTOR,cid,recovery_jid))]
+                                        assert actual==expected,(actual,expected)
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone()
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                    return 6
+                                with patch.dict(os.environ,{"CRM_SHARED_EVIDENCE_RECOVERY_V1":"1"}),patch.object(IRSHARED,"now_str",return_value=STAMP),open_runtime(postgres_root=root,postgres_role=IR_RESULT_ROLE,postgres_password=ir_result_password,postgres_schema_contract=contract,max_size=1) as shared_pool:
+                                    shared_pg,shared_sq=shared_claim_fixture()
+                                    # Fault on the final audit rolls back adoption,
+                                    # proof and job/trial updates, not prior resolver.
+                                    audit_method=IRResultPort.audit_row
+                                    def fail_finish(self,record):
+                                        if record["field"]=="shared_business_recovery_finished":raise RuntimeError("fixture shared finish rollback")
+                                        return audit_method(self,record)
+                                    with patch.object(IRResultPort,"audit_row",fail_finish):
+                                        try:run_shared_isolated(shared_pool,shared_pg,current=now,fixture_profiles=originals,fixture_resolution=resolver_result)
+                                        except RuntimeError as exc:assert str(exc)=="fixture shared finish rollback";checks+=1
+                                        else:raise AssertionError("Partial shared write committed")
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT domain FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()[0] is None;checks+=1
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.change_log WHERE entity_id=%s AND actor=%s",(cid,IRSHARED.ACTOR)).fetchone();checks+=1
+                                        assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]=="running";checks+=1
+                                    # Fresh synthetic claim for positive parity.
+                                    shared_pg,shared_sq=shared_claim_fixture()
+                                    got=run_shared_isolated(shared_pool,shared_pg,current=now,fixture_profiles=originals,fixture_resolution=resolver_result)
+                                    sc=IR._valid_customer(local,cid)
+                                    res=IR.resolve_missing_domain(local,sc,resolver=lambda *a,**k:deepcopy(resolver_result))
+                                    IR._persist_domain_resolution(local,recovery_jid,res);local.commit()
+                                    ext=local_collect(sc,originals)
+                                    want=IR._save_shared_fallback(local,shared_sq,sc,ext,"domain_unverified",0,adopt=True)
+                                    assert got==want and got["action"]=="independent_business_ready",(got,want);checks+=1
+                                    checks+=shared_parity()
+                                    with shared_pool.transaction(read_only=True) as c:
+                                        sp=IRResultPort(c);current_customer=dict(sp.customer(cid))
+                                        proof=IRSHARED.stored(c,current_customer,repository=sp)
+                                        assert proof["ready"] and proof["categories"]==["plastic_processing"] and proof["publisher_count"]==2;checks+=1
+                                        assert not proof["purchase_proven"] and not proof["contact_proven"];checks+=1
+                                        assert IRPROGRESS.project(c,cid,repository=sp)["business_evidence_basis"]=="independent_original_profiles";checks+=1
+                                        cache=IRSHARED.collect(c,current_customer,repository=sp,searcher=lambda *a,**k:(_ for _ in ()).throw(AssertionError("cached search")),fetcher=lambda u:(_ for _ in ()).throw(AssertionError("cached fetch")))
+                                        assert cache["search_calls"]==cache["fetch_calls"]==0 and cache["reused_source_count"]==2;checks+=1
+                                    try:run_shared_isolated(shared_pool,shared_pg,current=now,fixture_profiles=originals,fixture_resolution=resolver_result)
+                                    except RuntimeError as exc:assert "superseded" in str(exc);checks+=1
+                                    else:raise AssertionError("Shared duplicate settlement allowed")
+                                    both("UPDATE discovery_source_registry SET is_enabled=0 WHERE id='IR-SRC-B'")
+                                    with shared_pool.transaction(read_only=True) as c:
+                                        sp=IRResultPort(c)
+                                        assert not IRSHARED.stored(c,dict(sp.customer(cid)),repository=sp)["ready"];checks+=1
+                                    both("UPDATE discovery_source_registry SET is_enabled=1 WHERE id='IR-SRC-B'")
+                                    # Known-domain failure, single/syndicated source
+                                    # cannot count as independent corroboration.
+                                    failed={"website":"https://"+shared_host,"contact_research_status":"no_contact_found","pages":[],"contacts":[],"errors":[{"error":"TLS EOF"}]}
+                                    for pages in (dict(list(originals.items())[:1]),{u:next(iter(originals.values())) for u in originals}):
+                                        shared_pg,shared_sq=shared_claim_fixture(shared_host)
+                                        got=run_shared_isolated(shared_pool,shared_pg,current=now,fixture_profiles=pages,fixture_official={shared_host:failed})
+                                        sc=IR._valid_customer(local,cid)
+                                        sq_research=CRS.research_customer_contacts(local,cid,research_fn=lambda *a:deepcopy(failed),allow_official_referral=True,allow_intake_hold=True,shared_transport_recovery=True)
+                                        local.commit()
+                                        ext=local_collect(sc,pages)
+                                        want=IR._save_shared_fallback(local,shared_sq,sc,ext,IR._official_failure_reason(sq_research),0)
+                                        assert got==want and got["action"]=="business_evidence_review",(got,want);checks+=1
+                                        checks+=shared_parity()
+                                    # Existing first-party evidence remains distinct
+                                    # and survives a failed official recrawl.
+                                    prior={"official_evidence":1,"official_findings":[{"site":shared_host,"company_type":"compounder","application_keywords":["polymer compounding"]}]}
+                                    shared_pg,shared_sq=shared_claim_fixture(shared_host,prior)
+                                    got=run_shared_isolated(shared_pool,shared_pg,current=now,fixture_profiles={},fixture_official={shared_host:failed})
+                                    sc=IR._valid_customer(local,cid)
+                                    sq_research=CRS.research_customer_contacts(local,cid,research_fn=lambda *a:deepcopy(failed),allow_official_referral=True,allow_intake_hold=True,shared_transport_recovery=True)
+                                    local.commit()
+                                    want=IR._save_shared_fallback(local,shared_sq,sc,local_collect(sc,{}),IR._official_failure_reason(sq_research),0)
+                                    assert got==want and got["action"]=="reused_official_evidence_ready",(got,want);checks+=1
+                                    checks+=shared_parity()
+                                    # Original official success must not overwrite
+                                    # its first-party proof with independent sources.
+                                    shared_pg,shared_sq=shared_claim_fixture(shared_host)
+                                    good_official={"website":"https://"+shared_host,"contact_research_status":"no_contact_found","company_type":"compounder","application_keywords":["polymer compounding"],"pages":[{"url":"https://"+shared_host+"/about","text":"Synthetic Film Polymer manufactures engineering plastic compounds.","links":[]}],"contacts":[],"matches":[],"errors":[]}
+                                    got=run_shared_isolated(shared_pool,shared_pg,current=now,fixture_profiles={},fixture_official={shared_host:good_official})
+                                    sc=IR._valid_customer(local,cid)
+                                    sq_research=CRS.research_customer_contacts(local,cid,research_fn=lambda *a:deepcopy(good_official),allow_official_referral=True,allow_intake_hold=True,shared_transport_recovery=True)
+                                    IR._persist_official_result(local,shared_sq,sc,sq_research,[],current=now);local.commit()
+                                    ready=ir_business(local,cid)["ready"]
+                                    if not ready:
+                                        IRSHARED.record(local,sc,local_collect(sc,{}))
+                                        ready=ir_business(local,cid)["ready"]
+                                    IRSHARED.finish(local,shared_sq,sc,ready=ready,reason="official_or_independent_ready" if ready else "business_category_evidence_incomplete",official=True);local.commit()
+                                    assert got["action"]=="researched" and got["official_evidence"]>0;checks+=1
+                                    checks+=shared_parity()
+                                both("DELETE FROM discovery_source_registry WHERE id LIKE ?",("IR-SRC-%",))
+                                both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                                both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))
+                            check_shared_execution()
                             # Delete only synthetic fixtures before later tests.
                             both("DELETE FROM email_outbox WHERE id='ir-priority-draft'")
                             both("DELETE FROM crm_intake_research_jobs WHERE customer_id LIKE ?",("ir-claim-%",))

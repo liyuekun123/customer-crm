@@ -2951,10 +2951,10 @@ def _persist_domain_resolution(conn, job_id: str, result: dict,*,repository=None
     return history
 
 
-def _shared_source_hints(conn,job_id,cid):
+def _shared_source_hints(conn,job_id,cid,*,repository=None):
     # All incoming URLs are navigation hints only; source allowlist and
     # exact original profile validation happen in the shared collector.
-    row=conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job_id,)).fetchone()
+    row=repository.job_payload(job_id) if repository else conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job_id,)).fetchone()
     try:data=json.loads(row[0] or "{}") if row else {}
     except (ValueError,TypeError):data={}
     urls=[]
@@ -2962,32 +2962,42 @@ def _shared_source_hints(conn,job_id,cid):
         if not isinstance(a,dict):continue
         for x in a.get("secondary_source_candidates") or []:
             if isinstance(x,dict) and isinstance(x.get("url"),str):urls.append(x["url"])
-    for r in conn.execute("SELECT evidence_json FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 6",(cid,)):
+    for r in (repository.shared_hints(cid) if repository else conn.execute("SELECT evidence_json FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 6",(cid,))):
         try:values=json.loads(r[0] or "[]")
         except (ValueError,TypeError):values=[]
         if isinstance(values,list):urls.extend(x for x in values if isinstance(x,str))
     return list(dict.fromkeys(urls))[:12]
 
 
-def _finish_shared_intake(conn,job,customer,result,original_reason,created):
+def _finish_shared_intake(conn,job,customer,result,original_reason,created,*,repository=None):
     import shared_business_evidence as SHARED
     from lanjing_intake_dependency_recovery import business_evidence
-    row=conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job["id"],)).fetchone()
+    row=repository.job_payload(job["id"]) if repository else conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job["id"],)).fetchone()
     try:prior=json.loads(row[0] or "{}") if row else {}
     except (ValueError,TypeError):prior={}
     if not isinstance(prior,dict):prior={}
     has_official=bool(prior.get("official_evidence") and prior.get("official_findings"))
     # An independently verified profile is NOT a successfully read website.
     # Preserve prior source evidence and its original status distinction.
-    ready=bool(SHARED.stored(conn,customer)["ready"])
+    ready=bool(SHARED.stored(conn,customer,repository=repository)["ready"])
     state="done" if ready or has_official else "needs_human"
     reason=None if ready else ("shared_business_evidence_review:"+str(original_reason))[:450]
-    conn.execute("UPDATE crm_intake_research_jobs SET status=?,last_error=?,updated_at=? WHERE id=? AND status='running'",(state,reason,now_str(),job["id"]))
-    ready=business_evidence(conn,customer["id"])["ready"]
-    basis="independent_business_ready" if SHARED.stored(conn,customer)["ready"] else "reused_official_evidence_ready" if ready else str(result.get("reason") or "independent_evidence_incomplete")
-    SHARED.finish(conn,job,customer,ready=ready,reason=basis,official=has_official)
-    conn.commit()
+    if repository:repository.settle_shared(job,state,reason,now_str())
+    else:conn.execute("UPDATE crm_intake_research_jobs SET status=?,last_error=?,updated_at=? WHERE id=? AND status='running'",(state,reason,now_str(),job["id"]))
+    ready=business_evidence(conn,customer["id"],repository=repository)["ready"]
+    basis="independent_business_ready" if SHARED.stored(conn,customer,repository=repository)["ready"] else "reused_official_evidence_ready" if ready else str(result.get("reason") or "independent_evidence_incomplete")
+    SHARED.finish(conn,job,customer,ready=ready,reason=basis,official=has_official,repository=repository)
+    if repository is None:conn.commit()
     return {"ok":True,"action":basis if ready else "business_evidence_review","customer_id":customer["id"],"enqueued":created,"outbound_created":False,"sent":False}
+
+
+def _save_shared_fallback(conn,job,customer,result,original_reason,created,*,repository=None,adopt=False):
+    import shared_business_evidence as SHARED
+    if adopt and SHARED.adopt_domain(conn,customer,result,repository=repository):
+        customer=_valid_customer(conn,job["customer_id"],repository=repository)
+        result={**result,**SHARED.assess(conn,customer,result["sources"],repository=repository)}
+    SHARED.record(conn,customer,result,repository=repository)
+    return _finish_shared_intake(conn,job,customer,result,original_reason,created,repository=repository)
 
 
 def _prepare_due(conn,current,*,repository=None):
@@ -3276,11 +3286,7 @@ def run_once(*, research_fn=None, current=None):
                 if not current_customer:
                     conn.execute("UPDATE crm_intake_research_jobs SET status='cancelled',last_error='hold_changed_during_research',updated_at=? WHERE id=?",(now_str(),job["id"]))
                     conn.commit();return {"ok":True,"action":"cancelled","sent":False}
-                if SHARED.adopt_domain(conn,current_customer,ext):
-                    current_customer=_valid_customer(conn,job["customer_id"])
-                    ext={**ext,**SHARED.assess(conn,current_customer,ext["sources"])}
-                SHARED.record(conn,current_customer,ext)
-                return _finish_shared_intake(conn,job,current_customer,ext,"domain_unverified",created)
+                return _save_shared_fallback(conn,job,current_customer,ext,"domain_unverified",created,adopt=True)
             if not domain_result.get("ok"):
                 state=_mark_failure(
                     conn,job,str(domain_result.get("reason") or "domain_unverified"),
@@ -3319,8 +3325,7 @@ def run_once(*, research_fn=None, current=None):
                 if not current_customer:
                     conn.execute("UPDATE crm_intake_research_jobs SET status='cancelled',last_error='hold_changed_during_research',updated_at=? WHERE id=?",(now_str(),job["id"]))
                     conn.commit();return {"ok":True,"action":"cancelled","sent":False}
-                SHARED.record(conn,current_customer,ext)
-                return _finish_shared_intake(conn,job,current_customer,ext,reason,created)
+                return _save_shared_fallback(conn,job,current_customer,ext,reason,created)
             if job.get("last_error")=="official_sector_catalogue_retry":
                 prior=conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job["id"],)).fetchone()
                 try:saved=json.loads(prior[0] or "{}")
