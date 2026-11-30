@@ -103,6 +103,10 @@ class DependencyEvidence(QEVEvidence):
     role="p3_first_touch_dependency"
 
 
+class IntakeDependencyEvidence(QEVEvidence):
+    role="p3_intake_dependency"
+
+
 class RecoveryEvidence(QEVEvidence):
     role = "p3_qev_recovery"
 
@@ -153,7 +157,7 @@ def _replay_gate(conn, addr, cid, contact, *, repo, evidence, root):
     import qev_durable_intents as I
     import quickemailverification_service as Q
     from temporary_delivery_policy import cooldown
-    if type(evidence) not in (QEVEvidence, RecoveryEvidence, PurposeRecoveryEvidence, DependencyEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
+    if type(evidence) not in (QEVEvidence, RecoveryEvidence, PurposeRecoveryEvidence, DependencyEvidence, IntakeDependencyEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
         raise PermissionError("QEV replay requires the isolated evidence role")
     evidence._check()
     if not Q.required():

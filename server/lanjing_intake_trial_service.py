@@ -56,7 +56,10 @@ def _parse(value):
         return None
 
 
-def _entry(conn, cid, *, manually_authorized=False):
+def _entry(conn, cid, *, manually_authorized=False,repository=None):
+    if repository is not None:
+        if repository.conn is not conn or manually_authorized:raise ValueError("Intake dependency entry mismatch")
+        return repository.entry(cid)
     # An owner-approved intake has already left the technical hold. It must
     # remain in the autonomous REVIEW-DRAFT lane; never require the owner to
     # hand-write the mail after explicitly approving first-touch preparation.
@@ -1236,7 +1239,7 @@ def _contact_commercial_route_rank(c):
     }[kind]
 
 
-def _candidate(conn,customer):
+def _candidate(conn,customer,*,repository=None):
     """P0: named same-company contact; P3: corporate inbox ONLY as fallback.
 
     Imported cards/agent leads are not treated as first-party employment proof.
@@ -1245,16 +1248,18 @@ def _candidate(conn,customer):
     Invalid/bounced/explicitly suppressed people never block fallback.
     """
     import lanjing_parallel_named_contact_service as PERSON
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake candidate connection mismatch")
+    evidence=repository.identity if repository else None
     results=[]
     company_domain=PROGRESS._host(customer.get("domain"))
-    for row in conn.execute(
+    for row in (repository.candidate_contacts(customer["id"]) if repository else conn.execute(
         "SELECT * FROM contacts WHERE customer_id=? AND email IS NOT NULL ORDER BY id",
-        (customer["id"],)):
+        (customer["id"],))):
         c=dict(row)
         import quickemailverification_service as QEV
-        if QEV.explicitly_invalid(conn,c.get("email")):
+        if QEV.explicitly_invalid(conn,c.get("email"),repository=evidence):
             continue
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone() and conn.execute("SELECT 1 FROM crm_qev_verifications WHERE email=? AND status='mx_blocked'",(QEV.normalize(c.get("email")),)).fetchone():
+        if (repository.mx_blocked(QEV.normalize(c.get("email"))) if repository else conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone() and conn.execute("SELECT 1 FROM crm_qev_verifications WHERE email=? AND status='mx_blocked'",(QEV.normalize(c.get("email")),)).fetchone()):
             continue
         import lanjing_contact_priority as PRIORITY
         if not PRIORITY.cold_referral_eligible(c):
@@ -1271,8 +1276,8 @@ def _candidate(conn,customer):
                   PROGRESS._same_official(official_url,customer.get("domain")))
         same_company=(str(c.get("email") or "").strip().lower()
                       .rsplit("@",1)[-1]==company_domain)
-        card_claim=_card_contact(conn,customer,c)
-        original_claim=bool(_original_claim(conn,customer["id"],c) and str(c.get("source") or "").startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")))
+        card_claim=_card_contact(conn,customer,c,repository=evidence)
+        original_claim=bool(_original_claim(conn,customer["id"],c,repository=repository) and str(c.get("source") or "").startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")))
         card_personal=(original_claim and PERSON._named(c))
         personal=(card_personal or (same_company and PERSON._named(c) and
                   (official or source.startswith(PERSON.PREFIX))))
@@ -1290,7 +1295,7 @@ def _candidate(conn,customer):
             mail_host=str(c.get("email") or "").rsplit("@",1)[-1].lower()
             supported_procurement_alias=(
                 BUYER._first_party_published_related_domain(
-                    conn,customer["id"],company_domain,mail_host))
+                    conn,customer["id"],company_domain,mail_host,repository=repository))
         sourced_buyer_department=(
             supported_procurement_alias
             and source.startswith("External Agent API:public_procurement_research:")
@@ -1321,16 +1326,16 @@ def _candidate(conn,customer):
             and c.get("verify_result")=="待核验")
         if c.get("is_do_not_send") and not pending_machine_hold:
             continue
-        if _contact_has_operator_restriction(conn,c,card_claim=original_claim):
+        if _contact_has_operator_restriction(conn,c,card_claim=original_claim,repository=repository):
             continue
         if c.get("verify_result") in ("退信","无MX","语法非法","封禁"):
             continue
         if str(c.get("email_status") or "").lower() in ("bounce","退信","封禁"):
             continue
-        if conn.execute(
+        if (repository.bounced(c["email"]) if repository else conn.execute(
             "SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? "
             "LIMIT 1",(str(c["email"]).lower().strip(),)
-        ).fetchone():
+        ).fetchone()):
             continue
         if not official and c.get("verify_result")!="通过" and not pending_machine_hold:
             continue

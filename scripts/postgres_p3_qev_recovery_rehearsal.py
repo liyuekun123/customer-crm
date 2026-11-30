@@ -561,6 +561,9 @@ def run(admin,root,source):
                 from postgres_first_touch_dependency import ROLE as DEP_ROLE,GRANTS as DEP_GRANTS,reconcile_isolated as dep_reconcile
                 dep_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,dep_password,role=DEP_ROLE,grants=DEP_GRANTS)
+                from postgres_intake_dependency import ROLE as INTAKE_ROLE,GRANTS as INTAKE_GRANTS,reconcile_isolated as intake_reconcile
+                intake_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,intake_password,role=INTAKE_ROLE,grants=INTAKE_GRANTS)
                 from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
                 from postgres_provider_audit import ROLE as AUDIT_ROLE,GRANTS as AUDIT_GRANTS,audit_scope
                 audit_password=secrets.token_urlsafe(32)
@@ -571,7 +574,7 @@ def run(admin,root,source):
                 install_fixture_role(admin,root,swap_password,role=swap_role,grants=SWAP_GRANTS)
                 from postgres_p3_permissions import definer
                 with admin.transaction():
-                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap,p3_first_touch_dependency")
+                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap,p3_first_touch_dependency,p3_intake_dependency")
                     admin.execute("GRANT SELECT(id),UPDATE(configured) ON p3_prospect.approval_runtime_config TO p3_purpose_guard")
                     definer(admin,SCHEMA,"lock_approval_runtime","","void","""BEGIN
                         PERFORM 1 FROM approval_runtime_config WHERE id=1 FOR UPDATE;
@@ -590,7 +593,7 @@ def run(admin,root,source):
                     contract["display_id_counters"]=ID_CONTRACT
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
-                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE)
+                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE)
                     admin.execute("CREATE ROLE p3_ordinary_claim_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_ordinary_claim_guard")
                     admin.execute("GRANT SELECT(id,customer_id,status,is_send,processing_state,updated_at,note,opportunity_id,lease_until,next_worker_at),UPDATE(processing_state,updated_at) ON p3_prospect.tasks TO p3_ordinary_claim_guard")
@@ -749,6 +752,95 @@ def run(admin,root,source):
                                 admin.execute("SET LOCAL search_path TO pg_catalog,p3_prospect,pg_temp")
                                 admin.execute(sql.replace("?","%s"),args)
                             local.execute(sql,args);local.commit()
+                        import lanjing_intake_dependency_recovery as INDEP
+                        import customer_intake as INTAKE
+                        # Run original Intake transitions in both engines using
+                        # identical synthetic, owner-held customers.
+                        with open_runtime(postgres_root=root,postgres_role=INTAKE_ROLE,postgres_password=intake_password,postgres_schema_contract=contract,max_size=1) as intake_pool:
+                            label="intake-dependency-fixture"
+                            host="intake-fixture.example.invalid"
+                            email="buyer@"+host
+                            ct="intake-dependency-buyer"
+                            ir="intake-dependency-research"
+                            both("INSERT INTO customers(id,name,domain,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,?,?,'usr_recovery_fixture','Customer Intake','待背调',1,?)",(label,"Synthetic Intake",host,INTAKE.HOLD))
+                            both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,status,customer_id,created_at,updated_at) VALUES('intake-dependency-source','usr_recovery_fixture','manual_quick','intake-dependency-fixture','created_hold',?,?,?)",(label,STAMP,STAMP))
+                            both("INSERT INTO crm_intake_research_jobs(id,intake_id,customer_id,status,attempts,due_at,created_at,updated_at) VALUES(?,'intake-dependency-source',?,'done',3,?,?,?)",(ir,label,STAMP,STAMP,STAMP))
+                            both("INSERT INTO contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,?,'Fixture Buyer','Purchasing Manager',?,'通过',1,?,0)",(ct,label,email,"Agent官网研究:https://"+host+"/contact",STAMP))
+                            both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,next_attempt_at,last_error,contact_id,updated_at) VALUES(?,'needs_human',3,?,'copy_generation:qev_verification_pending',?,?)",(label,STAMP,ct,STAMP))
+                            def intake_run(expected):
+                                with patch.object(INDEP,"now_str",return_value=STAMP):
+                                    result=intake_reconcile(intake_pool,configured_path=root/"intake-dependency-intents",only_customer=label)
+                                    sq=INDEP.reconcile_qev(local);local.commit()
+                                assert result==expected and all(sq.get(k)==v for k,v in expected.items()),(result,sq,expected)
+                                with admin.transaction():
+                                    fields="stage,attempts,last_error,contact_id,next_attempt_at,updated_at"
+                                    pg=admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(label,)).fetchone()
+                                    assert tuple(pg)==tuple(local.execute("SELECT "+fields+" FROM crm_intake_trial_jobs WHERE customer_id=?",(label,)).fetchone())
+                                    assert pg[1]==3
+                                return 2
+                            both("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES(?,'queued',?)",(email,STAMP))
+                            checks+=intake_run({"waiting":1})
+                            checks+=intake_run({})
+                            both("UPDATE crm_qev_verifications SET status='passed',verdict='valid',safe_to_send=1,accept_all=0,disposable=0,checked_at=? WHERE email=?",(STAMP,email))
+                            checks+=intake_run({"resumed":1})
+                            checks+=intake_run({})
+                            def reset_intake():
+                                both("UPDATE crm_intake_trial_jobs SET stage='needs_human',contact_id=?,last_error='copy_generation:qev_verification_pending' WHERE customer_id=?",(ct,label))
+                            reset_intake()
+                            both("UPDATE crm_qev_verifications SET status='uncertain',verdict='unknown' WHERE email=?",(email,))
+                            checks+=intake_run({"evidence_review":1})
+                            both("UPDATE contacts SET is_do_not_send=1 WHERE id=?",(ct,))
+                            checks+=intake_run({"contact_review":1})
+                            both("UPDATE contacts SET is_do_not_send=0 WHERE id=?",(ct,))
+                            reset_intake()
+                            both("UPDATE crm_qev_verifications SET status='blocked',verdict='invalid' WHERE email=?",(email,))
+                            checks+=intake_run({"alternative_research":1})
+                            with admin.transaction():
+                                assert tuple(admin.execute("SELECT status,attempts FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(ir,)).fetchone())==("retry",3);checks+=1
+                            checks+=intake_run({})
+                            both("INSERT INTO contacts(id,customer_id,email,name,role,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES('intake-dependency-alt',?,?,'Alternative Buyer','Purchasing Manager',?,'通过',1,?,0)",(label,"purchase@"+host,"Agent官网研究:https://"+host+"/contact",STAMP))
+                            reset_intake()
+                            checks+=intake_run({"alternative_ready":1})
+                            with admin.transaction():
+                                assert admin.execute("SELECT contact_id FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(label,)).fetchone()[0]=="intake-dependency-alt";checks+=1
+                                assert admin.execute("SELECT excluded FROM p3_prospect.customers WHERE id=%s",(label,)).fetchone()[0]==1;checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(email,)).fetchone();checks+=1
+                            # The selected alternate gets its own original
+                            # QEV intent, independent Worker claim and response.
+                            both("UPDATE crm_intake_trial_jobs SET stage='needs_human',last_error='copy_generation:qev_verification_pending' WHERE customer_id=?",(label,))
+                            checks+=intake_run({"waiting":1})
+                            alt_email="purchase@"+host
+                            intents=root/"intake-dependency-intents"
+                            assert len(list(intents.glob("*.json")))==1;checks+=1
+                            with open_runtime(postgres_root=root,postgres_role=WORKER_ROLE,postgres_password=worker_password,postgres_schema_contract=contract,max_size=1) as worker:
+                                result=run_isolated(worker,configured_path=intents,limit=1,only_email=alt_email,
+                                    mx_resolver=lambda _:("ok",1),
+                                    transport=lambda email,key:{"success":True,"email":email,"result":"valid","safe_to_send":True,"accept_all":False,"disposable":False,"role":False,"reason":"fixture"})
+                                assert result["verified"]==1 and result["api_calls"]==1,result;checks+=1
+                            assert not list(intents.glob("*.json"));checks+=1
+                            with admin.transaction():
+                                cur=admin.execute("SELECT * FROM p3_prospect.crm_qev_verifications WHERE email=%s",(alt_email,))
+                                cols=[x.name for x in cur.description];row=cur.fetchone()
+                                local.execute("DELETE FROM crm_qev_verifications WHERE email=?",(alt_email,))
+                                local.execute("INSERT INTO crm_qev_verifications("+",".join(cols)+") VALUES("+",".join(["?"]*len(cols))+")",tuple(row[k] for k in cols));local.commit()
+                            from postgres_intake_dependency import IntakePort
+                            with patch.object(IntakePort,"audit_row",side_effect=RuntimeError("fixture Intake audit rollback")):
+                                try:intake_reconcile(intake_pool,configured_path=intents,only_customer=label)
+                                except RuntimeError as exc:assert str(exc)=="fixture Intake audit rollback";checks+=1
+                                else:raise AssertionError("Intake moved without audit")
+                            with admin.transaction():
+                                assert admin.execute("SELECT stage FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(label,)).fetchone()[0]==INDEP.WAIT;checks+=1
+                            checks+=intake_run({"resumed":1})
+                            checks+=intake_run({})
+                            with admin.transaction():
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.crm_qev_api_audit WHERE email=%s",(alt_email,)).fetchone()[0]==1;checks+=1
+                                assert admin.execute("SELECT count(*) FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone()[0]==0;checks+=1
+                            for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_trial_jobs SET attempts=0"):
+                                try:
+                                    with intake_pool.transaction() as c:c.execute(statement)
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Intake role exceeded scope")
                         # Real original three-layer context with synthetic
                         # same-owner correspondence, quote and catalogue.
                         import ai_commercial_context_service as CTX

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 FUNCTION="lock_recovery_writer_facts"
-EXTRA=("active_task_reservations","display_id_counters")
+EXTRA=("active_task_reservations","display_id_counters","crm_intake_research_jobs","crm_qev_api_audit","crm_qev_api_evidence")
 OPTIONAL=("personal_email_immediate_intents",)
 
 def relations(conn,schema):
@@ -25,7 +25,7 @@ def relations(conn,schema):
 def fingerprint(names):
     return hashlib.sha256("\n".join(names).encode()).hexdigest()
 
-def install(conn,schema,*,owner,grantee,claim_grantee=None,dependency_grantee=None):
+def install(conn,schema,*,owner,grantee,claim_grantee=None,dependency_grantee=None,intake_grantee=None):
     """Offline candidate DDL; caller owns the private migration transaction."""
     from psycopg import sql
     from postgres_rehearsal_adapter import require_transaction
@@ -47,7 +47,7 @@ def install(conn,schema,*,owner,grantee,claim_grantee=None,dependency_grantee=No
     # The definer has lock privilege, not the application login. No
     # caller-controlled SQL, table name or lock mode is accepted.
     conn.execute(sql.SQL("GRANT UPDATE ON TABLE {} TO {}").format(tables,ident(owner)))
-    roles=tuple(x for x in (grantee,claim_grantee,dependency_grantee) if x is not None)
+    roles=tuple(x for x in (grantee,claim_grantee,dependency_grantee,intake_grantee) if x is not None)
     body="""BEGIN
       IF session_user::text NOT IN ("""+sql.SQL(",").join(map(sql.Literal,roles)).as_string(conn)+""") OR
          current_setting('transaction_read_only') <> 'off' OR

@@ -34,21 +34,21 @@ def business_evidence(conn,cid,*,repository=None,receipt_root=None):
     return {"ready":not missing,"missing":missing,
             "reason":"intake_business_evidence_ready" if not missing else "intake_business_"+missing[0]+"_missing"}
 
-def _move(conn,j,stage,reason,contact_id=None,delay=0):
+def _move(conn,j,stage,reason,contact_id=None,delay=0,*,repository=None):
     stamp=now_str()
     due=(dt.datetime.fromisoformat(stamp)+dt.timedelta(minutes=delay)).strftime("%Y-%m-%d %H:%M:%S")
     if j["stage"]==stage and j["last_error"]==reason and contact_id in (None,j["contact_id"]):
         return False
-    changed=conn.execute("""UPDATE crm_intake_trial_jobs SET stage=?,last_error=?,contact_id=COALESCE(?,contact_id),
+    changed=repository.move(j,stage,reason,contact_id,due,stamp) if repository else conn.execute("""UPDATE crm_intake_trial_jobs SET stage=?,last_error=?,contact_id=COALESCE(?,contact_id),
         next_attempt_at=?,updated_at=? WHERE customer_id=? AND stage=? AND IFNULL(last_error,'')=?
         AND outbox_id IS NULL""",(stage,reason,contact_id,due,stamp,j["customer_id"],j["stage"],j["last_error"] or "")).rowcount
     if changed:SV.log_change(conn,"crm_intake_trial_jobs",j["customer_id"],"dependency_state",j["stage"],stage,
-        reason=reason,actor=ACTOR,evidence={"contact_id":contact_id or j["contact_id"]})
+        reason=reason,actor=ACTOR,evidence={"contact_id":contact_id or j["contact_id"]},write_row=repository.audit_row if repository else None)
     return bool(changed)
 
-def _soft_customer(conn,cid):
+def _soft_customer(conn,cid,*,repository=None):
     import lanjing_intake_trial_service as TRIAL
-    c=TRIAL._entry(conn,cid)
+    c=TRIAL._entry(conn,cid,repository=repository)
     if not c or c.get("stop_reason") or c.get("stop_note") or TRIAL.HARD_STOP.search(str(c.get("notes") or "")):return None
     return c
 
@@ -56,36 +56,39 @@ def _qev_job(conn,cid):
     r=conn.execute("SELECT * FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,)).fetchone()
     return dict(r) if r else None
 
-def _alternative(conn,j,c,invalid_contact_id=None):
+def _alternative(conn,j,c,invalid_contact_id=None,*,repository=None):
     import lanjing_intake_trial_service as TRIAL
     cid=c["id"]
     invalid_id=invalid_contact_id or j["contact_id"]
-    replacement=TRIAL._candidate(conn,c)
+    replacement=TRIAL._candidate(conn,c,repository=repository)
     if replacement and replacement["id"]!=invalid_id:
-        _move(conn,j,"pending","qev_invalid_alternative_available",replacement["id"])
+        _move(conn,j,"pending","qev_invalid_alternative_available",replacement["id"],repository=repository)
         return "alternative_ready"
     # Existing Intake research worker gets one new source-discovery pass per
     # definitively invalid selected contact. No reset of paid/website attempts.
-    old=conn.execute("""SELECT id FROM crm_intake_research_jobs WHERE customer_id=?
+    old=repository.research_job(cid) if repository else conn.execute("""SELECT id FROM crm_intake_research_jobs WHERE customer_id=?
         ORDER BY created_at DESC LIMIT 1""",(cid,)).fetchone()
     if old:
         ref="qev_invalid_replacement:"+str(invalid_id or "")
-        seen=conn.execute("""SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
+        seen=repository.research_seen(old["id"],ref) if repository else conn.execute("""SELECT 1 FROM change_log WHERE entity='crm_intake_research_jobs'
             AND entity_id=? AND field='qev_invalid_replacement' AND new_value=?""",(old["id"],ref)).fetchone()
         if not seen:
-            changed=conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,
+            changed=repository.retry_research(old["id"],now_str()) if repository else conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,
                 last_error='qev_invalid_alternative_source_research',updated_at=?
                 WHERE id=? AND status IN ('done','needs_human','auto_deferred','evidence_exhausted')""",
                 (now_str(),now_str(),old["id"])).rowcount
             if changed:
                 SV.log_change(conn,"crm_intake_research_jobs",old["id"],"qev_invalid_replacement",None,ref,
-                    reason="exact invalid address; bounded independent alternative-source research",actor=ACTOR)
-    _move(conn,j,"contact_research_pending","official_contact_missing_or_suppressed",invalid_id,delay=60)
+                    reason="exact invalid address; bounded independent alternative-source research",actor=ACTOR,write_row=repository.audit_row if repository else None)
+    _move(conn,j,"contact_research_pending","official_contact_missing_or_suppressed",invalid_id,delay=60,repository=repository)
     return "alternative_research"
 
-def reconcile_qev(conn,limit=200):
-    if not table(conn,"crm_intake_trial_jobs") or not table(conn,"crm_qev_verifications"):return {}
-    rows=conn.execute("""SELECT j.* FROM crm_intake_trial_jobs j JOIN customers c ON c.id=j.customer_id
+def reconcile_qev(conn,limit=200,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake dependency connection mismatch")
+    evidence=repository.identity if repository else None
+    qev_repo=repository.qev_repo if repository else None
+    if repository is None and (not table(conn,"crm_intake_trial_jobs") or not table(conn,"crm_qev_verifications")):return {}
+    rows=repository.due_qev() if repository else conn.execute("""SELECT j.* FROM crm_intake_trial_jobs j JOIN customers c ON c.id=j.customer_id
         WHERE c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
         AND c.exclude_reason=? AND IFNULL(c.merged_into,'')='' AND j.outbox_id IS NULL
         AND (j.stage IN (?,?) OR (j.stage IN ('needs_human','retry') AND j.last_error LIKE 'copy_generation:qev_%'))
@@ -93,31 +96,33 @@ def reconcile_qev(conn,limit=200):
     counts=Counter()
     for row in rows:
         if sum(counts.values())>=limit:break
-        j=dict(row);cid=j["customer_id"];c=_soft_customer(conn,cid)
+        j=dict(row);cid=j["customer_id"];c=_soft_customer(conn,cid,repository=repository)
         if not c:continue
-        if conn.execute("SELECT 1 FROM email_outbox WHERE customer_id=? LIMIT 1",(cid,)).fetchone():continue
-        ct=conn.execute("SELECT * FROM contacts WHERE customer_id=? AND id=?",(cid,j["contact_id"])).fetchone()
+        if (repository.has_outbox(cid) if repository else conn.execute("SELECT 1 FROM email_outbox WHERE customer_id=? LIMIT 1",(cid,)).fetchone()):continue
+        ct=repository.contact(cid,j["contact_id"]) if repository else conn.execute("SELECT * FROM contacts WHERE customer_id=? AND id=?",(cid,j["contact_id"])).fetchone()
         if not ct or ct["is_do_not_send"] or ct["verify_result"] in ("退信","封禁","无MX","语法非法"):
-            if _move(conn,j,REVIEW,"qev_contact_changed_or_restricted"):counts["contact_review"]+=1
+            if _move(conn,j,REVIEW,"qev_contact_changed_or_restricted",repository=repository):counts["contact_review"]+=1
             continue
         addr=Q.normalize(ct["email"])
         if not addr:
-            counts[_alternative(conn,j,c)]+=1;continue
-        q=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(addr,)).fetchone()
-        proof=Q.assess_cached(conn,q,addr,customer_id=cid,contact_id=ct["id"])
+            counts[_alternative(conn,j,c,repository=repository)]+=1;continue
+        q=evidence.qev(addr) if evidence else conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(addr,)).fetchone()
+        proof=Q.assess_cached(conn,q,addr,customer_id=cid,contact_id=ct["id"],repository=evidence)
         if proof["allowed"]:
-            if _move(conn,j,"pending","qev_verified_resume",ct["id"]):counts["resumed"]+=1
-        elif Q.explicitly_invalid(conn,addr) or (q and q["status"]=="mx_blocked"):
-            counts[_alternative(conn,j,c)]+=1
-        elif q and Q.attempt_policy(conn,addr,q)['has_attempt'] and q['status']=='retry' and not Q.attempt_policy(conn,addr,q)['retryable']:
-            if _move(conn,j,REVIEW,"qev_technical_attempts_exhausted_or_manual_review"):counts["evidence_review"]+=1
+            if _move(conn,j,"pending","qev_verified_resume",ct["id"],repository=repository):counts["resumed"]+=1
+        elif Q.explicitly_invalid(conn,addr,repository=evidence) or (q and q["status"]=="mx_blocked"):
+            counts[_alternative(conn,j,c,repository=repository)]+=1
+        elif q and Q.attempt_policy(conn,addr,q,repository=qev_repo)['has_attempt'] and q['status']=='retry' and not Q.attempt_policy(conn,addr,q,repository=qev_repo)['retryable']:
+            if _move(conn,j,REVIEW,"qev_technical_attempts_exhausted_or_manual_review",repository=repository):counts["evidence_review"]+=1
         elif q and (q["status"] in ("uncertain","historical_reachable") or (q["verdict"] is not None and not proof["allowed"])):
-            if _move(conn,j,REVIEW,proof.get("reason") or "qev_uncertain"):counts["evidence_review"]+=1
+            if _move(conn,j,REVIEW,proof.get("reason") or "qev_uncertain",repository=repository):counts["evidence_review"]+=1
         else:
-            if _move(conn,j,WAIT,"qev_verification_pending",ct["id"],delay=7):counts["waiting"]+=1
+            if _move(conn,j,WAIT,"qev_verification_pending",ct["id"],delay=7,repository=repository):counts["waiting"]+=1
             # Never issue a paid call here. Queue once if there is no durable
             # verification record; Q.gate owns one-attempt/receipt protections.
-            if q is None and Q.required():Q.gate(conn,addr,customer_id=cid,contact_id=ct["id"],lane="intake_dependency_recovery")
+            if q is None and Q.required():
+                if repository:repository.admit(addr,cid,ct["id"])
+                else:Q.gate(conn,addr,customer_id=cid,contact_id=ct["id"],lane="intake_dependency_recovery")
     return dict(counts)
 
 def category_audit(conn,owner=None,*,due_only=False,limit=None):

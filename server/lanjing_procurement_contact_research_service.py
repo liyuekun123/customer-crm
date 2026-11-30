@@ -1785,7 +1785,7 @@ def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
 
 
 
-def _first_party_published_related_domain(conn,customer_id,company_domain,mail_host):
+def _first_party_published_related_domain(conn,customer_id,company_domain,mail_host,*,repository=None):
     """Cross-domain procurement alias is usable only with two independent ties.
 
     (1) Original association/exhibitor source explicitly lists the buying
@@ -1798,11 +1798,12 @@ def _first_party_published_related_domain(conn,customer_id,company_domain,mail_h
     expected=str(company_domain or "").lower().removeprefix("www.")
     host=str(mail_host or "").lower().strip()
     if not expected or not host:return False
-    for row in conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Related domain connection mismatch")
+    for row in (repository.related_domains(customer_id) if repository else conn.execute(
         """SELECT source,email FROM contacts
            WHERE customer_id=? AND source LIKE 'Agent官网研究:%'
              AND email IS NOT NULL AND verify_result NOT IN
-                  ('退信','无MX','语法非法','封禁')""",(customer_id,)).fetchall():
+                  ('退信','无MX','语法非法','封禁')""",(customer_id,)).fetchall()):
         source=str(row["source"] or "")
         origin=source.split("Agent官网研究:",1)[-1]
         origin_host=str(urlparse(origin).hostname or "").lower().removeprefix("www.")
