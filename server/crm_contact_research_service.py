@@ -248,20 +248,20 @@ def _refresh_archived_contact_from_official_evidence(
     if (not _official_source_for_domain(source_url,customer.get("domain"))
             or _host(email.split("@")[-1])!=_host(customer.get("domain"))):
         return result
-    if repository:repository.historical_verification_required()
     try:
         from lanjing_country_release_service import has_owner_release
         from lanjing_initial_outreach_service import _restriction_errors
         import customer_knowledge_service as KNOWLEDGE
         import emailcheck
-        link=conn.execute(
+        link=repository.history_link(customer["id"]) if repository else conn.execute(
             "SELECT legacy_customer_id FROM lanjing_history_links WHERE lanjing_customer_id=?",
             (customer["id"],)).fetchone()
         if not link:return result
         subject={**customer,"owner_country_release_approved":
-                 has_owner_release(conn,customer["id"])}
-        history=KNOWLEDGE.history(link[0],contact_email=email)
+                 has_owner_release(conn,customer["id"],repository=repository)}
+        history=repository.history(link[0],email) if repository else KNOWLEDGE.history(link[0],contact_email=email)
         if _restriction_errors(subject,history,email):return result
+        if repository:repository.historical_verification_required()
         if conn.execute(
            """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=?
                 AND field IN ('is_do_not_send','verify_result','email')
@@ -291,6 +291,7 @@ def _refresh_archived_contact_from_official_evidence(
                 1,0,reason="官网来源、历史限制与独立 MX 核验已通过，撤销仅技术性暂挂",
                 actor="lanjing_research_verifier")
     except Exception as exc:
+        if repository:raise
         result["verification"]="evidence_unavailable:"+type(exc).__name__
     return result
 

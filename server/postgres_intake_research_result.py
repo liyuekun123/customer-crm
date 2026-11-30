@@ -25,6 +25,8 @@ GRANTS={
     "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,next_attempt_at","UPDATE":"next_attempt_at"},
     "change_log":{"SELECT":"entity,entity_id,field,actor","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
     "discovery_products":{"SELECT":P["discovery_products"]},
+    "lanjing_history_links":{"SELECT":"lanjing_customer_id,legacy_customer_id"},
+    "lanjing_country_release_audit":{"SELECT":"customer_id,release_policy"},
 }
 
 class PendingMigration(RuntimeError):
@@ -71,6 +73,20 @@ class ResultPort(ClaimPort):
         rows=self._query("SELECT "+fields+""",cu.name customer_name FROM contacts c
             JOIN customers cu ON cu.id=c.customer_id WHERE COALESCE(cu.merged_into,'')=''""").fetchall()
         return [dict(row) for row in rows if C._same_channel(dict(row),email=email,phone=phone,whatsapp=whatsapp)]
+
+    def __init__(self,conn,*,knowledge=None):
+        super().__init__(conn)
+        self.knowledge=knowledge
+
+    def history_link(self,cid):
+        return self._query("SELECT legacy_customer_id FROM lanjing_history_links WHERE lanjing_customer_id=%s",cid).fetchone()
+
+    def country_release(self,cid,version):
+        return self._query("SELECT 1 FROM lanjing_country_release_audit WHERE customer_id=%s AND release_policy=%s LIMIT 1",cid,version).fetchone()
+
+    def history(self,legacy_id,email):
+        if self.knowledge is None:raise PendingMigration("Explicit isolated historical evidence required")
+        return self.knowledge.history(legacy_id,contact_email=email)
 
     def historical_verification_required(self):
         raise PendingMigration("Historical MX verification dependencies not migrated")
@@ -134,7 +150,7 @@ class ResultPort(ClaimPort):
         self._selected_update({**job,"status":"running"},"status='cancelled',last_error='hold_changed_during_research',updated_at=%s",stamp)
 
 
-def settle_official_isolated(pool,job,*,fixture_pages,current):
+def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None):
     """Only exact private synthetic crawler response replay, not a live Worker.
 
     Expected customer snapshot must come from the original claim. Never call a
@@ -144,6 +160,9 @@ def settle_official_isolated(pool,job,*,fixture_pages,current):
         raise PermissionError("Private Intake research result required")
     if type(fixture_pages) is not dict or not fixture_pages:
         raise ValueError("Explicit synthetic crawler responses required")
+    from postgres_recovery_history import IsolatedKnowledge
+    if knowledge is not None and (type(knowledge) is not IsolatedKnowledge or knowledge.path.parent!=pool.root.resolve()):
+        raise PermissionError("Same private cluster archive required")
     from postgres_worker_preflight import missing_prerequisites
     from postgres_writer_consistency import acquire
     with pool.transaction(read_only=True) as c:
@@ -168,7 +187,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current):
         return data
     with pool.transaction() as c:
         acquire(c)
-        port=ResultPort(c)
+        port=ResultPort(c,knowledge=knowledge)
         stored=port.running(job)
         customer=port.customer(job["customer_id"])
         if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):

@@ -1152,15 +1152,61 @@ def run(admin,root,source):
                                     assert tuple(row[4:9])==("External Agent API:fixture","待核验",1,None,None);checks+=1
                                     assert admin.execute("SELECT count(*) FROM p3_prospect.change_log l JOIN p3_prospect.contacts t ON l.entity_id=t.id WHERE t.customer_id=%s AND l.actor='crm_contact_research' AND l.field='name'",(cid,)).fetchone()[0]==1;checks+=1
                                 both("UPDATE contacts SET email=? WHERE customer_id=?",(buyer,cid))
-                                # Exact historical-contact branch still fails
-                                # closed until original cross-database MX gate.
+                                # Exact original history path: no link returns
+                                # without MX; a linked technically held Intake
+                                # customer is rejected by original restrictions
+                                # even if its historical archive is clean.
                                 from lanjing_legacy_card_contact_sync import PREFIX as LEGACY_PREFIX,HOLD as LEGACY_HOLD
+                                import sqlite3
+                                import customer_knowledge_projection as KP
+                                import customer_knowledge_service as KNOWLEDGE
+                                import emailcheck
+                                from postgres_recovery_history import IsolatedKnowledge
+                                local.execute("CREATE TABLE IF NOT EXISTS lanjing_history_links(lanjing_customer_id TEXT PRIMARY KEY,legacy_customer_id TEXT,shared_identity_id TEXT,verified_by TEXT,linked_at TEXT)")
+                                local.execute("CREATE TABLE IF NOT EXISTS lanjing_country_release_audit(customer_id TEXT PRIMARY KEY,release_policy TEXT)")
+                                local.commit()
                                 both("UPDATE contacts SET source=?,verify_note=? WHERE customer_id=?",(LEGACY_PREFIX+"fixture",LEGACY_HOLD,cid))
-                                both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
-                                pg,sq=parity_claim("claimed")
+                                def historical_claim():
+                                    both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
+                                    return parity_claim("claimed")
+                                pg,sq=historical_claim()
+                                with patch.object(emailcheck,"check",side_effect=AssertionError("History must not call live MX")) as mx,patch.object(KNOWLEDGE,"history",side_effect=AssertionError("No-link path must not load archive")) as read:
+                                    assert finish()["created_contacts"]==0;checks+=1
+                                    sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda site,products:deepcopy(raw),allow_official_referral=True,allow_intake_hold=True)
+                                    IR._persist_official_result(local,sq,IR._valid_customer(local,cid),sq_result,[],current=now);local.commit()
+                                    assert mx.call_count==read.call_count==0;checks+=1
+                                archive_ir=root/"fixture_knowledge.sqlite"
+                                with closing(sqlite3.connect(archive_ir)) as archive:
+                                    archive.executescript(KP.SCHEMA)
+                                    archive.execute("INSERT INTO customer_identity(identity_id,legacy_customer_id,name,normalized_name,domain) VALUES('KID:CUS-99996','CUS-99996','Fixture Intake','fixtureintake',?)",(host,))
+                                    archive.commit()
+                                ir_knowledge=IsolatedKnowledge(archive_ir,root=root)
+                                both("INSERT INTO lanjing_history_links(lanjing_customer_id,legacy_customer_id,shared_identity_id,verified_by,linked_at) VALUES(?,'CUS-99996','KID:CUS-99996','fixture',?)",(cid,STAMP))
+                                pg,sq=historical_claim()
                                 try:finish()
-                                except PendingMigration as exc:assert "Historical MX" in str(exc);checks+=1
-                                else:raise AssertionError("Unmigrated historical verification accepted")
+                                except PendingMigration as exc:assert "isolated historical evidence" in str(exc);checks+=1
+                                else:raise AssertionError("Implicit archive access accepted")
+                                with admin.transaction():
+                                    assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()[0]=="running";checks+=1
+                                # Supply a clean archive, then hard-blocked archive.
+                                for restricted in (False,True):
+                                    if restricted:
+                                        with closing(sqlite3.connect(archive_ir)) as archive:
+                                            archive.execute("INSERT INTO contact_restrictions(restriction_id,customer_identity_id,channel,address,category,severity,evidence_ref) VALUES('fixture-hard','KID:CUS-99996','email',?,'bounce','hard_block','fixture-ref')",(buyer,))
+                                            archive.commit()
+                                        pg,sq=historical_claim()
+                                    with patch.object(KNOWLEDGE,"TARGET_FILE",archive_ir),patch.object(emailcheck,"check",side_effect=AssertionError("History must not call live MX")) as mx:
+                                        actual=settle_official_isolated(result_pool,pg,fixture_pages={host:raw},current=now,knowledge=ir_knowledge)
+                                        sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda site,products:deepcopy(raw),allow_official_referral=True,allow_intake_hold=True)
+                                        IR._persist_official_result(local,sq,IR._valid_customer(local,cid),sq_result,[],current=now);local.commit()
+                                        assert actual["action"]=="researched" and actual["created_contacts"]==0 and sq_result["verified_historical_contact_count"]==0 and mx.call_count==0;checks+=1
+                                    with admin.transaction():
+                                        fields="source,verify_note,is_do_not_send,verify_result,email_mx,verified_at"
+                                        row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                        assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=?",(cid,)).fetchone());checks+=1
+                                        assert tuple(row)==(LEGACY_PREFIX+"fixture",LEGACY_HOLD,1,"待核验",None,None);checks+=1
+                                both("DELETE FROM lanjing_history_links WHERE lanjing_customer_id=?",(cid,))
+                                archive_ir.unlink()
                                 # Keep previously stored evidence after an
                                 # unsuccessful category supplement.
                                 both("UPDATE crm_intake_research_jobs SET status='retry',last_error='official_sector_catalogue_retry',due_at=? WHERE customer_id=?",(STAMP,cid))
