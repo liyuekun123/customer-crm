@@ -294,12 +294,12 @@ def _refresh_archived_contact_from_official_evidence(
     return result
 
 
-def _existing_unverified_company_mailboxes(conn, customer: dict) -> list[str]:
+def _existing_unverified_company_mailboxes(conn, customer: dict,*,repository=None) -> list[str]:
     """Reuse imported leads only as LOOKUP hints; never as authorization."""
     domain=_host(customer.get("domain"))
     if not domain:
         return []
-    rows=conn.execute(
+    rows=repository.imported_rows(customer["id"]) if repository else conn.execute(
         """SELECT c.* FROM contacts c
            WHERE c.customer_id=? AND c.email IS NOT NULL
              AND c.source LIKE 'External Agent API:%'
@@ -315,12 +315,12 @@ def _existing_unverified_company_mailboxes(conn, customer: dict) -> list[str]:
         address=_email(item.get("email"))
         if not address or address.rsplit("@",1)[-1]!=domain:
             continue
-        if conn.execute(
+        if (repository.operator_restricted(item["id"]) if repository else conn.execute(
             """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=?
                AND field IN ('is_do_not_send','verify_result','email')
                AND actor NOT IN ('system','agent','lanjing_research_verifier','lanjing_contact_dnd_reclass_v1')
                LIMIT 1""",(item["id"],)
-        ).fetchone():
+        ).fetchone()):
             continue
         if address not in found:found.append(address)
     return found[:4]
@@ -491,12 +491,13 @@ def _fill_official_identity(conn,old,candidate,source_url):
                 actor="crm_contact_research")
     
 def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains: set[str] | None = None,
-                       allow_official_referral: bool = False, verifier=None) -> dict:
+                       allow_official_referral: bool = False, verifier=None,repository=None) -> dict:
     created = []
     existing = []
     conflicts = []
     skipped = []
-    idgen = IdGen(conn, "contacts", "CON")
+    if repository is not None and repository.conn is not conn:raise ValueError("Contact research connection mismatch")
+    idgen = None if repository else IdGen(conn, "contacts", "CON")
     promoted = []
     company_domain = customer.get("domain")
     provenance_recovered = []
@@ -548,13 +549,13 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                     and _is_actionable_candidate(candidate)):
                 skipped.append({"reason": "no_usable_channel", "source_url": source_url})
                 continue
-            existing_name=conn.execute(
+            existing_name=repository.named_contact(customer["id"],name,role) if repository else conn.execute(
                 "SELECT id FROM contacts WHERE customer_id=? AND lower(trim(name))=lower(?) AND lower(trim(IFNULL(role,'')))=lower(?) ORDER BY id LIMIT 1",
                 (customer["id"],name,role)).fetchone()
             if existing_name:
                 existing.append({"contact_id":existing_name["id"],"email":None,"phone":None,"whatsapp":None})
                 continue
-        matches = _existing_channel_matches(
+        matches = repository.channel_matches(email,phone,whatsapp) if repository else _existing_channel_matches(
             conn, email=email, phone=phone, whatsapp=whatsapp
         )
         same_customer = [x for x in matches if x["customer_id"] == customer["id"]]
@@ -573,6 +574,7 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
         if email:
             same_customer=[x for x in same_customer if _email(x.get("email"))==email]
         if same_customer:
+            if repository:repository.existing_contact_requires_migration(same_customer)
             for old in same_customer:
                 upgrade=_refresh_archived_contact_from_official_evidence(
                     conn,customer,old,email=email,source_url=source_url,
@@ -617,25 +619,29 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
         if purpose and not role:
             role="Non-procurement contact"
         role_class = "非采购用途" if purpose else IC.role_class_of(role)
-        contact_id = idgen.next()
+        contact_id = repository.allocate_contact() if repository else idgen.next()
         source = f"{SOURCE_PREFIX}:{source_url}"
         note = _candidate_note(candidate)
         if official_referral and IDENTITY.mailbox_kind(email,name) in {"general","department"} and not _is_actionable_candidate(candidate):
             note += "\n官网通用邮箱仅作采购/技术转介候选，不代表采购负责人；须独立核验及人工审批。"
-        conn.execute(
-            """INSERT INTO contacts(
-                 id,customer_id,name,role,role_class,level,email,email_type,
-                 phone,whatsapp,email_status,is_primary,is_fallback,is_do_not_send,
-                 source,verified_at,email_mx,verify_result,verify_note,notes
-               ) VALUES(
-                 ?,?,?,?,?,?,?,?,?,?,NULL,0,0,0,?,NULL,NULL,'待核验',?,?
-               )""",
-            (
-                contact_id, customer["id"], name, role, role_class, None,
-                email, "department" if purpose else IDENTITY.mailbox_kind(email,name),
-                phone, whatsapp, source, PENDING_VERIFY_NOTE, note,
-            ),
-        )
+        if repository:
+            repository.insert_pending(contact_id,customer["id"],name,role,role_class,email,
+                "department" if purpose else IDENTITY.mailbox_kind(email,name),phone,whatsapp,source,PENDING_VERIFY_NOTE,note)
+        else:
+            conn.execute(
+                """INSERT INTO contacts(
+                     id,customer_id,name,role,role_class,level,email,email_type,
+                     phone,whatsapp,email_status,is_primary,is_fallback,is_do_not_send,
+                     source,verified_at,email_mx,verify_result,verify_note,notes
+                   ) VALUES(
+                     ?,?,?,?,?,?,?,?,?,?,NULL,0,0,0,?,NULL,NULL,'待核验',?,?
+                   )""",
+                (
+                    contact_id, customer["id"], name, role, role_class, None,
+                    email, "department" if purpose else IDENTITY.mailbox_kind(email,name),
+                    phone, whatsapp, source, PENDING_VERIFY_NOTE, note,
+                ),
+            )
         created.append({
             "id": contact_id,
             "name": name,
@@ -741,8 +747,10 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
                                deep_official_channel_recovery: bool = False,
                                rendered_official_recovery: bool = False,
                                shared_transport_recovery: bool = False,
-                               official_page_hints: list[str] | None = None) -> dict:
-    customer_row = conn.execute(
+                               official_page_hints: list[str] | None = None,repository=None) -> dict:
+    if repository is not None and repository.conn is not conn:raise ValueError("Contact research connection mismatch")
+    if repository is not None and research_fn is None:raise PermissionError("Isolated research requires explicit fixture")
+    customer_row = repository.customer(customer_id) if repository else conn.execute(
         """SELECT * FROM customers
            WHERE id=? AND IFNULL(merged_into,'')=''""",
         (customer_id,),
@@ -759,11 +767,11 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
         and customer.get("source_primary") == "Customer Intake"
         and customer.get("exclude_reason") ==
             "新接入客户待核验，禁止自动发信；人工确认准入后方可解除"
-        and conn.execute(
+        and (repository.intake_exists(customer_id) if repository else conn.execute(
             """SELECT 1 FROM crm_customer_intake
                WHERE customer_id=? AND status='created_hold' LIMIT 1""",
             (customer_id,),
-        ).fetchone() is not None
+        ).fetchone() is not None)
     )
     if customer.get("excluded") and not intake_research_only:
         return {"ok": False, "status": "blocked", "reason": "customer_excluded"}
@@ -775,7 +783,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
     if intake_research_only:
         domain=str(customer.get("domain") or "")
         sites=[domain]
-        hint=conn.execute(
+        hint=repository.intake_hint(customer_id) if repository else conn.execute(
             """SELECT official_contact_url,evidence_json FROM crm_customer_intake
                WHERE customer_id=? AND status='created_hold'
                ORDER BY created_at DESC LIMIT 1""",(customer_id,)
@@ -805,7 +813,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
         # separate research_appended/contact_added rows. Fetch them again as
         # official HTML before treating any displayed mailbox as evidence.
         if _host(domain):
-            newer=conn.execute(
+            newer=repository.intake_newer(customer_id) if repository else conn.execute(
                 """SELECT evidence_json FROM crm_customer_intake
                    WHERE customer_id=?
                      AND status IN ('research_appended','contact_added')
@@ -848,7 +856,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
     if not sites:
         return {"ok": False, "status": "blocked", "reason": "missing_official_domain"}
     allowed_domains = {_host(x) for x in sites if _host(x)}
-    products = [
+    products = [dict(r) for r in repository.products()] if repository else [
         dict(r) for r in conn.execute(
             "SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code"
         ).fetchall()
@@ -876,7 +884,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
     # Third-party Agent email addresses are SEARCH CLUES, not accepted evidence.
     # Never infer a mailbox from a name or domain.
     imported_mailbox_hints=(
-        _existing_unverified_company_mailboxes(conn,customer)
+        _existing_unverified_company_mailboxes(conn,customer,repository=repository)
         if intake_research_only else []
     )
 
@@ -960,7 +968,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
                 evidence.append(ev)
         persisted = persist_candidates(
             conn, customer, research, allowed_domains=allowed_domains,
-            allow_official_referral=allow_official_referral,
+            allow_official_referral=allow_official_referral,repository=repository,
         )
         for row in persisted["created"]:
             if row["id"] not in seen_contact_ids:
@@ -984,23 +992,23 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
     actionable_created = [x for x in created if _is_actionable_candidate(x) and any(x.get(k) for k in ("email","phone","whatsapp"))]
     actionable_existing = [
         x for x in existing
-        if x.get("contact_id") and conn.execute(
+        if x.get("contact_id") and (repository.buyer(x["contact_id"]) if repository else conn.execute(
             "SELECT 1 FROM contacts WHERE id=? AND role_class IN ('采购','R&D','老板')",
             (x["contact_id"],),
-        ).fetchone()
+        ).fetchone())
     ]
     def usable_existing(item):
-        row=conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(item.get("contact_id"),customer_id)).fetchone()
+        row=repository.contact(item.get("contact_id"),customer_id) if repository else conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(item.get("contact_id"),customer_id)).fetchone()
         return bool(row and PURPOSE.cold_referral_eligible(dict(row)))
     actionable_existing=[x for x in actionable_existing if usable_existing(x) and any(x.get(k) for k in ("email","phone","whatsapp"))]
     # Candidate != independently checked usable mailbox. New website contacts
     # are deliberately DNC/pending. Counting them as "research complete"
     # falsely exhausts the research queue with no commercial handoff.
     verified_existing = [
-        x for x in existing if x.get("contact_id") and conn.execute(
+        x for x in existing if x.get("contact_id") and (repository.verified(x["contact_id"]) if repository else conn.execute(
             """SELECT 1 FROM contacts WHERE id=? AND verify_result='通过'
                  AND email_mx=1 AND is_do_not_send=0 AND verified_at IS NOT NULL
-                 LIMIT 1""",(x["contact_id"],)).fetchone()
+                 LIMIT 1""",(x["contact_id"],)).fetchone())
     ]
     if customer.get('source_primary')=='Prospect Discovery':
         # Old discovery MX-only homepage leads must not masquerade as an
@@ -1013,9 +1021,9 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
         ]
     verified_existing=[x for x in verified_existing if usable_existing(x)]
     verified_buyer = [
-        x for x in verified_existing if conn.execute(
+        x for x in verified_existing if (repository.buyer(x["contact_id"]) if repository else conn.execute(
             "SELECT 1 FROM contacts WHERE id=? AND role_class IN ('采购','R&D','老板')",
-            (x["contact_id"],)).fetchone()
+            (x["contact_id"],)).fetchone())
     ]
     verified_official_contact_count=(
         len(verified_existing) if
@@ -1040,7 +1048,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
     routes={}
     for x in actionable_created+actionable_existing+verified_existing:
         cid=x.get("contact_id") or x.get("id")
-        row=conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(cid,customer_id)).fetchone()
+        row=repository.contact(cid,customer_id) if repository else conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(cid,customer_id)).fetchone()
         if not row:continue
         row=dict(row);addr=str(row.get("email") or "").strip().lower()
         if not addr or addr!=str(x.get("email") or "").strip().lower():continue

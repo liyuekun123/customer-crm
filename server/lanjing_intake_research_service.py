@@ -3025,7 +3025,8 @@ def _select_due(conn,cutoff,*,repository=None):
 def _claim_due(conn,found,*,repository=None):
     if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
     job=dict(found)
-    if not _valid_customer(conn,job["customer_id"],repository=repository):
+    customer=_valid_customer(conn,job["customer_id"],repository=repository)
+    if not customer:
         if repository:repository.cancel_claim(job,now_str())
         else:conn.execute("""UPDATE crm_intake_research_jobs
             SET status='cancelled',last_error='hold_or_identity_changed',
@@ -3037,8 +3038,61 @@ def _claim_due(conn,found,*,repository=None):
         SET status='running',attempts=attempts+1,updated_at=?
         WHERE id=? AND status IN ('pending','retry')""",(stamp,job["id"]))
     job["attempts"]+=1
-    if repository:job["updated_at"]=stamp
+    if repository:
+        job["updated_at"]=stamp
+        job["customer_snapshot"]=customer
     return job
+
+
+def _official_failure_reason(result):
+    reason = (result.get("reason") or result.get("status") or "no_official_evidence")
+    if result.get("errors"):
+        evidence_errors=result["errors"]
+        reason += ":"+str(evidence_errors[0])[:210]
+        # Preserve the additional source-specific failure of the
+        # sitemap strategy; no web content is ever counted as proof.
+        if len(evidence_errors)>1:
+            extra="; fallback_errors="+",".join(
+                str(x.get("url") or "").split("/")[-1]+":"+
+                str(x.get("error") or "")[:60]
+                for x in evidence_errors[1:4]
+                if isinstance(x,dict))
+            reason+=extra[:175]
+    return reason
+
+
+def _persist_official_result(conn,job,customer,result,domain_resolution_history,*,current,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research result connection mismatch")
+    report=_summary_md(result,job_id=job["id"],
+                       date=current.strftime("%Y-%m-%d %H:%M"))
+    old=str(customer.get("profile_md") or "").strip()
+    if REPORT_MARKER not in old:
+        if repository:repository.save_profile(job,customer,(old+"\n\n" if old else "")+report,now_str())
+        else:conn.execute("""UPDATE customers SET profile_md=?,updated_at=?
+            WHERE id=? AND excluded=1 AND status='待背调' AND exclude_reason=?""",
+            ((old+"\n\n" if old else "")+report,now_str(),
+             job["customer_id"],INTAKE.HOLD))
+    summary={
+        "status":result.get("status"),
+        "created_contacts":result.get("created_count",0),
+        "imported_mailbox_source_recovered":result.get("official_source_recovered_count",0),
+        "imported_mailbox_attempts":[{
+            "site":attempt.get("site"),
+            **attempt["mailbox_confirmation"],
+        } for attempt in (result.get("attempts") or [])[:3]
+          if attempt.get("mailbox_confirmation")],
+        "official_evidence":len(result.get("official_evidence") or []),
+        "official_findings":(result.get("official_findings") or [])[:3],
+        "domain_resolution_attempts":domain_resolution_history,
+        "research_only":True,"outbound_created":False,
+    }
+    if repository:repository.complete(job,_bounded_research_json(summary),now_str())
+    else:conn.execute("""UPDATE crm_intake_research_jobs SET status='done',
+        last_error=NULL,result_json=?,updated_at=? WHERE id=?""",
+        (_bounded_research_json(summary),now_str(),job["id"]))
+    if repository:repository.wake_trial(job["customer_id"],now_str())
+    else:conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),job["customer_id"]))
+    return summary
 
 
 def run_once(*, research_fn=None, current=None):
@@ -3218,19 +3272,7 @@ def run_once(*, research_fn=None, current=None):
                     "official_chromium_coldstart_retry"))
         )
         if not result.get("ok") or not result.get("official_evidence"):
-            reason = (result.get("reason") or result.get("status") or "no_official_evidence")
-            if result.get("errors"):
-                evidence_errors=result["errors"]
-                reason += ":"+str(evidence_errors[0])[:210]
-                # Preserve the additional source-specific failure of the
-                # sitemap strategy; no web content is ever counted as proof.
-                if len(evidence_errors)>1:
-                    extra="; fallback_errors="+",".join(
-                        str(x.get("url") or "").split("/")[-1]+":"+
-                        str(x.get("error") or "")[:60]
-                        for x in evidence_errors[1:4]
-                        if isinstance(x,dict))
-                    reason+=extra[:175]
+            reason=_official_failure_reason(result)
             if shared_recovery:
                 conn.commit()
                 current_customer=_valid_customer(conn,job["customer_id"])
@@ -3265,32 +3307,7 @@ def run_once(*, research_fn=None, current=None):
                 (now_str(),job["id"]))
             conn.commit()
             return {"ok":True,"action":"cancelled","sent":False,"outbound_created":False}
-        report=_summary_md(result,job_id=job["id"],
-                           date=current.strftime("%Y-%m-%d %H:%M"))
-        old=str(customer.get("profile_md") or "").strip()
-        if REPORT_MARKER not in old:
-            conn.execute("""UPDATE customers SET profile_md=?,updated_at=?
-                WHERE id=? AND excluded=1 AND status='待背调' AND exclude_reason=?""",
-                ((old+"\n\n" if old else "")+report,now_str(),
-                 job["customer_id"],INTAKE.HOLD))
-        summary={
-            "status":result.get("status"),
-            "created_contacts":result.get("created_count",0),
-            "imported_mailbox_source_recovered":result.get("official_source_recovered_count",0),
-            "imported_mailbox_attempts":[{
-                "site":attempt.get("site"),
-                **attempt["mailbox_confirmation"],
-            } for attempt in (result.get("attempts") or [])[:3]
-              if attempt.get("mailbox_confirmation")],
-            "official_evidence":len(result.get("official_evidence") or []),
-            "official_findings":(result.get("official_findings") or [])[:3],
-            "domain_resolution_attempts":domain_resolution_history,
-            "research_only":True,"outbound_created":False,
-        }
-        conn.execute("""UPDATE crm_intake_research_jobs SET status='done',
-            last_error=NULL,result_json=?,updated_at=? WHERE id=?""",
-            (_bounded_research_json(summary),now_str(),job["id"]))
-        conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),job["customer_id"]))
+        summary=_persist_official_result(conn,job,customer,result,domain_resolution_history,current=current)
         conn.commit()
         if shared_recovery:
             from lanjing_intake_dependency_recovery import business_evidence

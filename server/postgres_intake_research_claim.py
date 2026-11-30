@@ -21,10 +21,12 @@ GRANTS={
 }
 
 class ClaimPort:
+    role=ROLE
+    grants=GRANTS
     def __init__(self,conn):
         self.conn=conn
         self._check()
-        for name in GRANTS:
+        for name in self.grants:
             row=conn.execute("""SELECT n.nspname,c.relkind FROM pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
                 WHERE c.oid=pg_catalog.to_regclass(%s)""",(name,)).fetchone()
@@ -34,7 +36,7 @@ class ClaimPort:
         require_transaction(self.conn)
         identity=self.conn.execute("""SELECT session_user::text,current_user::text,
             current_setting('transaction_isolation'),current_setting('transaction_read_only')""").fetchone()
-        if tuple(identity[:2])!=(ROLE,ROLE) or tuple(identity[2:]) not in (("read committed","off"),("repeatable read","on")):
+        if tuple(identity[:2])!=(self.role,self.role) or tuple(identity[2:]) not in (("read committed","off"),("repeatable read","on")):
             raise PermissionError("Private Intake research claim role required")
 
     def _query(self,sql,*args):

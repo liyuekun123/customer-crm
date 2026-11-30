@@ -567,6 +567,9 @@ def run(admin,root,source):
                 from postgres_intake_research_claim import ROLE as IR_ROLE,GRANTS as IR_GRANTS,ClaimPort as IRPort,claim_isolated as ir_claim,settle_failure_isolated as ir_fail
                 ir_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,ir_password,role=IR_ROLE,grants=IR_GRANTS)
+                from postgres_intake_research_result import ROLE as IR_RESULT_ROLE,GRANTS as IR_RESULT_GRANTS,ResultPort as IRResultPort,PendingMigration,settle_official_isolated
+                ir_result_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,ir_result_password,role=IR_RESULT_ROLE,grants=IR_RESULT_GRANTS)
                 from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
                 from postgres_provider_audit import ROLE as AUDIT_ROLE,GRANTS as AUDIT_GRANTS,audit_scope
                 audit_password=secrets.token_urlsafe(32)
@@ -592,11 +595,19 @@ def run(admin,root,source):
                     admin.execute("INSERT INTO p3_prospect.email_outbox(id,customer_id,to_addr,status) VALUES('EML-10010','id-counter-fixture','history@example.invalid','cancelled')")
                     admin.execute("CREATE ROLE p3_display_allocator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_display_ids import install,CONTRACT as ID_CONTRACT
-                    install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks')})
+                    install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks'),IR_RESULT_ROLE:('contacts',)})
                     contract["display_id_counters"]=ID_CONTRACT
+                    admin.execute("ALTER TABLE p3_prospect.contacts ENABLE ROW LEVEL SECURITY")
+                    admin.execute("CREATE POLICY ir_other_fixture_contacts ON p3_prospect.contacts TO PUBLIC USING(current_user<>'p3_intake_research_result') WITH CHECK(current_user<>'p3_intake_research_result')")
+                    admin.execute("CREATE POLICY ir_result_fixture_read ON p3_prospect.contacts FOR SELECT TO p3_intake_research_result USING(true)")
+                    admin.execute("""CREATE POLICY ir_result_fixture_pending ON p3_prospect.contacts FOR INSERT TO p3_intake_research_result WITH CHECK(
+                        verify_result='待核验' AND is_do_not_send=0 AND is_primary=0 AND is_fallback=0
+                        AND verified_at IS NULL AND email_mx IS NULL AND email_status IS NULL
+                        AND source LIKE 'Agent官网研究:https://%' AND EXISTS(SELECT 1 FROM p3_prospect.customers c
+                            WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))""")
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
-                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE)
+                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE,intake_result_grantee=IR_RESULT_ROLE)
                     admin.execute("CREATE ROLE p3_ordinary_claim_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_ordinary_claim_guard")
                     admin.execute("GRANT SELECT(id,customer_id,status,is_send,processing_state,updated_at,note,opportunity_id,lease_until,next_worker_at),UPDATE(processing_state,updated_at) ON p3_prospect.tasks TO p3_ordinary_claim_guard")
@@ -1005,6 +1016,94 @@ def run(admin,root,source):
                             pg,sq=parity_claim("claimed")
                             checks+=parity_fail(pg,sq,"official_company_domain_unverified","evidence_exhausted")
                             both("DELETE FROM change_log WHERE entity_id='job-ir-claim-stale' AND field='periodic_official_domain_refresh'")
+                            import crm_contact_research_service as CRS
+                            with open_runtime(postgres_root=root,postgres_role=IR_RESULT_ROLE,postgres_password=ir_result_password,postgres_schema_contract=contract,max_size=1) as result_pool:
+                                cid="ir-claim-new"
+                                host="intake-result.example.invalid"
+                                buyer="buyer@"+host
+                                both("UPDATE customers SET domain=?,profile_md='Original notes' WHERE id=?",(host,cid))
+                                both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
+                                both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,attempts,updated_at) VALUES(?,'category_evidence_waiting',?,2,?)",(cid,future,STAMP))
+                                pg,sq=parity_claim("claimed")
+                                assert pg["customer_id"]==cid;checks+=1
+                                raw={"website":"https://"+host,"contact_research_status":"contact_found","company_type":"compounder",
+                                    "application_keywords":["polymer compounding"],"pages":[{"url":"https://"+host+"/contact","text":"Synthetic manufacturer of engineering plastic compounds. Purchasing Manager Fixture Buyer "+buyer,"links":[]}],
+                                    "contacts":[{"name":"Fixture Buyer","job_title":"Purchasing Manager","email":buyer,"source_url":"https://"+host+"/contact","source_type":"company_contact_page","source_text":"Purchasing Manager Fixture Buyer "+buyer,"role_type":"procurement","verification_status":"discovered"}],
+                                    "matches":[],"errors":[]}
+                                def finish(data=raw):
+                                    return settle_official_isolated(result_pool,pg,fixture_pages={host:data},current=now)
+                                with admin.transaction():
+                                    counter_before=admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='contacts'").fetchone()[0]
+                                with patch.object(IRResultPort,"complete",side_effect=RuntimeError("fixture result rollback")):
+                                    try:finish()
+                                    except RuntimeError as exc:assert str(exc)=="fixture result rollback";checks+=1
+                                    else:raise AssertionError("Partial research writes committed")
+                                with admin.transaction():
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                    assert admin.execute("SELECT profile_md FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()[0]=="Original notes";checks+=1
+                                    assert admin.execute("SELECT n FROM p3_prospect.display_id_counters WHERE entity='contacts'").fetchone()[0]==counter_before;checks+=1
+                                    assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()[0]=="running";checks+=1
+                                bad={**raw,"pages":[{"url":"https://unrelated.example.invalid","text":"unrelated"}]}
+                                try:finish(bad)
+                                except PendingMigration:checks+=1
+                                else:raise AssertionError("Off-domain evidence accepted")
+                                with patch.object(db,"get_conn",side_effect=AssertionError("SQLite fallback")),patch.object(CRS.PWR,"research_website",side_effect=AssertionError("Live crawl")):
+                                    answer=finish()
+                                assert answer=={"action":"researched","created_contacts":1,"official_evidence":1,"sent":False,"outbound_created":False},answer;checks+=1
+                                sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda site,products:deepcopy(raw),allow_official_referral=True,allow_intake_hold=True)
+                                IR._persist_official_result(local,sq,IR._valid_customer(local,cid),sq_result,[],current=now);local.commit()
+                                with admin.transaction():
+                                    fields="status,attempts,last_error,result_json,updated_at"
+                                    row=admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()
+                                    assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM crm_intake_research_jobs WHERE customer_id=?",(cid,)).fetchone());checks+=1
+                                    fields="name,role,role_class,email,email_type,is_do_not_send,verify_result,verified_at,email_mx,source,verify_note,notes"
+                                    row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                    assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=?",(cid,)).fetchone());checks+=1
+                                    assert row[5:9]==(0,"待核验",None,None);checks+=1
+                                    assert admin.execute("SELECT profile_md FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()[0]==local.execute("SELECT profile_md FROM customers WHERE id=?",(cid,)).fetchone()[0];checks+=1
+                                    assert tuple(admin.execute("SELECT stage,next_attempt_at,attempts FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(cid,)).fetchone())==("category_evidence_waiting",STAMP,2);checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                try:finish()
+                                except RuntimeError as exc:assert str(exc)=="Intake research selection superseded";checks+=1
+                                else:raise AssertionError("Duplicate settlement accepted")
+                                # Existing exact contact requires the original
+                                # historical/provenance mutation path, not a
+                                # silently simplified substitute.
+                                both("UPDATE crm_intake_research_jobs SET status='pending',last_error=NULL,due_at=? WHERE customer_id=?",(STAMP,cid))
+                                pg,sq=parity_claim("claimed")
+                                try:finish()
+                                except PendingMigration as exc:assert "Existing contact" in str(exc);checks+=1
+                                else:raise AssertionError("Existing contact silently skipped")
+                                both("INSERT INTO crm_users(id,username,display_name,role) VALUES('usr_ir_changed','ir_changed_fixture','Fixture changed owner','sales')")
+                                both("UPDATE customers SET owner_user_id='usr_ir_changed' WHERE id=?",(cid,))
+                                try:finish()
+                                except PendingMigration as exc:assert "identity changed" in str(exc);checks+=1
+                                else:raise AssertionError("Changed owner accepted")
+                                both("UPDATE customers SET owner_user_id='usr_recovery_fixture' WHERE id=?",(cid,))
+                                both("DELETE FROM crm_users WHERE id='usr_ir_changed'")
+                                # Keep previously stored evidence after an
+                                # unsuccessful category supplement.
+                                both("UPDATE crm_intake_research_jobs SET status='retry',last_error='official_sector_catalogue_retry',due_at=? WHERE customer_id=?",(STAMP,cid))
+                                pg,sq=parity_claim("claimed")
+                                empty={"website":"https://"+host,"contact_research_status":"no_contact_found","pages":[],"contacts":[],"errors":[]}
+                                assert finish(empty)["action"]=="category_evidence_wait";checks+=1
+                                with admin.transaction():
+                                    row=admin.execute("SELECT status,last_error,result_json FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()
+                                    assert row[0]=="done" and row[1].startswith("category_supplement_failed:") and json.loads(row[2])["official_evidence"]==1;checks+=1
+                                for stmt in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_research_jobs SET attempts=0","SELECT allocate_display_id('email_outbox')"):
+                                    try:
+                                        with result_pool.transaction() as c:c.execute(stmt)
+                                    except errors.InsufficientPrivilege:checks+=1
+                                    else:raise AssertionError("Intake result privilege exceeded")
+                                try:
+                                    with result_pool.transaction() as c:
+                                        c.execute("INSERT INTO contacts(id,customer_id,source,verify_result,is_do_not_send,is_primary,is_fallback) VALUES('ir-invalid-write',%s,'Agent官网研究:https://fixture.invalid','通过',0,0,0)",(cid,))
+                                except errors.InsufficientPrivilege:checks+=1
+                                else:raise AssertionError("Verified insert permitted")
+                                both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                                both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
+                                with admin.transaction():
+                                    admin.execute("UPDATE p3_prospect.display_id_counters SET n=%s WHERE entity='contacts'",(counter_before,))
                             # Delete only synthetic fixtures before later tests.
                             both("DELETE FROM email_outbox WHERE id='ir-priority-draft'")
                             both("DELETE FROM crm_intake_research_jobs WHERE customer_id LIKE ?",("ir-claim-%",))
