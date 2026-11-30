@@ -23,7 +23,7 @@ GRANTS.update({
     "customers":{"SELECT":CUSTOMER},
     "contacts":{"SELECT":CONTACT},
     "events":{"SELECT":"bounce_addr"},
-    "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"stage,last_error,contact_id,next_attempt_at,updated_at"},
+    "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"stage,last_error,contact_id,next_attempt_at,updated_at,outbox_id","INSERT":"customer_id,stage,next_attempt_at,updated_at"},
     "crm_intake_research_jobs":{"SELECT":"id,customer_id,created_at,status,attempts,due_at,last_error,result_json,updated_at","UPDATE":"status,due_at,last_error,updated_at"},
     "crm_qev_verifications":{"SELECT":None,"INSERT":"email,status,next_due_at,updated_at,reason,checked_at","UPDATE":"status,next_due_at,updated_at,reason,checked_at"},
     "crm_qev_api_audit":{"SELECT":"id,email,requested_at,result,reason,status_code"},
@@ -36,6 +36,11 @@ GRANTS["discovery_source_registry"]={"SELECT":PROJECTIONS["discovery_source_regi
 GRANTS["products"]={"SELECT":"code"}
 GRANTS["discovery_products"]={"SELECT":"product_code,is_active"}
 GRANTS["provider_call_audit"]={"SELECT":"customer_id,task_name,started_at,error,receipt_source,receipt_id"}
+GRANTS["approval_runtime_config"]={"SELECT":"id,configured,payload"}
+GRANTS["crm_users"]={"SELECT":"id,display_name,role,status"}
+for _table,_cols in (("email_outbox","customer_id,approval_status,status,sales_owner_user_id,review_held_at"),
+                     ("whatsapp_outbox","customer_id,approval_status,status")):
+    GRANTS[_table]={"SELECT":",".join(dict.fromkeys((GRANTS.get(_table,{}).get("SELECT","")+","+_cols).strip(",").split(",")))}
 GRANTS["change_log"]["SELECT"]+=",old_value"
 GRANTS["change_log"]["INSERT"]="entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"
 
@@ -60,6 +65,48 @@ class IntakePort(PromotionRepository):
         return self._read(sql,*args)
 
     def _query(self,key,*args):return self._lookup(key,*args)
+
+    def approval_store(self):
+        from approval_repository import PostgresApprovalRepository
+        return PostgresApprovalRepository(self.conn)
+
+    def prepare_trial_jobs(self,stamp,hold,revision):
+        self._read("""INSERT INTO crm_intake_trial_jobs(customer_id,stage,next_attempt_at,updated_at)
+            SELECT i.customer_id,'pending',%s,%s FROM crm_customer_intake i JOIN customers c ON c.id=i.customer_id
+            WHERE i.status='created_hold' AND c.excluded=1 AND c.status='待背调' AND c.exclude_reason=%s
+            AND c.source_primary='Customer Intake' ON CONFLICT(customer_id) DO NOTHING""",stamp,stamp,hold)
+        self._read("""UPDATE crm_intake_trial_jobs SET stage='pending',next_attempt_at=%s,last_error=%s,updated_at=%s
+            WHERE stage='needs_human' AND attempts<3 AND last_error IN
+                ('copy_generation:provider_copy_rejected','copy_generation:provider_copy_rejected_cached')""",stamp,revision,stamp)
+
+    def normalize_trial_deadline(self,stamp):
+        self._read("""WITH deadlines AS (
+            SELECT customer_id,min(CASE WHEN pg_input_is_valid(created_at,'timestamp')
+                THEN to_char(created_at::timestamp+interval '30 minutes','YYYY-MM-DD HH24:MI:SS') END) AS deadline
+            FROM crm_customer_intake WHERE status='created_hold' GROUP BY customer_id)
+            UPDATE crm_intake_trial_jobs j SET next_attempt_at=greatest(d.deadline,%s),updated_at=%s
+            FROM deadlines d WHERE j.customer_id=d.customer_id AND j.stage='retry'
+                AND j.next_attempt_at>%s AND j.next_attempt_at>d.deadline""",stamp,stamp,stamp)
+
+    def trial_rows(self,stamp,target):
+        return self._read("""SELECT t.* FROM crm_intake_trial_jobs t
+            WHERE t.stage IN ('pending','retry','manual_first_touch_authorized','preflight_redraft',
+                'grade_redraft','inplace_grade_redraft','inplace_natural_redraft','named_priority_redraft','card_first_touch_pending')
+            AND (t.next_attempt_at<=%s OR t.stage IN ('manual_first_touch_authorized','preflight_redraft',
+                'grade_redraft','inplace_grade_redraft','inplace_natural_redraft','card_first_touch_pending'))
+            AND (%s::text IS NULL OR t.customer_id=%s)
+            ORDER BY CASE WHEN t.stage='named_priority_redraft' THEN -7
+                WHEN t.stage='card_first_touch_pending' THEN -6 WHEN t.stage='inplace_natural_redraft' THEN -4
+                WHEN t.stage='inplace_grade_redraft' THEN -3 WHEN t.stage='grade_redraft' THEN -2
+                WHEN t.stage='preflight_redraft' THEN -1
+                WHEN t.last_error IN ('employee_sender_binding_policy_recovered','owner_approval_capacity_recovered',
+                    'personal_signature_db_check_recovered','sender_aware_copy_policy_recovered') THEN 0 ELSE 1 END,
+                t.next_attempt_at NULLS FIRST,t.customer_id COLLATE "C" """,stamp,target,target).fetchall()
+
+    def mark_trial(self,cid,stage,error,ct,outbox,due,stamp):
+        return self._read("""UPDATE crm_intake_trial_jobs SET stage=%s,last_error=%s,
+            contact_id=COALESCE(%s,contact_id),outbox_id=COALESCE(%s,outbox_id),
+            next_attempt_at=%s,updated_at=%s WHERE customer_id=%s""",stage,error,ct,outbox,due,stamp,cid).rowcount
 
     def category_rows(self,owner,*,due_only,limit,stamp):
         sql="""SELECT j.customer_id,c.owner_user_id,c.country,c.domain,r.id research_id,

@@ -1436,8 +1436,9 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
     return list(dict.fromkeys(blockers))
 
 
-def _mark(conn,cid,stage,error="",contact_id=None,outbox_id=None,delay=RETRY_MINUTES):
+def _mark(conn,cid,stage,error="",contact_id=None,outbox_id=None,delay=RETRY_MINUTES,*,repository=None):
     next_time=(_time()+dt.timedelta(minutes=delay)).strftime("%Y-%m-%d %H:%M:%S")
+    if repository is not None:return repository.mark_trial(cid,stage,str(error)[:420],contact_id,outbox_id,next_time,now_str())
     conn.execute(
         """UPDATE crm_intake_trial_jobs SET stage=?,last_error=?,
            contact_id=COALESCE(?,contact_id),outbox_id=COALESCE(?,outbox_id),
@@ -2241,6 +2242,100 @@ def reconcile_named_priority_existing_reviews(conn, *, limit=3):
     return {"requeued":len(recovered),"customer_ids":recovered}
 
 
+def _prepare_trial_jobs(conn,*,repository=None):
+    if repository is not None:return repository.prepare_trial_jobs(now_str(),INTAKE.HOLD,"policy_revision:"+COPY_RECOVERY_VERSION)
+    # Reconcile even pre-existing intake customers.
+    conn.execute(
+        """INSERT OR IGNORE INTO crm_intake_trial_jobs
+           (customer_id,stage,next_attempt_at,updated_at)
+           SELECT i.customer_id,'pending',?,?
+           FROM crm_customer_intake i JOIN customers c
+             ON c.id=i.customer_id
+           WHERE i.status='created_hold' AND c.excluded=1
+             AND c.status='待背调' AND c.exclude_reason=?
+             AND c.source_primary='Customer Intake'""",
+        (now_str(),now_str(),INTAKE.HOLD))
+    # One controlled policy transition: rejected old generic prompt
+    # => materially different official-gateway inquiry prompt. Do NOT
+    # delete the shared rejection cache or reset attempt counters.
+    conn.execute(
+        """UPDATE crm_intake_trial_jobs SET stage='pending',
+           next_attempt_at=?,last_error=?,updated_at=?
+           WHERE stage='needs_human' AND attempts<3 AND
+             last_error IN ('copy_generation:provider_copy_rejected',
+                            'copy_generation:provider_copy_rejected_cached')""",
+        (now_str(),"policy_revision:"+COPY_RECOVERY_VERSION,now_str()))
+
+
+def _normalize_trial_deadline(conn,*,repository=None):
+    if repository is not None:return repository.normalize_trial_deadline(now_str())
+    # Migration/reconciliation: a retry created under the previous 48h/6h
+    # policy must never sleep through the new 30-minute decision deadline.
+    # Only affects retry *scheduling*, never contact suppression or sends.
+    conn.execute(
+        """UPDATE crm_intake_trial_jobs
+           SET next_attempt_at=CASE
+               WHEN (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                     FROM crm_customer_intake i
+                     WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                       AND i.status='created_hold') < ?
+               THEN ?
+               ELSE (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                     FROM crm_customer_intake i
+                     WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                       AND i.status='created_hold')
+           END,
+           updated_at=?
+            WHERE stage='retry' AND next_attempt_at > ?
+              AND next_attempt_at >
+                (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                 FROM crm_customer_intake i
+                 WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                   AND i.status='created_hold')""",
+        (now_str(),now_str(),now_str(),now_str()))
+
+
+_APPROVAL_EXCEPTIONAL_STAGES={"preflight_redraft","inplace_grade_redraft","inplace_natural_redraft","named_priority_redraft","manual_first_touch_authorized"}
+
+
+def _select_trial_job(conn,target_customer_id=None,*,repository=None):
+    row=repository.trial_rows(now_str(),target_customer_id) if repository else conn.execute(
+        """SELECT t.* FROM crm_intake_trial_jobs t
+           WHERE t.stage IN ('pending','retry','manual_first_touch_authorized',
+                             'preflight_redraft','grade_redraft',
+                             'inplace_grade_redraft','inplace_natural_redraft',
+                             'named_priority_redraft',
+                             'card_first_touch_pending')
+             AND (t.next_attempt_at<=? OR t.stage IN
+                  ('manual_first_touch_authorized','preflight_redraft',
+                   'grade_redraft','inplace_grade_redraft',
+                   'inplace_natural_redraft',
+                   'card_first_touch_pending'))
+             AND (? IS NULL OR t.customer_id=?)
+           ORDER BY CASE WHEN t.stage='named_priority_redraft' THEN -7
+                         WHEN t.stage='card_first_touch_pending' THEN -6
+                         WHEN t.stage='inplace_natural_redraft' THEN -4
+                         WHEN t.stage='inplace_grade_redraft' THEN -3
+                         WHEN t.stage='grade_redraft' THEN -2
+                         WHEN t.stage='preflight_redraft' THEN -1
+                         WHEN t.last_error IN (
+              'employee_sender_binding_policy_recovered',
+              'owner_approval_capacity_recovered',
+              'personal_signature_db_check_recovered',
+              'sender_aware_copy_policy_recovered') THEN 0 ELSE 1 END,
+              t.next_attempt_at,t.customer_id""",
+        (now_str(),target_customer_id,target_customer_id)
+    ).fetchall()
+    import approval_budget_service as ACCOUNT_BUDGET
+    # Special owner-approved replacements retain existing validated
+    # exceptions at the final gate, never implicit permission to send.
+    exceptional=_APPROVAL_EXCEPTIONAL_STAGES
+    if (repository.approval_store().configured() if repository else ACCOUNT_BUDGET.CONFIG.enabled(conn)):
+        row=next((r for r in row if r["stage"] in exceptional or ACCOUNT_BUDGET.check(conn,"email",customer_id=r["customer_id"],**({"repository":repository.approval_store()} if repository else {}))["allowed"]),None)
+    else:row=row[0] if row else None
+    return row
+
+
 def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
     """One bounded customer per periodic cycle; optionally one exact CRM customer.
 
@@ -2284,27 +2379,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
         # because focus_products held a valid category rather than an SKU.
         # The result is replayed through every current independent gate.
         inplace_family_replay=INPLACE.recover_rejected_focus_family(conn)
-        # Reconcile even pre-existing intake customers.
-        conn.execute(
-            """INSERT OR IGNORE INTO crm_intake_trial_jobs
-               (customer_id,stage,next_attempt_at,updated_at)
-               SELECT i.customer_id,'pending',?,?
-               FROM crm_customer_intake i JOIN customers c
-                 ON c.id=i.customer_id
-               WHERE i.status='created_hold' AND c.excluded=1
-                 AND c.status='待背调' AND c.exclude_reason=?
-                 AND c.source_primary='Customer Intake'""",
-            (now_str(),now_str(),INTAKE.HOLD))
-        # One controlled policy transition: rejected old generic prompt
-        # => materially different official-gateway inquiry prompt. Do NOT
-        # delete the shared rejection cache or reset attempt counters.
-        conn.execute(
-            """UPDATE crm_intake_trial_jobs SET stage='pending',
-               next_attempt_at=?,last_error=?,updated_at=?
-               WHERE stage='needs_human' AND attempts<3 AND
-                 last_error IN ('copy_generation:provider_copy_rejected',
-                                'copy_generation:provider_copy_rejected_cached')""",
-            (now_str(),"policy_revision:"+COPY_RECOVERY_VERSION,now_str()))
+        _prepare_trial_jobs(conn)
         # A missing official corporate email is a research dependency, NOT a
         # demand for the owner to research a prospect or write its mail.
         # Claim only first-party eligible inboxes; the normal MX, historical
@@ -2441,30 +2516,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                            "待审批草稿，但禁止自动排程或发送。仍核验邮箱、禁联、"
                            "本人身份、签名和人工审批。",
                     actor="lanjing_intake_trial_worker")
-        # Migration/reconciliation: a retry created under the previous 48h/6h
-        # policy must never sleep through the new 30-minute decision deadline.
-        # Only affects retry *scheduling*, never contact suppression or sends.
-        conn.execute(
-            """UPDATE crm_intake_trial_jobs
-               SET next_attempt_at=CASE
-                   WHEN (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                         FROM crm_customer_intake i
-                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                           AND i.status='created_hold') < ?
-                   THEN ?
-                   ELSE (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                         FROM crm_customer_intake i
-                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                           AND i.status='created_hold')
-               END,
-               updated_at=?
-                WHERE stage='retry' AND next_attempt_at > ?
-                  AND next_attempt_at >
-                    (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                     FROM crm_customer_intake i
-                     WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                       AND i.status='created_hold')""",
-            (now_str(),now_str(),now_str(),now_str()))
+        _normalize_trial_deadline(conn)
         conn.commit()
         # A rejected Provider output is never casually re-used. The revised
         # prompt is materially different; this is an explicit one-time,
@@ -2597,40 +2649,9 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                     reason="本人邮件签名存在且核验连接已修复；仍须严格重新验签并人审",
                     actor="lanjing_intake_trial_worker")
         conn.commit()
-        row=conn.execute(
-            """SELECT t.* FROM crm_intake_trial_jobs t
-               WHERE t.stage IN ('pending','retry','manual_first_touch_authorized',
-                                 'preflight_redraft','grade_redraft',
-                                 'inplace_grade_redraft','inplace_natural_redraft',
-                                 'named_priority_redraft',
-                                 'card_first_touch_pending')
-                 AND (t.next_attempt_at<=? OR t.stage IN
-                      ('manual_first_touch_authorized','preflight_redraft',
-                       'grade_redraft','inplace_grade_redraft',
-                       'inplace_natural_redraft',
-                       'card_first_touch_pending'))
-                 AND (? IS NULL OR t.customer_id=?)
-               ORDER BY CASE WHEN t.stage='named_priority_redraft' THEN -7
-                             WHEN t.stage='card_first_touch_pending' THEN -6
-                             WHEN t.stage='inplace_natural_redraft' THEN -4
-                             WHEN t.stage='inplace_grade_redraft' THEN -3
-                             WHEN t.stage='grade_redraft' THEN -2
-                             WHEN t.stage='preflight_redraft' THEN -1
-                             WHEN t.last_error IN (
-                  'employee_sender_binding_policy_recovered',
-                  'owner_approval_capacity_recovered',
-                  'personal_signature_db_check_recovered',
-                  'sender_aware_copy_policy_recovered') THEN 0 ELSE 1 END,
-                  t.next_attempt_at,t.customer_id""",
-            (now_str(),target_customer_id,target_customer_id)
-        ).fetchall()
         import approval_budget_service as ACCOUNT_BUDGET
-        # Special owner-approved replacements retain existing validated
-        # exceptions at the final gate, never implicit permission to send.
-        exceptional={"preflight_redraft","inplace_grade_redraft","inplace_natural_redraft","named_priority_redraft","manual_first_touch_authorized"}
-        if ACCOUNT_BUDGET.CONFIG.enabled(conn):
-            row=next((r for r in row if r["stage"] in exceptional or ACCOUNT_BUDGET.check(conn,"email",customer_id=r["customer_id"])["allowed"]),None)
-        else:row=row[0] if row else None
+        exceptional=_APPROVAL_EXCEPTIONAL_STAGES
+        row=_select_trial_job(conn,target_customer_id)
         if not row:
             return {"ok":True,"action":"idle","sent":False}
         job=dict(row);cid=job["customer_id"]

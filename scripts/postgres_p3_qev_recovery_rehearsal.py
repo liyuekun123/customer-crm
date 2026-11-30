@@ -983,6 +983,89 @@ def run(admin,root,source):
                                 assert tuple(admin.execute("SELECT next_due_at,last_error,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(label,)).fetchone())==("2099-01-01 00:00:00","manual_budget_reserved",2);checks+=1
                                 assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone();checks+=1
                             both("DELETE FROM crm_procurement_research WHERE customer_id=?",(label,))
+                            def check_trial_sql():
+                                nonlocal checks
+                                import lanjing_intake_trial_service as TRIAL
+                                prefix="trial-sql-fixture-"
+                                labels=("pending","retry-old","retry-future","retry-bad","rejected","exhausted","named","card","manual","grade","preflight","inplace-grade","inplace-natural","sender","blocked","not-due","not-held")
+                                future="2099-01-01 00:00:00"
+                                for n in labels:
+                                    cid=prefix+n
+                                    both("INSERT INTO customers(id,name,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,?,?,'Customer Intake',?,1,?)",(cid,n,"usr_recovery_fixture","暂停" if n=="not-held" else "待背调",INTAKE.HOLD))
+                                    created=("bad-date" if n=="retry-bad" else "2098-12-31 23:00:00" if n=="retry-future" else "2020-01-01 00:00:00")
+                                    both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,status,customer_id,created_at,updated_at) VALUES(?,?,'manual_quick',?,'created_hold',?,?,?)",("source-"+cid,"usr_recovery_fixture",cid,cid,created,STAMP))
+                                    if n in ("pending","not-held"):continue
+                                    stage={"named":"named_priority_redraft","card":"card_first_touch_pending","manual":"manual_first_touch_authorized","grade":"grade_redraft","preflight":"preflight_redraft","inplace-grade":"inplace_grade_redraft","inplace-natural":"inplace_natural_redraft","sender":"retry","blocked":"needs_human","rejected":"needs_human","exhausted":"needs_human","not-due":"pending"}.get(n,"retry")
+                                    reason=("copy_generation:provider_copy_rejected" if n in ("rejected","exhausted") else "employee_sender_binding_policy_recovered" if n=="sender" else "fixture")
+                                    due=future if n in ("retry-old","retry-future","retry-bad","card","manual","preflight","inplace-grade","inplace-natural","not-due") else STAMP
+                                    both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,next_attempt_at,last_error,updated_at) VALUES(?,?,?,?,?,?)",(cid,stage,3 if n=="exhausted" else 2,due,reason,STAMP))
+                                def compare():
+                                    with admin.transaction():
+                                        fields="customer_id,stage,attempts,last_error,contact_id,outbox_id,next_attempt_at,updated_at"
+                                        pg=[tuple(r) for r in admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id LIKE %s ORDER BY customer_id",(prefix+"%",))]
+                                        sq=[tuple(r) for r in local.execute("SELECT "+fields+" FROM crm_intake_trial_jobs WHERE customer_id LIKE ? ORDER BY customer_id",(prefix+"%",))]
+                                        assert pg==sq,(pg,sq)
+                                        return {r[0][len(prefix):]:r for r in pg}
+                                with patch.object(TRIAL,"now_str",return_value=STAMP),patch.object(TRIAL,"_time",return_value=datetime.fromisoformat(STAMP)):
+                                    with intake_pool.transaction() as c:
+                                        port=IntakePort(c,intents)
+                                        TRIAL._prepare_trial_jobs(c,repository=port)
+                                        TRIAL._normalize_trial_deadline(c,repository=port)
+                                    TRIAL._prepare_trial_jobs(local)
+                                    TRIAL._normalize_trial_deadline(local);local.commit()
+                                    actual=compare();checks+=1
+                                    assert actual["pending"][1]=="pending" and "not-held" not in actual;checks+=1
+                                    assert actual["rejected"][1:4]==("pending",2,"policy_revision:"+TRIAL.COPY_RECOVERY_VERSION) and actual["exhausted"][1:3]==("needs_human",3);checks+=1
+                                    assert actual["retry-old"][6]==STAMP and actual["retry-future"][6]=="2098-12-31 23:30:00" and actual["retry-bad"][6]==future;checks+=1
+                                    with intake_pool.transaction() as c:
+                                        port=IntakePort(c,intents)
+                                        TRIAL._prepare_trial_jobs(c,repository=port)
+                                        TRIAL._normalize_trial_deadline(c,repository=port)
+                                    TRIAL._prepare_trial_jobs(local);TRIAL._normalize_trial_deadline(local);local.commit()
+                                    assert compare()==actual;checks+=1
+                                    with intake_pool.transaction(read_only=True) as c:
+                                        port=IntakePort(c,intents)
+                                        rows=port.trial_rows(STAMP,None)
+                                        ordered=[r["customer_id"][len(prefix):] for r in rows if r["customer_id"].startswith(prefix)]
+                                        assert ordered[:6]==["named","card","inplace-natural","inplace-grade","grade","preflight"],ordered;checks+=1
+                                        assert not any(n in ordered for n in ("not-due","retry-future","retry-bad","blocked","exhausted"));checks+=1
+                                        for n in ("named","card","manual","grade","preflight","inplace-grade","inplace-natural","sender","pending","not-due","blocked","not-held","retry-future","retry-old","retry-bad"):
+                                            pg=TRIAL._select_trial_job(c,prefix+n,repository=port)
+                                            sq=TRIAL._select_trial_job(local,prefix+n)
+                                            assert (dict(pg) if pg else None)==(dict(sq) if sq else None),(n,pg,sq);checks+=1
+                                    # Original per-owner cap excludes normal work,
+                                    # but preserves the original exceptional stage bypass.
+                                    from psycopg.types.json import Jsonb
+                                    limited={**config,"defaults":{**config["defaults"],"email":1}}
+                                    # Fill the existing owner's review queue with a synthetic draft.
+                                    both("INSERT INTO email_outbox(id,customer_id,to_addr,status,approval_status,sales_owner_user_id) VALUES('trial-sql-cap',?,'fixture@example.invalid','awaiting_approval','awaiting_approval','usr_recovery_fixture')",(prefix+"pending",))
+                                    with admin.transaction():
+                                        admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(limited),))
+                                    with patch.object(LIMITS,"read",return_value=limited):
+                                        with intake_pool.transaction(read_only=True) as c:
+                                            port=IntakePort(c,intents)
+                                            for n,allowed in (("pending",False),("grade",False),("card",False),("named",True),("manual",True),("preflight",True)):
+                                                pg=TRIAL._select_trial_job(c,prefix+n,repository=port);sq=TRIAL._select_trial_job(local,prefix+n)
+                                                assert bool(pg)==bool(sq)==allowed,(n,pg,sq);checks+=1
+                                    with admin.transaction():
+                                        admin.execute("UPDATE p3_prospect.approval_runtime_config SET payload=%s WHERE id=1",(Jsonb(config),))
+                                    both("DELETE FROM email_outbox WHERE id='trial-sql-cap'")
+                                    with intake_pool.transaction() as c:
+                                        TRIAL._mark(c,prefix+"pending","retry","x"*500,delay=7,repository=IntakePort(c,intents))
+                                    TRIAL._mark(local,prefix+"pending","retry","x"*500,delay=7);local.commit()
+                                    after=compare()["pending"];checks+=1
+                                    assert after[3]=="x"*420 and after[6]==(datetime.fromisoformat(STAMP)+timedelta(minutes=7)).strftime("%Y-%m-%d %H:%M:%S");checks+=1
+                                    with intake_pool.transaction() as c:
+                                        TRIAL._mark(c,prefix+"pending","retry","fixture linkage",contact_id=ct,outbox_id="fixture-original-review",repository=IntakePort(c,intents))
+                                    TRIAL._mark(local,prefix+"pending","retry","fixture linkage",contact_id=ct,outbox_id="fixture-original-review");local.commit()
+                                    with intake_pool.transaction() as c:
+                                        TRIAL._mark(c,prefix+"pending","needs_human","fixture preserve",repository=IntakePort(c,intents))
+                                    TRIAL._mark(local,prefix+"pending","needs_human","fixture preserve");local.commit()
+                                    assert compare()["pending"][4:6]==(ct,"fixture-original-review");checks+=1
+                                both("DELETE FROM crm_intake_trial_jobs WHERE customer_id LIKE ?",(prefix+"%",))
+                                both("DELETE FROM crm_customer_intake WHERE customer_id LIKE ?",(prefix+"%",))
+                                both("DELETE FROM customers WHERE id LIKE ?",(prefix+"%",))
+                            check_trial_sql()
                             for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_trial_jobs SET attempts=0"):
                                 try:
                                     with intake_pool.transaction() as c:c.execute(statement)
