@@ -342,7 +342,7 @@ def render_approved_preview(source_html: str, body_text: str, base_url: str):
 
 
 def clean_verified_replacement_html(conn: sqlite3.Connection,
-                                    source_email_id: str, cloned_html: str) -> str:
+                                    source_email_id: str, cloned_html: str, *, proven_presend=False) -> str:
     """Remove ONLY the source email's proven tracking decoration from a clone.
 
     Replacements are new mail identities: reusing an old open/click token
@@ -357,8 +357,14 @@ def clean_verified_replacement_html(conn: sqlite3.Connection,
         raise EngagementError("Source tracking manifest unavailable")
     original = conn.execute("SELECT * FROM email_outbox WHERE id=?",
                             (source_email_id,)).fetchone()
-    if (not original or original["status"] not in ("failed", "delivery_unconfirmed")
-            or str(original["body_html"] or "") != markup):
+    allowed = bool(original and original["status"] in ("failed", "delivery_unconfirmed"))
+    if proven_presend:
+        allowed = bool(original and original["status"] in ("failed","cancelled")
+                       and original["smtp_status"]=="preflight_refused"
+                       and original["delivery_status"]=="blocked_before_smtp"
+                       and not any(original[k] for k in ("sent_at","smtp_message_id","crm_event_id"))
+                       and original["content_hash"]==OUTBOX.compute_content_hash(dict(original)))
+    if (not allowed or str(original["body_html"] or "") != markup):
         raise EngagementError("Replacement is not an exact failed source clone")
     if not conn.execute("SELECT 1 FROM email_engagement_manifests WHERE email_id=?",
                         (source_email_id,)).fetchone():
@@ -655,6 +661,12 @@ def prepare(conn: sqlite3.Connection, email_id: str, actor: str,
                        metadata.get("restored_personal_cancelled_schedule") is True
                        else None)
     cancelled_clone_pixels_removed = 0
+    if isinstance(metadata,dict) and metadata.get("restored_4193_presend_for_review") is True:
+        import email_4193_presend_review_recovery as RECOVERY
+        try:
+            original_html = RECOVERY.clean_inherited_tracking(conn,item,original_html)
+        except RECOVERY.RecoveryRefused as exc:
+            raise EngagementError(str(exc)) from exc
     if isinstance(clone_source_id,str) and clone_source_id:
         original_html, cancelled_clone_pixels_removed = clean_verified_cancelled_clone_pixels(
             conn,clone_source_id,item["customer_id"],original_html)

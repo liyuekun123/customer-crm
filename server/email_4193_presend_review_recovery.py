@@ -6,6 +6,7 @@ The original content, frozen sender, task, and RFC thread are preserved.
 from __future__ import annotations
 import json
 import email_outbox_service as EOS
+import email_engagement_service as ENG
 import email_cancelled_job_replacement as COPY
 import multi_sales_personal_result_gate as GATE
 import multi_sales_personal_4193_terminal_reconciler as TERMINAL
@@ -66,6 +67,52 @@ def validate(conn,old,receipt):
     MAIL.validate_outbox_account(conn,old)
     return job
 
+def clean_inherited_tracking(conn,draft,markup):
+    """Prove immutable source and strip only its exact ledger-owned tokens."""
+    import re
+    if not re.search(r"https://(?:track\.lanjingchemical\.com|tracking\.example\.test)/[oc]/",markup):
+        return markup
+    meta=json.loads(draft.get("ai_metadata_json") or "{}")
+    if not isinstance(meta,dict) or meta.get("restored_4193_presend_for_review") is not True:
+        raise RecoveryRefused("not_presend_recovery")
+    src=conn.execute("SELECT * FROM email_outbox WHERE id=?",(meta.get("supersedes_email_id"),)).fetchone()
+    if (not src or src["id"]==draft["id"] or
+        any(src[k]!=draft.get(k) for k in ("customer_id","contact_id","sales_owner_user_id","mailbox_account_id","task_id","to_addr")) or
+        src["content_hash"]!=meta.get("prior_approved_content_hash")):
+        raise RecoveryRefused("tracking_source_binding_mismatch")
+    return ENG.clean_verified_replacement_html(conn,src["id"],markup,proven_presend=True)
+
+def repair_inherited_tracking(conn,email_id):
+    """Local draft-only repair; no edge publication, approval, or SMTP."""
+    if not conn.in_transaction:conn.execute("BEGIN IMMEDIATE")
+    row=conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone()
+    if not row:raise RecoveryRefused("missing_draft")
+    item=dict(row)
+    if item["status"]!="awaiting_approval" or item["approval_status"]!="awaiting_approval" or any(
+        item.get(k) for k in ("approved_at","approved_content_hash","scheduled_at","sent_at","email_mcp_msgid","smtp_message_id","crm_event_id")):
+        raise RecoveryRefused("not_unapproved_unsent")
+    if item["content_hash"]!=EOS.compute_content_hash(item):raise RecoveryRefused("draft_hash_mismatch")
+    if ENG.schema_ready(conn) and conn.execute("SELECT 1 FROM email_engagement_manifests WHERE email_id=?",(email_id,)).fetchone():
+        if ENG.tracking_artifacts_valid(conn,item):return {"id":email_id,"state":"own_tracking_valid"}
+        raise RecoveryRefused("existing_tracking_requires_review")
+    if conn.execute("SELECT 1 FROM personal_email_handoff_intents WHERE email_id=?",(email_id,)).fetchone():
+        raise RecoveryRefused("handoff_exists")
+    markup=clean_inherited_tracking(conn,item,str(item.get("body_html") or ""))
+    if markup==str(item.get("body_html") or ""):return {"id":email_id,"state":"already_clean"}
+    meta=json.loads(item["ai_metadata_json"])
+    meta["presend_inherited_tracking_cleaned"]=True
+    changed={**item,"body_html":markup}
+    digest=EOS.compute_content_hash(changed)
+    if conn.execute("""UPDATE email_outbox SET body_html=?,content_hash=?,ai_metadata_json=?,updated_at=?
+        WHERE id=? AND status='awaiting_approval' AND approval_status='awaiting_approval'
+          AND content_hash=? AND approved_content_hash IS NULL AND sent_at IS NULL""",
+        (markup,digest,json.dumps(meta,ensure_ascii=False),now_str(),email_id,item["content_hash"])).rowcount!=1:
+        raise RecoveryRefused("draft_changed")
+    AUDIT.log_change(conn,"email_outbox",email_id,"content_hash",item["content_hash"],digest,
+        actor=ACTOR,reason="移除已核实的旧邮件追踪装饰；原正文、线程、发送时间及挂起状态不变",
+        evidence={"source_email_id":meta["supersedes_email_id"],"smtp_called":False})
+    return {"id":email_id,"state":"cleaned","held":bool(item.get("review_held_at"))}
+
 def restore(conn,email_id,receipt):
     if not conn.in_transaction:conn.execute("BEGIN IMMEDIATE")
     oldrow=conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone()
@@ -98,6 +145,9 @@ def restore(conn,email_id,receipt):
     candidate.update(id=new_id,status="awaiting_approval",approval_status="awaiting_approval",
                      send_at_beijing=None,send_at_utc=None,created_at=stamp,updated_at=stamp,
                      ai_metadata_json=json.dumps(meta,ensure_ascii=False))
+    # Signed receipt has already been verified and the original terminal
+    # status reconciled. Strip only proven predecessor-owned tracking.
+    candidate["body_html"]=clean_inherited_tracking(conn,candidate,str(candidate.get("body_html") or "")) if candidate.get("body_html") else candidate.get("body_html")
     candidate["content_hash"]=EOS.compute_content_hash(candidate)
     changed=conn.execute("""UPDATE email_outbox SET status='cancelled',approval_status='revoked',
       needs_attention=0,error=?,updated_at=? WHERE id=? AND status='failed'

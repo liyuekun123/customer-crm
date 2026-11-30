@@ -40,6 +40,55 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.f.read()['smtp_status'],'preflight_refused')
         self.assertEqual(self.c.execute("SELECT processing_state FROM tasks WHERE id='TSK-SYNTH'").fetchone()[0],'awaiting_approval')
         self.assertTrue(R.restore(self.c,self.f.id,self.receipt())['already_exists'])
+    def _tracked_source(self):
+        E=R.ENG
+        if not E.schema_ready(self.c):E.migrate_empty_schema(self.c)
+        base='<html><body><p>Original copy</p><a href="https://lanjingchemical.com/catalogue/">Catalogue</a></body></html>'
+        markup,tokens,links=E.render_approved_preview(base,"","https://tracking.example.test")
+        self.c.execute("UPDATE email_outbox SET body_html=?,contact_id='CON-SYNTH' WHERE id=?",(markup,self.f.id))
+        self.f.hash=EOS.compute_content_hash(self.f.read())
+        self.c.execute("UPDATE email_outbox SET content_hash=?,approved_content_hash=? WHERE id=?",(self.f.hash,self.f.hash,self.f.id))
+        self.c.execute("UPDATE personal_email_handoff_intents SET approved_content_hash=? WHERE email_id=?",(self.f.hash,self.f.id))
+        row=self.f.read()
+        self.c.execute("""INSERT INTO email_engagement_manifests(email_id,customer_id,contact_id,sender_user_id,rendered_hash,policy_version,created_at_utc)
+          VALUES(?,?,?,?,?,'opt-in-v1',?)""",(self.f.id,row["customer_id"],row["contact_id"],row["sales_owner_user_id"],self.f.hash,E.utc_now()))
+        for link in links:
+            self.c.execute("INSERT INTO email_engagement_links(link_id,email_id,destination_url,product_category,grade_hint) VALUES(?,?,?,?,?)",
+                (link["link_id"],self.f.id,link["destination_url"],link["product_category"],link["grade_hint"]))
+        for t in tokens:
+            self.c.execute("INSERT INTO email_engagement_tokens(token_hash,email_id,kind,link_id,expires_at_utc) VALUES(?,?,?,?,?)",
+                (t["hash"],self.f.id,t["kind"],t["link_id"],E.utc_now()))
+        self.c.commit()
+        return base,markup
+    def test_tracking_removed_at_recovery_and_legacy_clone_repair_idempotent(self):
+        base,tracked=self._tracked_source()
+        result=R.restore(self.c,self.f.id,self.receipt())
+        new_id=result["new_id"]
+        self.c.commit()
+        def new():return dict(self.c.execute("SELECT * FROM email_outbox WHERE id=?",(new_id,)).fetchone())
+        self.assertEqual(new()["body_html"],base)
+        self.assertEqual(self.f.read()["body_html"],tracked)
+        # Reproduce a legacy clone with the exact predecessor markup.
+        self.c.execute("UPDATE email_outbox SET body_html=? WHERE id=?",(tracked,new_id))
+        self.c.execute("UPDATE email_outbox SET content_hash=?,review_held_at='2035-01-01 10:00:00' WHERE id=?",(EOS.compute_content_hash(new()),new_id))
+        self.c.commit()
+        self.assertEqual(R.repair_inherited_tracking(self.c,new_id)["state"],"cleaned")
+        self.c.commit()
+        self.assertEqual(new()["body_html"],base)
+        self.assertTrue(new()["review_held_at"])
+        self.assertEqual(new()["content_hash"],EOS.compute_content_hash(new()))
+        self.assertEqual(R.repair_inherited_tracking(self.c,new_id)["state"],"already_clean")
+        self.c.rollback()
+        self.assertEqual(self.f.read()["body_html"],tracked)
+    def test_forged_source_tracking_refuses_repair(self):
+        base,tracked=self._tracked_source()
+        result=R.restore(self.c,self.f.id,self.receipt())
+        new_id=result["new_id"]
+        self.c.commit()
+        row=dict(self.c.execute("SELECT * FROM email_outbox WHERE id=?",(new_id,)).fetchone())
+        with self.assertRaises(R.ENG.EngagementError):
+            R.clean_inherited_tracking(self.c,row,tracked+"<p>changed</p>")
+
     def test_unknown_and_wrong_hash_never_copied(self):
         for receipt in (self.receipt(smtp_status='delivery_unknown'),self.receipt(request_hash='wrong')):
             with self.assertRaises(ValueError):R.restore(self.c,self.f.id,receipt)
