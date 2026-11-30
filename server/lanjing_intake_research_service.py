@@ -75,14 +75,14 @@ def _valid_customer(conn, cid,*,repository=None):
     return dict(row) if row else None
 
 
-def _original_card_country_hint(conn, customer_id):
+def _original_card_country_hint(conn, customer_id,*,repository=None):
     """A country search HINT, never evidence of incorporation or employment.
 
     A first-party site must independently identify the exact company before
     any country/time zone is written. Do not use generic provider domains,
     unlinked external-agent enrichments or an importer-created DNC as proof.
     """
-    rows=conn.execute("""SELECT c.id,c.email,c.source,c.notes
+    rows=repository.card_rows(customer_id,30) if repository else conn.execute("""SELECT c.id,c.email,c.source,c.notes
          FROM contacts c
          WHERE c.customer_id=? AND trim(ifnull(c.email,''))<>''
          ORDER BY c.id LIMIT 30""",(customer_id,)).fetchall()
@@ -93,11 +93,11 @@ def _original_card_country_hint(conn, customer_id):
         if not imported:
             imported=bool(
                 "历史展会名片" in str(row["notes"] or "") and
-                conn.execute("""SELECT 1 FROM change_log
+                (repository.card_import_audit(row["id"]) if repository else conn.execute("""SELECT 1 FROM change_log
                     WHERE entity='contacts' AND entity_id=?
                       AND field='email' AND actor='web'
                       AND reason LIKE '历史展会名片联系人逐条导入%'
-                    LIMIT 1""",(row["id"],)).fetchone())
+                    LIMIT 1""",(row["id"],)).fetchone()))
         if not imported:continue
         email=str(row["email"] or "").strip().lower()
         if not re.fullmatch(r"[^\s@,;<>]+@[a-z0-9.-]+",email):
@@ -115,13 +115,13 @@ def _original_card_country_hint(conn, customer_id):
     return {"domain":host,"country":country,"tz":zone}
 
 
-def _original_card_business_domain(conn, customer_id):
+def _original_card_business_domain(conn, customer_id,*,repository=None):
     """Exact original-card business mail host; COUNTRY is intentionally absent.
 
     Supports .com, .ae, .co.jp etc. Only the source-audited original card
     qualifies, never an agent suggestion or public/free email provider.
     """
-    rows=conn.execute("""SELECT id,email,source,notes FROM contacts
+    rows=repository.card_rows(customer_id,35) if repository else conn.execute("""SELECT id,email,source,notes FROM contacts
         WHERE customer_id=? AND trim(ifnull(email,''))<>'' ORDER BY id LIMIT 35""",
         (customer_id,)).fetchall()
     hosts=set()
@@ -129,10 +129,10 @@ def _original_card_business_domain(conn, customer_id):
         src=str(row["source"] or "")
         trusted=src.startswith("Customer Intake business card:")
         if not trusted and "历史展会名片" in str(row["notes"] or ""):
-            trusted=bool(conn.execute("""SELECT 1 FROM change_log
+            trusted=bool((repository.card_import_audit(row["id"]) if repository else conn.execute("""SELECT 1 FROM change_log
                 WHERE entity='contacts' AND entity_id=? AND field='email'
                   AND actor='web' AND reason LIKE '历史展会名片联系人逐条导入%'
-                LIMIT 1""",(row["id"],)).fetchone())
+                LIMIT 1""",(row["id"],)).fetchone()))
         if not trusted:continue
         addr=str(row["email"] or "").lower().strip()
         if not re.fullmatch(r"[^\s@,;<>]+@[a-z0-9][a-z0-9.-]+",addr):
@@ -207,14 +207,14 @@ def _alternate_official_domain_queries(name: str, country: str) -> list[str]:
     return list(dict.fromkeys(queries))[:3]
 
 
-def _prior_weak_official_candidates(conn, customer_id: str, *, country="", limit=5):
+def _prior_weak_official_candidates(conn, customer_id: str, *, country="", limit=5,repository=None):
     """Retain only official-site candidates from prior worker search audits.
 
     A result that was weak under the *old* English-only name scorer is neither
     first-party evidence nor a contact. The new resolver must still fetch its
     homepage and match the registered company identity before saving a domain.
     """
-    row=conn.execute(
+    row=repository.domain_history(customer_id) if repository else conn.execute(
         "SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=?",
         (customer_id,)
     ).fetchone()
@@ -268,9 +268,9 @@ def _prior_weak_official_candidates(conn, customer_id: str, *, country="", limit
 INVALIDATED_COUNTRY_REPORT_MARKER="【作废·跨国同名官网误匹配·历史审计】"
 
 
-def _blocked_country_conflict_hosts(conn,cid: str) -> list[str]:
+def _blocked_country_conflict_hosts(conn,cid: str,*,repository=None) -> list[str]:
     """Only prior audited auto-rejected domains; never guess blocked hosts."""
-    rows=conn.execute(
+    rows=repository.blocked_hosts(cid) if repository else conn.execute(
         """SELECT old_value FROM change_log
            WHERE entity='customers' AND entity_id=? AND field='domain'
              AND actor='lanjing_intake_research_worker'
@@ -400,19 +400,20 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
 
 
 def resolve_missing_domain(conn, customer: dict, *, resolver=None,
-                           strategy: str | None = None) -> dict:
+                           strategy: str | None = None,repository=None) -> dict:
     """Owner-neutral, strong first-party verification for name-only intakes.
 
     Search results are candidate URLs, not evidence. The website content must
     independently match the exact submitted company identity. Do not guess
     company-name domains, automatically merge customers or enable sending.
     """
+    if repository is not None and (repository.conn is not conn or resolver is None):raise ValueError("Explicit isolated identity resolver required")
     if customer.get("domain"):
         return {"ok":True,"domain":customer["domain"],"changed":False}
     name=str(customer.get("name") or "").strip()
     country=str(customer.get("country") or "").strip()
-    card_domain=_original_card_business_domain(conn,customer["id"])
-    card_hint=(_original_card_country_hint(conn,customer["id"])
+    card_domain=_original_card_business_domain(conn,customer["id"],repository=repository)
+    card_hint=(_original_card_country_hint(conn,customer["id"],repository=repository)
                if not country else None)
     if card_hint and card_hint["domain"]!=card_domain:
         card_hint=None  # conflicting original sources; no ccTLD vote
@@ -425,7 +426,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     # Old country_missing exited with ZERO searches and could never recover
     # e.g. .com, .ae, .co.jp or an original card with no business mail host.
     country=country or (card_hint["country"] if card_hint else "")
-    intake_row=conn.execute(
+    intake_row=repository.identity_evidence(customer["id"],linked=True) if repository else conn.execute(
         """SELECT i.evidence_json FROM crm_intake_research_jobs j
            JOIN crm_customer_intake i ON i.id=j.intake_id
            WHERE j.customer_id=? AND i.status='created_hold'
@@ -433,7 +434,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         (customer["id"],),
     ).fetchone()
     if not intake_row:
-        intake_row=conn.execute(
+        intake_row=repository.identity_evidence(customer["id"],linked=False) if repository else conn.execute(
             """SELECT evidence_json FROM crm_customer_intake
                WHERE customer_id=? AND status='created_hold'
                ORDER BY created_at,id LIMIT 1""",
@@ -451,7 +452,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     # snapshot is not automatically updated when an Agent adds a source.
     # Bring these links into *candidate discovery only*. Resolver must still
     # fetch first-party pages and match the exact legal company identity.
-    incoming=conn.execute(
+    incoming=repository.identity_incoming(customer["id"]) if repository else conn.execute(
         """SELECT evidence_json FROM crm_customer_intake
            WHERE customer_id=? AND source='external_agent_enrichment'
              AND status IN ('research_appended','contact_added')
@@ -479,9 +480,9 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
               "card_email_domain_candidate_url":(
                   "https://"+card_domain+"/" if card_domain else ""),
               "prior_weak_search_candidate_urls":_prior_weak_official_candidates(
-                  conn,customer["id"],country=country),
+                  conn,customer["id"],country=country,repository=repository),
               "blocked_country_conflict_hosts":_blocked_country_conflict_hosts(
-                  conn,customer["id"])}
+                  conn,customer["id"],repository=repository)}
     if card_domain and resolver is None:
         suffix=card_domain
         result=resolve(identity,country=country,search_queries=[
@@ -554,7 +555,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         # do not silently overwrite customer or incorrectly assign time zone.
         verified_geo={}
         geo_country=geo_tz=""
-    collision=conn.execute(
+    collision=repository.domain_collision(customer["id"],domain) if repository else conn.execute(
         """SELECT id FROM customers WHERE id<>?
            AND lower(trim(IFNULL(domain,'')))=?
            AND IFNULL(merged_into,'')='' LIMIT 1""",
@@ -564,7 +565,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
                 "diagnostics":result.get("diagnostics") or {},
                 "candidate_domain":domain}
     geo_marker=geo_country or None
-    updated=conn.execute(
+    updated=repository.save_domain(customer,domain,geo_country,geo_tz,now_str()) if repository else conn.execute(
         """UPDATE customers SET domain=?,
                   country=CASE WHEN ? IS NOT NULL
                       AND trim(ifnull(country,''))='' THEN ? ELSE country END,
@@ -600,21 +601,21 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         reason=(DOMAIN_SEARCH_VERSION+
                 "; matching company name in first-party website HTML; "+
                 "not buyer demand or a verified mailbox"),
-        actor="lanjing_intake_research_worker")
+        actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     if geo_country and was_country_missing:
         SV.log_change(
             conn,"customers",customer["id"],"country",None,geo_country,
             reason=("first_party_office_geo_v1; "+str(verified_geo.get("source_url"))+
                     "; source excerpt: "+str(verified_geo.get("excerpt") or "")[:180]+
                     "; operational office location, not legal incorporation"),
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     if geo_tz and was_tz_missing:
         SV.log_change(
             conn,"customers",customer["id"],"tz",None,geo_tz,
             reason=("first_party_office_geo_v1; verified office "+geo_country+
                     "; "+str(verified_geo.get("source_url"))+
                     "; for multi-zone nations requires explicit local state/city"),
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     return {"ok":True,"domain":domain,"changed":True,
             "card_country_hint_verified":bool(card_hint and geo_country),
             "country_verified":bool(geo_country),
@@ -2889,9 +2890,9 @@ def requeue_invalid_research_json(conn, *, limit=3):
     return recovered
 
 
-def _persist_domain_resolution(conn, job_id: str, result: dict) -> list[dict]:
+def _persist_domain_resolution(conn, job_id: str, result: dict,*,repository=None) -> list[dict]:
     """Persist only bounded diagnostics; never stores raw provider pages/snippets."""
-    row=conn.execute(
+    row=repository.job_payload(job_id) if repository else conn.execute(
         "SELECT result_json FROM crm_intake_research_jobs WHERE id=?",
         (job_id,),
     ).fetchone()
@@ -2909,7 +2910,8 @@ def _persist_domain_resolution(conn, job_id: str, result: dict) -> list[dict]:
     history.append(_domain_resolution_audit(result))
     history=history[-MAX_ATTEMPTS:]
     payload["domain_resolution_attempts"]=history
-    conn.execute(
+    if repository:repository.save_domain_history(job_id,_bounded_research_json(payload))
+    else:conn.execute(
         "UPDATE crm_intake_research_jobs SET result_json=? WHERE id=?",
         (_bounded_research_json(payload),job_id),
     )

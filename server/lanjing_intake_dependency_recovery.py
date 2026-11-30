@@ -201,9 +201,10 @@ def _category_checkpoint(conn,cid,stamp,*,repository=None):
     else:conn.execute("""UPDATE crm_intake_trial_jobs SET next_attempt_at=?,updated_at=?
         WHERE customer_id=? AND stage='category_evidence_waiting'""",(next_at,stamp,cid))
 
-def recover_known_domain_country(conn,c,*,resolver=None):
+def recover_known_domain_country(conn,c,*,resolver=None,repository=None):
     """Independently verify same existing company site; no domain/country
     guess, no erasure of existing business evidence."""
+    if repository is not None and (repository.conn is not conn or resolver is None):raise ValueError("Explicit isolated country resolver required")
     from urllib.parse import urlsplit
     from zoneinfo import ZoneInfo
     import prospect_source_identity_resolver as RES
@@ -224,15 +225,15 @@ def recover_known_domain_country(conn,c,*,resolver=None):
         return {"ok":False,"reason":"same_site_office_geo_unverified"}
     try:ZoneInfo(geo["tz"])
     except (ValueError,KeyError):return {"ok":False,"reason":"invalid_office_timezone"}
-    if conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND lower(trim(domain))=lower(trim(?)) LIMIT 1",(c["id"],c["domain"])).fetchone():
+    if (repository.domain_collision(c["id"],c["domain"]) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND lower(trim(domain))=lower(trim(?)) LIMIT 1",(c["id"],c["domain"])).fetchone()):
         return {"ok":False,"reason":"official_domain_collision"}
-    changed=conn.execute("""UPDATE customers SET country=?,tz=CASE WHEN trim(IFNULL(tz,''))='' THEN ? ELSE tz END,updated_at=?
+    changed=repository.save_country(c,geo["country"],geo["tz"],now_str()) if repository else conn.execute("""UPDATE customers SET country=?,tz=CASE WHEN trim(IFNULL(tz,''))='' THEN ? ELSE tz END,updated_at=?
         WHERE id=? AND domain=? AND trim(IFNULL(country,''))='' AND source_primary='Customer Intake'
         AND excluded=1 AND status='待背调' AND exclude_reason=? AND IFNULL(merged_into,'')=''""",
         (geo["country"],geo["tz"],now_str(),c["id"],c["domain"],INTAKE.HOLD)).rowcount
     if changed:
-        SV.log_change(conn,"customers",c["id"],"country",None,geo["country"],reason="verified first-party office address",actor=ACTOR,evidence={"source_url":geo["source_url"],"excerpt":str(geo.get("excerpt") or "")[:260]})
-        if not c.get("tz"):SV.log_change(conn,"customers",c["id"],"tz",None,geo["tz"],reason="verified first-party office address",actor=ACTOR)
+        SV.log_change(conn,"customers",c["id"],"country",None,geo["country"],reason="verified first-party office address",actor=ACTOR,evidence={"source_url":geo["source_url"],"excerpt":str(geo.get("excerpt") or "")[:260]},write_row=repository.audit_row if repository else None)
+        if not c.get("tz"):SV.log_change(conn,"customers",c["id"],"tz",None,geo["tz"],reason="verified first-party office address",actor=ACTOR,write_row=repository.audit_row if repository else None)
     return {"ok":bool(changed),"reason":"country_verified" if changed else "identity_changed"}
 
 def release_old_reservations(conn,now=None):

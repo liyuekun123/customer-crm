@@ -567,7 +567,7 @@ def run(admin,root,source):
                 from postgres_intake_research_claim import ROLE as IR_ROLE,GRANTS as IR_GRANTS,ClaimPort as IRPort,claim_isolated as ir_claim,settle_failure_isolated as ir_fail
                 ir_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,ir_password,role=IR_ROLE,grants=IR_GRANTS)
-                from postgres_intake_research_result import ROLE as IR_RESULT_ROLE,GRANTS as IR_RESULT_GRANTS,ResultPort as IRResultPort,PendingMigration,settle_official_isolated
+                from postgres_intake_research_result import ROLE as IR_RESULT_ROLE,GRANTS as IR_RESULT_GRANTS,ResultPort as IRResultPort,PendingMigration,settle_official_isolated,settle_identity_isolated
                 ir_result_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,ir_result_password,role=IR_RESULT_ROLE,grants=IR_RESULT_GRANTS)
                 from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
@@ -1231,6 +1231,78 @@ def run(admin,root,source):
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 with admin.transaction():
                                     admin.execute("UPDATE p3_prospect.display_id_counters SET n=%s WHERE entity='contacts'",(counter_before,))
+                            # Original domain and country acceptance rules:
+                            # explicit synthetic resolver output, no search.
+                            import lanjing_intake_dependency_recovery as IDDEP
+                            with open_runtime(postgres_root=root,postgres_role=IR_RESULT_ROLE,postgres_password=ir_result_password,postgres_schema_contract=contract,max_size=1) as result_pool,patch.object(IDDEP,"now_str",return_value=STAMP):
+                                cid="ir-claim-new"
+                                host="intake-identity-fixture.com"
+                                home="https://"+host+"/"
+                                good={"status":"verified","resolution":{"domain":host,"confidence":"high","evidence":{"homepage_match":True,"website_pages_checked":1,"office_geo":{"source_url":home,"country":"Turkey","tz":"Europe/Istanbul","evidence_kind":"verified_first_party_office_address","excerpt":"Synthetic office address"}}},"diagnostics":{"search_calls":1}}
+                                def identity_claim(domain,country,tz,error=None):
+                                    both("UPDATE customers SET domain=?,country=?,tz=? WHERE id=?",(domain,country,tz,cid))
+                                    both("UPDATE crm_intake_research_jobs SET status='pending',last_error=?,due_at=?,result_json=? WHERE customer_id=?",(error,STAMP,'{"official_evidence":1,"official_findings":[{"site":"fixture"}]}',cid))
+                                    return parity_claim("claimed")
+                                def identity_run(fixture,expected):
+                                    got=settle_identity_isolated(result_pool,pg,fixture_resolution=fixture,current=now)
+                                    cust=IR._valid_customer(local,cid)
+                                    if sq["last_error"]=="v3_intake_country_recheck":
+                                        geo=IDDEP.recover_known_domain_country(local,cust,resolver=lambda *a,**k:deepcopy(fixture))
+                                        local.execute("UPDATE crm_intake_research_jobs SET status='done',last_error=?,updated_at=? WHERE id=?",(None if geo["ok"] else geo["reason"],STAMP,sq["id"]))
+                                        if geo["ok"]:local.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(STAMP,cid))
+                                        assert got["reason"]==geo["reason"]
+                                    else:
+                                        resolved=IR.resolve_missing_domain(local,cust,resolver=lambda *a,**k:deepcopy(fixture))
+                                        history=IR._persist_domain_resolution(local,sq["id"],resolved)
+                                        if resolved["ok"]:assert got["job"]["domain_resolution_history"]==history
+                                        else:assert got["reason"]==resolved["reason"] and IR._mark_failure(local,sq,resolved["reason"],current=now)==got["action"]
+                                    local.commit()
+                                    assert got["action"]==expected,got
+                                    with admin.transaction():
+                                        for tab,key,fields in (("customers","id","domain,country,tz,excluded,status"),("crm_intake_research_jobs","customer_id","status,attempts,last_error,result_json,updated_at")):
+                                            assert tuple(admin.execute("SELECT "+fields+" FROM p3_prospect."+tab+" WHERE "+key+"=%s",(cid,)).fetchone())==tuple(local.execute("SELECT "+fields+" FROM "+tab+" WHERE "+key+"=?",(cid,)).fetchone())
+                                    return got
+                                both("UPDATE crm_customer_intake SET evidence_json=? WHERE customer_id=?",(json.dumps([home]),cid))
+                                pg,sq=identity_claim(None,None,None)
+                                weak=deepcopy(good);weak["resolution"]["confidence"]="low"
+                                assert identity_run(weak,"needs_human")["reason"]=="official_company_domain_unverified";checks+=3
+                                pg,sq=identity_claim(None,None,None)
+                                nogeo=deepcopy(good);nogeo["resolution"]["evidence"].pop("office_geo")
+                                assert identity_run(nogeo,"needs_human")["reason"]=="first_party_office_geo_unverified";checks+=3
+                                both("INSERT INTO customers(id,name,domain,excluded,status) VALUES('ir-domain-collision','Synthetic collision',?,1,'待背调')",(host,))
+                                pg,sq=identity_claim(None,None,None)
+                                assert identity_run(good,"needs_human")["reason"]=="official_domain_conflicts_with_existing_customer";checks+=3
+                                both("DELETE FROM customers WHERE id='ir-domain-collision'")
+                                both("INSERT INTO contacts(id,customer_id,email,source) VALUES('ir-domain-card',?,'buyer@different-card-fixture.com','Customer Intake business card:fixture')",(cid,))
+                                pg,sq=identity_claim(None,None,None)
+                                assert identity_run(good,"needs_human")["reason"]=="card_country_hint_official_identity_mismatch";checks+=3
+                                both("DELETE FROM contacts WHERE id='ir-domain-card'")
+                                pg,sq=identity_claim(None,None,None)
+                                with patch.object(IRResultPort,"audit_row",side_effect=RuntimeError("fixture identity audit rollback")):
+                                    try:settle_identity_isolated(result_pool,pg,fixture_resolution=good,current=now)
+                                    except RuntimeError as exc:assert str(exc)=="fixture identity audit rollback";checks+=1
+                                    else:raise AssertionError("Identity audit failure committed")
+                                with admin.transaction():
+                                    assert admin.execute("SELECT domain FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()[0] is None;checks+=1
+                                accepted=identity_run(good,"domain_verified");checks+=3
+                                assert accepted["job"]["customer_snapshot"]["domain"]==host;checks+=1
+                                # The same claim can continue after the domain
+                                # commit, retaining original bounded diagnostics.
+                                raw={"website":home,"contact_research_status":"no_contact_found","pages":[{"url":home,"text":"Synthetic engineering polymer compound manufacturing business.","links":[]}],"contacts":[],"errors":[]}
+                                answer=settle_official_isolated(result_pool,accepted["job"],fixture_pages={host:raw},current=now)
+                                assert answer["action"]=="researched";checks+=1
+                                with admin.transaction():
+                                    assert json.loads(admin.execute("SELECT result_json FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()[0])["domain_resolution_attempts"]==accepted["job"]["domain_resolution_history"];checks+=1
+                                pg,sq=identity_claim(host,None,"Europe/Paris","v3_intake_country_recheck")
+                                invalid=deepcopy(good);invalid["resolution"]["evidence"]["office_geo"]["tz"]="Not/AZone"
+                                assert identity_run(invalid,"country_evidence_wait")["reason"]=="invalid_office_timezone";checks+=3
+                                pg,sq=identity_claim(host,None,"Europe/Paris","v3_intake_country_recheck")
+                                assert identity_run(good,"country_verified")["reason"]=="country_verified";checks+=3
+                                with admin.transaction():
+                                    assert tuple(admin.execute("SELECT country,tz,excluded FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone())==("Turkey","Europe/Paris",1);checks+=1
+                                    assert json.loads(admin.execute("SELECT result_json FROM p3_prospect.crm_intake_research_jobs WHERE customer_id=%s",(cid,)).fetchone()[0])["official_evidence"]==1;checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(cid,pg["id"]))
                             # Delete only synthetic fixtures before later tests.
                             both("DELETE FROM email_outbox WHERE id='ir-priority-draft'")
                             both("DELETE FROM crm_intake_research_jobs WHERE customer_id LIKE ?",("ir-claim-%",))

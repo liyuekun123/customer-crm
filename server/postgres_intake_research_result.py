@@ -18,12 +18,12 @@ CUSTOMER=CLAIM_CUSTOMER+",profile_md"
 CONTACT=",".join(dict.fromkeys((P["contacts"]+",phone,whatsapp,level,email_status").split(",")))
 INSERT="id,customer_id,name,role,role_class,level,email,email_type,phone,whatsapp,email_status,is_primary,is_fallback,is_do_not_send,source,verified_at,email_mx,verify_result,verify_note,notes"
 GRANTS={
-    "customers":{"SELECT":CUSTOMER,"UPDATE":"profile_md,updated_at"},
+    "customers":{"SELECT":CUSTOMER,"UPDATE":"profile_md,updated_at,domain,country,tz"},
     "contacts":{"SELECT":CONTACT,"INSERT":INSERT,"UPDATE":"name,role,role_class,email_type,notes"},
-    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,official_contact_url,evidence_json"},
+    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,official_contact_url,evidence_json,source"},
     "crm_intake_research_jobs":{"SELECT":None,"UPDATE":"status,due_at,last_error,updated_at,result_json"},
     "crm_intake_trial_jobs":{"SELECT":"customer_id,stage,next_attempt_at","UPDATE":"next_attempt_at"},
-    "change_log":{"SELECT":"entity,entity_id,field,actor","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
+    "change_log":{"SELECT":"id,entity,entity_id,field,actor,reason,old_value","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
     "discovery_products":{"SELECT":P["discovery_products"]},
     "lanjing_history_links":{"SELECT":"lanjing_customer_id,legacy_customer_id"},
     "lanjing_country_release_audit":{"SELECT":"customer_id,release_policy"},
@@ -78,6 +78,61 @@ class ResultPort(ClaimPort):
         super().__init__(conn)
         self.knowledge=knowledge
 
+    def card_rows(self,cid,limit):
+        return self._query("""SELECT id,email,source,notes FROM contacts WHERE customer_id=%s
+            AND trim(COALESCE(email,''))<>'' ORDER BY id COLLATE "C" LIMIT %s""",cid,limit).fetchall()
+
+    def card_import_audit(self,ct):
+        return self._query("""SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=%s
+            AND field='email' AND actor='web' AND reason LIKE %s LIMIT 1""",ct,"历史展会名片联系人逐条导入%").fetchone()
+
+    def domain_history(self,cid):
+        return self._query("SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=%s",cid).fetchone()
+
+    def blocked_hosts(self,cid):
+        return self._query("""SELECT old_value FROM change_log WHERE entity='customers' AND entity_id=%s
+            AND field='domain' AND actor='lanjing_intake_research_worker' AND reason LIKE %s ORDER BY id DESC LIMIT 8""",
+            cid,"country_identity_conflict_autorepair:%").fetchall()
+
+    def identity_evidence(self,cid,*,linked):
+        if linked:
+            return self._query("""SELECT i.evidence_json FROM crm_intake_research_jobs j JOIN crm_customer_intake i
+                ON i.id=j.intake_id WHERE j.customer_id=%s AND i.status='created_hold' LIMIT 1""",cid).fetchone()
+        return self._query("""SELECT evidence_json FROM crm_customer_intake WHERE customer_id=%s
+            AND status='created_hold' ORDER BY created_at NULLS FIRST,id COLLATE "C" LIMIT 1""",cid).fetchone()
+
+    def identity_incoming(self,cid):
+        return self._query("""SELECT evidence_json FROM crm_customer_intake WHERE customer_id=%s
+            AND source='external_agent_enrichment' AND status IN ('research_appended','contact_added')
+            ORDER BY created_at DESC NULLS LAST,id COLLATE "C" DESC LIMIT 12""",cid).fetchall()
+
+    def domain_collision(self,cid,domain):
+        return self._query("""SELECT id FROM customers WHERE id<>%s AND lower(trim(COALESCE(domain,'')))=lower(trim(%s))
+            AND COALESCE(merged_into,'')='' LIMIT 1""",cid,domain).fetchone()
+
+    def save_domain(self,customer,domain,country,tz,stamp):
+        return self._query("""UPDATE customers SET domain=%s,
+            country=CASE WHEN %s<>'' AND trim(COALESCE(country,''))='' THEN %s ELSE country END,
+            tz=CASE WHEN %s<>'' AND trim(COALESCE(tz,''))='' THEN %s ELSE tz END,updated_at=%s
+            WHERE id=%s AND trim(COALESCE(domain,''))='' AND source_primary='Customer Intake'
+            AND COALESCE(merged_into,'')='' AND trim(COALESCE(country,''))=%s AND trim(COALESCE(tz,''))=%s
+            AND excluded=1 AND status='待背调' AND exclude_reason=%s""",
+            domain,country,country,tz,tz,stamp,customer["id"],str(customer.get("country") or "").strip(),
+            str(customer.get("tz") or "").strip(),INTAKE.HOLD).rowcount
+
+    def save_country(self,customer,country,tz,stamp):
+        return self._query("""UPDATE customers SET country=%s,tz=CASE WHEN trim(COALESCE(tz,''))='' THEN %s ELSE tz END,
+            updated_at=%s WHERE id=%s AND domain=%s AND trim(COALESCE(country,''))='' AND source_primary='Customer Intake'
+            AND excluded=1 AND status='待背调' AND exclude_reason=%s AND COALESCE(merged_into,'')=''""",
+            country,tz,stamp,customer["id"],customer["domain"],INTAKE.HOLD).rowcount
+
+    def job_payload(self,jid):
+        return self._query("SELECT result_json FROM crm_intake_research_jobs WHERE id=%s",jid).fetchone()
+
+    def save_domain_history(self,jid,payload):
+        n=self._query("UPDATE crm_intake_research_jobs SET result_json=%s WHERE id=%s AND status='running'",payload,jid).rowcount
+        if n!=1:raise RuntimeError("Intake identity job superseded")
+
     def history_link(self,cid):
         return self._query("SELECT legacy_customer_id FROM lanjing_history_links WHERE lanjing_customer_id=%s",cid).fetchone()
 
@@ -104,8 +159,10 @@ class ResultPort(ClaimPort):
             old["id"],cid,email,old["source"],source,note,append).fetchone()[0]
 
     def audit_row(self,record):
-        if record["entity"]!="contacts" or (record["actor"],record["field"]) not in {
-            ("lanjing_research_verifier","source"),*(("crm_contact_research",k) for k in ("name","role","role_class","email_type","notes"))}:
+        allowed_contact=record["entity"]=="contacts" and (record["actor"],record["field"]) in {
+            ("lanjing_research_verifier","source"),*(("crm_contact_research",k) for k in ("name","role","role_class","email_type","notes"))}
+        allowed_identity=(record["entity"]=="customers" and record["field"] in ("domain","country","tz") and record["actor"] in ("lanjing_intake_research_worker","lanjing_intake_dependency_recovery")) or (record["entity"]=="crm_intake_research_jobs" and record["field"] in ("domain_resolution_started","v3_intake_country_result") and record["actor"]=="lanjing_intake_research_worker")
+        if not (allowed_contact or allowed_identity):
             raise PermissionError("Unexpected Intake contact audit")
         cols=GRANTS["change_log"]["INSERT"].split(",")
         self._query("INSERT INTO change_log ("+",".join(cols)+") VALUES ("+",".join(["%s"]*len(cols))+")",*(record[k] for k in cols))
@@ -196,7 +253,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None):
         customer=dict(customer)
         fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
         if any(customer[k]!=expected_customer[k] for k in fields):raise PendingMigration("Intake identity changed before result")
-        if not customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","official_sector_catalogue_retry"):
+        if not customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","official_sector_catalogue_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry"):
             raise PendingMigration("Original special research branch not migrated")
         result=C.research_customer_contacts(c,job["customer_id"],research_fn=replay,
             allow_official_referral=True,allow_intake_hold=True,repository=port)
@@ -212,5 +269,57 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None):
                     return {"action":"category_evidence_wait","sent":False,"outbound_created":False}
             state=R._mark_failure(c,job,reason,current=current,repository=port)
             return {"action":state,"sent":False,"outbound_created":False}
-        summary=R._persist_official_result(c,job,customer,result,[],current=current,repository=port)
+        history=job.get("domain_resolution_history",[])
+        if history:
+            import json
+            if json.loads(stored["result_json"] or "{}").get("domain_resolution_attempts")!=history:
+                raise PendingMigration("Domain resolution checkpoint changed")
+        summary=R._persist_official_result(c,job,customer,result,history,current=current,repository=port)
         return {"action":"researched","created_contacts":summary["created_contacts"],"official_evidence":summary["official_evidence"],"sent":False,"outbound_created":False}
+
+def settle_identity_isolated(pool,job,*,fixture_resolution,current):
+    """Replay a supplied synthetic resolver result through original identity rules.
+
+    Same claimed job; successful domain stage commits before official crawl.
+    No live search, DNS, or operator release. Special shared-recovery branch
+    remains unimplemented.
+    """
+    if os.environ.get("CRM_TEST_MODE")!="1" or pool.role!=ROLE or R.SCOPE.active_company()!="LANJING":
+        raise PermissionError("Private Intake identity result required")
+    if type(fixture_resolution) is not dict:raise ValueError("Synthetic resolver result required")
+    from postgres_worker_preflight import missing_prerequisites
+    from postgres_writer_consistency import acquire
+    import lanjing_intake_dependency_recovery as D
+    import services as SV
+    with pool.transaction(read_only=True) as c:
+        ResultPort(c)
+        if missing_prerequisites(c,"intake_research_result"):raise PermissionError("Missing Intake identity privileges")
+    with pool.transaction() as c:
+        acquire(c)
+        port=ResultPort(c)
+        stored=port.running(job)
+        customer=port.customer(job["customer_id"])
+        if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
+            port.cancel_changed(job,R.now_str())
+            return {"action":"cancelled","sent":False}
+        customer=dict(customer)
+        fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
+        if any(customer[k]!=job["customer_snapshot"][k] for k in fields):raise PendingMigration("Intake identity changed before result")
+        resolver=lambda *a,**kw:deepcopy(fixture_resolution)
+        if stored["last_error"]=="v3_intake_country_recheck":
+            geo=D.recover_known_domain_country(c,customer,resolver=resolver,repository=port)
+            port._selected_update({**job,"status":"running"},"status='done',last_error=%s,updated_at=%s",None if geo["ok"] else geo["reason"],R.now_str())
+            SV.log_change(c,"crm_intake_research_jobs",job["id"],"v3_intake_country_result","running",geo["reason"],
+                reason="country-only research; existing original evidence retained",actor="lanjing_intake_research_worker",write_row=port.audit_row)
+            if geo["ok"]:port.wake_trial(job["customer_id"],R.now_str())
+            return {"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}
+        if customer["domain"] or stored["last_error"] not in (None,"","worker_interrupted","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry"):
+            raise PendingMigration("Original domain strategy not migrated")
+        SV.log_change(c,"crm_intake_research_jobs",job["id"],"domain_resolution_started",None,R.now_str(),
+            reason="记录本轮官网核验开始时间，用于识别研究执行期间到达的新来源证据",actor="lanjing_intake_research_worker",write_row=port.audit_row)
+        resolution=R.resolve_missing_domain(c,customer,resolver=resolver,repository=port)
+        history=R._persist_domain_resolution(c,job["id"],resolution,repository=port)
+        if not resolution.get("ok"):
+            state=R._mark_failure(c,job,str(resolution.get("reason") or "domain_unverified"),current=current,repository=port)
+            return {"action":state,"reason":resolution.get("reason"),"domain_resolution":history[-1],"sent":False}
+        return {"action":"domain_verified","domain":resolution["domain"],"job":{**job,"customer_snapshot":dict(port.customer(job["customer_id"])),"domain_resolution_history":history},"sent":False}
