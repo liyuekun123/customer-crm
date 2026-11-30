@@ -53,6 +53,54 @@ class ReachabilityTests(unittest.TestCase):
         self.c.execute("INSERT INTO crm_qev_verifications(email,status,verdict,updated_at) VALUES('old@example.test','blocked','invalid','2026-11-03')")
         self.assertFalse(Q.gate(self.c,"old@example.test",customer_id="CUS-X",contact_id="CON-A")["allowed"])
         self.assertTrue(D.errors(self.c,{"customer_id":"CUS-X","to_addr":"old@example.test"}))
+    def test_paid_valid_never_overrides_later_permanent_failure(self):
+        self.sent()
+        self.c.execute("""INSERT INTO crm_qev_verifications(email,status,verdict,checked_at,valid_until,updated_at,safe_to_send,accept_all,disposable)
+          VALUES('old@example.test','passed','valid','2026-10-31','2026-11-14','2026-10-31',1,0,0)""")
+        self.c.execute("UPDATE email_outbox SET last_bounce_at='2026-11-02 09:00:00',delivery_status='bounced' WHERE id='EML-X'")
+        self.c.commit()
+        r=Q.gate(self.c,"old@example.test",customer_id="CUS-X",contact_id="CON-A")
+        self.assertEqual(r["reason"],"qev_later_delivery_failure_requires_review")
+        self.assertTrue(D.errors(self.c,{"customer_id":"CUS-X","to_addr":"old@example.test"}))
+        self.assertEqual(self.c.execute("SELECT verdict FROM crm_qev_verifications").fetchone()[0],"valid")
+        self.assertEqual(self.c.execute("SELECT count(*) FROM crm_qev_api_audit").fetchone()[0],0)
+
+    def test_unsafe_accept_all_card_is_not_enough_but_official_proof_still_works(self):
+        row={"checked_at":"2026-11-01","valid_until":"2026-11-02","verdict":"valid","status":"uncertain","safe_to_send":0,"accept_all":1,"role_email":0,"disposable":0}
+        with patch.object(Q,"_contact_evidence",return_value=({},"original_card")):
+            a=Q.assess_cached(self.c,row,"old@example.test",customer_id="CUS-X",contact_id="CON-A")
+            self.assertFalse(a["allowed"])
+            self.assertEqual(a["risk_reason"],"unsafe_accept_all_card_only")
+        with patch.object(Q,"_contact_evidence",return_value=({},"official_exact_address")):
+            self.assertTrue(Q.assess_cached(self.c,row,"old@example.test",customer_id="CUS-X",contact_id="CON-A")["allowed"])
+
+    def test_signed_unmatched_dsn_is_review_hold_only(self):
+        import json
+        self.sent()
+        self.c.execute("PRAGMA foreign_keys=OFF")
+        self.c.execute("UPDATE customers SET owner_user_id='usr_alex' WHERE id='CUS-X'")
+        self.c.execute("UPDATE email_outbox SET sales_owner_user_id='usr_alex',mailbox_account_id='mail_syn' WHERE id='EML-X'")
+        self.c.execute("INSERT INTO user_channel_bindings(user_id,account_id,permission) VALUES('usr_alex','mail_syn','owner')")
+        self.c.execute("""INSERT INTO crm_qev_verifications(email,status,verdict,checked_at,valid_until,updated_at,safe_to_send,accept_all,disposable)
+          VALUES('old@example.test','passed','valid','2026-10-31','2026-11-14','2026-10-31',1,0,0)""")
+        record={"kind":"bounce","_imap_receipt_proof":{"verified":True,"version":"m710-ed25519-imap-scan-v1"},
+                "bounces":[{"recipient":"old@example.test","original_recipient_confirmed":True,"action":"failed","status_code":"5.0.0","bounced_at":"2026-11-01 09:00:30","original_message_id":None}]}
+        self.c.execute("""INSERT INTO email_account_inbound_review(account_id,stream,folder,uidvalidity,uid,reason,evidence_json,assigned_user_id)
+            VALUES('mail_syn','bounces','INBOX','1',1,'no_original_message_id',?,'usr_alex')""",(json.dumps(record),))
+        self.c.commit()
+        self.assertEqual(Q.gate(self.c,"old@example.test",customer_id="CUS-X")["reason"],"signed_bounce_pending_review")
+        self.assertTrue(D.errors(self.c,{"customer_id":"CUS-X","to_addr":"old@example.test"}))
+        self.assertEqual(self.c.execute("SELECT status,delivery_status FROM email_outbox").fetchone()[1],"smtp_accepted_all")
+        self.assertEqual(self.c.execute("SELECT is_do_not_send FROM contacts WHERE id='CON-A'").fetchone()[0],0)
+        self.c.execute("UPDATE email_account_inbound_review SET assigned_user_id='usr_other'")
+        self.assertEqual(Q.gate(self.c,"old@example.test",customer_id="CUS-X")["reason"],"signed_bounce_pending_review")
+        self.c.execute("UPDATE user_channel_bindings SET active=0 WHERE account_id='mail_syn'")
+        self.assertTrue(Q.gate(self.c,"old@example.test",customer_id="CUS-X")["allowed"])
+        self.c.execute("UPDATE user_channel_bindings SET active=1 WHERE account_id='mail_syn'")
+        record["_imap_receipt_proof"]["verified"]=False
+        self.c.execute("UPDATE email_account_inbound_review SET evidence_json=?",(json.dumps(record),))
+        self.assertTrue(Q.gate(self.c,"old@example.test",customer_id="CUS-X")["allowed"])
+
     def test_revoked_historical_proof_does_not_queue_paid_check(self):
         self.sent()
         self.assertTrue(Q.gate(self.c,"old@example.test",customer_id="CUS-X",contact_id="CON-A")["allowed"])

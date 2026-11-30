@@ -302,10 +302,6 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None,*,repository=N
         return c,"contact_restricted"
     if c.get("verify_result")!="通过" or c.get("email_mx")!=1 or not c.get("verified_at"):
         return c,"contact_technical_verification_pending"
-    try:
-        if store.original_card(c["customer_id"],c):
-            return c,"original_card"
-    except (sqlite3.Error,ValueError,KeyError,TypeError):pass
     source=str(c.get("source") or "")
     if store.dialect=="postgresql" and source.startswith(("Customer Intake business card:","External Agent API:")):
         return c,"card_evidence_not_ported"
@@ -330,6 +326,10 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None,*,repository=N
         if store.contact_reply(c["customer_id"],normalize(email)):
             return c,"actual_customer_reply"
     except sqlite3.Error:pass
+    try:
+        if store.original_card(c["customer_id"],c):
+            return c,"original_card"
+    except (sqlite3.Error,ValueError,KeyError,TypeError):pass
     return c,"exact_address_evidence_missing"
 
 def historical_reachability(conn,email,*,customer_id=None,repository=None):
@@ -376,6 +376,26 @@ def _mark_historical(conn,addr,proof):
         (addr,proof["evidence"]+":"+proof["evidence_id"],proof["checked_at"],now))
 
 
+def contrary_delivery_evidence(conn,row,email,*,customer_id=None,repository=None):
+    """A prior vendor Valid is not permission to ignore a later real DSN.
+    No paid retry, no rewriting provider verdicts, no permanent DNC here.
+    """
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    addr=normalize(email)
+    if not addr:return None
+    pending=store.pending_signed_bounce(addr,customer_id)
+    if pending:return {"allowed":False,"reason":"signed_bounce_pending_review",**pending}
+    if not row or not row["checked_at"] or row["verdict"] not in ("valid","unknown"):return None
+    at=row["checked_at"]
+    if store.available("email_inbound"):
+        reply=store.positive_reply(addr,customer_id)
+        if reply and reply["received_at_bj"]>at:at=reply["received_at_bj"]
+    if store.later_permanent_failure(addr,at):
+        return {"allowed":False,"reason":"qev_later_delivery_failure_requires_review"}
+    return None
+
+
 def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,repository=None):
     """QEV transport risk only; existing independent business route/approval
     policies remain authoritative, including sales-desk prohibition."""
@@ -384,6 +404,8 @@ def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,rep
     temporary=cooldown(conn,normalize(email),stamp,repository=repository)
     if temporary:return {"allowed":False,**temporary}
     if row and row["verdict"]=="invalid":return {"allowed":False,"reason":"qev_blocked"}
+    contrary=contrary_delivery_evidence(conn,row,email,customer_id=customer_id,repository=repository)
+    if contrary:return contrary
     history=historical_reachability(conn,email,customer_id=customer_id,repository=repository)
     if history:return history
     if not _fresh(row,stamp):return {"allowed":False,"reason":"qev_verification_pending"}
@@ -401,6 +423,10 @@ def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,rep
     if r.get("accept_all")!=1 and r.get("role_email")!=1:
         return result(False,"qev_uncertain",risk_reason="unexplained_provider_risk")
     c,evidence=_contact_evidence(conn,email,customer_id,contact_id,repository=repository)
+    if evidence=="original_card" and r.get("accept_all")==1 and r.get("safe_to_send")!=1:
+        # The card identifies a route, not current mailbox existence. A
+        # risky catch-all needs stronger evidence than card + MX alone.
+        return result(False,"qev_uncertain",risk_reason="unsafe_accept_all_card_only")
     if evidence in {"original_card","official_exact_address","official_independent_exact_verification","actual_customer_reply"}:
         return result(True,None,risk_level="evidence_supported",evidence=evidence)
     return result(False,"qev_uncertain",risk_reason=evidence)
@@ -428,6 +454,8 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
                      (addr,)).fetchone()
     if row and row["verdict"]=="invalid":
         return {"allowed":False,"reason":"qev_blocked","provider_called":False}
+    contrary=contrary_delivery_evidence(conn,row,addr,customer_id=customer_id)
+    if contrary:return {**contrary,"provider_called":False}
     proof=historical_reachability(conn,addr,customer_id=customer_id)
     if proof:
         if not row or (row["verdict"] is None and row["status"]!="verifying"):

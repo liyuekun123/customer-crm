@@ -53,6 +53,54 @@ class EvidenceRepository:
     def positive_reply(self,addr,cid):
         return self.execute(REPLY_CUST if cid else REPLY,**({"addr":addr,"cid":cid} if cid else {"addr":addr})).fetchone()
     def later_negative(self,table,addr,at):return self.execute(NEGATIVE[table],addr=addr,at=at).fetchone()
+    def later_permanent_failure(self,addr,at):
+        if self.available("email_bounces") and self.later_negative("email_bounces",addr,at):
+            return True
+        # A temporary DSN has its own finite cooldown. Also do not treat a
+        # partial bounce of an unrelated CC as proof that the To failed.
+        return bool(self.available("email_outbox") and self.execute(PERMANENT_OUTBOX,addr=addr,at=at).fetchone())
+
+    def pending_signed_bounce(self,addr,cid=None):
+        """Review-only evidence from the signed receiving mailbox, not an
+        invented Message-ID match. Do not infer permanent nonexistence.
+        SQLite production path; the isolated PG schema has no inbound review
+        relation yet.
+        """
+        if self.dialect!="sqlite":return None
+        import json
+        from datetime import datetime,timedelta
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_account_inbound_review'").fetchone():return None
+        for row in self.conn.execute("""SELECT account_id,uid,reason,evidence_json
+           FROM email_account_inbound_review WHERE stream='bounces' AND status='needs_review'
+           AND reason IN ('no_original_message_id','original_message_not_unique_or_missing')
+           AND instr(lower(evidence_json),?)>0""",(addr,)):
+            try:
+                record=json.loads(row["evidence_json"])
+                proof=record.get("_imap_receipt_proof") or {}
+                if proof.get("verified") is not True or proof.get("version")!="m710-ed25519-imap-scan-v1":continue
+                if record.get("kind")!="bounce":continue
+                for item in record.get("bounces") or []:
+                    if str(item.get("recipient") or "").strip().lower()!=addr or item.get("original_recipient_confirmed") is not True:continue
+                    if item.get("original_message_id") or str(item.get("action") or "").lower()!="failed" or not str(item.get("status_code") or "").startswith("5."):continue
+                    when=datetime.fromisoformat(str(item.get("bounced_at") or ""))
+                    start=(when-timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+                    end=when.strftime("%Y-%m-%d %H:%M:%S")
+                    # Require a unique actually submitted To address in the
+                    # same owner mailbox before the DSN. This is only grounds
+                    # to suspend use while reviewing, never to apply a bounce.
+                    matches=self.conn.execute("""SELECT e.id,e.customer_id FROM email_outbox e
+                        JOIN customers c ON c.id=e.customer_id
+                        WHERE e.mailbox_account_id=?
+                          AND c.owner_user_id=e.sales_owner_user_id
+                          AND EXISTS (SELECT 1 FROM user_channel_bindings b WHERE b.account_id=e.mailbox_account_id AND b.user_id=e.sales_owner_user_id AND b.active=1 AND b.permission='owner')
+                          AND lower(trim(e.to_addr))=? AND e.status IN ('sent','sent_archive_failed')
+                          AND e.smtp_message_id IS NOT NULL AND e.sent_at BETWEEN ? AND ?""",
+                        (row["account_id"],addr,start,end)).fetchall()
+                    if len(matches)!=1 or (cid and matches[0]["customer_id"]!=cid):continue
+                    if self.reply_after(addr,end):continue
+                    return {"outbox_id":matches[0]["id"],"review_uid":row["uid"],"bounced_at":end}
+            except (ValueError,TypeError,KeyError,AttributeError):continue
+        return None
     def exact_contacts(self,addr,cid,contact):
         return self.execute(CONTACTS[(bool(cid),bool(contact))],**dict(addr=addr,**({"cid":cid} if cid else {}),**({"contact":contact} if contact else {}))).fetchall()
     def contact_reply(self,cid,addr):return self.execute(CONTACT_REPLY,cid=cid,addr=addr).fetchone()
@@ -125,6 +173,9 @@ NEGATIVE={
  "SELECT 1 FROM email_temporary_delivery_failures WHERE lower(trim(recipient))=%(addr)s AND occurred_at>=%(at)s LIMIT 1",("addr","at")),
  "email_outbox":Statement("SELECT 1 FROM email_outbox WHERE lower(trim(to_addr))=:addr AND last_bounce_at>=:at LIMIT 1",
  "SELECT 1 FROM email_outbox WHERE lower(trim(to_addr))=%(addr)s AND last_bounce_at>=%(at)s LIMIT 1",("addr","at"))}
+PERMANENT_OUTBOX=Statement(
+ "SELECT 1 FROM email_outbox WHERE lower(trim(to_addr))=:addr AND last_bounce_at>=:at AND delivery_status IN ('bounced','sender_domain_blocklisted') LIMIT 1",
+ "SELECT 1 FROM email_outbox WHERE lower(trim(to_addr))=%(addr)s AND last_bounce_at>=%(at)s AND delivery_status IN ('bounced','sender_domain_blocklisted') LIMIT 1",("addr","at"))
 CONTACTS={}
 for cid in (False,True):
     for contact in (False,True):
