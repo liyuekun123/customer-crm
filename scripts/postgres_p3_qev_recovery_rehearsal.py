@@ -2,7 +2,7 @@
 import argparse
 from contextlib import closing
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime,timedelta
 import json
 import os
 from pathlib import Path
@@ -1684,6 +1684,93 @@ def run(admin,root,source):
                                     IRSHARED.finish(local,shared_sq,sc,ready=ready,reason="official_or_independent_ready" if ready else "business_category_evidence_incomplete",official=True);local.commit()
                                     assert got["action"]=="researched" and got["official_evidence"]>0;checks+=1
                                     checks+=shared_parity()
+                                    # Persistent private phase receipts, exact original
+                                    # claim and source context; no real transport.
+                                    from postgres_intake_research_receipt import ReceiptStore,startup_with_receipts_isolated
+                                    from pathlib import Path
+                                    journal=ReceiptStore(shared_pool)
+                                    shared_pg,shared_sq=shared_claim_fixture()
+                                    identity_key=journal.reserve(shared_pg,"identity",current=now,shared=True)
+                                    assert journal.replay()[identity_key]["action"]=="outcome_unknown";checks+=1
+                                    assert startup_with_receipts_isolated(ir_pool,shared_pool,current=now+timedelta(hours=2))["action"]=="receipt_review";checks+=1
+                                    try:journal.reserve(shared_pg,"identity",current=now,shared=True)
+                                    except PendingMigration:checks+=1
+                                    else:raise AssertionError("Unknown outcome re-executed")
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT 1 FROM p3_prospect.change_log WHERE entity_id=%s AND field='domain_resolution_started'",(recovery_jid,)).fetchone();checks+=1
+                                    journal.record(identity_key,resolver_result)
+                                    try:journal.record(identity_key,{"status":"different"})
+                                    except PendingMigration:checks+=1
+                                    else:raise AssertionError("Conflicting receipt overwritten")
+                                    with patch.object(IRResultPort,"audit_row",side_effect=RuntimeError("fixture checkpoint rollback")):
+                                        try:journal.settle(identity_key)
+                                        except RuntimeError as exc:assert str(exc)=="fixture checkpoint rollback";checks+=1
+                                        else:raise AssertionError("Failed checkpoint committed")
+                                    assert (journal.root/(identity_key+".json")).is_file();checks+=1
+                                    identity_done=ReceiptStore(shared_pool).replay()[identity_key]
+                                    assert identity_done["action"]=="shared_pending";checks+=1
+                                    assert startup_with_receipts_isolated(ir_pool,shared_pool,current=now+timedelta(hours=2))["action"]=="receipt_continuation_required";checks+=1
+                                    assert not (journal.root/(identity_key+".json")).exists();checks+=1
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id=%s AND field='isolated_phase_receipt'",(recovery_jid,)).fetchone()[0]==1;checks+=1
+                                    final_key=journal.reserve(shared_pg,"shared",current=now,shared=True,previous=identity_key)
+                                    journal.record(final_key,originals)
+                                    receipt_path=journal.root/(final_key+".json")
+                                    # Simulate a crash after DB commit and before
+                                    # removing its journal; reopen store and reconcile.
+                                    original_unlink=Path.unlink
+                                    def interrupted_unlink(path,*args,**kwargs):
+                                        if path==receipt_path:raise OSError("fixture interruption after commit")
+                                        return original_unlink(path,*args,**kwargs)
+                                    with patch.object(Path,"unlink",interrupted_unlink):
+                                        try:journal.settle(final_key)
+                                        except OSError as exc:assert str(exc)=="fixture interruption after commit";checks+=1
+                                        else:raise AssertionError("Interruption not exercised")
+                                    assert receipt_path.exists();checks+=1
+                                    with patch.object(IRSHARED,"collect",side_effect=AssertionError("Completed response must not recollect")):
+                                        replayed=ReceiptStore(shared_pool).replay()[final_key]
+                                    assert replayed["action"]=="independent_business_ready";checks+=1
+                                    assert not receipt_path.exists();checks+=1
+                                    with admin.transaction():
+                                        assert tuple(admin.execute("SELECT domain,excluded FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone())==(shared_host,1);checks+=1
+                                        assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id=%s AND field='isolated_phase_receipt'",(recovery_jid,)).fetchone()[0]==2;checks+=1
+                                        assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id=%s AND field='shared_business_recovery_finished'",(recovery_jid,)).fetchone()[0]==1;checks+=1
+                                    # Known-domain official success, then resume
+                                    # independently committed shared finish.
+                                    shared_pg,shared_sq=shared_claim_fixture(shared_host)
+                                    official_key=journal.reserve(shared_pg,"official",current=now,shared=True)
+                                    journal.record(official_key,{shared_host:good_official})
+                                    official_done=journal.settle(official_key)
+                                    assert official_done["action"]=="researched";checks+=1
+                                    final_key=journal.reserve(shared_pg,"shared",current=now,shared=True,previous=official_key)
+                                    journal.record(final_key,{})
+                                    with patch.object(CRS,"research_customer_contacts",side_effect=AssertionError("Official phase must not rerun")):
+                                        finished=ReceiptStore(shared_pool).settle(final_key)
+                                    assert finished["action"]=="researched";checks+=1
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id=%s AND field='shared_business_recovery_finished'",(recovery_jid,)).fetchone()[0]==1;checks+=1
+                                    # Changed source evidence at the same timestamp
+                                    # rejects stale receipt without overwriting it.
+                                    shared_pg,shared_sq=shared_claim_fixture()
+                                    late_key=journal.reserve(shared_pg,"identity",current=now,shared=True)
+                                    journal.record(late_key,resolver_result)
+                                    both("UPDATE crm_customer_intake SET evidence_json=? WHERE customer_id=?",(json.dumps(["https://fresh.example/profile/new"]),cid))
+                                    try:journal.settle(late_key)
+                                    except PendingMigration as exc:assert "inputs changed" in str(exc);checks+=1
+                                    else:raise AssertionError("Stale receipt overwritten newer evidence")
+                                    assert (journal.root/(late_key+".json")).exists();checks+=1
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT status FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]=="running";checks+=1
+                                        assert admin.execute("SELECT evidence_json FROM p3_prospect.crm_customer_intake WHERE customer_id=%s",(cid,)).fetchone()[0]==json.dumps(["https://fresh.example/profile/new"]);checks+=1
+                                    # Corrupt receipt blocks replay, never runs transport.
+                                    (journal.root/(late_key+".json")).write_text('{"data":{},"sha256":"bad"}')
+                                    try:journal.replay()
+                                    except ValueError:checks+=1
+                                    else:raise AssertionError("Corrupt receipt accepted")
+                                    # Explicit synthetic test cleanup only. Real recovery
+                                    # must preserve unresolved receipts for review.
+                                    (journal.root/(late_key+".json")).unlink()
+                                    both("UPDATE crm_customer_intake SET evidence_json='[]' WHERE customer_id=?",(cid,))
                                 both("DELETE FROM discovery_source_registry WHERE id LIKE ?",("IR-SRC-%",))
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))

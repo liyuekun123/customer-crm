@@ -23,7 +23,7 @@ GRANTS={
     "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,official_contact_url,evidence_json,source"},
     "crm_intake_research_jobs":{"SELECT":None,"UPDATE":"status,due_at,last_error,updated_at,result_json"},
     "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"next_attempt_at"},
-    "change_log":{"SELECT":"id,entity,entity_id,field,actor,reason,old_value,evidence_json","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
+    "change_log":{"SELECT":"id,entity,entity_id,field,actor,reason,old_value,new_value,evidence_json,changed_at","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
     "discovery_products":{"SELECT":P["discovery_products"]},
     "discovery_source_registry":{"SELECT":P["discovery_source_registry"]},
     "crm_procurement_research":{"SELECT":"customer_id,status,attempt_count,next_due_at,last_error"},
@@ -70,6 +70,24 @@ class ResultPort(ClaimPort):
 
     def settle_shared(self,job,state,reason,stamp):
         self._selected_update({**job,"status":"running"},"status=%s,last_error=%s,updated_at=%s",state,reason,stamp)
+
+    def receipt_context(self,cid):
+        # Capture original source inputs and their edits, not a timestamp
+        # comparison alone (multiple inputs can arrive in the same second).
+        intake=self._query("""SELECT id,source,status,created_at,evidence_json,official_contact_url
+            FROM crm_customer_intake WHERE customer_id=%s ORDER BY id COLLATE "C" """,cid).fetchall()
+        edits=self._query("""SELECT l.id,l.entity_id,l.field,l.new_value,l.changed_at
+            FROM change_log l JOIN crm_customer_intake i ON i.id=l.entity_id
+            WHERE l.entity='crm_customer_intake' AND i.customer_id=%s
+            ORDER BY l.id""",cid).fetchall()
+        contacts=self._query("SELECT "+CONTACT+' FROM contacts WHERE customer_id=%s ORDER BY id COLLATE "C"',cid).fetchall()
+        return {"intake":[dict(r) for r in intake],"edits":[dict(r) for r in edits],
+                "contacts":[dict(r) for r in contacts]}
+
+    def receipt_checkpoint(self,jid,key):
+        return self._query("""SELECT evidence_json FROM change_log WHERE entity='crm_intake_research_jobs'
+            AND entity_id=%s AND actor='p3_intake_research_receipt' AND field='isolated_phase_receipt'
+            AND new_value=%s ORDER BY id DESC LIMIT 1""",jid,key).fetchone()
 
     def job_completed_at(self,jid):
         return self._query("SELECT updated_at FROM crm_intake_research_jobs WHERE id=%s AND status='done'",jid).fetchone()[0]
@@ -207,7 +225,8 @@ class ResultPort(ClaimPort):
         allowed_shared=record["actor"]=="shared_business_evidence_v1" and (
             (record["entity"]=="customers" and record["field"] in ("domain","shared_business_evidence_result")) or
             (record["entity"]=="crm_intake_research_jobs" and record["field"]=="shared_business_recovery_finished"))
-        if not (allowed_contact or allowed_identity or allowed_shared):
+        allowed_receipt=(record["entity"]=="crm_intake_research_jobs" and record["actor"]=="p3_intake_research_receipt" and record["field"]=="isolated_phase_receipt")
+        if not (allowed_contact or allowed_identity or allowed_shared or allowed_receipt):
             raise PermissionError("Unexpected Intake contact audit")
         cols=GRANTS["change_log"]["INSERT"].split(",")
         self._query("INSERT INTO change_log ("+",".join(cols)+") VALUES ("+",".join(["%s"]*len(cols))+")",*(record[k] for k in cols))
@@ -252,7 +271,7 @@ class ResultPort(ClaimPort):
         self._selected_update({**job,"status":"running"},"status='cancelled',last_error='hold_changed_during_research',updated_at=%s",stamp)
 
 
-def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,shared_fixture=False):
+def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,shared_fixture=False,receipt=None):
     """Only exact private synthetic crawler response replay, not a live Worker.
 
     Expected customer snapshot must come from the original claim. Never call a
@@ -290,11 +309,12 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
     with pool.transaction() as c:
         acquire(c)
         port=ResultPort(c,knowledge=knowledge)
+        if receipt:receipt.guard(port,job)
         stored=port.running(job)
         customer=port.customer(job["customer_id"])
         if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
             port.cancel_changed(job,R.now_str())
-            return {"action":"cancelled","sent":False,"outbound_created":False}
+            return receipt.complete(port,{"action":"cancelled","sent":False,"outbound_created":False}) if receipt else {"action":"cancelled","sent":False,"outbound_created":False}
         customer=dict(customer)
         fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
         if any(customer[k]!=expected_customer[k] for k in fields):raise PendingMigration("Intake identity changed before result")
@@ -307,25 +327,27 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
         if missing:raise PendingMigration("Incomplete or invalid synthetic crawl")
         if not result.get("ok") or not result.get("official_evidence"):
             reason=R._official_failure_reason(result)
-            if shared:return {"action":"shared_pending","reason":reason,"sent":False}
+            if shared:
+                pending={"action":"shared_pending","reason":reason,"sent":False}
+                return receipt.complete(port,pending) if receipt else pending
             if stored["last_error"]=="official_sector_catalogue_retry":
                 import json
                 try:prior=json.loads(stored["result_json"] or "{}")
                 except (ValueError,TypeError):prior={}
                 if prior.get("official_evidence") and prior.get("official_findings"):
                     port._selected_update({**job,"status":"running"},"status='done',last_error=%s,updated_at=%s","category_supplement_failed:"+reason[:300],R.now_str())
-                    return {"action":"category_evidence_wait","sent":False,"outbound_created":False}
+                    return receipt.complete(port,{"action":"category_evidence_wait","sent":False,"outbound_created":False}) if receipt else {"action":"category_evidence_wait","sent":False,"outbound_created":False}
             state=R._mark_failure(c,job,reason,current=current,repository=port)
-            return {"action":state,"sent":False,"outbound_created":False}
+            return receipt.complete(port,{"action":state,"sent":False,"outbound_created":False}) if receipt else {"action":state,"sent":False,"outbound_created":False}
         history=job.get("domain_resolution_history",[])
         if history:
             import json
             if json.loads(stored["result_json"] or "{}").get("domain_resolution_attempts")!=history:
                 raise PendingMigration("Domain resolution checkpoint changed")
         summary=R._persist_official_result(c,job,customer,result,history,current=current,repository=port)
-        return {"action":"researched","created_contacts":summary["created_contacts"],"official_evidence":summary["official_evidence"],"sent":False,"outbound_created":False,**({"shared_completed_at":port.job_completed_at(job["id"])} if shared else {})}
+        return receipt.complete(port,{"action":"researched","created_contacts":summary["created_contacts"],"official_evidence":summary["official_evidence"],"sent":False,"outbound_created":False,**({"shared_completed_at":port.job_completed_at(job["id"])} if shared else {})}) if receipt else {"action":"researched","created_contacts":summary["created_contacts"],"official_evidence":summary["official_evidence"],"sent":False,"outbound_created":False,**({"shared_completed_at":port.job_completed_at(job["id"])} if shared else {})}
 
-def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixture=False):
+def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixture=False,receipt=None):
     """Replay a supplied synthetic resolver result through original identity rules.
 
     Same claimed job; successful domain stage commits before official crawl.
@@ -345,11 +367,12 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixtur
     with pool.transaction() as c:
         acquire(c)
         port=ResultPort(c)
+        if receipt:receipt.guard(port,job)
         stored=port.running(job)
         customer=port.customer(job["customer_id"])
         if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
             port.cancel_changed(job,R.now_str())
-            return {"action":"cancelled","sent":False}
+            return receipt.complete(port,{"action":"cancelled","sent":False}) if receipt else {"action":"cancelled","sent":False}
         customer=dict(customer)
         fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
         if any(customer[k]!=job["customer_snapshot"][k] for k in fields):raise PendingMigration("Intake identity changed before result")
@@ -360,20 +383,22 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixtur
             SV.log_change(c,"crm_intake_research_jobs",job["id"],"v3_intake_country_result","running",geo["reason"],
                 reason="country-only research; existing original evidence retained",actor="lanjing_intake_research_worker",write_row=port.audit_row)
             if geo["ok"]:port.wake_trial(job["customer_id"],R.now_str())
-            return {"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}
+            return receipt.complete(port,{"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}) if receipt else {"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}
         import shared_business_evidence as SHARED
         shared=shared_fixture and SHARED.enabled() and stored["last_error"]==SHARED.QUEUED
         if customer["domain"] or (not shared and stored["last_error"] not in (None,"","worker_interrupted","intake_domain_country_conflict_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry")):
             raise PendingMigration("Original domain strategy not migrated")
-        SV.log_change(c,"crm_intake_research_jobs",job["id"],"domain_resolution_started",None,R.now_str(),
+        if receipt is None:SV.log_change(c,"crm_intake_research_jobs",job["id"],"domain_resolution_started",None,R.now_str(),
             reason="记录本轮官网核验开始时间，用于识别研究执行期间到达的新来源证据",actor="lanjing_intake_research_worker",write_row=port.audit_row)
         resolution=R.resolve_missing_domain(c,customer,resolver=resolver,repository=port)
         history=R._persist_domain_resolution(c,job["id"],resolution,repository=port)
         if not resolution.get("ok"):
-            if shared:return {"action":"shared_pending","reason":"domain_unverified","sent":False}
+            if shared:
+                pending={"action":"shared_pending","reason":"domain_unverified","sent":False}
+                return receipt.complete(port,pending) if receipt else pending
             state=R._mark_failure(c,job,str(resolution.get("reason") or "domain_unverified"),current=current,repository=port)
-            return {"action":state,"reason":resolution.get("reason"),"domain_resolution":history[-1],"sent":False}
-        return {"action":"domain_verified","domain":resolution["domain"],"job":{**job,"customer_snapshot":dict(port.customer(job["customer_id"])),"domain_resolution_history":history},"sent":False}
+            return receipt.complete(port,{"action":state,"reason":resolution.get("reason"),"domain_resolution":history[-1],"sent":False}) if receipt else {"action":state,"reason":resolution.get("reason"),"domain_resolution":history[-1],"sent":False}
+        return receipt.complete(port,{"action":"domain_verified","domain":resolution["domain"],"job":{**job,"customer_snapshot":dict(port.customer(job["customer_id"])),"domain_resolution_history":history},"sent":False}) if receipt else {"action":"domain_verified","domain":resolution["domain"],"job":{**job,"customer_snapshot":dict(port.customer(job["customer_id"])),"domain_resolution_history":history},"sent":False}
 
 
 def run_shared_isolated(pool,job,*,current,fixture_profiles,fixture_resolution=None,fixture_official=None,created=0,knowledge=None):
@@ -408,6 +433,16 @@ def run_shared_isolated(pool,job,*,current,fixture_profiles,fixture_resolution=N
         if type(fixture_official) is not dict or not fixture_official:raise ValueError("Explicit synthetic official crawler required")
         phase=settle_official_isolated(pool,job,current=current,fixture_pages=fixture_official,knowledge=knowledge,shared_fixture=True)
         if phase["action"] not in ("shared_pending","researched"):return phase
+    return settle_shared_phase_isolated(pool,job,phase=phase,adopt=adopt,fixture_profiles=profiles,created=created)
+
+
+def settle_shared_phase_isolated(pool,job,*,phase,adopt,fixture_profiles,created=0,receipt=None):
+    import shared_business_evidence as SHARED
+    from lanjing_intake_dependency_recovery import business_evidence
+    from postgres_writer_consistency import acquire
+    if os.environ.get("CRM_TEST_MODE")!="1" or pool.role!=ROLE or R.SCOPE.active_company()!="LANJING" or not SHARED.enabled():
+        raise PermissionError("Private enabled shared Intake recovery required")
+    profiles=deepcopy(fixture_profiles)
     successful=phase["action"]=="researched"
     missing=[]
     def searcher(*args,**kwargs):
@@ -421,6 +456,7 @@ def run_shared_isolated(pool,job,*,current,fixture_profiles,fixture_resolution=N
     with pool.transaction() as c:
         acquire(c)
         port=ResultPort(c)
+        if receipt:receipt.guard(port,job)
         if successful:
             row=port._query("SELECT status,attempts,updated_at,last_error FROM crm_intake_research_jobs WHERE id=%s AND customer_id=%s",job["id"],job["customer_id"]).fetchone()
             if not row or tuple(row)!=("done",job["attempts"],phase["shared_completed_at"],None) or port.shared_finished(job["id"]):
@@ -429,7 +465,8 @@ def run_shared_isolated(pool,job,*,current,fixture_profiles,fixture_resolution=N
         customer=port.customer(job["customer_id"])
         if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
             if not successful:port.cancel_changed(job,R.now_str())
-            return {"action":"cancelled","sent":False,"outbound_created":False}
+            cancelled={"action":"cancelled","sent":False,"outbound_created":False}
+            return receipt.complete(port,cancelled) if receipt else cancelled
         customer=dict(customer)
         fields=("id","name","domain","country","tz","owner_user_id","source_primary","excluded","status","exclude_reason","merged_into")
         if any(customer[k]!=job["customer_snapshot"][k] for k in fields):raise PendingMigration("Intake identity changed before shared result")
@@ -439,8 +476,10 @@ def run_shared_isolated(pool,job,*,current,fixture_profiles,fixture_resolution=N
                 extra_urls=R._shared_source_hints(c,job["id"],customer["id"],repository=port),repository=port)
             if missing:raise PendingMigration("Incomplete synthetic shared originals")
             if not successful:
-                return R._save_shared_fallback(c,job,customer,result,phase["reason"],created,repository=port,adopt=adopt)
+                outcome=R._save_shared_fallback(c,job,customer,result,phase["reason"],created,repository=port,adopt=adopt)
+                return receipt.complete(port,outcome) if receipt else outcome
             SHARED.record(c,customer,result,repository=port)
             ready=business_evidence(c,customer["id"],repository=port)["ready"]
         SHARED.finish(c,job,customer,ready=ready,reason="official_or_independent_ready" if ready else "business_category_evidence_incomplete",official=True,repository=port)
-        return {k:v for k,v in phase.items() if k!="shared_completed_at"}
+        outcome={k:v for k,v in phase.items() if k!="shared_completed_at"}
+        return receipt.complete(port,outcome) if receipt else outcome
