@@ -8,7 +8,7 @@ import secrets
 from unittest.mock import patch
 from postgres_p3_qev_role_rehearsal import (
     cluster, PG, verify_shape, source_catalog, install_fixture_role, SCHEMA, STAMP, open_runtime)
-from postgres_procurement_admission import ROLE, GRANTS, admit_selected, preflight_isolated, install_result_guard, run_selected_isolated, ResultRepository
+from postgres_procurement_admission import ROLE, GRANTS, admit_selected, preflight_isolated, install_result_guard, run_selected_isolated, run_batch_isolated, ResultRepository
 from postgres_qev_gate import ProcurementAdmissionEvidence
 from provider_audit_repository import ProviderAuditRepository
 import lanjing_procurement_contact_research_service as PCR
@@ -190,6 +190,69 @@ def run(admin,root,source):
                     with pool.transaction() as c:c.execute(sql)
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Procurement role escaped "+sql)
+            # Batch exercises the real restricted Worker role, not admin SQL.
+            with admin.transaction():
+                admin.execute("UPDATE p3_prospect.customers SET status='暂停'")
+                for label in ("manual","urgent","auto","completed","no-call","reserved"):
+                    cid="batch-"+label
+                    status="待开发" if label in ("manual","urgent","auto") else "暂停"
+                    admin.execute("INSERT INTO p3_prospect.customers(id,name,domain,status,country,owner_user_id,excluded,created_at) VALUES(%s,%s,%s,%s,'India','proc-owner',0,%s)",
+                        (cid,"Synthetic "+label+" Polymers Ltd",label+".example.com",status,STAMP))
+                    if label!="auto":
+                        rstatus="running" if label in ("completed","no-call") else "deferred"
+                        due="2027-01-01 00:00:00" if label=="reserved" else STAMP
+                        admin.execute("INSERT INTO p3_prospect.crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at) VALUES(%s,%s,%s,1,%s,%s,%s,%s)",
+                            (cid,PCR.VERSION,rstatus,due,"manual_budget_reserved" if label=="reserved" else None,STAMP,STAMP))
+                admin.execute("INSERT INTO p3_prospect.crm_manual_buyer_research(customer_id,requested_by,requested_at,last_requested_at,previous_research_attempts,state,updated_at) VALUES('batch-manual','proc-owner',%s,%s,1,'research',%s)",(STAMP,STAMP,STAMP))
+                admin.execute("INSERT INTO p3_prospect.crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,research_attempts_at_start,created_at,updated_at) VALUES('batch-urgent','proc-owner','fixture-contact','invalid@urgent.example.com',%s,'fixture','researching',1,%s,%s)",(STAMP,STAMP,STAMP))
+                for label,status,source,receipt in (("completed","completed","new_codex_execution","fixture-receipt"),("no-call","failed","deduplicated_no_call",None)):
+                    admin.execute("INSERT INTO p3_prospect.provider_call_audit(id,customer_id,task_name,prompt_version,provider_mode,status,skill_routing_version,started_at,receipt_source,receipt_id) VALUES(%s,%s,'discover_procurement_contacts_v1','fixture','codex',%s,'fixture',%s,%s,%s)",
+                        ("batch-audit-"+label,"batch-"+label,status,STAMP,source,receipt))
+            seen=[]
+            def batch_fetch(url):
+                host=url.split("/")[2]
+                label=host.split(".")[0]
+                assert label in ("manual","urgent","auto"),url
+                seen.append(label)
+                # Original Worker lease remains held during external-shaped work.
+                with pool.procurement_worker_session() as other:
+                    assert other is None
+                return "Synthetic "+label+" Polymers Ltd Contact us Purchasing department: procurement@"+host
+            def batch(limit=1):
+                with patch.dict(os.environ,{"CRM_ACTIVE_COMPANY":"LANJING"}):
+                    return run_batch_isolated(pool,limit=limit,current=STAMP,search_fn=lambda *_:[],
+                        fetch_fn=batch_fetch,provider_fn=lambda _:{"contacts":[]})
+            outcome=batch(9)
+            assert [r["customer_id"] for r in outcome["results"]]==["batch-manual","batch-urgent"],outcome;checks+=1
+            assert all(r["action"]=="done" for r in outcome["results"]),outcome;checks+=1
+            assert set(seen)=={"manual","urgent"};checks+=1
+            assert outcome["released_reservations"]==1;checks+=1
+            recover={r["customer_id"]:r["reason"] for r in outcome["startup_recovery"]}
+            assert recover["proc-rollback"]=="interrupted_execution_requires_reconciliation";checks+=1
+            assert recover["batch-completed"]=="completed_receipt_requires_review";checks+=1
+            assert recover["batch-no-call"]=="interrupted_requeued";checks+=1
+            with admin.transaction():
+                assert admin.execute("SELECT status,next_due_at,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id='proc-rollback'").fetchone()[:]==("result_review",None,1);checks+=1
+                assert admin.execute("SELECT status,last_error FROM p3_prospect.crm_procurement_research WHERE customer_id='batch-completed'").fetchone()[:]==("result_review","completed_receipt_requires_review:fixture-receipt");checks+=1
+                assert admin.execute("SELECT status,next_due_at,attempt_count FROM p3_prospect.crm_procurement_research WHERE customer_id='batch-no-call'").fetchone()[:]==("deferred",STAMP,1);checks+=1
+                assert admin.execute("SELECT last_error,next_due_at FROM p3_prospect.crm_procurement_research WHERE customer_id='batch-reserved'").fetchone()[:]==("manual_reservation_removed",STAMP);checks+=1
+                assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE field='procurement_research_recovery'").fetchone()[0]>=3;checks+=1
+            out=batch()
+            assert out["results"][0]["customer_id"]=="batch-auto" and out["results"][0]["action"]=="done",out;checks+=1
+            assert not out["startup_recovery"] and out["released_reservations"]==0;checks+=1
+            assert batch()["results"][0]["action"]=="idle";checks+=1
+            with pool.transaction(read_only=True) as c:
+                from approval_repository import PostgresApprovalRepository
+                store=PostgresApprovalRepository(c)
+                try:store.lock()
+                except PermissionError:checks+=1
+                else:raise AssertionError("Procurement capacity projection acquired approval lock")
+            with pool.transaction() as c:
+                try:PostgresApprovalRepository(c)
+                except PermissionError:checks+=1
+                else:raise AssertionError("Procurement capacity projection accepted write transaction")
+            with admin.transaction():
+                admin.execute("DELETE FROM p3_prospect.provider_call_audit WHERE id IN ('batch-audit-completed','batch-audit-no-call')")
             with admin.transaction():
                 admin.execute("REVOKE SELECT (payload) ON p3_prospect.approval_runtime_config FROM p3_procurement_admission")
             try:preflight_isolated(pool)
