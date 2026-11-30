@@ -833,24 +833,26 @@ def reconcile_pending(conn, *, today: date | None = None,
                 and conn.execute("""SELECT 1 FROM change_log
                     WHERE entity='lanjing_generic_draft_reviews' AND entity_id=?
                       AND field='generation_result'
-                      AND new_value='ai_generation_failed_qev_uncertain'
+                      AND (new_value='ai_generation_failed_qev_uncertain'
+                           OR new_value LIKE 'ai_generation_failed_procurement_first:%')
                       AND substr(changed_at,1,10)=?
                     LIMIT 1""",(mail["id"],today.isoformat())).fetchone()
                 and not conn.execute("""SELECT 1 FROM change_log
                     WHERE entity='lanjing_generic_draft_reviews' AND entity_id=?
                       AND field='generation_attempts'
-                      AND reason='QEV rejected before Writer; correct false generation charge'
+                      AND reason IN ('QEV rejected before Writer; correct false generation charge',
+                                     'Pre-Writer admission rejected; correct false generation charge')
                     LIMIT 1""",(mail["id"],)).fetchone()):
             conn.execute("""UPDATE lanjing_generic_draft_reviews
                 SET generation_attempts=0,generation_last_date=NULL,
-                    reason='prewrite_dependency:qev_uncertain'
+                    reason='prewrite_dependency:admission_recheck'
                 WHERE email_id=? AND generation_attempts=1""",(mail["id"],))
             SV.log_change(conn,"lanjing_generic_draft_reviews",mail["id"],
                           "generation_attempts",1,0,actor="lanjing_generic_review_worker",
-                          reason="QEV rejected before Writer; correct false generation charge")
+                          reason="Pre-Writer admission rejected; correct false generation charge")
             state["generation_attempts"]=0
             state["generation_last_date"]=None
-            state["reason"]="prewrite_dependency:qev_uncertain"
+            state["reason"]="prewrite_dependency:admission_recheck"
         next_state=("ready_for_replacement" if eligible_replacement else
                     "ready_for_fallback_rewrite" if fallback_ready else "research")
         conn.execute(
@@ -865,7 +867,8 @@ def reconcile_pending(conn, *, today: date | None = None,
              ("named_affiliation_not_verified" if decision["decision"]==
               "review_named_replacement" else
               "deadline_no_completed_research:"+ (current_status or "not_executed") if terminal and attempts==0 else
-              "research_outcome_pending:"+ (current_status or "not_executed") if terminal else
+              (state["reason"] if str(state.get("reason") or "").startswith("prewrite_dependency:") else
+              "research_outcome_pending:"+ (current_status or "not_executed")) if terminal else
               "bounded_contact_research"),
              now_str(),mail["id"]))
         held.append(mail["id"])
@@ -894,6 +897,25 @@ def _record_prewrite_dependency(conn,review,reason,day,*,risk_reason=None):
                       "prewrite_dependency",review.get("reason"),marker,
                       actor="lanjing_generic_review_worker",
                       evidence={"risk_reason":risk_reason,"provider_called":False})
+    if reason in ("procurement_first:coverage_or_contact_review","qev_uncertain"):
+        # A terminal result without enough coverage, or a route with missing
+        # exact-address proof, needs fresh contact evidence rather than copy.
+        # Reopen once per held draft; never reset research or paid QEV counts.
+        count=_completed_ai_research_count(conn,review["customer_id"],review["started_at"])
+        if count<RESEARCH_ATTEMPT_LIMIT and not conn.execute(
+                """SELECT 1 FROM change_log WHERE entity='lanjing_generic_draft_reviews'
+                   AND entity_id=? AND field='dependency_research_reopened' LIMIT 1""",
+                (review["email_id"],)).fetchone():
+            stamp=now_str()
+            changed=conn.execute("""UPDATE crm_procurement_research SET
+                status='retry',next_due_at=?,updated_at=?
+                WHERE customer_id=? AND status='done_no_buyer' AND attempt_count<3""",
+                (stamp,stamp,review["customer_id"])).rowcount
+            if changed:
+                SV.log_change(conn,"lanjing_generic_draft_reviews",review["email_id"],
+                              "dependency_research_reopened",None,reason,
+                              actor="lanjing_generic_review_worker",
+                              evidence={"completed_receipts":count,"paid_qev_recheck":False})
     conn.commit()
 
 
@@ -1005,6 +1027,16 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
                                     risk_reason=gate.get("risk_reason"))
         return {"created":False,"reason":reason,"provider_called":False,
                 "original_unchanged":True}
+    # Preserve the authoritative procurement-first admission, including
+    # source coverage and optimal route, without spending a Writer slot.
+    if fallback:
+        import prospect_procurement_first_v3 as STAGE
+        admission=STAGE.admission(conn,customer["id"],contact)
+        if not admission["allowed"]:
+            reason=str(admission.get("reason") or "procurement_first:review")
+            _record_prewrite_dependency(conn,review,reason,day)
+            return {"created":False,"reason":reason,"provider_called":False,
+                    "original_unchanged":True}
     diagnostics={}
     # The existing AI copy service does its own historical-context and product
     # truth checks. A callback is provided only for synthetic test fixtures.
@@ -1017,7 +1049,7 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
     except Exception as exc:
         subject=body=None
         origin="provider_exception_"+type(exc).__name__
-    if str(origin or "").startswith("qev_"):
+    if str(origin or "").startswith(("qev_","procurement_first:","pre_provider_")) or origin in ("business_evidence_review","provider_quota_wait","provider_unavailable"):
         _record_prewrite_dependency(conn,review,str(origin),day)
         return {"created":False,"reason":origin,"provider_called":False,
                 "original_unchanged":True}

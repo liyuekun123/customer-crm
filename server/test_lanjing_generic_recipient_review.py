@@ -409,6 +409,12 @@ class GenericMailboxReviewTests(unittest.TestCase):
             self.assertFalse(q["provider_called"])
             self.assertEqual(self.conn.execute("SELECT generation_attempts FROM lanjing_generic_draft_reviews").fetchone()[0],0)
             author.assert_not_called()
+            with mock.patch("prospect_procurement_first_v3.admission",return_value={
+                    "allowed":False,"reason":"procurement_first:coverage_or_contact_review"}):
+                dep=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
+            self.assertFalse(dep["provider_called"])
+            self.assertEqual(self.conn.execute("SELECT generation_attempts FROM lanjing_generic_draft_reviews").fetchone()[0],0)
+            author.assert_not_called()
             import approval_budget_service as BUDGET
             with mock.patch.object(BUDGET,"require_slot",side_effect=BUDGET.ApprovalBudgetExceeded("email",{"block_reason":"email_pending_approval_cap"})):
                 lost_slot=REVIEW.replace_one(self.conn,"EML-SYN-R",day=date(2026,11,26),author=author)
@@ -461,6 +467,28 @@ class GenericMailboxReviewTests(unittest.TestCase):
         self.assertEqual(second["released"],[])
         self.assertEqual(self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0],first)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM change_log WHERE entity='crm_procurement_research' AND field='status'").fetchone()[0],1)
+
+    def test_dependency_reopens_research_once_without_count_reset(self):
+        import lanjing_procurement_contact_research_service as PROC
+        PROC.ensure_schema(self.conn)
+        self.add_contact("CON-INFO","info@polymer.example")
+        self.add_review_draft()
+        REVIEW.reconcile_pending(self.conn,today=date(2026,11,23))
+        self.conn.execute("""INSERT INTO crm_procurement_research
+            (customer_id,version,status,attempt_count,next_due_at,created_at,updated_at)
+            VALUES('CUS-SYN-R','test','done_no_buyer',1,'2026-12-25','2026-11-23','2026-11-25')""")
+        with mock.patch.object(REVIEW,"_completed_ai_research_count",return_value=1):
+            REVIEW.reconcile_pending(self.conn,today=date(2026,11,26))
+            review=dict(self.conn.execute("SELECT * FROM lanjing_generic_draft_reviews").fetchone())
+            REVIEW._record_prewrite_dependency(self.conn,review,"procurement_first:coverage_or_contact_review",date(2026,11,26))
+            result=self.conn.execute("SELECT status,attempt_count FROM crm_procurement_research").fetchone()
+            self.assertEqual(tuple(result),("retry",1))
+            self.conn.execute("UPDATE crm_procurement_research SET status='done_no_buyer',next_due_at='2099-01-01'")
+            REVIEW._record_prewrite_dependency(self.conn,review,"procurement_first:coverage_or_contact_review",date(2026,11,26))
+            self.assertEqual(self.conn.execute("SELECT next_due_at FROM crm_procurement_research").fetchone()[0],"2099-01-01")
+        self.assertEqual(self.conn.execute("SELECT generation_attempts FROM lanjing_generic_draft_reviews").fetchone()[0],0)
+        self.assertTrue(self.conn.execute("SELECT review_held_at FROM email_outbox").fetchone()[0])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM change_log WHERE field='dependency_research_reopened'").fetchone()[0],1)
 
     def test_completed_receipt_with_deferred_or_failed_outcome_stays_held(self):
         self.add_contact("CON-INFO","info@polymer.example")
