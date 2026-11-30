@@ -7,6 +7,7 @@ checks and a field-level audit. No arbitrary SQL or cross-employee writes.
 from __future__ import annotations
 import re
 import sqlite3
+import time
 import sqlite_connection_policy as SQLITE
 import datetime as dt
 import hashlib
@@ -72,15 +73,31 @@ def _active_owner(conn, uid, customer_id):
         raise HTTPException(403,"此客户归属其他员工；可查看但不可修改")
 
 
-def _tx(database:Path,work):
-    with closing(SQLITE.open_connection(database,mode="rw",timeout=10,rows=True,foreign_keys=True)) as conn:
+def _tx(database:Path,work,*,lock_wait=10):
+    # Only the initial reservation may be retried. Once business work begins
+    # it is executed exactly once; never replay a body or ambiguous commit.
+    deadline=time.monotonic()+lock_wait
+    with closing(SQLITE.open_connection(database,mode="rw",timeout=min(2,lock_wait),rows=True,foreign_keys=True)) as conn:
+        while True:
+            try:
+                SQLITE.begin_write(conn)
+                break
+            except sqlite3.OperationalError as exc:
+                if not SQLITE.is_lock_conflict(exc) or conn.in_transaction:
+                    raise
+                if time.monotonic()>=deadline:
+                    raise HTTPException(503,"数据库正在处理其他任务，未保存本次修改，请稍后重试",
+                                        headers={"Retry-After":"3"}) from exc
+                time.sleep(min(0.15,max(0,deadline-time.monotonic())))
         try:
-            SQLITE.begin_write(conn)
             result=work(conn)
             conn.commit()
             return result
-        except Exception:
+        except Exception as exc:
             conn.rollback()
+            if SQLITE.is_lock_conflict(exc):
+                raise HTTPException(503,"数据库繁忙，本次修改未完成，请刷新后重试",
+                                    headers={"Retry-After":"3"}) from exc
             raise
 
 def quick_customer(database:Path,uid:str,payload:INTAKE.Lead):

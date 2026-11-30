@@ -87,6 +87,11 @@ def restore(conn,email_id,receipt):
                  "prior_approved_content_hash":old["approved_content_hash"],
                  "original_send_at_beijing":old["send_at_beijing"],
                  "prior_failed_presend":True})
+    # The old appointment has expired. Do not advertise its local-time
+    # projection or retain manual scheduling authority on the replacement.
+    for key in ("planned_client_local","local_send_reason","owner_manual_send_time"):
+        meta.pop(key,None)
+    meta["dispatch_authorized"]=False
     fields=COPY.FIELDS+("sales_owner_user_id","mailbox_account_id",
         "sender_identity_hash","signature_snapshot_hash","created_by_user_id")
     candidate={k:old.get(k) for k in fields}
