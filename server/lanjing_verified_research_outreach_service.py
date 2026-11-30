@@ -514,7 +514,7 @@ def _intake_sellable_offer_hints(conn, customer, catalog,*,repository=None):
     return result
 
 
-def _exhibition_card_business_hints(conn,customer):
+def _exhibition_card_business_hints(conn,customer,*,repository=None):
     """Curate owner-supplied handwritten company context, not buyer facts.
 
     The raw imported transcript mixes contact details, operational metadata,
@@ -525,7 +525,7 @@ def _exhibition_card_business_hints(conn,customer):
     if not callable(getattr(conn,"execute",None)):
         return []
     try:
-        rows=conn.execute(
+        rows=repository.card_business_notes(customer["id"]) if repository else conn.execute(
             """SELECT notes FROM crm_customer_intake
                WHERE customer_id=? AND status='created_hold'
                ORDER BY created_at DESC LIMIT 5""",

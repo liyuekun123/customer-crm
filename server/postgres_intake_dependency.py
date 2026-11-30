@@ -13,7 +13,7 @@ import lanjing_intake_dependency_recovery as D
 import customer_intake as INTAKE
 
 ROLE=IntakeDependencyEvidence.role
-CUSTOMER=",".join(dict.fromkeys((PROJECTIONS["customers"]+",profile_md,updated_at").split(",")))
+CUSTOMER=",".join(dict.fromkeys((PROJECTIONS["customers"]+",profile_md,updated_at,norm_name").split(",")))
 CONTACT=",".join(dict.fromkeys((PROJECTIONS["contacts"]+",phone,wechat,is_primary").split(",")))
 PROGRESS_FIELDS={"intake_progress_customer":CUSTOMER,"intake_progress_link":"created_at,source,official_contact_email,official_contact_url","intake_progress_job":"id,status,attempts,due_at,last_error,result_json,updated_at"}
 PROGRESS_KEYS=frozenset(k for k in QUERIES if k.startswith("intake_progress_"))
@@ -23,7 +23,7 @@ GRANTS.update({
     "customers":{"SELECT":CUSTOMER},
     "contacts":{"SELECT":CONTACT},
     "events":{"SELECT":"bounce_addr"},
-    "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"stage,last_error,contact_id,next_attempt_at,updated_at,outbox_id","INSERT":"customer_id,stage,next_attempt_at,updated_at"},
+    "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"stage,last_error,contact_id,next_attempt_at,updated_at,outbox_id,attempts","INSERT":"customer_id,stage,next_attempt_at,updated_at"},
     "crm_intake_research_jobs":{"SELECT":"id,customer_id,created_at,status,attempts,due_at,last_error,result_json,updated_at","UPDATE":"status,due_at,last_error,updated_at"},
     "crm_qev_verifications":{"SELECT":None,"INSERT":"email,status,next_due_at,updated_at,reason,checked_at","UPDATE":"status,next_due_at,updated_at,reason,checked_at"},
     "crm_qev_api_audit":{"SELECT":"id,email,requested_at,result,reason,status_code"},
@@ -41,6 +41,12 @@ GRANTS["crm_users"]={"SELECT":"id,display_name,role,status"}
 for _table,_cols in (("email_outbox","customer_id,approval_status,status,sales_owner_user_id,review_held_at"),
                      ("whatsapp_outbox","customer_id,approval_status,status")):
     GRANTS[_table]={"SELECT":",".join(dict.fromkeys((GRANTS.get(_table,{}).get("SELECT","")+","+_cols).strip(",").split(",")))}
+from postgres_recovery_history import READS as HISTORY_READS
+for _table,_cols in HISTORY_READS.items():
+    GRANTS[_table]={"SELECT":",".join(dict.fromkeys((GRANTS.get(_table,{}).get("SELECT","")+","+_cols).strip(",").split(",")))}
+for _table,_cols in (("events","customer_id,direction,event_type"),("email_outbox","created_at"),
+                     ("whatsapp_outbox","sent_event_id,extension_status")):
+    GRANTS[_table]["SELECT"]=",".join(dict.fromkeys((GRANTS[_table]["SELECT"]+","+_cols).split(",")))
 GRANTS["change_log"]["SELECT"]+=",old_value"
 GRANTS["change_log"]["INSERT"]="entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"
 
@@ -161,13 +167,86 @@ class IntakePort(PromotionRepository):
         if self.only_customer is not None:sql+=" AND j.customer_id=%s";args+=(self.only_customer,)
         return self._read(sql+' ORDER BY j.updated_at NULLS FIRST,j.customer_id COLLATE "C"',*args).fetchall()
 
-    def entry(self,cid):
+    def entry(self,cid,*,manually_authorized=False):
+        if manually_authorized:
+            row=self._read("SELECT "+",".join("c."+x for x in CUSTOMER.split(","))+""",i.created_at AS intake_created_at
+                FROM customers c JOIN crm_customer_intake i ON i.customer_id=c.id AND i.status='created_hold'
+                WHERE c.id=%s AND c.excluded=0 AND c.status='待开发' AND COALESCE(c.exclude_reason,'')=''
+                AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                ORDER BY i.created_at NULLS FIRST LIMIT 1""",cid).fetchone()
+            return dict(row) if row else None
         row=self._read("SELECT "+",".join("c."+x for x in CUSTOMER.split(","))+""",i.created_at AS intake_created_at
             FROM customers c JOIN crm_customer_intake i ON i.customer_id=c.id AND i.status='created_hold'
             WHERE c.id=%s AND c.excluded=1 AND c.status='待背调' AND c.exclude_reason=%s
             AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
             ORDER BY i.created_at NULLS FIRST LIMIT 1""",cid,INTAKE.HOLD).fetchone()
         return dict(row) if row else None
+
+    def _relation(self,table):
+        if table not in HISTORY_READS:raise ValueError("Unexpected Intake history relation")
+        row=self._read("""SELECT n.nspname,c.relkind FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE c.oid=pg_catalog.to_regclass(%s)""",table).fetchone()
+        if not row or tuple(row)!=("p3_prospect","r"):raise PermissionError("Missing Intake history relation")
+
+    def history_store(self):
+        from postgres_recovery_history import HistoryPort
+        return HistoryPort(self)
+
+    def card_business_notes(self,cid):
+        return self._read("""SELECT notes FROM crm_customer_intake WHERE customer_id=%s AND status='created_hold'
+            ORDER BY created_at DESC NULLS LAST LIMIT 5""",cid).fetchall()
+
+    def trial_duplicate(self,customer):
+        return self._read("""SELECT id FROM customers WHERE id<>%s AND COALESCE(merged_into,'')=''
+            AND (lower(trim(coalesce(domain,'')))=lower(trim(%s))
+            OR (COALESCE(norm_name,'')<>'' AND norm_name=%s)) LIMIT 2""",
+            customer["id"],customer.get("domain"),customer.get("norm_name") or "").fetchall()
+
+    def trial_shared_recipient(self,cid,email):
+        return self._read("""SELECT 1 FROM contacts ct JOIN customers cu ON cu.id=ct.customer_id
+            WHERE ct.customer_id<>%s AND lower(trim(ct.email))=lower(trim(%s))
+            AND COALESCE(cu.merged_into,'')='' LIMIT 1""",cid,email).fetchone()
+
+    def has_touch(self,cid):
+        from approval_evidence_repository import TOUCH
+        for stmt in TOUCH:
+            sql,args=stmt.bind({"cid":cid},dialect="postgresql")
+            self.identity._check()
+            if self.conn.execute(sql,args).fetchone():return True
+        return False
+
+    def trial_active_draft(self,cid):
+        r=self._read("""SELECT id,status FROM email_outbox WHERE customer_id=%s AND status NOT IN
+            ('sent','sent_archive_failed','cancelled') AND NOT (status='failed' AND smtp_status='preflight_refused'
+              AND delivery_status='blocked_before_smtp' AND sent_at IS NULL AND smtp_message_id IS NULL)
+            ORDER BY created_at DESC NULLS LAST LIMIT 1""",cid).fetchone()
+        return dict(r) if r else None
+
+    def trial_other_draft(self,cid,eid):
+        return self._read("""SELECT 1 FROM email_outbox WHERE customer_id=%s AND id<>%s AND status NOT IN
+            ('sent','sent_archive_failed','cancelled') AND NOT (status='failed' AND smtp_status='preflight_refused'
+              AND delivery_status='blocked_before_smtp' AND sent_at IS NULL AND smtp_message_id IS NULL) LIMIT 1""",cid,eid).fetchone()
+
+    def trial_pending_whatsapp(self,cid):
+        return bool(self._read("SELECT 1 FROM whatsapp_outbox WHERE customer_id=%s AND status NOT IN ('sent','cancelled') LIMIT 1",cid).fetchone())
+
+    def trial_mx_pass(self,contact,cid,pending,note,stamp):
+        from lanjing_intake_trial_service import CARD_IMPORT_AUDITS,IMPORT_DNC_REPAIR_REASON,SOURCE_CLEAR_ACTOR,SOURCE_CLEAR_REASON
+        return self._read("SELECT verify_intake_trial_mx(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            contact["id"],cid,pending,note,stamp,int(bool(contact.get("_original_first"))),
+            list(CARD_IMPORT_AUDITS),IMPORT_DNC_REPAIR_REASON,[SOURCE_CLEAR_ACTOR,SOURCE_CLEAR_REASON]).fetchone()[0]
+
+    def trial_mx_invalid(self,cid,ct,outcome):
+        return self._read("SELECT invalidate_intake_trial_mx(%s,%s,%s)",cid,ct,outcome).fetchone()[0]
+
+    def trial_mx_attempt(self,cid):
+        return self._read("UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=%s",cid).rowcount
+
+    def trial_audit(self,record):
+        if (record["entity"],record["field"])!=("contacts","verify_result") or record["actor"] not in ("lanjing_parallel_person_verifier","lanjing_research_verifier"):
+            raise ValueError("Unexpected Intake trial audit")
+        return super().audit_row(record)
 
     def has_outbox(self,cid):
         return self._read("SELECT 1 FROM email_outbox WHERE customer_id=%s LIMIT 1",cid).fetchone()

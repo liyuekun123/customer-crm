@@ -676,6 +676,43 @@ def run(admin,root,source):
                               AND l.field IN ('is_do_not_send','verify_result','email')
                               AND l.actor NOT IN ('lanjing_legacy_card_sync','lanjing_contact_dnd_reclass_v1','system','agent'));
                         GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed; END""","p3_intake_history_guard",(IR_RESULT_ROLE,))
+                    # Reuse existing private contact guard; preserve original MX
+                    # SQL predicates, no direct contact write for the Intake role.
+                    admin.execute("GRANT SELECT(reason,old_value,new_value) ON p3_prospect.change_log TO p3_intake_history_guard")
+                    definer(admin,SCHEMA,"verify_intake_trial_mx","ct text,cid text,pending text,note text,stamp text,original integer,imports text[],repair text,clear_rule text[]","integer","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_intake_dependency' OR current_setting('transaction_read_only') <> 'off'
+                           THEN RAISE EXCEPTION 'invalid trial verification role' USING ERRCODE='42501'; END IF;
+                        UPDATE contacts SET verify_result='通过',email_mx=1,verified_at=stamp,is_do_not_send=0,verify_note=note
+                        WHERE id=ct AND customer_id=cid AND verify_result='待核验'
+                          AND is_do_not_send IN (0,1) AND verify_note=pending
+                          AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.source_primary='Customer Intake'
+                              AND COALESCE(c.merged_into,'')=''
+                              AND ((c.excluded=1 AND c.status='待背调') OR (c.excluded=0 AND c.status='待开发')))
+                          AND NOT EXISTS(SELECT 1 FROM change_log
+                            WHERE entity='contacts' AND entity_id=ct
+                            AND field IN ('is_do_not_send','verify_result','email')
+                            AND actor NOT IN ('lanjing_research_verifier','lanjing_parallel_person_verifier',
+                              'lanjing_legacy_card_sync','lanjing_contact_dnd_reclass_v1','system','agent',
+                              'lanjing_legacy_referral_worker','lanjing_intake_trial_worker')
+                            AND NOT (original=1 AND actor='web' AND reason=ANY(imports))
+                            AND NOT (actor='web' AND field='is_do_not_send' AND reason=ANY(imports)
+                              AND EXISTS(SELECT 1 FROM change_log fix WHERE fix.entity='contacts'
+                                AND fix.entity_id=change_log.entity_id AND fix.field='is_do_not_send'
+                                AND fix.actor='lanjing_intake_trial_worker' AND fix.reason=repair
+                                AND fix.old_value='1' AND fix.new_value='0') AND contacts.is_do_not_send=0)
+                            AND NOT (original=1 AND actor=clear_rule[1] AND field='is_do_not_send'
+                                AND new_value='0' AND reason=clear_rule[2]));
+                        GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed; END""","p3_intake_history_guard",(INTAKE_ROLE,))
+                    definer(admin,SCHEMA,"invalidate_intake_trial_mx","cid text,ct text,outcome text","integer","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_intake_dependency' OR current_setting('transaction_read_only') <> 'off'
+                           OR outcome NOT IN ('无MX','语法非法') THEN RAISE EXCEPTION 'invalid trial verification role or result' USING ERRCODE='42501'; END IF;
+                        UPDATE contacts SET verify_result=outcome,email_mx=0
+                        WHERE id=ct AND customer_id=cid AND verify_result='待核验' AND is_do_not_send IN (0,1)
+                          AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.source_primary='Customer Intake'
+                            AND COALESCE(c.merged_into,'')='' AND ((c.excluded=1 AND c.status='待背调') OR (c.excluded=0 AND c.status='待开发')));
+                        GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed; END""","p3_intake_history_guard",(INTAKE_ROLE,))
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
                     install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE,intake_result_grantee=IR_RESULT_ROLE)
@@ -1066,7 +1103,141 @@ def run(admin,root,source):
                                 both("DELETE FROM crm_customer_intake WHERE customer_id LIKE ?",(prefix+"%",))
                                 both("DELETE FROM customers WHERE id LIKE ?",(prefix+"%",))
                             check_trial_sql()
-                            for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_trial_jobs SET attempts=0"):
+                            def check_trial_mx():
+                                nonlocal checks
+                                import lanjing_intake_trial_service as TRIAL
+                                from postgres_writer_consistency import acquire as fact_fence
+                                pending=TRIAL.CONTACT.PENDING_VERIFY_NOTE
+                                # Use the same original selected official contact and
+                                # explicitly simulated check in both engines.
+                                def reset(note=pending,dnc=1):
+                                    both("DELETE FROM change_log WHERE entity='contacts' AND entity_id=?",(ct,))
+                                    both("UPDATE contacts SET verify_result='待核验',verify_note=?,email_mx=NULL,verified_at=NULL,is_do_not_send=? WHERE id=?",(note,dnc,ct))
+                                    both("UPDATE crm_intake_trial_jobs SET stage='pending',last_error=NULL,attempts=2,next_attempt_at=?,updated_at=? WHERE customer_id=?",(STAMP,STAMP,label))
+                                def compare(response,personal=False,original=False):
+                                    nonlocal checks
+                                    with patch.object(TRIAL,"now_str",return_value=STAMP),patch.object(TRIAL,"_time",return_value=datetime.fromisoformat(STAMP)):
+                                        with intake_pool.transaction() as c:
+                                            fact_fence(c);port=IntakePort(c,intents)
+                                            pc=dict(port.contact(label,ct));pc.update(_personal_priority=personal,_original_first=original)
+                                            pg,pr=TRIAL._verify_trial_mx(c,label,pc,card_first=original,check_fn=lambda *_a,**_kw:response,repository=port)
+                                        sc=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone());sc.update(_personal_priority=personal,_original_first=original)
+                                        sq,sr=TRIAL._verify_trial_mx(local,label,sc,card_first=original,check_fn=lambda *_a,**_kw:response)
+                                        local.commit()
+                                        assert pr==sr,(pr,sr);checks+=1
+                                        with admin.transaction():
+                                            fields="verify_result,verify_note,email_mx,verified_at,is_do_not_send"
+                                            r=tuple(admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE id=%s",(ct,)).fetchone())
+                                            assert r==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE id=?",(ct,)).fetchone());checks+=1
+                                            fields="stage,last_error,attempts,contact_id,next_attempt_at,updated_at"
+                                            j=tuple(admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_trial_jobs WHERE customer_id=%s",(label,)).fetchone())
+                                            assert j==tuple(local.execute("SELECT "+fields+" FROM crm_intake_trial_jobs WHERE customer_id=?",(label,)).fetchone());checks+=1
+                                            fields="field,old_value,new_value,actor,reason"
+                                            assert [tuple(x) for x in admin.execute("SELECT "+fields+" FROM p3_prospect.change_log WHERE entity='contacts' AND entity_id=%s ORDER BY id",(ct,))]==[tuple(x) for x in local.execute("SELECT "+fields+" FROM change_log WHERE entity='contacts' AND entity_id=? ORDER BY id",(ct,))];checks+=1
+                                        return r,j,pr
+                                reset()
+                                r,j,pr=compare({"mx_status":"ok","result":"通过"})
+                                assert r[0]=="通过" and r[2:]==(1,STAMP,0) and pr is None;checks+=1
+                                reset()
+                                r,j,pr=compare({"mx_status":"none","result":"无MX"})
+                                assert r[0]=="无MX" and r[2]==0 and r[4]==1 and j[1:3]==("official_email_invalid",2);checks+=1
+                                reset()
+                                r,j,pr=compare({"mx_status":"error","result":"unknown"})
+                                assert r[0]=="待核验" and r[4]==1 and j[1:3]==("mx_lookup_temporarily_unavailable",3);checks+=1
+                                reset()
+                                both("INSERT INTO change_log(entity,entity_id,field,actor,reason,changed_at) VALUES('contacts',?,'is_do_not_send','web','operator restriction',?)",(ct,STAMP))
+                                r,j,pr=compare({"mx_status":"ok","result":"通过"})
+                                assert r[0]=="待核验" and r[4]==1 and pr["reason"]=="recipient_state_changed";checks+=1
+                                reset(TRIAL.CARD_PENDING_NOTE)
+                                both("INSERT INTO change_log(entity,entity_id,field,actor,reason,changed_at) VALUES('contacts',?,'is_do_not_send','web',?,?)",(ct,TRIAL.CARD_IMPORT_AUDIT,STAMP))
+                                r,j,pr=compare({"mx_status":"ok","result":"通过"},personal=True,original=True)
+                                assert r[0]=="通过" and r[4]==0 and "名片个人邮箱" in r[1];checks+=1
+                                reset()
+                                with patch.object(IntakePort,"trial_audit",side_effect=RuntimeError("fixture MX audit rollback")):
+                                    try:
+                                        with intake_pool.transaction() as c:
+                                            fact_fence(c);port=IntakePort(c,intents)
+                                            TRIAL._verify_trial_mx(c,label,dict(port.contact(label,ct)),card_first=False,check_fn=lambda *_a,**_kw:{"mx_status":"ok","result":"通过"},repository=port)
+                                    except RuntimeError as exc:assert str(exc)=="fixture MX audit rollback";checks+=1
+                                    else:raise AssertionError("MX audit failure committed")
+                                with admin.transaction():
+                                    assert tuple(admin.execute("SELECT verify_result,is_do_not_send FROM p3_prospect.contacts WHERE id=%s",(ct,)).fetchone())==("待核验",1);checks+=1
+                                    assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(label,)).fetchone();checks+=1
+                                both("UPDATE contacts SET verify_result='通过',email_mx=1,verified_at=?,is_do_not_send=0 WHERE id=?",(STAMP,ct))
+                            check_trial_mx()
+                            def check_trial_hard_limits():
+                                nonlocal checks
+                                import lanjing_intake_trial_service as TRIAL
+                                clean_host="trial-hard-fixture.com"
+                                saved=dict(local.execute("SELECT * FROM customers WHERE id=?",(label,)).fetchone())
+                                saved_contact=dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone())
+                                both("UPDATE customers SET domain=?,country='Turkey',norm_name='trial-hard-fixture',notes=NULL WHERE id=?",(clean_host,label))
+                                recipient="buyer@"+clean_host
+                                both("UPDATE contacts SET email=?,source=?,verify_result='通过',email_mx=1,verified_at=?,is_do_not_send=0 WHERE id=?",(recipient,"Agent官网研究:https://"+clean_host+"/contact",STAMP,ct))
+                                empty={"restrictions":[],"historical_only":{},"evidence":[],"contacts":[]}
+                                def compare(history=empty,ignore=None):
+                                    nonlocal checks
+                                    with intake_pool.transaction(read_only=True) as c:
+                                        port=IntakePort(c,intents)
+                                        pc=TRIAL._entry(c,label,repository=port)
+                                        got=TRIAL._hard_errors(c,pc,dict(port.contact(label,ct)),history,ignore_active_email_id=ignore,repository=port)
+                                    sc=TRIAL._entry(local,label)
+                                    want=TRIAL._hard_errors(local,sc,dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone()),history,ignore_active_email_id=ignore)
+                                    assert got==want,(got,want);checks+=1
+                                    return got
+                                assert compare()==[];checks+=1
+                                assert any(x.startswith("历史收件人限制：") for x in compare({**empty,"restrictions":[{"severity":"hard_block","channel":"email","address":recipient,"evidence_ref":"fixture-hard"}]}));checks+=1
+                                both("INSERT INTO customers(id,name,domain,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES('trial-hard-other','Fixture duplicate',?,'usr_recovery_fixture','Customer Intake','待背调',1,?)",(clean_host,INTAKE.HOLD))
+                                both("INSERT INTO contacts(id,customer_id,email,source) VALUES('trial-hard-other-contact','trial-hard-other',?,'fixture')",(recipient,))
+                                r=compare()
+                                assert "duplicate_company" in r and "recipient_shared_with_another_company" in r;checks+=1
+                                both("DELETE FROM contacts WHERE id='trial-hard-other-contact'")
+                                both("DELETE FROM customers WHERE id='trial-hard-other'")
+                                both("INSERT INTO events(id,customer_id,direction,event_type,channel) VALUES('trial-hard-reply',?,'in','客户回复','email')",(label,))
+                                assert "already_contacted_or_replied" in compare();checks+=1
+                                both("DELETE FROM activity_attribution WHERE event_id='trial-hard-reply'")
+                                both("DELETE FROM events WHERE id='trial-hard-reply'")
+                                both("INSERT INTO events(id,customer_id,direction,event_type,channel) VALUES('trial-hard-sent',?,'out','fixture','email')",(label,))
+                                assert "already_contacted_or_replied" in compare();checks+=1
+                                both("DELETE FROM activity_attribution WHERE event_id='trial-hard-sent'")
+                                both("DELETE FROM events WHERE id='trial-hard-sent'")
+                                both("INSERT INTO email_outbox(id,customer_id,to_addr,status,approval_status,created_at) VALUES('trial-hard-draft',?,?,'draft','awaiting_approval',?)",(label,recipient,STAMP))
+                                assert "existing_active_message" in compare();checks+=1
+                                assert "existing_active_message" not in compare(ignore="trial-hard-draft");checks+=1
+                                both("INSERT INTO email_outbox(id,customer_id,to_addr,status,approval_status,created_at) VALUES('trial-hard-other-draft',?,?,'draft','awaiting_approval','2020-01-01 00:00:00')",(label,recipient))
+                                assert "existing_active_message" in compare(ignore="trial-hard-draft");checks+=1
+                                both("DELETE FROM email_outbox WHERE id='trial-hard-other-draft'")
+                                both("UPDATE email_outbox SET status='failed',smtp_status='preflight_refused',delivery_status='blocked_before_smtp' WHERE id='trial-hard-draft'")
+                                assert "existing_active_message" not in compare();checks+=1
+                                both("DELETE FROM email_outbox WHERE id='trial-hard-draft'")
+                                both("INSERT INTO whatsapp_outbox(id,customer_id,status,recipient_name,phone_e164,message,send_at_beijing,content_hash) VALUES('trial-hard-wa',?,'draft','Fixture','+10000000000','Fixture','2026-11-29','fixture')",(label,))
+                                assert "existing_active_message" in compare();checks+=1
+                                both("DELETE FROM whatsapp_outbox WHERE id='trial-hard-wa'")
+                                both("UPDATE customers SET notes='do not contact' WHERE id=?",(label,))
+                                assert "explicit_opt_out_in_notes" in compare();checks+=1
+                                both("UPDATE customers SET notes=NULL WHERE id=?",(label,))
+                                both("UPDATE contacts SET is_do_not_send=1 WHERE id=?",(ct,))
+                                assert "official_email_mx_not_verified" in compare();checks+=1
+                                both("UPDATE contacts SET is_do_not_send=0 WHERE id=?",(ct,))
+                                # Original manual entry criteria (held customer is not released).
+                                with intake_pool.transaction(read_only=True) as c:
+                                    port=IntakePort(c,intents)
+                                    assert TRIAL._entry(c,label,manually_authorized=True,repository=port) is None and TRIAL._entry(local,label,manually_authorized=True) is None;checks+=1
+                                both("UPDATE customers SET excluded=0,status='待开发',exclude_reason=NULL WHERE id=?",(label,))
+                                with intake_pool.transaction(read_only=True) as c:
+                                    port=IntakePort(c,intents)
+                                    pg=TRIAL._entry(c,label,manually_authorized=True,repository=port)
+                                    sq=TRIAL._entry(local,label,manually_authorized=True)
+                                    assert pg and sq and all(pg[k]==sq[k] for k in pg);checks+=1
+                                    assert TRIAL._entry(c,label,repository=port) is None and TRIAL._entry(local,label) is None;checks+=1
+                                with admin.transaction():
+                                    admin.execute("INSERT INTO p3_prospect.lanjing_human_account_decisions(customer_id,decision,actor,reason) VALUES(%s,'exclude','fixture-admin','synthetic fixture cleanup')",(label,))
+                                both("UPDATE customers SET excluded=1,status='待背调',exclude_reason=?,domain=?,country=?,norm_name=?,notes=? WHERE id=?",(INTAKE.HOLD,saved["domain"],saved["country"],saved["norm_name"],saved["notes"],label))
+                                with admin.transaction():
+                                    admin.execute("DELETE FROM p3_prospect.lanjing_human_account_decisions WHERE customer_id=%s",(label,))
+                                both("UPDATE contacts SET email=?,source=? WHERE id=?",(saved_contact["email"],saved_contact["source"],ct))
+                            check_trial_hard_limits()
+                            for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_trial_jobs SET customer_id='unauthorized'"):
                                 try:
                                     with intake_pool.transaction() as c:c.execute(statement)
                                 except errors.InsufficientPrivilege:checks+=1
