@@ -179,6 +179,65 @@ def run(admin, root, source):
                     with pool.transaction() as c:c.execute(sql)
                 except errors.InsufficientPrivilege:checks+=1
                 else:raise AssertionError("Unexpected privilege: "+sql)
+            # Original document requires actual cross-process consumption,
+            # not just two connections in the same interpreter.
+            import subprocess,sys,time
+            cross=root/"cross-process-intents"
+            cross.mkdir(mode=0o700)
+            with admin.transaction():
+                admin.execute("INSERT INTO p3_prospect.customers(id,name) VALUES('cross-intent-customer','Synthetic intent fixture')")
+                admin.execute("INSERT INTO p3_prospect.contacts(id,customer_id,email,source) VALUES('cross-intent-contact','cross-intent-customer','cross@fixture.invalid','fixture')")
+            try:
+                with pool.transaction() as c:
+                    repo=QEVRepository(c,dialect="postgresql")
+                    I.remember(c,"cross@fixture.invalid","cross-intent-customer","cross-intent-contact",repository=repo,configured_path=cross)
+                    raise RuntimeError("fixture caller rollback")
+            except RuntimeError as exc:assert str(exc)=="fixture caller rollback"
+            assert len(list(cross.glob("*.json")))==1;checks+=1
+            child="""import json,os,sys
+from pathlib import Path
+from unittest.mock import patch
+from datetime import datetime
+import quickemailverification_service as Q
+import db
+from database_runtime_factory import open_runtime
+from postgres_qev_gate import ROLE,replay_intents
+args=json.load(sys.stdin)
+root=Path(args['root'])
+assert (root/'REHEARSAL_ONLY').is_file()
+with patch.object(Q,'required',return_value=True),patch.object(Q,'_now',return_value=datetime.fromisoformat(args['stamp'])),patch.object(db,'get_conn',side_effect=AssertionError('SQLite fallback')),patch.object(Q,'_default_transport',side_effect=AssertionError('Provider called')),open_runtime(postgres_root=root,postgres_role=ROLE,postgres_password=args['password'],postgres_schema_contract=args['contract'],max_size=1) as pool:
+    (root/('cross-ready-'+args['index'])).touch()
+    print(replay_intents(pool,configured_path=root/'cross-process-intents'),flush=True)
+"""
+            children=[]
+            try:
+                with pool.transaction() as c:
+                    QEVRepository(c,dialect="postgresql").admission_lock()
+                    for index in ("1","2"):
+                        env={**os.environ,"PYTHONPATH":str(Path(__file__).resolve().parents[1]/"server")+os.pathsep+os.environ.get("PYTHONPATH","")}
+                        process=subprocess.Popen([sys.executable,"-c",child],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
+                        children.append(process)
+                        process.stdin.write(json.dumps({"root":str(root),"password":password,"contract":contract,"stamp":STAMP,"index":index}))
+                        process.stdin.close()
+                        process.stdin=None
+                    deadline=time.monotonic()+10
+                    while not all((root/("cross-ready-"+n)).exists() for n in ("1","2")) and time.monotonic()<deadline:time.sleep(.02)
+                    assert all((root/("cross-ready-"+n)).exists() for n in ("1","2")),"Cross-process ready barrier failed"
+                    checks+=1
+                results=[]
+                for process in children:
+                    out,err=process.communicate(timeout=15)
+                    assert process.returncode==0,err
+                    results.append(int(out.strip()))
+                assert all(n in (0,1) for n in results) and sum(results)>=1;checks+=1
+                assert not list(cross.glob("*.json"));checks+=1
+                with admin.transaction():
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.crm_qev_verifications WHERE email='cross@fixture.invalid' AND status='queued'").fetchone()[0]==1;checks+=1
+                    assert admin.execute("SELECT count(*) FROM p3_prospect.crm_qev_api_audit WHERE email='cross@fixture.invalid'").fetchone()[0]==0;checks+=1
+                    admin.execute("DELETE FROM p3_prospect.crm_qev_verifications WHERE email='cross@fixture.invalid'")
+            finally:
+                for process in children:
+                    if process.poll() is None:process.kill();process.wait()
             from postgres_qev_worker import run_isolated
             # Identical fresh pending drafts in both engines. Excluded/held/sent
             # drafts are not seeded. Only the target is processed per invocation.

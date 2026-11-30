@@ -558,6 +558,9 @@ def run(admin,root,source):
                 claim_role=RecoveryClaimEvidence.role
                 claim_password=secrets.token_urlsafe(32)
                 install_fixture_role(admin,root,claim_password,role=claim_role,grants=CLAIM_GRANTS)
+                from postgres_first_touch_dependency import ROLE as DEP_ROLE,GRANTS as DEP_GRANTS,reconcile_isolated as dep_reconcile
+                dep_password=secrets.token_urlsafe(32)
+                install_fixture_role(admin,root,dep_password,role=DEP_ROLE,grants=DEP_GRANTS)
                 from postgres_recovery_draft_swap import GRANTS as SWAP_GRANTS,swap_fixture,record_fixture_generation_failure,inspect_fixture_outcome
                 from postgres_provider_audit import ROLE as AUDIT_ROLE,GRANTS as AUDIT_GRANTS,audit_scope
                 audit_password=secrets.token_urlsafe(32)
@@ -568,7 +571,7 @@ def run(admin,root,source):
                 install_fixture_role(admin,root,swap_password,role=swap_role,grants=SWAP_GRANTS)
                 from postgres_p3_permissions import definer
                 with admin.transaction():
-                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap")
+                    admin.execute("ALTER POLICY purpose_fixture_read ON p3_prospect.email_outbox TO p3_qev_purpose_seed,p3_qev_purpose,p3_qev_recovery,p3_qev_worker,p3_qev_draft_reader,p3_qev_prewrite,p3_qev_draft_claim,p3_qev_draft_swap,p3_first_touch_dependency")
                     admin.execute("GRANT SELECT(id),UPDATE(configured) ON p3_prospect.approval_runtime_config TO p3_purpose_guard")
                     definer(admin,SCHEMA,"lock_approval_runtime","","void","""BEGIN
                         PERFORM 1 FROM approval_runtime_config WHERE id=1 FOR UPDATE;
@@ -587,7 +590,7 @@ def run(admin,root,source):
                     contract["display_id_counters"]=ID_CONTRACT
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
-                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role)
+                    install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE)
                     admin.execute("CREATE ROLE p3_ordinary_claim_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_ordinary_claim_guard")
                     admin.execute("GRANT SELECT(id,customer_id,status,is_send,processing_state,updated_at,note,opportunity_id,lease_until,next_worker_at),UPDATE(processing_state,updated_at) ON p3_prospect.tasks TO p3_ordinary_claim_guard")
@@ -1474,6 +1477,74 @@ def run(admin,root,source):
                             ordinary_stack.enter_context(patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"))
                             ordinary_stack.enter_context(patch.dict(os.environ,{"CRM_QEV_REQUIRE_BEFORE_AI":"1","CRM_PROSPECT_POST_PROMOTION_V3":"1"}))
                             ordinary_pool=ordinary_stack.enter_context(open_runtime(postgres_root=root,postgres_role=claim_role,postgres_password=claim_password,postgres_schema_contract=contract,max_size=2))
+                            dep_pool=ordinary_stack.enter_context(open_runtime(postgres_root=root,postgres_role=DEP_ROLE,postgres_password=dep_password,postgres_schema_contract=contract,max_size=1))
+                            dep_note=tasknote+"\n"+QDEP.PREFIX+json.dumps({"state":"waiting","reason":"qev_verification_pending","owner":"usr_recovery_fixture","contact_id":ct,"email":email,"addresses":[email]},sort_keys=True)
+                            both("UPDATE tasks SET note=?,is_send=0,processing_state='deferred' WHERE id=?",(dep_note,tid))
+                            def dependency_run():
+                                return dep_reconcile(dep_pool,configured_path=root/"qev-dependency-intents",only_customer=cid)
+                            # Operator note and owner mismatch are not automatically resumed.
+                            both("UPDATE tasks SET note=? WHERE id=?",(dep_note+"\noperator hold",tid))
+                            assert dependency_run()=={};checks+=1
+                            both("UPDATE tasks SET note=? WHERE id=?",(dep_note.replace("usr_recovery_fixture","usr_other"),tid))
+                            assert dependency_run()=={};checks+=1
+                            both("UPDATE tasks SET note=? WHERE id=?",(dep_note,tid))
+                            with patch.object(QDEP,"now_str",return_value=STAMP):
+                                dep_result=dependency_run()
+                                # The actual original contact is already Valid; this
+                                # transition must match the original SQLite policy.
+                                sq_result=QDEP.reconcile(local)
+                                local.commit()
+                            assert dep_result=={"resumed":1},dep_result;checks+=1
+                            assert sq_result.get("resumed",0)>=1,sq_result;checks+=1
+                            with admin.transaction():
+                                row=admin.execute("SELECT note,processing_state,is_send,requires_approval FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()
+                                assert tuple(row[1:])==("idle",1,1) and QDEP.dependency({"note":row[0]})["reason"]=="exact_address_verified";checks+=1
+                                assert row[0]==local.execute("SELECT note FROM tasks WHERE id=?",(tid,)).fetchone()[0];checks+=1
+                                assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                            assert dependency_run()=={};checks+=1
+                            # Synthetic Invalid and uncertain dependency fixtures.
+                            both("UPDATE tasks SET note=?,is_send=0,processing_state='deferred' WHERE id=?",(dep_note,tid))
+                            both("UPDATE crm_qev_verifications SET status='blocked',verdict='invalid' WHERE email=?",(email,))
+                            assert dependency_run()=={"alternative":1};checks+=1
+                            with admin.transaction():
+                                row=admin.execute("SELECT note,is_send FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()
+                                assert row[1]==0 and QDEP.active({"note":row[0]})["reason"]=="qev_invalid_existing_recovery";checks+=1
+                            assert dependency_run()=={};checks+=1
+                            both("UPDATE crm_qev_verifications SET status='uncertain',verdict='unknown' WHERE email=?",(email,))
+                            both("UPDATE tasks SET note=?,is_send=0,processing_state='deferred' WHERE id=?",(dep_note,tid))
+                            import lanjing_procurement_contact_research_service as PCR
+                            both("INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,created_at,updated_at) VALUES(?,?,'done',2,?,?)",(cid,PCR.VERSION,STAMP,STAMP))
+                            assert dependency_run()=={"review":1};checks+=1
+                            with admin.transaction():
+                                row=admin.execute("SELECT status,attempt_count,next_due_at FROM p3_prospect.crm_procurement_research WHERE customer_id=%s",(cid,)).fetchone()
+                                assert tuple(row[:2])==("deferred",2) and row[2];checks+=1
+                                row=admin.execute("SELECT note,is_send,processing_state FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()
+                                assert tuple(row[1:])==(0,"needs_human") and QDEP.active({"note":row[0]})["alternative_requested"];checks+=1
+                            assert dependency_run()=={};checks+=1
+                            both("DELETE FROM crm_procurement_research WHERE customer_id=?",(cid,))
+                            both("UPDATE crm_qev_verifications SET status='passed',verdict='valid' WHERE email=?",(email,))
+                            both("UPDATE tasks SET is_send=1,processing_state='idle' WHERE id=?",(tid,))
+                            # Legacy automatic prewrite review, not an operator hold.
+                            legacy_note=tasknote+"\nv3_first_touch_result=pre_provider_admission"
+                            human_note="agent_source=prospect:"+candidate+":initial-blocked\n原因：better_contact_requires_review\n这不是发送授权。处理完缺口后再由 Agent 重新准备待审批草稿。"
+                            both("UPDATE tasks SET note=?,is_send=0,processing_state='needs_human' WHERE id=?",(legacy_note,tid))
+                            both("INSERT INTO tasks(id,customer_id,status,task_type,is_send,note,created_at) VALUES('dependency-legacy-human',?,'open','human_review',0,?,?)",(cid,human_note,"2099-01-01 00:00:00"))
+                            def legacy_run():
+                                return dep_reconcile(dep_pool,configured_path=root/"qev-dependency-intents",only_customer=cid,legacy=True)
+                            both("UPDATE tasks SET note=? WHERE id='dependency-legacy-human'",(human_note+"\noperator hold",))
+                            assert legacy_run()=={"restored":0,"waiting":0};checks+=1
+                            both("UPDATE tasks SET note=? WHERE id='dependency-legacy-human'",(human_note,))
+                            assert legacy_run()=={"restored":1,"waiting":0};checks+=1
+                            assert QDEP.reconcile_legacy_contact_review(local)["restored"]>=1;local.commit();checks+=1
+                            with admin.transaction():
+                                assert admin.execute("SELECT status FROM p3_prospect.tasks WHERE id='dependency-legacy-human'").fetchone()[0]=="closed";checks+=1
+                                row=admin.execute("SELECT note,is_send FROM p3_prospect.tasks WHERE id=%s",(tid,)).fetchone()
+                                assert row[1]==1 and QDEP.dependency({"note":row[0]})["reason"]=="legacy_contact_review_canonical_route_ready";checks+=1
+                            assert legacy_run()=={"restored":0,"waiting":0};checks+=1
+                            both("DELETE FROM tasks WHERE id='dependency-legacy-human'")
+                            # Restore the original ordinary writer fixture note
+                            # only; the next real claim exercises the same task.
+                            both("UPDATE tasks SET note=?,updated_at=? WHERE id=?",(tasknote,STAMP,tid))
                             def ordinary(limits=None):
                                 return ordinary_claim(ordinary_pool,tid,owner="usr_recovery_fixture",knowledge=knowledge,approval_limits=limits)
                             def blocked(reason):

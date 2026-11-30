@@ -50,6 +50,9 @@ def missing_prerequisites(conn,worker):
             ("crm_qev_api_evidence","SELECT",("audit_id","provider_verdict","technical_error","completed_at")),
             *((table,"SELECT",tuple(cols.split(","))) for table,cols in READS.items()),
         )
+    elif worker=="first_touch_dependency":
+        from postgres_first_touch_dependency import GRANTS
+        requirements=tuple((table,op,tuple(cols.split(",")) if cols else None) for table,ops in GRANTS.items() for op,cols in ops.items())
     elif worker=="qev_recovery":
         from postgres_qev_recovery import GRANTS
         requirements=tuple((table,operation,tuple(cols.split(",")) if cols else None)
