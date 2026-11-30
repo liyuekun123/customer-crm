@@ -400,6 +400,20 @@ def requeue_wrong_country_official_domains(conn, *, limit=3,repository=None):
     return recovered
 
 
+def original_domain_strategy(marker):
+    if marker=="intake_korean_card_context_retry":return "korean_card_context"
+    if marker in ("intake_domain_alias_retry","intake_domain_periodic_retry",
+                  "intake_korean_local_registry_retry","intake_short_name_deep_site_retry",
+                  "intake_country_tld_prior_retry"):return "alternate"
+    return None
+
+
+def original_official_options(marker):
+    return {"deep_official_channel_recovery":marker=="intake_gateway_sitemap_retry",
+            "rendered_official_recovery":marker in ("official_rendered_footer_retry",
+                "official_fakeip_doh_retry","official_chromium_coldstart_retry")}
+
+
 def resolve_missing_domain(conn, customer: dict, *, resolver=None,
                            strategy: str | None = None,repository=None) -> dict:
     """Owner-neutral, strong first-party verification for name-only intakes.
@@ -484,7 +498,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
                   conn,customer["id"],country=country,repository=repository),
               "blocked_country_conflict_hosts":_blocked_country_conflict_hosts(
                   conn,customer["id"],repository=repository)}
-    if card_domain and resolver is None:
+    if card_domain and (resolver is None or repository is not None):
         suffix=card_domain
         result=resolve(identity,country=country,search_queries=[
             f'"{name}" "{suffix}"',
@@ -492,12 +506,12 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
                 f'"{name}" official business address',
             f'site:{suffix} "{name}"',
         ],site_check_cap=3)
-    elif strategy=="korean_card_context" and resolver is None:
+    elif strategy=="korean_card_context" and (resolver is None or repository is not None):
         result=resolve(
             identity,country=country,
-            search_queries=_korean_card_context_queries(conn,customer["id"],name),
+            search_queries=_korean_card_context_queries(conn,customer["id"],name,repository=repository),
             site_check_cap=3)
-    elif strategy=="alternate" and resolver is None:
+    elif strategy=="alternate" and (resolver is None or repository is not None):
         result=resolve(
             identity,country=country,
             search_queries=_alternate_official_domain_queries(name,country),
@@ -3264,16 +3278,8 @@ def run_once(*, research_fn=None, current=None):
                 actor="lanjing_intake_research_worker")
             conn.commit()
             try:
-                domain_result=(
-                    resolve_missing_domain(conn,intake_customer,strategy="korean_card_context")
-                    if job.get("last_error")=="intake_korean_card_context_retry"
-                    else resolve_missing_domain(conn,intake_customer,strategy="alternate")
-                    if job.get("last_error") in (
-                        "intake_domain_alias_retry","intake_domain_periodic_retry",
-                        "intake_korean_local_registry_retry",
-                         "intake_short_name_deep_site_retry",
-                         "intake_country_tld_prior_retry")
-                    else resolve_missing_domain(conn,intake_customer))
+                strategy=original_domain_strategy(job.get("last_error"))
+                domain_result=resolve_missing_domain(conn,intake_customer,**({"strategy":strategy} if strategy else {}))
             except Exception as exc:
                 domain_result={"ok":False,"reason":
                                "official_domain_provider_error:"+type(exc).__name__}
@@ -3305,12 +3311,7 @@ def run_once(*, research_fn=None, current=None):
             conn,job["customer_id"],research_fn=research_fn,
             allow_official_referral=True,allow_intake_hold=True,
             **({"shared_transport_recovery":True} if shared_recovery else {}),
-            deep_official_channel_recovery=(
-                job.get("last_error")=="intake_gateway_sitemap_retry"),
-            rendered_official_recovery=(
-                job.get("last_error") in (
-                    "official_rendered_footer_retry","official_fakeip_doh_retry",
-                    "official_chromium_coldstart_retry"))
+            **original_official_options(job.get("last_error"))
         )
         if not result.get("ok") or not result.get("official_evidence"):
             reason=_official_failure_reason(result)

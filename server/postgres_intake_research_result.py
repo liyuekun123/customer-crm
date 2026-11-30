@@ -20,7 +20,7 @@ INSERT="id,customer_id,name,role,role_class,level,email,email_type,phone,whatsap
 GRANTS={
     "customers":{"SELECT":CUSTOMER,"UPDATE":"profile_md,updated_at,domain,country,tz"},
     "contacts":{"SELECT":CONTACT,"INSERT":INSERT,"UPDATE":"name,role,role_class,email_type,notes"},
-    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,official_contact_url,evidence_json,source"},
+    "crm_customer_intake":{"SELECT":"id,customer_id,status,created_at,official_contact_url,evidence_json,source,notes"},
     "crm_intake_research_jobs":{"SELECT":None,"UPDATE":"status,due_at,last_error,updated_at,result_json"},
     "crm_intake_trial_jobs":{"SELECT":None,"UPDATE":"next_attempt_at"},
     "change_log":{"SELECT":"id,entity,entity_id,field,actor,reason,old_value,new_value,evidence_json,changed_at","INSERT":"entity,entity_id,field,old_value,new_value,actor,reason,worker_run_id,evidence_json,changed_at"},
@@ -74,7 +74,7 @@ class ResultPort(ClaimPort):
     def receipt_context(self,cid):
         # Capture original source inputs and their edits, not a timestamp
         # comparison alone (multiple inputs can arrive in the same second).
-        intake=self._query("""SELECT id,source,status,created_at,evidence_json,official_contact_url
+        intake=self._query("""SELECT id,source,status,created_at,evidence_json,official_contact_url,notes
             FROM crm_customer_intake WHERE customer_id=%s ORDER BY id COLLATE "C" """,cid).fetchall()
         edits=self._query("""SELECT l.id,l.entity_id,l.field,l.new_value,l.changed_at
             FROM change_log l JOIN crm_customer_intake i ON i.id=l.entity_id
@@ -82,7 +82,7 @@ class ResultPort(ClaimPort):
             ORDER BY l.id""",cid).fetchall()
         contacts=self._query("SELECT "+CONTACT+' FROM contacts WHERE customer_id=%s ORDER BY id COLLATE "C"',cid).fetchall()
         return {"intake":[dict(r) for r in intake],"edits":[dict(r) for r in edits],
-                "contacts":[dict(r) for r in contacts]}
+                "contacts":[dict(r) for r in contacts],"products":[dict(r) for r in self.products()]}
 
     def receipt_checkpoint(self,jid,key):
         return self._query("""SELECT evidence_json FROM change_log WHERE entity='crm_intake_research_jobs'
@@ -320,10 +320,11 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
         if any(customer[k]!=expected_customer[k] for k in fields):raise PendingMigration("Intake identity changed before result")
         import shared_business_evidence as SHARED
         shared=shared_fixture and SHARED.enabled() and stored["last_error"]==SHARED.QUEUED
-        if not customer["domain"] or (not shared and stored["last_error"] not in (None,"","worker_interrupted","official_sector_catalogue_retry","intake_domain_country_conflict_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry")):
+        if not customer["domain"] or stored["last_error"]=="v3_intake_country_recheck" or (stored["last_error"]==SHARED.QUEUED and not shared):
             raise PendingMigration("Original special research branch not migrated")
         result=C.research_customer_contacts(c,job["customer_id"],research_fn=replay,
-            allow_official_referral=True,allow_intake_hold=True,repository=port,shared_transport_recovery=shared)
+            allow_official_referral=True,allow_intake_hold=True,repository=port,shared_transport_recovery=shared,
+            **R.original_official_options(stored["last_error"]))
         if missing:raise PendingMigration("Incomplete or invalid synthetic crawl")
         if not result.get("ok") or not result.get("official_evidence"):
             reason=R._official_failure_reason(result)
@@ -386,11 +387,11 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixtur
             return receipt.complete(port,{"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}) if receipt else {"action":"country_verified" if geo["ok"] else "country_evidence_wait","reason":geo["reason"],"sent":False}
         import shared_business_evidence as SHARED
         shared=shared_fixture and SHARED.enabled() and stored["last_error"]==SHARED.QUEUED
-        if customer["domain"] or (not shared and stored["last_error"] not in (None,"","worker_interrupted","intake_domain_country_conflict_retry","intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry","intake_korean_card_context_retry")):
+        if customer["domain"] or (stored["last_error"]==SHARED.QUEUED and not shared):
             raise PendingMigration("Original domain strategy not migrated")
         if receipt is None:SV.log_change(c,"crm_intake_research_jobs",job["id"],"domain_resolution_started",None,R.now_str(),
             reason="记录本轮官网核验开始时间，用于识别研究执行期间到达的新来源证据",actor="lanjing_intake_research_worker",write_row=port.audit_row)
-        resolution=R.resolve_missing_domain(c,customer,resolver=resolver,repository=port)
+        resolution=R.resolve_missing_domain(c,customer,resolver=resolver,repository=port,strategy=R.original_domain_strategy(stored["last_error"]))
         history=R._persist_domain_resolution(c,job["id"],resolution,repository=port)
         if not resolution.get("ok"):
             if shared:

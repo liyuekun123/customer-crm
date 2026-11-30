@@ -184,6 +184,12 @@ def stored(conn,customer,*,repository=None):
     if not row:return {"ready":False,"sources":[],"categories":[],"reason":"independent_evidence_not_available"}
     return assess(conn,customer,obj(row[0]).get("sources") or [],repository=repo)
 
+def original_search_queries(customer,allowed):
+    name=str(customer["name"])[:160].replace('"',"")
+    country=str(allowed[0]["country"] if allowed else next((x for x in country_terms(customer["country"]) if x.isascii()),customer["country"]))[:80].replace('"',"")
+    return [f'"{name}" "{country}" member exhibitor company profile',f'"{name}" "{T.host(customer.get("domain") or "") or country}" manufacturer']
+
+
 def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=(),repository=None):
     """Bounded public source discovery. Existing registered trust is required;
     unknown search hosts remain hints, never promoted by the search result."""
@@ -207,9 +213,7 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=(),repository=
         return {**saved,"search_calls":0,"fetch_calls":0,"attempts":[],"reused_source_count":len(saved["sources"]),"new_source_count":0}
     urls=list(dict.fromkeys(extra_urls))
     calls=0
-    name=str(customer["name"])[:160].replace('"',"")
-    country=str(allowed[0]["country"] if allowed else next((x for x in country_terms(customer["country"]) if x.isascii()),customer["country"]))[:80].replace('"',"")
-    for q in [f'"{name}" "{country}" member exhibitor company profile',f'"{name}" "{T.host(customer.get("domain") or "") or country}" manufacturer']:
+    for q in original_search_queries(customer,allowed):
         calls+=1
         try:urls += [x.get("url") for x in searcher(q,limit=8) if isinstance(x,dict) and isinstance(x.get("url"),str)]
         except Exception:continue

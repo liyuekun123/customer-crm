@@ -1771,6 +1771,70 @@ def run(admin,root,source):
                                     # must preserve unresolved receipts for review.
                                     (journal.root/(late_key+".json")).unlink()
                                     both("UPDATE crm_customer_intake SET evidence_json='[]' WHERE customer_id=?",(cid,))
+                                    # Actual original request plans and automatic
+                                    # continuation from committed phases.
+                                    from postgres_intake_research_receipt import execute_claim_isolated,original_request
+                                    shared_pg,shared_sq=shared_claim_fixture()
+                                    partial=execute_claim_isolated(shared_pool,shared_pg,current=now,fixtures={"identity":resolver_result})
+                                    assert partial["action"]=="fixture_required" and partial["phase"]=="shared" and partial["executed"]==["identity"];checks+=1
+                                    resumed=startup_with_receipts_isolated(ir_pool,shared_pool,current=now+timedelta(hours=2),fixture_responses={recovery_jid:{"shared":originals}})
+                                    assert resumed["action"]=="independent_business_ready" and resumed["executed"]==["shared"] and resumed["reused"]==["identity"];checks+=1
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT attempts FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]==4;checks+=1
+                                    shared_pg,shared_sq=shared_claim_fixture()
+                                    verified={"status":"verified","resolution":{"domain":shared_host,"confidence":"high","evidence":{"homepage_match":True,"website_pages_checked":1,"office_geo":{"source_url":"https://"+shared_host+"/","country":"Turkey","tz":"Europe/Istanbul","evidence_kind":"verified_first_party_office_address","excerpt":"Synthetic office address"}}},"diagnostics":{"search_calls":1}}
+                                    partial=execute_claim_isolated(shared_pool,shared_pg,current=now,fixtures={"identity":verified})
+                                    assert partial["action"]=="fixture_required" and partial["phase"]=="official";checks+=1
+                                    got=execute_claim_isolated(shared_pool,shared_pg,current=now,fixtures={"official":{shared_host:good_official},"shared":{}})
+                                    assert got["action"]=="researched" and got["executed"]==["official","shared"] and got["reused"]==["identity"];checks+=1
+                                    with admin.transaction():
+                                        assert admin.execute("SELECT count(*) FROM p3_prospect.change_log WHERE entity_id=%s AND field='isolated_phase_receipt'",(recovery_jid,)).fetchone()[0]==3;checks+=1
+                                        assert admin.execute("SELECT attempts FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone()[0]==4;checks+=1
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                    # Original resolver strategy dispatch with real
+                                    # card context and original search options.
+                                    def route_claim(marker,domain=None,country="Turkey"):
+                                        both("UPDATE customers SET domain=?,country=? WHERE id=?",(domain,country,cid))
+                                        both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(cid,recovery_jid))
+                                        recovery_seed("retry",marker,3,due=STAMP)
+                                        return parity_claim("claimed")[0]
+                                    for marker in ("intake_domain_alias_retry","intake_domain_periodic_retry","intake_korean_local_registry_retry","intake_short_name_deep_site_retry","intake_country_tld_prior_retry"):
+                                        route=route_claim(marker)
+                                        with shared_pool.transaction(read_only=True) as c:
+                                            plan=original_request(IRResultPort(c),route,"identity",False)
+                                            assert plan["options"]["search_queries"]==IR._alternate_official_domain_queries("Synthetic Film Polymer","Turkey") and plan["options"]["site_check_cap"]==3;checks+=1
+                                    both("UPDATE crm_customer_intake SET notes='Business card 名片. 候选联系人：P3；姓名：S.J.LEE / fixture；岗位：Manager；masterbatch' WHERE customer_id=?",(cid,))
+                                    route=route_claim("intake_korean_card_context_retry",country="South Korea")
+                                    with shared_pool.transaction(read_only=True) as c:
+                                        plan=original_request(IRResultPort(c),route,"identity",False)
+                                        assert plan["options"]["search_queries"]==IR._korean_card_context_queries(local,cid,"Synthetic Film Polymer") and "S.J.LEE" in plan["options"]["search_queries"][0];checks+=1
+                                    route=route_claim("v3_intake_country_recheck",domain=shared_host,country=None)
+                                    with shared_pool.transaction(read_only=True) as c:
+                                        plan=original_request(IRResultPort(c),route,"identity",False)
+                                        assert plan["options"]=={"country":"","search_queries":[],"site_check_cap":1} and plan["identity"]["evidence_urls"]==["https://"+shared_host+"/"];checks+=1
+                                    both("INSERT INTO contacts(id,customer_id,email,source) VALUES('ir-route-card',?,'buyer@synthetic-film-polymer.com','Customer Intake business card:fixture')",(cid,))
+                                    route=route_claim("intake_domain_alias_retry")
+                                    with shared_pool.transaction(read_only=True) as c:
+                                        plan=original_request(IRResultPort(c),route,"identity",False)
+                                        assert plan["identity"]["card_email_domain_candidate_url"]=="https://"+shared_host+"/" and plan["options"]["search_queries"][-1]=='site:'+shared_host+' "Synthetic Film Polymer"';checks+=1
+                                    both("DELETE FROM contacts WHERE id='ir-route-card'")
+                                    # Original official flags and original new
+                                    # first-party page hints, not new strategies.
+                                    for marker in ("intake_gateway_sitemap_retry","official_rendered_footer_retry","official_fakeip_doh_retry","official_chromium_coldstart_retry","fresh_external_source_evidence","invalid_research_json_retry","periodic_official_contact_refresh"):
+                                        route=route_claim(marker,domain=shared_host)
+                                        with shared_pool.transaction(read_only=True) as c:
+                                            plan=original_request(IRResultPort(c),route,"official",False)
+                                            assert plan["sites"]==[shared_host] and plan["deep_official_channel_recovery"]==(marker=="intake_gateway_sitemap_retry") and plan["rendered_official_recovery"]==(marker in ("official_rendered_footer_retry","official_fakeip_doh_retry","official_chromium_coldstart_retry"));checks+=1
+                                        result=execute_claim_isolated(shared_pool,route,current=now,fixtures={"official":{shared_host:good_official}})
+                                        assert result["action"]=="researched" and result["executed"]==["official"];checks+=1
+                                    route=route_claim("fresh_external_source_evidence",domain=shared_host)
+                                    both("UPDATE crm_customer_intake SET evidence_json=? WHERE customer_id=?",(json.dumps(["https://"+shared_host+"/contact","https://other.example/contact"]),cid))
+                                    key=journal.reserve(route,"official",current=now)
+                                    plan=journal.request(key)
+                                    assert plan["sites"]==["https://"+shared_host+"/contact",shared_host] and plan["crawler_options"]["exact_official_hint"];checks+=1
+                                    journal.record(key,{"https://"+shared_host+"/contact":good_official,shared_host:good_official})
+                                    assert journal.settle(key)["action"]=="researched";checks+=1
+                                    both("UPDATE crm_customer_intake SET evidence_json='[]' WHERE customer_id=?",(cid,))
                                 both("DELETE FROM discovery_source_registry WHERE id LIKE ?",("IR-SRC-%",))
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))

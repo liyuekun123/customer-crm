@@ -751,9 +751,10 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
                                deep_official_channel_recovery: bool = False,
                                rendered_official_recovery: bool = False,
                                shared_transport_recovery: bool = False,
-                               official_page_hints: list[str] | None = None,repository=None) -> dict:
+                               official_page_hints: list[str] | None = None,repository=None,request_only=False) -> dict:
     if repository is not None and repository.conn is not conn:raise ValueError("Contact research connection mismatch")
-    if repository is not None and research_fn is None:raise PermissionError("Isolated research requires explicit fixture")
+    if request_only and repository is None:raise PermissionError("Explicit isolated request projection required")
+    if repository is not None and research_fn is None and not request_only:raise PermissionError("Isolated research requires explicit fixture")
     customer_row = repository.customer(customer_id) if repository else conn.execute(
         """SELECT * FROM customers
            WHERE id=? AND IFNULL(merged_into,'')=''""",
@@ -865,6 +866,14 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
             "SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code"
         ).fetchall()
     ]
+    if request_only:
+        return {"ok":True,"sites":sites,"products":products,
+                "crawler_options":{"rescue_403":intake_research_only,"exact_official_hint":intake_research_only,
+                    "max_pages":PWR.MAX_PAGES if intake_research_only else PWR.DEFAULT_MAX_PAGES,
+                    **({"recovery_transport":True} if shared_transport_recovery else {})},
+                "deep_official_channel_recovery":deep_official_channel_recovery,
+                "rendered_official_recovery":rendered_official_recovery,
+                "imported_mailbox_hints":_existing_unverified_company_mailboxes(conn,customer,repository=repository) if intake_research_only else []}
     fn = research_fn or (
         lambda site, catalog: PWR.research_website(
             site,catalog,rescue_403=intake_research_only,

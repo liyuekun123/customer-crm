@@ -23,6 +23,7 @@ from postgres_intake_research_result import (
     ROLE,ResultPort,PendingMigration,settle_identity_isolated,
     settle_official_isolated,settle_shared_phase_isolated)
 import lanjing_intake_research_service as R
+import crm_contact_research_service as C
 
 ACTOR="p3_intake_research_receipt"
 MAX_BYTES=8*1024*1024
@@ -40,6 +41,37 @@ def snapshot(port,job):
                    "research":dict(row) if row else None,
                    "inputs":port.receipt_context(job["customer_id"])})
 
+class _RequestProjected(Exception):
+    def __init__(self,args,kwargs):
+        self.request={"identity":args[0],"options":kwargs}
+
+
+def original_request(port,job,phase,shared):
+    """Project exactly the original request, without network or persistence."""
+    customer=port.customer(job["customer_id"])
+    if not customer:raise PendingMigration("Missing customer for research request")
+    customer=dict(customer)
+    if phase=="official":
+        return C.research_customer_contacts(port.conn,job["customer_id"],allow_intake_hold=True,
+            allow_official_referral=True,repository=port,request_only=True,
+            shared_transport_recovery=shared,**R.original_official_options(job["last_error"]))
+    if phase=="shared":
+        allowed=SHARED.sources(port.conn,customer["country"],repository=port)
+        return {"extra_urls":R._shared_source_hints(port.conn,job["id"],job["customer_id"],repository=port),
+                "search_queries":SHARED.original_search_queries(customer,allowed),"allowed_sources":allowed,
+                "cached_ready":SHARED.stored(port.conn,customer,repository=port)["ready"]}
+    def capture(*args,**kwargs):raise _RequestProjected(args,kwargs)
+    try:
+        if job["last_error"]=="v3_intake_country_recheck":
+            from lanjing_intake_dependency_recovery import recover_known_domain_country
+            outcome=recover_known_domain_country(port.conn,customer,resolver=capture,repository=port)
+        else:
+            outcome=R.resolve_missing_domain(port.conn,customer,resolver=capture,repository=port,
+                strategy=R.original_domain_strategy(job["last_error"]))
+    except _RequestProjected as projected:return projected.request
+    return {"no_external_request":outcome}
+
+
 class PhaseReceipt:
     def __init__(self,data):
         self.data=data
@@ -50,14 +82,14 @@ class PhaseReceipt:
         if job!=self.data["job"]:raise PendingMigration("Receipt claim mismatch")
         if port.receipt_checkpoint(job["id"],self.key):
             raise PendingMigration("Receipt already settled; reconcile checkpoint")
-        if snapshot(port,job)!=self.data["snapshot"]:
+        if snapshot(port,job)!=self.data["snapshot"] or original_request(port,job,self.data["phase"],self.data["shared"])!=self.data["request"]:
             raise PendingMigration("Research inputs changed during execution; preserve receipt for review")
 
     def complete(self,port,result):
         SV.log_change(port.conn,"crm_intake_research_jobs",self.data["job"]["id"],
             "isolated_phase_receipt",None,self.key,
             reason="private synthetic phase settlement; not a live transport receipt",actor=ACTOR,
-            evidence={"digest":self.response_digest,"phase":self.data["phase"],"result":result,"post_snapshot":snapshot(port,self.data["job"])},
+            evidence={"digest":self.response_digest,"phase":self.data["phase"],"job":self.data["job"],"current":self.data["current"],"shared":self.data["shared"],"created":self.data["created"],"result":result,"post_snapshot":snapshot(port,self.data["job"])},
             write_row=port.audit_row)
         return result
 
@@ -132,9 +164,19 @@ class ReceiptStore:
                         actor="lanjing_intake_research_worker",write_row=port.audit_row)
                 data={"kind":"synthetic_intake_phase_v1","state":"reserved","job":job,"phase":phase,
                       "current":current.isoformat(),"shared":bool(shared),"previous":previous,"prior":prior,
-                      "created":created,"snapshot":snapshot(port,job)}
+                      "created":created,"snapshot":snapshot(port,job),"request":original_request(port,job,phase,shared)}
                 self._write(path,data)
         return key
+
+    def request(self,key):
+        with self._locked(key) as path:
+            return self._load(path)["request"]
+
+    def checkpoint(self,job,phase):
+        key=claim_key(job,phase)
+        with self.pool.transaction(read_only=True) as c:
+            row=ResultPort(c).receipt_checkpoint(job["id"],key)
+            return json.loads(row[0]) if row else None
 
     def record(self,key,response):
         if type(response) is not dict:raise ValueError("Explicit synthetic transport response required")
@@ -184,7 +226,7 @@ class ReceiptStore:
         return outcomes
 
 
-def startup_with_receipts_isolated(claim_pool,result_pool,*,current):
+def startup_with_receipts_isolated(claim_pool,result_pool,*,current,fixture_responses=None):
     """Reconcile explicit receipts before original startup's abandoned-claim scan.
 
     This isolated entry fails closed on an unknown/stale receipt. Final production
@@ -194,6 +236,7 @@ def startup_with_receipts_isolated(claim_pool,result_pool,*,current):
     from postgres_intake_research_claim import ROLE as CLAIM_ROLE,startup_and_claim_isolated
     if claim_pool.role!=CLAIM_ROLE or claim_pool.root.resolve()!=result_pool.root.resolve():
         raise PermissionError("Same private cluster claim and receipt roles required")
+    if fixture_responses is not None and type(fixture_responses) is not dict:raise ValueError("Explicit synthetic responses by job required")
     journal=ReceiptStore(result_pool)
     recovered=journal.replay()
     if any(x["action"]=="outcome_unknown" for x in recovered.values()):
@@ -201,6 +244,7 @@ def startup_with_receipts_isolated(claim_pool,result_pool,*,current):
     # A pending continuation must be explicitly resumed rather than discarded
     # by the original stale-claim normalizer. Inspect committed phase markers
     # as well as outstanding journal files.
+    continuation=None
     with result_pool.transaction(read_only=True) as c:
         port=ResultPort(c)
         rows=port._query("""SELECT l.entity_id,l.evidence_json FROM change_log l
@@ -215,5 +259,56 @@ def startup_with_receipts_isolated(claim_pool,result_pool,*,current):
             outcome=proof["result"]
             if (outcome.get("action") in ("domain_verified","shared_pending") or
                 (proof["phase"]=="official" and "shared_completed_at" in outcome)):
-                return {"action":"receipt_continuation_required","job_id":row["entity_id"],"recovered_receipts":recovered,"sent":False}
-    return {**startup_and_claim_isolated(claim_pool,current=current),"recovered_receipts":recovered}
+                continuation=proof
+                break
+    if continuation:
+        jid=continuation["job"]["id"]
+        if fixture_responses is None or jid not in fixture_responses:
+            return {"action":"receipt_continuation_required","job_id":jid,"recovered_receipts":recovered,"sent":False}
+        return {**execute_claim_isolated(result_pool,continuation["job"],current=dt.datetime.fromisoformat(continuation["current"]),
+                fixtures=fixture_responses[jid],created=continuation["created"]),"recovered_receipts":recovered}
+    result=startup_and_claim_isolated(claim_pool,current=current)
+    if result.get("job") and fixture_responses is not None and result["job"]["id"] in fixture_responses:
+        return {**execute_claim_isolated(result_pool,result["job"],current=current,
+            fixtures=fixture_responses[result["job"]["id"]],created=result["enqueued"]),"recovered_receipts":recovered}
+    return {**result,"recovered_receipts":recovered}
+
+
+def execute_claim_isolated(pool,job,*,current,fixtures,created=0):
+    """Automatic original phase continuation using explicit synthetic responses.
+
+    Never re-execute a reserved unknown response. Reuse committed checkpoints;
+    never construct an external result or perform live IO.
+    """
+    if type(fixtures) is not dict:raise ValueError("Explicit synthetic phase responses required")
+    journal=ReceiptStore(pool)
+    shared=SHARED.enabled() and job.get("last_error")==SHARED.QUEUED
+    phase="identity" if not job["customer_snapshot"].get("domain") or job.get("last_error")=="v3_intake_country_recheck" else "official"
+    previous=None
+    executed=[];reused=[]
+    for _ in range(3):
+        key=claim_key(job,phase)
+        path=journal.root/(key+".json")
+        checkpoint=journal.checkpoint(job,phase)
+        if path.exists() or path.is_symlink():
+            result=journal.settle(key)
+            reused.append(phase)
+        elif checkpoint:
+            result=checkpoint["result"]
+            reused.append(phase)
+        else:
+            if phase not in fixtures:
+                return {"action":"fixture_required","phase":phase,"job":job,"previous":previous,"executed":executed,"reused":reused,"sent":False}
+            key=journal.reserve(job,phase,current=current,shared=shared,previous=previous,created=created)
+            journal.record(key,fixtures[phase])
+            result=journal.settle(key)
+            executed.append(phase)
+        previous=key
+        if phase=="identity" and result["action"]=="domain_verified":
+            job=result["job"]
+            phase="official"
+        elif shared and phase in ("identity","official") and (result["action"]=="shared_pending" or "shared_completed_at" in result):
+            phase="shared"
+        else:
+            return {**result,"executed":executed,"reused":reused}
+    raise PendingMigration("Original research continuation exceeded phase bound")

@@ -211,10 +211,10 @@ def recover_known_domain_country(conn,c,*,resolver=None,repository=None):
     domain=PROGRESS._host(c.get("domain"))
     if c.get("country") or not domain:return {"ok":False,"reason":"country_or_domain_changed"}
     home="https://"+domain+"/"
-    if resolver:
+    if resolver and repository is None:
         result=resolver({"company_name":c["name"],"source_url":home},country="")
     else:
-        result=RES.resolve_official_site({"company_name":c["name"],"source_url":home,
+        result=(resolver or RES.resolve_official_site)({"company_name":c["name"],"source_url":home,
             "evidence_urls":[home]},country="",search_queries=[],site_check_cap=1)
     found=result.get("resolution") or {};proof=found.get("evidence") or {};geo=proof.get("office_geo") or {}
     url=urlsplit(str(geo.get("source_url") or ""))
