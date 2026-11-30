@@ -135,9 +135,10 @@ class ResultPort(ClaimPort):
             JOIN customers cu ON cu.id=c.customer_id WHERE COALESCE(cu.merged_into,'')=''""").fetchall()
         return [dict(row) for row in rows if C._same_channel(dict(row),email=email,phone=phone,whatsapp=whatsapp)]
 
-    def __init__(self,conn,*,knowledge=None):
+    def __init__(self,conn,*,knowledge=None,fixture_mx=None):
         super().__init__(conn)
         self.knowledge=knowledge
+        self.fixture_mx=deepcopy(fixture_mx)
 
     def card_rows(self,cid,limit):
         return self._query("""SELECT id,email,source,notes FROM contacts WHERE customer_id=%s
@@ -207,8 +208,20 @@ class ResultPort(ClaimPort):
         if self.knowledge is None:raise PendingMigration("Explicit isolated historical evidence required")
         return self.knowledge.history(legacy_id,contact_email=email)
 
-    def historical_verification_required(self):
-        raise PendingMigration("Historical MX verification dependencies not migrated")
+    def historical_operator_restricted(self,ct):
+        return self._query("""SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=%s
+            AND field IN ('is_do_not_send','verify_result','email')
+            AND actor NOT IN ('lanjing_legacy_card_sync','lanjing_contact_dnd_reclass_v1','system','agent')
+            LIMIT 1""",ct).fetchone()
+
+    def historical_mx(self,email):
+        if type(self.fixture_mx) is not dict or type(self.fixture_mx.get(email)) is not dict:
+            raise PendingMigration("Explicit synthetic historical MX response required")
+        return deepcopy(self.fixture_mx[email])
+
+    def verify_historical(self,old,cid,email,note,stamp):
+        return self._query("SELECT verify_intake_historical_contact(%s,%s,%s,%s,%s,%s)",
+            old["id"],cid,email,old["source"],note,stamp).fetchone()[0]
 
     def update_identity(self,old,changes):
         if not changes or not set(changes)<=set(("name","role","role_class","email_type","notes")):
@@ -224,7 +237,7 @@ class ResultPort(ClaimPort):
 
     def audit_row(self,record):
         allowed_contact=record["entity"]=="contacts" and (record["actor"],record["field"]) in {
-            ("lanjing_research_verifier","source"),*(("crm_contact_research",k) for k in ("name","role","role_class","email_type","notes"))}
+            ("lanjing_research_verifier","source"),("lanjing_research_verifier","is_do_not_send"),*(("crm_contact_research",k) for k in ("name","role","role_class","email_type","notes"))}
         allowed_identity=(record["entity"]=="customers" and record["field"] in ("domain","country","tz") and record["actor"] in ("lanjing_intake_research_worker","lanjing_intake_dependency_recovery")) or (record["entity"]=="crm_intake_research_jobs" and record["field"] in ("domain_resolution_started","v3_intake_country_result") and record["actor"]=="lanjing_intake_research_worker")
         allowed_shared=record["actor"]=="shared_business_evidence_v1" and (
             (record["entity"]=="customers" and record["field"] in ("domain","shared_business_evidence_result")) or
@@ -278,7 +291,7 @@ class ResultPort(ClaimPort):
         self._selected_update({**job,"status":"running"},"status='cancelled',last_error='hold_changed_during_research',updated_at=%s",stamp)
 
 
-def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,shared_fixture=False,receipt=None):
+def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,shared_fixture=False,receipt=None,fixture_mx=None):
     """Only exact private synthetic crawler response replay, not a live Worker.
 
     Expected customer snapshot must come from the original claim. Never call a
@@ -296,7 +309,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
     with pool.transaction(read_only=True) as c:
         ResultPort(c)
         if missing_prerequisites(c,"intake_research_result"):raise PermissionError("Missing Intake result privileges")
-        for signature in ("lock_recovery_writer_facts()","allocate_display_id(text)","restore_intake_contact_source(text,text,text,text,text,text,text)"):
+        for signature in ("lock_recovery_writer_facts()","allocate_display_id(text)","restore_intake_contact_source(text,text,text,text,text,text,text)","verify_intake_historical_contact(text,text,text,text,text,text)"):
             if not c.execute("SELECT has_function_privilege(current_user,%s,'EXECUTE')",("p3_prospect."+signature,)).fetchone()[0]:
                 raise PermissionError("Missing Intake result function")
     expected_customer=job["customer_snapshot"]
@@ -317,7 +330,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
         return data
     with pool.transaction() as c:
         acquire(c)
-        port=ResultPort(c,knowledge=knowledge)
+        port=ResultPort(c,knowledge=knowledge,fixture_mx=fixture_mx)
         if receipt:receipt.guard(port,job)
         stored=port.running(job)
         customer=port.customer(job["customer_id"])

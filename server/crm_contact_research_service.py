@@ -261,20 +261,19 @@ def _refresh_archived_contact_from_official_evidence(
                  has_owner_release(conn,customer["id"],repository=repository)}
         history=repository.history(link[0],email) if repository else KNOWLEDGE.history(link[0],contact_email=email)
         if _restriction_errors(subject,history,email):return result
-        if repository:repository.historical_verification_required()
-        if conn.execute(
+        if (repository.historical_operator_restricted(matched["id"]) if repository else conn.execute(
            """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=?
                 AND field IN ('is_do_not_send','verify_result','email')
                 AND actor NOT IN ('lanjing_legacy_card_sync','lanjing_contact_dnd_reclass_v1','system','agent')
-                LIMIT 1""",(matched["id"],)).fetchone():
+                LIMIT 1""",(matched["id"],)).fetchone()):
             return result
-        check=(verifier or emailcheck.check)(email,check_mx=True)
+        check=repository.historical_mx(email) if repository else (verifier or emailcheck.check)(email,check_mx=True)
         if check.get("result")!="通过" or check.get("mx_status")!="ok":
             result["verification"]="mx_not_passed"
             return result
         note=(str(matched.get("notes") or "")+"\\n澜晶Worker官网复核："+
               source_url[:450]+"；同一邮箱独立MX通过。")
-        updated=conn.execute(
+        updated=repository.verify_historical(matched,customer["id"],email,note,now_str()) if repository else conn.execute(
            """UPDATE contacts SET email_mx=1,verified_at=?,verify_result='通过',
               is_do_not_send=0,verify_note='官网同邮箱复核+MX通过；仍需人工审批发送',
               notes=? WHERE id=? AND customer_id=? AND email=?
@@ -289,7 +288,7 @@ def _refresh_archived_contact_from_official_evidence(
             import services as SV
             SV.log_change(conn,"contacts",matched["id"],"is_do_not_send",
                 1,0,reason="官网来源、历史限制与独立 MX 核验已通过，撤销仅技术性暂挂",
-                actor="lanjing_research_verifier")
+                actor="lanjing_research_verifier",write_row=repository.audit_row if repository else None)
     except Exception as exc:
         if repository:raise
         result["verification"]="evidence_unavailable:"+type(exc).__name__

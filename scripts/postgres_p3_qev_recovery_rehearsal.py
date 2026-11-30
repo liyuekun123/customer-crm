@@ -652,6 +652,30 @@ def run(admin,root,source):
                         AND l.field IN ('is_do_not_send','verify_result','email') AND l.actor NOT IN ('system','agent','lanjing_research_verifier','lanjing_contact_dnd_reclass_v1'));
                         GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed;
                         END""","p3_intake_source_guard",(IR_RESULT_ROLE,))
+                    # Original historical contact UPDATE through the existing
+                    # private function/column grant pattern; no direct worker UPDATE.
+                    admin.execute("CREATE ROLE p3_intake_history_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
+                    admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_intake_history_guard")
+                    admin.execute("GRANT SELECT(id,customer_id,email,source,verify_note,verify_result,is_do_not_send),UPDATE(email_mx,verified_at,verify_result,is_do_not_send,verify_note,notes) ON p3_prospect.contacts TO p3_intake_history_guard")
+                    admin.execute("GRANT SELECT(id,excluded,status,source_primary,merged_into) ON p3_prospect.customers TO p3_intake_history_guard")
+                    admin.execute("GRANT SELECT(entity,entity_id,field,actor) ON p3_prospect.change_log TO p3_intake_history_guard")
+                    definer(admin,SCHEMA,"verify_intake_historical_contact","ct text,cid text,addr text,prior text,new_notes text,stamp text","integer","""DECLARE changed integer;
+                        BEGIN
+                        IF session_user::text <> 'p3_intake_research_result' OR current_setting('transaction_read_only') <> 'off'
+                           OR prior NOT LIKE 'LUOKE_SAVED_CONTACT:%' THEN RAISE EXCEPTION 'invalid historical recovery' USING ERRCODE='42501'; END IF;
+                        UPDATE contacts t SET email_mx=1,verified_at=stamp,verify_result='通过',is_do_not_send=0,
+                          verify_note='官网同邮箱复核+MX通过；仍需人工审批发送',notes=new_notes
+                        WHERE t.id=ct AND t.customer_id=cid AND t.email=addr AND t.source=prior
+                          AND t.verify_note='洛可历史联系人档案；澜晶需重新核实目前任职、邮箱与联系资格'
+                          AND t.is_do_not_send IN (0,1) AND t.verify_result='待核验'
+                          AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.source_primary='Customer Intake'
+                              AND c.excluded=0 AND c.status='待开发' AND COALESCE(c.merged_into,'')=''
+                              AND EXISTS(SELECT 1 FROM change_log l WHERE l.entity='crm_intake_trial_jobs'
+                                  AND l.entity_id=cid AND l.field='card_independent_website_recovery'))
+                          AND NOT EXISTS(SELECT 1 FROM change_log l WHERE l.entity='contacts' AND l.entity_id=ct
+                              AND l.field IN ('is_do_not_send','verify_result','email')
+                              AND l.actor NOT IN ('lanjing_legacy_card_sync','lanjing_contact_dnd_reclass_v1','system','agent'));
+                        GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed; END""","p3_intake_history_guard",(IR_RESULT_ROLE,))
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
                     install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE,intake_result_grantee=IR_RESULT_ROLE)
@@ -1975,6 +1999,92 @@ def run(admin,root,source):
                                         assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=?",(cid,)).fetchone()) and tuple(row[2:])==("待核验",0,None,None);checks+=1
                                         assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
                                     both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                                    def check_original_history():
+                                        nonlocal checks
+                                        import sqlite3
+                                        import customer_knowledge_projection as KP
+                                        import customer_knowledge_service as KNOWLEDGE
+                                        import emailcheck
+                                        from postgres_recovery_history import IsolatedKnowledge
+                                        from lanjing_legacy_card_contact_sync import PREFIX,HOLD
+                                        historical_path=root/"fixture_knowledge.sqlite"
+                                        addr="info@"+shared_host
+                                        ct="ir-historical-positive"
+                                        with closing(sqlite3.connect(historical_path)) as archive:
+                                            archive.executescript(KP.SCHEMA)
+                                            archive.execute("INSERT INTO customer_identity(identity_id,legacy_customer_id,name,normalized_name,domain) VALUES('KID:CUS-99996','CUS-99996','Fixture Intake','fixtureintake',?)",(shared_host,))
+                                            archive.commit()
+                                        knowledge=IsolatedKnowledge(historical_path,root=root)
+                                        both("INSERT INTO lanjing_history_links(lanjing_customer_id,legacy_customer_id,shared_identity_id,verified_by,linked_at) VALUES(?,'CUS-99996','KID:CUS-99996','fixture',?)",(cid,STAMP))
+                                        both("INSERT INTO contacts(id,customer_id,email,source,verify_note,verify_result,is_do_not_send,notes) VALUES(?,?,?,?,?,'待核验',1,'original notes')",(ct,cid,addr,PREFIX+"fixture",HOLD))
+                                        passed={"result":"通过","mx_status":"ok"}
+                                        failed={"result":"无MX","mx_status":"missing"}
+                                        def reset(dnc=1):
+                                            both("DELETE FROM change_log WHERE entity='contacts' AND entity_id=?",(ct,))
+                                            both("UPDATE contacts SET verify_note=?,verify_result='待核验',is_do_not_send=?,email_mx=NULL,verified_at=NULL,notes='original notes' WHERE id=?",(HOLD,dnc,ct))
+                                        def one(response,expected,expected_calls,dnc=1):
+                                            nonlocal checks
+                                            with patch.object(CRS,"now_str",return_value=STAMP),patch.object(KNOWLEDGE,"TARGET_FILE",historical_path),patch.object(emailcheck,"check",side_effect=AssertionError("No live MX")),patch.object(IRResultPort,"historical_mx",autospec=True,return_value=response) as pg_mx:
+                                                with shared_pool.transaction() as c:
+                                                    fact_fence(c)
+                                                    port=IRResultPort(c,knowledge=knowledge,fixture_mx={addr:response})
+                                                    got=CRS._refresh_archived_contact_from_official_evidence(c,dict(port.customer(cid)),dict(port.contact(ct,cid)),email=addr,source_url=root_url,candidate={},repository=port)
+                                                from unittest.mock import Mock
+                                                sq_mx=Mock(return_value=response)
+                                                want=CRS._refresh_archived_contact_from_official_evidence(local,IR._valid_customer(local,cid),dict(local.execute("SELECT * FROM contacts WHERE id=?",(ct,)).fetchone()),email=addr,source_url=root_url,candidate={},verifier=sq_mx)
+                                                local.commit()
+                                                assert got==want and got["promoted"]==expected,(got,want);checks+=1
+                                                assert pg_mx.call_count==sq_mx.call_count==expected_calls;checks+=1
+                                            with admin.transaction():
+                                                fields="source,verify_note,verify_result,is_do_not_send,email_mx,verified_at,notes"
+                                                row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE id=%s",(ct,)).fetchone()
+                                                assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE id=?",(ct,)).fetchone());checks+=1
+                                                assert tuple(row[2:6])==(("通过",0,1,STAMP) if expected else ("待核验",dnc,None,None));checks+=1
+                                                fields="field,old_value,new_value,actor,reason"
+                                                assert [tuple(r) for r in admin.execute("SELECT "+fields+" FROM p3_prospect.change_log WHERE entity='contacts' AND entity_id=%s ORDER BY id",(ct,))]==[tuple(r) for r in local.execute("SELECT "+fields+" FROM change_log WHERE entity='contacts' AND entity_id=? ORDER BY id",(ct,))];checks+=1
+                                        one(failed,False,1)
+                                        both("INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) VALUES('contacts',?,'is_do_not_send','0','1','web','manual restriction',?)",(ct,STAMP))
+                                        one(passed,False,0)
+                                        reset()
+                                        with closing(sqlite3.connect(historical_path)) as archive:
+                                            archive.execute("INSERT INTO contact_restrictions(restriction_id,customer_identity_id,channel,address,category,severity,evidence_ref) VALUES('fixture-hard','KID:CUS-99996','email',?,'bounce','hard_block','fixture-ref')",(addr,))
+                                            archive.commit()
+                                        one(passed,False,0)
+                                        with closing(sqlite3.connect(historical_path)) as archive:
+                                            archive.execute("DELETE FROM contact_restrictions WHERE restriction_id='fixture-hard'")
+                                            archive.commit()
+                                        with patch.object(IRResultPort,"audit_row",side_effect=RuntimeError("fixture historical audit rollback")):
+                                            try:
+                                                with shared_pool.transaction() as c:
+                                                    fact_fence(c)
+                                                    port=IRResultPort(c,knowledge=knowledge,fixture_mx={addr:passed})
+                                                    CRS._refresh_archived_contact_from_official_evidence(c,dict(port.customer(cid)),dict(port.contact(ct,cid)),email=addr,source_url=root_url,candidate={},repository=port)
+                                            except RuntimeError as exc:assert str(exc)=="fixture historical audit rollback";checks+=1
+                                            else:raise AssertionError("Historical verification without audit committed")
+                                        with admin.transaction():
+                                            assert tuple(admin.execute("SELECT verify_result,is_do_not_send FROM p3_prospect.contacts WHERE id=%s",(ct,)).fetchone())==("待核验",1);checks+=1
+                                        one(passed,True,1)
+                                        reset(0)
+                                        # Full original research path uses the explicit MX fixture.
+                                        recovery_seed("retry",None,2,due=STAMP)
+                                        hp,hs=parity_claim("claimed")
+                                        with patch.object(CRS,"now_str",return_value=STAMP),patch.object(KNOWLEDGE,"TARGET_FILE",historical_path),patch.object(emailcheck,"check",return_value=passed) as mx:
+                                            got=settle_official_isolated(shared_pool,hp,fixture_pages={shared_host:released_crawl},current=now,knowledge=knowledge,fixture_mx={addr:passed})
+                                            assert mx.call_count==0;checks+=1
+                                            want=CRS.research_customer_contacts(local,cid,research_fn=lambda *a:deepcopy(released_crawl),allow_official_referral=True,allow_intake_hold=True)
+                                            IR._persist_official_result(local,hs,IR._valid_customer(local,cid),want,[],current=now);local.commit()
+                                            assert got["action"]=="researched" and want["verified_historical_contact_count"]==1 and mx.call_count==1;checks+=1
+                                        with admin.transaction():
+                                            fields="verify_result,is_do_not_send,email_mx,verified_at,verify_note"
+                                            row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE id=%s",(ct,)).fetchone()
+                                            assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE id=?",(ct,)).fetchone())==("通过",0,1,STAMP,"官网同邮箱复核+MX通过；仍需人工审批发送");checks+=1
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect.change_log WHERE entity_id=%s AND field='is_do_not_send'",(ct,)).fetchone();checks+=1
+                                            assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                        both("DELETE FROM change_log WHERE entity='contacts' AND entity_id=?",(ct,))
+                                        both("DELETE FROM contacts WHERE id=?",(ct,))
+                                        both("DELETE FROM lanjing_history_links WHERE lanjing_customer_id=?",(cid,))
+                                        historical_path.unlink()
+                                    check_original_history()
                                     # Explicit fixture-only approval for test cleanup;
                                     # never disable the original protection trigger.
                                     with admin.transaction():
