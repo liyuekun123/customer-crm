@@ -597,6 +597,15 @@ def run(admin,root,source):
                     from postgres_display_ids import install,CONTRACT as ID_CONTRACT
                     install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks'),IR_RESULT_ROLE:('contacts',)})
                     contract["display_id_counters"]=ID_CONTRACT
+                    # Same private guard ownership as postgres_p3_business_rehearsal.
+                    # No access to human approval records by the Intake worker.
+                    admin.execute("CREATE ROLE p3_business_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
+                    admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_business_guard")
+                    admin.execute("GRANT SELECT ON p3_prospect.lanjing_human_account_decisions TO p3_business_guard")
+                    admin.execute("ALTER FUNCTION p3_prospect.customer_guard() OWNER TO p3_business_guard")
+                    admin.execute("ALTER FUNCTION p3_prospect.customer_guard() SECURITY DEFINER")
+                    admin.execute("ALTER FUNCTION p3_prospect.customer_guard() SET search_path TO pg_catalog,p3_prospect,pg_temp")
+                    admin.execute("REVOKE ALL ON FUNCTION p3_prospect.customer_guard() FROM PUBLIC")
                     admin.execute("ALTER TABLE p3_prospect.contacts ENABLE ROW LEVEL SECURITY")
                     admin.execute("CREATE POLICY ir_other_fixture_contacts ON p3_prospect.contacts TO PUBLIC USING(current_user<>'p3_intake_research_result') WITH CHECK(current_user<>'p3_intake_research_result')")
                     admin.execute("CREATE POLICY ir_result_fixture_read ON p3_prospect.contacts FOR SELECT TO p3_intake_research_result USING(true)")
@@ -604,10 +613,19 @@ def run(admin,root,source):
                         verify_result='待核验' AND is_do_not_send=0 AND is_primary=0 AND is_fallback=0
                         AND verified_at IS NULL AND email_mx IS NULL AND email_status IS NULL
                         AND source LIKE 'Agent官网研究:https://%' AND EXISTS(SELECT 1 FROM p3_prospect.customers c
-                            WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))""")
+                            WHERE c.id=customer_id AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                            AND ((c.excluded=1 AND c.status='待背调' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除')
+                              OR (c.excluded=0 AND c.status='待开发' AND EXISTS(SELECT 1 FROM p3_prospect.change_log l
+                                  WHERE l.entity='crm_intake_trial_jobs' AND l.entity_id=c.id AND l.field='card_independent_website_recovery')))))""")
                     admin.execute("""CREATE POLICY ir_result_fixture_identity ON p3_prospect.contacts FOR UPDATE TO p3_intake_research_result
-                        USING(EXISTS(SELECT 1 FROM p3_prospect.customers c WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))
-                        WITH CHECK(EXISTS(SELECT 1 FROM p3_prospect.customers c WHERE c.id=customer_id AND c.excluded=1 AND c.status='待背调' AND c.source_primary='Customer Intake'))""")
+                        USING(EXISTS(SELECT 1 FROM p3_prospect.customers c WHERE c.id=customer_id AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                            AND ((c.excluded=1 AND c.status='待背调' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除')
+                              OR (c.excluded=0 AND c.status='待开发' AND EXISTS(SELECT 1 FROM p3_prospect.change_log l
+                                  WHERE l.entity='crm_intake_trial_jobs' AND l.entity_id=c.id AND l.field='card_independent_website_recovery')))))
+                        WITH CHECK(EXISTS(SELECT 1 FROM p3_prospect.customers c WHERE c.id=customer_id AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                            AND ((c.excluded=1 AND c.status='待背调' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除')
+                              OR (c.excluded=0 AND c.status='待开发' AND EXISTS(SELECT 1 FROM p3_prospect.change_log l
+                                  WHERE l.entity='crm_intake_trial_jobs' AND l.entity_id=c.id AND l.field='card_independent_website_recovery')))))""")
                     admin.execute("CREATE ROLE p3_intake_source_guard NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     admin.execute("GRANT USAGE ON SCHEMA p3_prospect TO p3_intake_source_guard")
                     admin.execute("GRANT SELECT(id,customer_id,email,source,verify_result,is_do_not_send,verify_note,notes),UPDATE(source,verify_note,notes,verified_at,email_mx) ON p3_prospect.contacts TO p3_intake_source_guard")
@@ -625,8 +643,11 @@ def run(admin,root,source):
                         WHERE t.id=ct AND t.customer_id=cid AND lower(t.email)=addr AND t.source=prior
                         AND t.verify_result='待核验' AND t.is_do_not_send IN (0,1)
                         AND t.verify_note='external_agent_unverified_needs_research'
-                        AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.excluded=1 AND c.status='待背调'
-                        AND c.source_primary='Customer Intake' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除' AND COALESCE(c.merged_into,'')='')
+                        AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid
+                        AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                        AND ((c.excluded=1 AND c.status='待背调' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除')
+                          OR (c.excluded=0 AND c.status='待开发' AND EXISTS(SELECT 1 FROM change_log l
+                              WHERE l.entity='crm_intake_trial_jobs' AND l.entity_id=c.id AND l.field='card_independent_website_recovery'))))
                         AND NOT EXISTS(SELECT 1 FROM change_log l WHERE l.entity='contacts' AND l.entity_id=ct
                         AND l.field IN ('is_do_not_send','verify_result','email') AND l.actor NOT IN ('system','agent','lanjing_research_verifier','lanjing_contact_dnd_reclass_v1'));
                         GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed;
@@ -1924,6 +1945,43 @@ def run(admin,root,source):
                                             assert outcome["action"]=="independent_business_ready",outcome;checks+=1
                                             assert dns.call_count==live.call_count==pinned.call_count==browser.call_count==search.call_count==0;checks+=1
                                     check_raw_transport()
+                                    # Original released-card eligibility, SQL parity only.
+                                    both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(cid,recovery_jid))
+                                    both("UPDATE customers SET domain=NULL,country='South Korea',tz='Asia/Seoul',excluded=0,status='待开发',exclude_reason=NULL,profile_md='Released card original notes' WHERE id=?",(cid,))
+                                    recovery_seed("retry",None,2,due=STAMP)
+                                    parity_claim("cancelled");checks+=1
+                                    both("INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) VALUES('crm_intake_trial_jobs',?,'card_independent_website_recovery','auto_deferred_no_domain','card_first_touch_pending','lanjing_intake_trial_worker','fixture original release',?)",(cid,STAMP))
+                                    recovery_seed("retry",None,2,due=STAMP)
+                                    released_pg,released_sq=parity_claim("claimed")
+                                    released_fixture={"status":"verified","resolution":{"domain":shared_host,"confidence":"high","evidence":{"homepage_match":True,"website_pages_checked":2}},"diagnostics":{"candidate_checks":[]}}
+                                    released_result=settle_identity_isolated(shared_pool,released_pg,current=now,fixture_resolution=released_fixture)
+                                    sc=IR._valid_customer(local,cid)
+                                    released_sqlite=IR.resolve_missing_domain(local,sc,resolver=lambda *a,**kw:deepcopy(released_fixture))
+                                    history=IR._persist_domain_resolution(local,recovery_jid,released_sqlite);local.commit()
+                                    assert released_result["action"]=="domain_verified" and released_sqlite["ok"] and released_result["job"]["domain_resolution_history"]==history;checks+=1
+                                    released_crawl=WEB.research_website(shared_host,[],fetcher=lambda u:"<html><body>Synthetic Film Polymer manufactures plastic film. Contact info@"+shared_host+"</body></html>")
+                                    got=settle_official_isolated(shared_pool,released_result["job"],current=now,fixture_pages={shared_host:released_crawl})
+                                    sq_result=CRS.research_customer_contacts(local,cid,research_fn=lambda *a:deepcopy(released_crawl),allow_official_referral=True,allow_intake_hold=True)
+                                    IR._persist_official_result(local,released_sq,IR._valid_customer(local,cid),sq_result,history,current=now);local.commit()
+                                    assert got["action"]=="researched" and got["created_contacts"]==sq_result["created_count"]==1;checks+=1
+                                    with admin.transaction():
+                                        fields="domain,country,tz,excluded,status,profile_md"
+                                        row=admin.execute("SELECT "+fields+" FROM p3_prospect.customers WHERE id=%s",(cid,)).fetchone()
+                                        assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM customers WHERE id=?",(cid,)).fetchone())==(shared_host,"South Korea","Asia/Seoul",0,"待开发","Released card original notes");checks+=1
+                                        fields="status,attempts,last_error,result_json"
+                                        assert tuple(admin.execute("SELECT "+fields+" FROM p3_prospect.crm_intake_research_jobs WHERE id=%s",(recovery_jid,)).fetchone())==tuple(local.execute("SELECT "+fields+" FROM crm_intake_research_jobs WHERE id=?",(recovery_jid,)).fetchone());checks+=1
+                                        fields="email,source,verify_result,is_do_not_send,verified_at,email_mx"
+                                        row=admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE customer_id=%s",(cid,)).fetchone()
+                                        assert tuple(row)==tuple(local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=?",(cid,)).fetchone()) and tuple(row[2:])==("待核验",0,None,None);checks+=1
+                                        assert not admin.execute("SELECT 1 FROM p3_prospect.email_outbox WHERE customer_id=%s",(cid,)).fetchone();checks+=1
+                                    both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                                    # Explicit fixture-only approval for test cleanup;
+                                    # never disable the original protection trigger.
+                                    with admin.transaction():
+                                        admin.execute("INSERT INTO p3_prospect.lanjing_human_account_decisions(customer_id,decision,actor,reason) VALUES(%s,'exclude','fixture-admin','synthetic fixture cleanup')",(cid,))
+                                    both("UPDATE customers SET excluded=1,status='待背调',exclude_reason=? WHERE id=?",(IR.INTAKE.HOLD,cid))
+                                    with admin.transaction():
+                                        admin.execute("DELETE FROM p3_prospect.lanjing_human_account_decisions WHERE customer_id=%s",(cid,))
                                 both("DELETE FROM discovery_source_registry WHERE id LIKE ?",("IR-SRC-%",))
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 both("DELETE FROM change_log WHERE entity_id=? OR entity_id=?",(recovery_jid,cid))

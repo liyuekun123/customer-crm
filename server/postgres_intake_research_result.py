@@ -177,7 +177,10 @@ class ResultPort(ClaimPort):
             tz=CASE WHEN %s<>'' AND trim(COALESCE(tz,''))='' THEN %s ELSE tz END,updated_at=%s
             WHERE id=%s AND trim(COALESCE(domain,''))='' AND source_primary='Customer Intake'
             AND COALESCE(merged_into,'')='' AND trim(COALESCE(country,''))=%s AND trim(COALESCE(tz,''))=%s
-            AND excluded=1 AND status='待背调' AND exclude_reason=%s""",
+            AND ((excluded=1 AND status='待背调' AND exclude_reason=%s)
+                OR (excluded=0 AND status='待开发' AND EXISTS(
+                    SELECT 1 FROM change_log l WHERE l.entity='crm_intake_trial_jobs'
+                    AND l.entity_id=customers.id AND l.field='card_independent_website_recovery')))""",
             domain,country,country,tz,tz,stamp,customer["id"],str(customer.get("country") or "").strip(),
             str(customer.get("tz") or "").strip(),INTAKE.HOLD).rowcount
 
@@ -257,6 +260,9 @@ class ResultPort(ClaimPort):
         return dict(row)
 
     def save_profile(self,job,customer,profile,stamp):
+        # Original SQLite report UPDATE is restricted to the technical hold.
+        # A released card still completes its research job, but not this report.
+        if customer["excluded"]==0 and self.valid_customer(job["customer_id"]):return
         changed=self._query("""UPDATE customers SET profile_md=%s,updated_at=%s
             WHERE id=%s AND excluded=1 AND status='待背调' AND exclude_reason=%s
             AND profile_md IS NOT DISTINCT FROM %s""",profile,stamp,job["customer_id"],INTAKE.HOLD,customer.get("profile_md")).rowcount
@@ -315,7 +321,7 @@ def settle_official_isolated(pool,job,*,fixture_pages,current,knowledge=None,sha
         if receipt:receipt.guard(port,job)
         stored=port.running(job)
         customer=port.customer(job["customer_id"])
-        if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
+        if not customer or not port.valid_customer(job["customer_id"]):
             port.cancel_changed(job,R.now_str())
             return receipt.complete(port,{"action":"cancelled","sent":False,"outbound_created":False}) if receipt else {"action":"cancelled","sent":False,"outbound_created":False}
         customer=dict(customer)
@@ -375,7 +381,7 @@ def settle_identity_isolated(pool,job,*,fixture_resolution,current,shared_fixtur
         if receipt:receipt.guard(port,job)
         stored=port.running(job)
         customer=port.customer(job["customer_id"])
-        if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
+        if not customer or not port.valid_customer(job["customer_id"]):
             port.cancel_changed(job,R.now_str())
             return receipt.complete(port,{"action":"cancelled","sent":False}) if receipt else {"action":"cancelled","sent":False}
         customer=dict(customer)
@@ -472,7 +478,7 @@ def settle_shared_phase_isolated(pool,job,*,phase,adopt,fixture_profiles,created
                 raise RuntimeError("Shared official completion superseded")
         else:port.running(job)
         customer=port.customer(job["customer_id"])
-        if not customer or not (customer["excluded"]==1 and customer["status"]=="待背调" and customer["source_primary"]=="Customer Intake" and customer["exclude_reason"]==INTAKE.HOLD):
+        if not customer or not port.valid_customer(job["customer_id"]):
             if not successful:port.cancel_changed(job,R.now_str())
             cancelled={"action":"cancelled","sent":False,"outbound_created":False}
             return receipt.complete(port,cancelled) if receipt else cancelled
