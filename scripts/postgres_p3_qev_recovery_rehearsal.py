@@ -595,7 +595,7 @@ def run(admin,root,source):
                     admin.execute("INSERT INTO p3_prospect.email_outbox(id,customer_id,to_addr,status) VALUES('EML-10010','id-counter-fixture','history@example.invalid','cancelled')")
                     admin.execute("CREATE ROLE p3_display_allocator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_display_ids import install,CONTRACT as ID_CONTRACT
-                    install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks'),IR_RESULT_ROLE:('contacts',)})
+                    install(admin,SCHEMA,owner="p3_display_allocator",grantees={swap_role:('email_outbox','tasks'),IR_RESULT_ROLE:('contacts',),INTAKE_ROLE:('contacts',)})
                     contract["display_id_counters"]=ID_CONTRACT
                     # Same private guard ownership as postgres_p3_business_rehearsal.
                     # No access to human approval records by the Intake worker.
@@ -713,6 +713,31 @@ def run(admin,root,source):
                           AND EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.source_primary='Customer Intake'
                             AND COALESCE(c.merged_into,'')='' AND ((c.excluded=1 AND c.status='待背调') OR (c.excluded=0 AND c.status='待开发')));
                         GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed; END""","p3_intake_history_guard",(INTAKE_ROLE,))
+                    # Existing source guard, with only the original intake contact columns.
+                    admin.execute("GRANT INSERT(id,customer_id,name,role,email,source,verify_result,verify_note,is_do_not_send,notes),UPDATE(verify_result) ON p3_prospect.contacts TO p3_intake_source_guard")
+                    definer(admin,SCHEMA,"insert_intake_original_contact","ct text,cid text,person text,job_role text,addr text,src text,note text","void","""BEGIN
+                        IF session_user::text <> 'p3_intake_dependency' OR src NOT LIKE 'Customer Intake original material:%'
+                          OR NOT EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                              AND ((c.excluded=1 AND c.status='待背调' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除')
+                                OR (c.excluded=0 AND c.status='待开发' AND COALESCE(c.exclude_reason,'')='')))
+                          THEN RAISE EXCEPTION 'invalid original contact scope' USING ERRCODE='42501'; END IF;
+                        INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,verify_note,is_do_not_send,notes)
+                        VALUES(ct,cid,person,job_role,addr,src,'待核验',note,0,'Exact original supplied material; identity and role unverified.');
+                        END""","p3_intake_source_guard",(INTAKE_ROLE,))
+                    definer(admin,SCHEMA,"update_intake_original_contact","ct text,cid text,prior text,src text,note text,verified boolean","integer","""DECLARE changed integer; BEGIN
+                        IF session_user::text <> 'p3_intake_dependency'
+                          OR NOT (src LIKE 'Customer Intake original material:%' OR src LIKE 'Customer Intake business card:%')
+                          OR NOT EXISTS(SELECT 1 FROM customers c WHERE c.id=cid AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
+                              AND ((c.excluded=1 AND c.status='待背调' AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除')
+                                OR (c.excluded=0 AND c.status='待开发' AND COALESCE(c.exclude_reason,'')='')))
+                          THEN RAISE EXCEPTION 'invalid original contact scope' USING ERRCODE='42501'; END IF;
+                        IF verified THEN
+                            UPDATE contacts SET source=src WHERE id=ct AND customer_id=cid AND is_do_not_send=0 AND COALESCE(source,'')=prior;
+                        ELSE
+                            UPDATE contacts SET source=src,verify_result='待核验',verify_note=note WHERE id=ct AND customer_id=cid AND is_do_not_send=0
+                              AND COALESCE(source,'')=prior AND COALESCE(verify_result,'') IN ('','待核验','通过');
+                        END IF;
+                        GET DIAGNOSTICS changed=ROW_COUNT; RETURN changed; END""","p3_intake_source_guard",(INTAKE_ROLE,))
                     admin.execute("CREATE ROLE p3_writer_fence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS")
                     from postgres_writer_consistency import install as install_fence
                     install_fence(admin,SCHEMA,owner="p3_writer_fence",grantee=swap_role,claim_grantee=claim_role,dependency_grantee=DEP_ROLE,intake_grantee=INTAKE_ROLE,intake_research_grantee=IR_ROLE,intake_result_grantee=IR_RESULT_ROLE)
@@ -1237,6 +1262,69 @@ def run(admin,root,source):
                                     admin.execute("DELETE FROM p3_prospect.lanjing_human_account_decisions WHERE customer_id=%s",(label,))
                                 both("UPDATE contacts SET email=?,source=? WHERE id=?",(saved_contact["email"],saved_contact["source"],ct))
                             check_trial_hard_limits()
+                            def check_original_normalization():
+                                nonlocal checks
+                                import lanjing_intake_trial_service as TRIAL
+                                from postgres_writer_consistency import acquire as fact_fence
+                                cid="trial-normalize-fixture"
+                                source_id="trial-normalize-source"
+                                host="trial-normalize.com"
+                                existing=[("pending","待核验",None,None,0),("verified","通过",1,STAMP,0),("held","待核验",None,None,1),("operator","待核验",None,None,0),("invalid","无MX",0,None,0),("bounce","待核验",None,None,0)]
+                                names=[x[0] for x in existing]+["fresh","missing-card","missing-bounce"]
+                                memo="\n".join("- 候选联系人：P0；来源：unverified；姓名：Fixture "+n+"；岗位：Buyer；邮箱："+n+"@"+host+"；说明："+("历史展会名片" if n=="missing-card" else "用户提供原始资料") for n in names)
+                                memo+="\n- 候选联系人：P0；来源：third_party；姓名：Unrelated Person；岗位：Buyer；邮箱：unrelated@"+host+"；说明：public web research"
+                                both("INSERT INTO customers(id,name,domain,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,?,?,'usr_recovery_fixture','Customer Intake','待背调',1,?)",(cid,"Fixture normalize",host,INTAKE.HOLD))
+                                both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,status,customer_id,notes,created_at,updated_at) VALUES(?,'usr_recovery_fixture','manual_quick',?,'created_hold',?,?,?,?)",(source_id,cid,cid,memo,STAMP,STAMP))
+                                # Keep named material and card evidence on separate records:
+                                # the original parser treats every named line in a card memo as card evidence.
+                                both("UPDATE crm_customer_intake SET notes=? WHERE id=?",(memo.replace("历史展会名片","public card research"),source_id))
+                                both("INSERT INTO crm_customer_intake(id,owner_user_id,source,request_key,status,customer_id,notes,created_at,updated_at) VALUES('trial-normalize-card','usr_recovery_fixture','business_card','trial-normalize-card','created_hold',?,?,?,?)",(cid,"历史展会名片\n- 候选联系人：P0；姓名：Fixture missing-card；岗位：Buyer；邮箱：missing-card@"+host,STAMP,STAMP))
+                                for n,vr,mx,ts,dnc in existing:
+                                    both("INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,verify_note,email_mx,verified_at,is_do_not_send) VALUES(?,?,?,'Buyer',?,'External Agent API:unverified',?,'original note',?,?,?)",("trial-normalize-"+n,cid,"Fixture "+n,n+"@"+host,vr,mx,ts,dnc))
+                                both("INSERT INTO change_log(entity,entity_id,field,actor,reason,changed_at) VALUES('contacts','trial-normalize-operator','is_do_not_send','web','manual restriction',?)",(STAMP,))
+                                for n in ("bounce","missing-bounce"):
+                                    both("INSERT INTO events(id,customer_id,direction,event_type,channel,bounce_addr) VALUES(?,?,'in','fixture','email',?)",("trial-normalize-"+n,cid,n+"@"+host))
+                                def compare():
+                                    nonlocal checks
+                                    fields="email,name,role,source,verify_result,verify_note,email_mx,verified_at,is_do_not_send,notes"
+                                    with admin.transaction():
+                                        pg=[tuple(r) for r in admin.execute("SELECT "+fields+" FROM p3_prospect.contacts WHERE customer_id=%s ORDER BY email",(cid,))]
+                                        sq=[tuple(r) for r in local.execute("SELECT "+fields+" FROM contacts WHERE customer_id=? ORDER BY email",(cid,))]
+                                        assert pg==sq,(pg,sq);checks+=1
+                                        fields="c.email,l.field,l.old_value,l.new_value,l.actor,l.reason"
+                                        pglogs=[tuple(r) for r in admin.execute("SELECT "+fields+" FROM p3_prospect.change_log l JOIN p3_prospect.contacts c ON c.id=l.entity_id WHERE l.entity='contacts' AND c.customer_id=%s ORDER BY c.email,l.id",(cid,))]
+                                        sql_logs=[tuple(r) for r in local.execute("SELECT "+fields+" FROM change_log l JOIN contacts c ON c.id=l.entity_id WHERE l.entity='contacts' AND c.customer_id=? ORDER BY c.email,l.id",(cid,))]
+                                        assert pglogs==sql_logs;checks+=1
+                                    return {r[0].split("@")[0]:r for r in pg}
+                                with patch.object(IntakePort,"original_contact_audit",side_effect=RuntimeError("fixture provenance audit rollback")):
+                                    try:
+                                        with intake_pool.transaction() as c:
+                                            fact_fence(c);TRIAL.normalize_original_contacts(c,cid,repository=IntakePort(c,intents))
+                                    except RuntimeError as exc:assert str(exc)=="fixture provenance audit rollback";checks+=1
+                                    else:raise AssertionError("Original contact without audit committed")
+                                compare()
+                                with intake_pool.transaction() as c:
+                                    fact_fence(c);ids=[]
+                                    got=TRIAL.normalize_original_contacts(c,cid,repository=IntakePort(c,intents),normalized_ids=ids)
+                                sq_ids=[]
+                                want=TRIAL.normalize_original_contacts(local,cid,normalized_ids=sq_ids);local.commit()
+                                assert got==want==len(ids)==len(sq_ids)==3,(got,want,ids,sq_ids);checks+=1
+                                r=compare()
+                                assert r["fresh"][4:9]==("待核验",TRIAL.CARD_PENDING_NOTE,None,None,0);checks+=1
+                                assert r["pending"][3:6]==(TRIAL.ORIGINAL_MATERIAL_PREFIX+source_id,"待核验",TRIAL.CARD_PENDING_NOTE);checks+=1
+                                assert r["verified"][3:9]==(TRIAL.ORIGINAL_MATERIAL_PREFIX+source_id,"通过","original note",1,STAMP,0);checks+=1
+                                assert all(r[n][3]=="External Agent API:unverified" for n in ("held","operator","invalid","bounce"));checks+=1
+                                assert not set(r)&{"missing-card","missing-bounce","unrelated"};checks+=1
+                                with intake_pool.transaction() as c:
+                                    assert TRIAL.normalize_original_contacts(c,cid,repository=IntakePort(c,intents))==0;checks+=1
+                                assert TRIAL.normalize_original_contacts(local,cid)==0;checks+=1
+                                both("DELETE FROM change_log WHERE entity='contacts' AND entity_id IN (SELECT id FROM contacts WHERE customer_id=?)",(cid,))
+                                both("DELETE FROM contacts WHERE customer_id=?",(cid,))
+                                both("DELETE FROM activity_attribution WHERE event_id IN ('trial-normalize-bounce','trial-normalize-missing-bounce')")
+                                both("DELETE FROM events WHERE customer_id=?",(cid,))
+                                both("DELETE FROM crm_customer_intake WHERE customer_id=?",(cid,))
+                                both("DELETE FROM customers WHERE id=?",(cid,))
+                            check_original_normalization()
                             for statement in ("UPDATE customers SET excluded=0","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='sent'","UPDATE crm_intake_trial_jobs SET customer_id='unauthorized'"):
                                 try:
                                     with intake_pool.transaction() as c:c.execute(statement)
@@ -2452,6 +2540,56 @@ def run(admin,root,source):
                             assert actual==expected
                             return actual
                         initial_history=compare_history();checks+=1
+                        def check_trial_history():
+                            nonlocal checks
+                            from postgres_intake_dependency import IntakePort
+                            with open_runtime(postgres_root=root,postgres_role=INTAKE_ROLE,postgres_password=intake_password,postgres_schema_contract=contract,max_size=1) as pool:
+                                def read(cid,recipient,expect_error=False):
+                                    nonlocal checks
+                                    outcomes=[]
+                                    for engine in ("pg","sqlite"):
+                                        try:
+                                            with patch.object(FIRST.LBC,"PUBLIC_BRAND","lanjing"):
+                                                if engine=="pg":
+                                                    with pool.transaction(read_only=True) as c:
+                                                        customer,hist=IntakePort(c,root/"intake-dependency-intents").trial_history(cid,recipient,knowledge=knowledge)
+                                                else:customer,hist=FIRST._facts(local,cid,recipient,require_link=False,knowledge=knowledge)
+                                            outcomes.append((customer,hist))
+                                        except FIRST.WorkspaceError as exc:outcomes.append(str(exc))
+                                    if expect_error:
+                                        assert isinstance(outcomes[0],str) and outcomes[0]==outcomes[1],outcomes
+                                    else:
+                                        a,b=outcomes
+                                        assert isinstance(a,tuple) and isinstance(b,tuple) and a[1]==b[1] and all(a[0][k]==b[0][k] for k in a[0]),outcomes
+                                    checks+=1
+                                    return outcomes[0]
+                                # Real original _facts lookup against the existing private knowledge archive.
+                                r=read("ready",addr("ready",True))
+                                assert r[1]["evidence"];checks+=1
+                                cid="trial-history-no-match"
+                                both("INSERT INTO customers(id,name,domain,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,'Fixture no match','no-match-fixture.example','usr_recovery_fixture','Customer Intake','待背调',1,?)",(cid,INTAKE.HOLD))
+                                assert read(cid,"buyer@no-match-fixture.example")[1]=={"restrictions":[],"historical_only":{},"evidence":[],"contacts":[]};checks+=1
+                                with closing(sqlite3.connect(archive_path)) as archive:
+                                    archive.execute("INSERT INTO contact_restrictions(restriction_id,customer_identity_id,channel,address,category,severity,evidence_ref) VALUES('trial-fact-hard','KID:CUS-99999','email',?,'bounce','hard_block','trial-fact-ref')",(addr("ready",True),));archive.commit()
+                                r=read("ready",addr("ready",True))
+                                assert any(x["severity"]=="hard_block" for x in r[1]["restrictions"]);checks+=1
+                                with closing(sqlite3.connect(archive_path)) as archive:
+                                    archive.execute("DELETE FROM contact_restrictions WHERE restriction_id='trial-fact-hard'");archive.commit()
+                                    archive.execute("INSERT INTO customer_identity(identity_id,legacy_customer_id,name,normalized_name,domain) VALUES('KID:CUS-99995','CUS-99995','Ambiguous trial fixture','ambiguousfixture','ready.example.invalid')");archive.commit()
+                                read("ready",addr("ready",True),expect_error=True)
+                                both("INSERT INTO lanjing_history_links(lanjing_customer_id,legacy_customer_id,shared_identity_id,verified_by,linked_at) VALUES('ready','CUS-99999','KID:CUS-99999','fixture',?)",(STAMP,))
+                                read("ready",addr("ready",True))
+                                with closing(sqlite3.connect(archive_path)) as archive:
+                                    archive.execute("DELETE FROM customer_identity WHERE legacy_customer_id='CUS-99995'");archive.commit()
+                                archive_path.rename(root/"trial-history-missing")
+                                try:
+                                    read("ready",addr("ready",True),expect_error=True)
+                                    assert read(cid,"buyer@no-match-fixture.example")[1]["history_lookup_unavailable"];checks+=1
+                                finally:(root/"trial-history-missing").rename(archive_path)
+                                both("DELETE FROM lanjing_history_links WHERE lanjing_customer_id='ready'")
+                                both("DELETE FROM customers WHERE id=?",(cid,))
+                        check_trial_history()
+
                         # Exact original non-trial COPY preparation and central
                         # fingerprint parity, not a second PG-specific policy.
                         from postgres_commercial_context import prepare_copy_writer_isolated

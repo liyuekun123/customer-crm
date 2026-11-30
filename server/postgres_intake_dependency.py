@@ -193,6 +193,14 @@ class IntakePort(PromotionRepository):
         from postgres_recovery_history import HistoryPort
         return HistoryPort(self)
 
+    def trial_history(self,cid,recipient,*,knowledge):
+        from postgres_recovery_history import IsolatedKnowledge
+        import lanjing_initial_outreach_service as FIRST
+        if type(knowledge) is not IsolatedKnowledge or knowledge.path.parent!=self.root.parent.resolve():
+            raise PermissionError("Explicit same-cluster historical archive required")
+        return FIRST._facts(self.conn,cid,recipient,require_link=False,
+                            repository=self.history_store(),knowledge=knowledge)
+
     def card_business_notes(self,cid):
         return self._read("""SELECT notes FROM crm_customer_intake WHERE customer_id=%s AND status='created_hold'
             ORDER BY created_at DESC NULLS LAST LIMIT 5""",cid).fetchall()
@@ -230,6 +238,24 @@ class IntakePort(PromotionRepository):
 
     def trial_pending_whatsapp(self,cid):
         return bool(self._read("SELECT 1 FROM whatsapp_outbox WHERE customer_id=%s AND status NOT IN ('sent','cancelled') LIMIT 1",cid).fetchone())
+
+    def original_contact(self,cid,email):
+        return self._read("SELECT "+CONTACT+" FROM contacts WHERE customer_id=%s AND lower(trim(email))=%s",cid,email).fetchone()
+
+    def allocate_original_contact(self):
+        from postgres_display_ids import next_display_id
+        return next_display_id(self.conn,"contacts")
+
+    def insert_original_contact(self,ct,cid,lead,note):
+        self._read("SELECT insert_intake_original_contact(%s,%s,%s,%s,%s,%s,%s)",ct,cid,lead["name"],lead["role"],lead["email"],lead["source"],note)
+
+    def update_original_contact(self,old,cid,source,note,*,verified):
+        return self._read("SELECT update_intake_original_contact(%s,%s,%s,%s,%s,%s)",old["id"],cid,old.get("source") or "",source,note,verified).fetchone()[0]
+
+    def original_contact_audit(self,record):
+        if (record["entity"],record["field"],record["actor"])!=("contacts","source","lanjing_intake_trial_worker"):
+            raise ValueError("Unexpected original-contact audit")
+        return super().audit_row(record)
 
     def trial_mx_pass(self,contact,cid,pending,note,stamp):
         from lanjing_intake_trial_service import CARD_IMPORT_AUDITS,IMPORT_DNC_REPAIR_REASON,SOURCE_CLEAR_ACTOR,SOURCE_CLEAR_REASON
