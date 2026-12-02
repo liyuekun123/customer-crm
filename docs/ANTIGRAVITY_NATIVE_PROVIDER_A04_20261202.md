@@ -59,3 +59,54 @@ production: prove MCP/browser/network isolation and conversation-retention
 behavior, implement authorized public research in A06, and all A05-A11
 integration, admission, receipt, UI and regression gates. Do not equate a
 passing synthetic fixture with complete CRM readiness.
+
+## Owner requirement — manual Provider switching (A07 mandatory)
+
+Owner 2026-12-02: CRM must permit manual switching to any configured,
+accepted/enabled Provider at any time, not only Neon. Default automatic
+mode remains Neon primary, Codex fallback, Agnes lightweight. "Manual"
+means the administrator explicitly chooses, not randomized routing.
+
+Acceptance contract for A07:
+- Provide a clear Manual / Automatic selector in the existing Provider UI.
+- Manual selection is global for subsequent CRM tasks (both task groups),
+  takes precedence over automatic priorities and task routes, and applies
+  to Alex and Iris. It does not silently reenable a globally paused system.
+- Preserve saved automatic priority and per-task routes; restoring Auto
+  restores those exact routes, not defaults. No code edit or service restart.
+- New admissions use the selected, configured and ready Provider; already
+  admitted/in-flight work and durable receipts retain original attribution.
+  Reject invalid/unconfigured selections; do not silently choose another
+  Provider in Manual mode. Surface unavailable/quota wait explicitly.
+- Existing signed admin authorization, external data confirmation,
+  per-provider quota, business policies, audit, QEV and no-replay rules remain.
+- Test manual switching in both directions with automatic routes present,
+  restore Auto, global pause, in-flight receipts and unavailable providers.
+
+Current gap: activate() rejects configured priority mode, and task_routes
+can override active_id. The requirement is recorded, not implemented yet.
+
+## A05 shared business task contract
+
+Extract the existing sealed compatible-provider prompt assembly without
+changing its semantic policy, original-source Skills, model view or schemas.
+Native Agent isolated preparation uses exactly that shared contract with
+existing provider-enabled, task allowlist, mandatory customer-copy policy
+and QEV gates. All current task families are covered by synthetic tests.
+Transport failures propagate without a second invocation; no model result
+grants send or state mutation authority.
+
+The A05 sealed contract is intentionally not live research. A06 must keep
+the original native research policy, public-source evidence and permissions
+for the owner-authorized research-capable tasks, not silently downgrade
+them to sealed evidence-only execution. A08/A09 must add durable receipts,
+admission and safe fallback before routing actual business data. No
+production activation, configuration or database changes in this stage.
+
+Acceptance: 12 registered task contracts exercised with synthetic inputs
+and a mocked Agent transport (including actual task schemas and routed
+Skill sources). 81 isolated unit/regression tests passed using the CRM
+Python environment: A05/A04 transport, protocol, profiles, priority
+failover, writing policy and usage policy. This is sealed-contract
+acceptance only; autonomous research, routing, durable receipts and
+production eligibility remain outstanding.

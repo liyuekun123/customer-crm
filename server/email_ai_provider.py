@@ -1735,6 +1735,31 @@ def _http_context(value):
     return value
 
 
+def _assemble_sealed_provider_task(task_name,prompt_version,context):
+    """Shared task contract for tool-free execution; not a native research route.
+
+    Preserve the existing compatible-provider model view byte-for-byte.
+    Antigravity A05 uses this only for isolated task-contract acceptance.
+    A06 must separately implement the owner-authorized native research path.
+    """
+    route=skill_route(task_name,context)
+    bundle,manifests=_load_routed_skills(route)
+    import ai_writing_prompt_sources as PROMPT_SOURCES
+    bundle=PROMPT_SOURCES.for_model(task_name,context,bundle,manifests,transport="http")
+    for location in LBC.SKILL_PATHS.values():
+        bundle=bundle.replace(str(Path(location).parent), "[local skill source]")
+    schema=_codex_schema(task_name)
+    prompt=(_shared_semantic_instruction()+_CORE_RUNTIME_POLICY+"\nUse ONLY the supplied evidence. No tools, live search or filesystem access. "
+        "Never invent a citation, contact or fact. Report missing evidence honestly. Return exactly one JSON object matching the schema.\n"
+        + _compatible_task_instruction(task_name,context)+"\n"
+        + "Internal analysis in Simplified Chinese; customer-facing text in professional English; no signature. "
+        + "Human approval and all deterministic CRM gates remain mandatory.\n"
+        + ("" if task_name in WRITING_POLICY.EMAIL_TASKS else commercial_posture_guardrail(task_name))
+        + WRITING_POLICY.instructions(task_name)+"\n"+bundle+"\nTask: "+task_name+"\nSchema: "
+        +json.dumps(schema,ensure_ascii=False)+"\nContext: "+json.dumps(_http_context(_single_owner_voice_context(task_name,context)),ensure_ascii=False,sort_keys=True))
+    return route,bundle,manifests,schema,prompt,PROMPT_SOURCES.VERSION
+
+
 def _compatible_request(task_name,prompt_version,context,profile):
     require_provider_enabled()
     # AG-07: explicit test-scoped gateway plan at the existing selected
@@ -1757,23 +1782,9 @@ def _compatible_request(task_name,prompt_version,context,profile):
             try:
                 _require_customer_copy_policy(task_name,context)
                 PUP.require_task(task_name)
-                route=skill_route(task_name,context)
-                bundle,manifests=_load_routed_skills(route)
-                import ai_writing_prompt_sources as PROMPT_SOURCES
-                bundle=PROMPT_SOURCES.for_model(task_name,context,bundle,manifests,transport="http")
-                for location in LBC.SKILL_PATHS.values():
-                    bundle=bundle.replace(str(Path(location).parent), "[local skill source]")
+                route,bundle,manifests,schema,prompt,source_version=_assemble_sealed_provider_task(task_name,prompt_version,context)
                 audit=_provider_audit_meta(task_name,prompt_version,context,route,manifests,time.strftime("%Y-%m-%d %H:%M:%S"))
-                audit["skill_routing"]={**audit["skill_routing"],"provider_profile_id":profile["id"],"provider_profile_name":profile["name"],"knowledge_input_version":PROMPT_SOURCES.VERSION,"research_mode":"crm_supplied_evidence"}
-                schema=_codex_schema(task_name)
-                prompt=(_shared_semantic_instruction()+_CORE_RUNTIME_POLICY+"\nUse ONLY the supplied evidence. No tools, live search or filesystem access. "
-                    "Never invent a citation, contact or fact. Report missing evidence honestly. Return exactly one JSON object matching the schema.\n"
-                    + _compatible_task_instruction(task_name,context)+"\n"
-                    + "Internal analysis in Simplified Chinese; customer-facing text in professional English; no signature. "
-                    + "Human approval and all deterministic CRM gates remain mandatory.\n"
-                    + ("" if task_name in WRITING_POLICY.EMAIL_TASKS else commercial_posture_guardrail(task_name))
-                    + WRITING_POLICY.instructions(task_name)+"\n"+bundle+"\nTask: "+task_name+"\nSchema: "
-                    +json.dumps(schema,ensure_ascii=False)+"\nContext: "+json.dumps(_http_context(_single_owner_voice_context(task_name,context)),ensure_ascii=False,sort_keys=True))
+                audit["skill_routing"]={**audit["skill_routing"],"provider_profile_id":profile["id"],"provider_profile_name":profile["name"],"knowledge_input_version":source_version,"research_mode":"crm_supplied_evidence"}
                 import provider_context_monitor as CONTEXT_MONITOR
                 packet=context.get("crm_independent_research")
                 if isinstance(packet,dict):
