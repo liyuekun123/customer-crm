@@ -52,7 +52,8 @@ def _validate_task_routes(data,routes):
 
 def routed_ids(data):
     return set(data.get("priority_order") or [data["active_id"]]) | {
-        pid for group in (data.get("task_routes") or {}).values() for pid in group}
+        pid for group in (data.get("task_routes") or {}).values() for pid in group} | (
+        {data["manual_id"]} if data.get("manual_id") else set())
 
 def suggested_task_routes(data):
     # Only the suggested configuration identifies the currently installed
@@ -80,6 +81,11 @@ def read(settings):
             raise ValueError("Provider 优先级配置异常")
     if "task_routes" in data:
         _validate_task_routes(data,data["task_routes"])
+    if "manual_id" in data:
+        pid=data["manual_id"]
+        if not isinstance(pid,str) or (pid!=DEFAULT_ID and not any(
+                x["id"]==pid and x.get("api_key") for x in data["profiles"])):
+            raise ValueError("手动 Provider 配置异常")
     return data
 
 @contextlib.contextmanager
@@ -220,12 +226,14 @@ def find(data,pid):
 
 def ordered(settings,data=None,task_name=None):
     data=read(settings) if data is None else data
-    ids=(data["task_routes"][task_group(task_name)] if "task_routes" in data
+    ids=([data["manual_id"]] if data.get("manual_id") else
+         data["task_routes"][task_group(task_name)] if "task_routes" in data
          else data.get("priority_order") or [data["active_id"]])
     return [(pid,None if pid==DEFAULT_ID else dict(find(data,pid))) for pid in ids]
 
 def configure_task_routes(settings,routes,confirm_external=False):
     with locked(settings) as data:
+        if data.get("manual_id"):raise ValueError("手动模式不支持自动分流")
         if routes is None:
             data.pop("task_routes",None)
         else:
@@ -243,6 +251,7 @@ def configure_priority(settings,order,confirm_external=False):
     if not isinstance(order,list) or not order or any(not isinstance(x,str) for x in order) or len(order)!=len(set(order)):
         raise ValueError("至少选择一个模型，优先级不能重复")
     with locked(settings) as data:
+        if data.get("manual_id"):raise ValueError("手动模式不支持自动优先级")
         for pid in order:
             if pid!=DEFAULT_ID:
                 p=find(data,pid)
@@ -257,7 +266,8 @@ def configure_priority(settings,order,confirm_external=False):
 
 def active(settings):
     data=read(settings)
-    return None if data["active_id"]==DEFAULT_ID else dict(find(data,data["active_id"]))
+    pid=data.get("manual_id") or data["active_id"]
+    return None if pid==DEFAULT_ID else dict(find(data,pid))
 
 def quota_settings(settings,profile):
     return Path(settings).parent/"provider_profile_state"/profile["id"]/"settings.json"
@@ -270,8 +280,11 @@ def public(settings,codex_model,quota):
         out.append({k:x[k] for k in ("id","kind","name","model","base_url")} |
                    {"configured":bool(x.get("api_key")),"has_api_key":bool(x.get("api_key")),
                     "quota":quota(quota_settings(settings,x))})
-    return {"active_id":data["active_id"],"priority_order":data.get("priority_order") or [data["active_id"]],
-            "automatic_failover":data.get("priority_order") is not None,"profiles":out,
+    return {"active_id":data.get("manual_id") or data["active_id"],
+            "manual_id":data.get("manual_id"),"routing_mode":"manual" if data.get("manual_id") else "auto",
+            "priority_order":data.get("priority_order") or [data["active_id"]],
+            "automatic_failover":not data.get("manual_id") and data.get("priority_order") is not None,
+            "automatic_priority_configured":data.get("priority_order") is not None,"profiles":out,
             "task_routes":data.get("task_routes"),"task_groups":TASK_GROUPS,
             "suggested_task_routes":suggested_task_routes(data),"routed_ids":sorted(routed_ids(data))}
 
@@ -291,12 +304,33 @@ def save(settings,fields):
 
 def activate(settings,pid,confirm_external=False):
     with locked(settings) as data:
+        if data.get("manual_id"):raise ValueError("请使用手动启用操作")
         if data.get("priority_order") is not None:raise ValueError("请使用模型优先级设置")
         if pid!=DEFAULT_ID:
             x=find(data,pid)
             if not x or not x.get("api_key"):raise ValueError("配置不存在或缺少 API Key")
             if not confirm_external:raise ValueError("请确认外部 API 将接收 CRM 业务上下文")
         data["active_id"]=pid;write(settings,data)
+
+def set_manual(settings,pid,confirm_external=False):
+    """Owner-selected single provider. Retire automatic routing atomically."""
+    with locked(settings) as data:
+        if not isinstance(pid,str):
+            raise ValueError("请选择有效的 Provider")
+        if pid!=DEFAULT_ID:
+            profile=find(data,pid)
+            if not profile or not profile.get("api_key"):
+                raise ValueError("配置不存在或缺少 API Key")
+            if not confirm_external:
+                raise ValueError("请确认外部 API 将接收 CRM 业务上下文")
+        if "priority_order" in data or "task_routes" in data:
+            data["retired_auto_routes"]={k:data[k] for k in ("active_id","priority_order","task_routes") if k in data}
+        data.pop("priority_order",None)
+        data.pop("task_routes",None)
+        data["active_id"]=pid
+        data["manual_id"]=pid
+        write(settings,data)
+    return pid
 
 def delete(settings,pid):
     with locked(settings) as data:

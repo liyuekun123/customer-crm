@@ -245,3 +245,28 @@ implement A07 native profile and manual selection/restore Auto, A08/A09
 admission/durable receipts/quota/failover, A10/A11 acceptance and rollout.
 Owner wants earliest safe activation; no unrelated feature expansion.
 Do not alter database migration or commercial policy.
+
+## Owner override: manual-only Provider selection (supersedes automatic routing plan)
+
+Owner explicitly requires manual activation only: one selected Provider for
+all task families, no automatic priority/failover, no Agnes task split, no
+automatic return to Neon. Neon is the intended first selection; Codex, Agnes
+and any configured eligible API remain alternatives selected by the owner.
+Quota failure waits for recovery or explicit operator selection. Preserve
+global pause, independent quota state, prior receipts and in-flight attribution.
+Retire previous auto settings atomically on explicit manual selection and keep
+their configuration as historical metadata. Do not change current production
+configuration in an engineering test. Before release require explicit single
+Provider selection; legacy configuration compatibility exists only to avoid
+an unintended switch during migration. No restore-auto UI or API.
+
+A07 manual selector for existing configured profiles implemented first.
+Native Antigravity profile type, production invocation and remaining dynamic
+research/admission gates still require integration before enabling Neon.
+Acceptance: 121 Python regression tests and 3 frontend selection tests
+passed (Node 22; system Node 14 lacks node --test). Manual mode retires
+automatic configuration, rejects automatic management API requests, and
+selects the same profile for both task groups. Quota wait cannot invoke
+another provider; pause and previous result receipts remain protected.
+Frontend source has no automatic configuration or restore control.
+This is development acceptance only; production settings are unchanged.

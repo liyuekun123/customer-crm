@@ -11289,14 +11289,9 @@ async function loadToolAIProvider() {
   const settings = data.settings || {};
   const model = settings.native_model || settings.saved_model || settings.model || provider.effective_model || "";
   const profileSet = settings.profiles || {active_id:"codex",profiles:[]};
-  const initialPriority=[...(profileSet.priority_order||[profileSet.active_id||"codex"])];
-  const splitEnabled=!!profileSet.task_routes;
-  const boundProfiles=new Set(profileSet.routed_ids||initialPriority);
-  let priorityOrder=[...initialPriority];
-  const profiles=[...(profileSet.profiles||[])].sort((a,b)=>{
-    const rank=x=>priorityOrder.includes(x.id)?priorityOrder.indexOf(x.id):999;
-    return rank(a)-rank(b);
-  });
+  const manualId=profileSet.manual_id||null;
+  const boundProfiles=new Set(profileSet.routed_ids||[]);
+  const profiles=[...(profileSet.profiles||[])];
   const nativeQuota = profiles.find(x=>x.id==="codex")?.quota || {};
 
   const known = settings.known_models || [];
@@ -11330,22 +11325,20 @@ async function loadToolAIProvider() {
     </div>
     <div class="card">
       <div class="row-flex" style="margin-bottom:10px"><span class="pill ${quotaWaiting ? "bad" : "ok"}">${esc(quotaText)}</span><span class="faint">${quota.probe_after ? "下次允许探测：" + esc(quota.probe_after) : ""}</span></div>
-      <h3>模型配置 <span class="n">优先级 · 额度自动切换</span></h3>
+      <h3>模型配置 <span class="n">手动启用</span></h3>
+      ${!manualId?'<div class="alert warn">当前仍为旧路由配置；请手动启用一个模型，之后所有任务仅使用该模型。</div>':""}
       <div class="faint">当前选择：<b>${esc(provider.active_profile_name||"暂无可用模型")}</b> · ${provider.all_providers_unavailable?"等待额度恢复":esc(provider.effective_model||"")}</div>
       <div id="profilePriorityList" style="margin:12px 0">
         ${profiles.map((p,i)=>`<div class="contact" data-profile-row="${i}" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px">
-        <div class="row-flex" style="gap:6px;align-items:center;flex-shrink:0"><b data-profile-rank="${i}" style="min-width:64px"></b>
-          <button type="button" class="ghost" data-profile-up="${i}" aria-label="${esc(p.name)}上移" title="上移一位" style="min-width:36px;font-size:18px;padding:5px 9px">↑</button>
-          <button type="button" class="ghost" data-profile-down="${i}" aria-label="${esc(p.name)}下移" title="下移一位" style="min-width:36px;font-size:18px;padding:5px 9px">↓</button></div>
-        <div style="flex:1 1 200px;min-width:0;overflow-wrap:anywhere"><div class="crow"><b>${esc(p.name)}</b><span class="pill ${(!splitEnabled&&p.id===profileSet.active_id)?"ok":"info"}">${splitEnabled?(Object.values(profileSet.task_routes||{}).some(order=>order.includes(p.id))?"参与分流":p.configured?"已配置":"待配置"):p.id===profileSet.active_id?"使用中":p.configured?"已配置":"待配置"}</span></div>
+        <div style="flex:1 1 200px;min-width:0;overflow-wrap:anywhere"><div class="crow"><b>${esc(p.name)}</b><span class="pill ${p.id===manualId?"ok":"info"}">${p.id===manualId?(p.id===profileSet.active_id?"已启用":"已指定 · 等待恢复"):p.configured?"已配置":"待配置"}</span></div>
         <div class="faint">${esc(p.model||"未指定模型")}${p.base_url?" · "+esc(p.base_url):" · 共享 Codex 订阅额度"}${p.quota?.paused?" · 额度等待":p.quota?.phase==="half_open"?" · 等待恢复探测":""}</div></div>
         <div class="row-flex" style="gap:6px;align-items:center;flex-wrap:wrap">
-        ${p.id!==profileSet.active_id?`<button type="button" class="primary" data-profile-enable="${i}" ${p.configured?"":"disabled title='请先完成模型配置'"}>启用</button>`:""}
-        ${p.configured?`<button type="button" class="ghost" data-profile-test="${i}" ${!providerEnabled?"disabled title='Provider 已暂停'":""}>测试连接</button><button type="button" class="ghost" data-profile-participate="${i}"></button>`:""}${p.kind!=="codex"?`<button class="ghost" data-profile-edit="${i}" ${initialPriority.includes(p.id)?"disabled title='先移出队列并保存'":""}>编辑</button><button class="ghost" data-profile-delete="${i}" ${initialPriority.includes(p.id)?"disabled title='先移出队列并保存'":""}>删除</button>`:""}</div></div>`).join("")}
+        ${p.id!==manualId?`<button type="button" class="primary" data-profile-enable="${i}" ${p.configured?"":"disabled title='请先完成模型配置'"}>手动启用</button>`:""}
+        ${p.configured?`<button type="button" class="ghost" data-profile-test="${i}" ${!providerEnabled?"disabled title='Provider 已暂停'":""}>测试连接</button>`:""}${p.kind!=="codex"?`<button class="ghost" data-profile-edit="${i}" ${boundProfiles.has(p.id)?"disabled title='请先手动启用其他模型'":""}>编辑</button><button class="ghost" data-profile-delete="${i}" ${boundProfiles.has(p.id)?"disabled title='请先手动启用其他模型'":""}>删除</button>`:""}</div></div>`).join("")}
       </div>
-      <div class="row-flex"><button class="primary" id="saveProfilePriority">保存优先级</button><button class="ghost" id="profileAdd">＋ 新增模型</button></div><div id="profilePrioritySummary" class="faint" style="margin-top:8px"></div>
+      <div class="row-flex"><button class="ghost" id="profileAdd">＋ 新增模型</button></div>
       <div id="profileListTestResult" role="status" aria-live="polite" style="margin-top:8px"></div>
-      <div class="faint" style="margin-top:8px">点击“启用”立即保存为第一优先级，保留已保存的备用队列；也可点击 ↑ / ↓ 调整顺序后保存。从第1优先级开始选择可用模型，额度耗尽后顺延，高优先级恢复后自动回切。新加入外部API需要确认。编辑或删除参与模型前请先移出队列并保存；测试连接不改变优先级。</div>
+      <div class="faint" style="margin-top:8px">每次只启用一个模型，所有后续 AI 任务统一使用该模型。额度不足或不可用时等待，由管理员手动切换；测试连接不改变选择。</div>
       <h3 style="margin-top:20px">原生 Codex 模型设置 <span class="n">仅修改 CRM 原生配置</span></h3>
       <div class="row-flex" style="margin-top:10px;align-items:flex-end">
         <label style="min-width:300px;flex:1">模型
@@ -11403,29 +11396,6 @@ async function loadToolAIProvider() {
     '<div class="faint" style="margin-top:8px">两项推理强度仅作用于 CRM 后续的 Codex 请求，不修改全局 Codex 设置；普通任务包含客户询盘分析。强度越高通常越慢，额度消耗可能越大。</div>' +
     '<div class="faint" style="margin-top:6px">连通性测试固定使用 low，只验证模型能否调用，不验证所选推理强度。测试不读取客户数据或发送消息。</div>';
   $("#providerSave").closest(".row-flex").insertAdjacentHTML("afterend", effortRow);
-  if(profileSet.task_groups){
-    const routeValues=profileSet.task_routes||profileSet.suggested_task_routes||{};
-    const routeOptions=(selected,optional)=> (optional?'<option value="">不设置（等待主模型恢复）</option>':'')+profiles.filter(p=>p.configured).map(p=>'<option value="'+esc(p.id)+'"'+(p.id===selected?' selected':'')+'>'+esc(p.name)+' · '+esc(p.model||'')+'</option>').join('');
-    const rows=Object.entries(profileSet.task_groups).map(([key,group])=>{
-      const order=routeValues[key]||["codex"];
-      const st=profileSet.task_route_status?.[key];
-      const selected=profiles.find(p=>p.id===st?.selected_id);
-      return '<div class="contact" style="padding:12px"><div class="crow"><b>'+esc(group.label)+'</b><span class="pill '+(st?.available?'ok':'info')+'">'+esc(!splitEnabled?'待启用':st?.available?(selected?.name||'可用'):'等待模型恢复')+'</span></div><div class="faint" style="margin:6px 0">'+Object.values(group.tasks||{}).map(esc).join(' · ')+(key==='reasoning'?' · 所有未登记的新任务':'')+'</div><div class="row-flex" style="flex-wrap:wrap;gap:12px"><label style="flex:1;min-width:180px">主模型<select data-task-route="'+esc(key)+'" data-rank="0">'+routeOptions(order[0],false)+'</select></label><label style="flex:1;min-width:180px">备用模型<select data-task-route="'+esc(key)+'" data-rank="1">'+routeOptions(order[1]||'',true)+'</select></label></div></div>';
-    }).join('');
-    $("#profilePriorityList").insertAdjacentHTML("beforebegin",'<div class="card" id="taskRoutePanel"><div class="crow"><h3>按任务分流</h3><span class="pill '+(splitEnabled?'ok':'info')+'">'+(splitEnabled?'已启用':'未启用')+'</span></div><div class="faint">分流启用后优先于下方全局队列。仅同组备用模型可在明确未执行或额度不足时接替；结果不确定不重试。</div>'+rows+'<div class="row-flex" style="margin-top:10px"><button class="primary" id="saveTaskRoutes">保存并启用分流</button><button class="ghost" id="resetTaskRoutes">填入建议默认</button>'+(splitEnabled?'<button class="ghost" id="disableTaskRoutes">关闭分流</button>':'')+'</div></div>');
-    $("#resetTaskRoutes").onclick=()=>{for(const [key,order] of Object.entries(profileSet.suggested_task_routes||{})){body.querySelector('[data-task-route="'+key+'"][data-rank="0"]').value=order[0];body.querySelector('[data-task-route="'+key+'"][data-rank="1"]').value=order[1]||'';}};
-    $("#saveTaskRoutes").onclick=async()=>{
-      const routes={};for(const key of Object.keys(profileSet.task_groups)){routes[key]=[...body.querySelectorAll('[data-task-route="'+key+'"]')].map(x=>x.value).filter(Boolean);if(new Set(routes[key]).size!==routes[key].length){toast('同组主模型和备用模型不能重复','bad');return;}}
-      if(!confirm('确认保存任务分流？各组仅使用所选模型。外部 API 可能接收对应业务上下文并产生费用；重要任务请使用可靠推理模型。'))return;
-      const out=await guard(()=>post('/api/email-ai/provider-profiles',{action:'set_task_routes',routes,confirm_external:true}),'任务分流已保存');if(out)await loadToolAIProvider();
-    };
-    if($("#disableTaskRoutes"))$("#disableTaskRoutes").onclick=async()=>{if(!confirm('关闭后所有任务重新按全局优先级路由，重要任务也可能使用外部模型。确定关闭？'))return;const out=await guard(()=>post('/api/email-ai/provider-profiles',{action:'set_task_routes',routes:null}),'已关闭任务分流');if(out)await loadToolAIProvider();};
-    if(splitEnabled){
-      $("#profilePriorityList").insertAdjacentHTML('beforebegin','<div class="faint">以下是旧全局备用队列，分流开启时不参与任务选路。</div>');
-      body.querySelectorAll('[data-profile-enable]').forEach(b=>{b.hidden=true;});
-    }
-    body.querySelectorAll('[data-profile-edit],[data-profile-delete]').forEach(b=>{const p=profiles[Number(b.dataset.profileEdit??b.dataset.profileDelete)];if(boundProfiles.has(p.id)){b.disabled=true;b.title='先从任务分流及全局队列移除并保存';}});
-  }
   $("#profileAdd").onclick=()=>editProviderProfile();
   await loadAccountLimitPanel();
   body.querySelectorAll("[data-profile-test]").forEach(btn=>btn.onclick=async()=>{
@@ -11448,74 +11418,29 @@ async function loadToolAIProvider() {
   });
   body.querySelectorAll("[data-profile-edit]").forEach(btn=>btn.onclick=()=>{
     const p=profiles[Number(btn.dataset.profileEdit)];
-    if(boundProfiles.has(p.id)){toast("请先移出任务分流和队列并保存", "bad");return;}
+    if(boundProfiles.has(p.id)){toast("请先手动启用其他模型", "bad");return;}
     editProviderProfile(p);
   });
-  const syncPriority=()=>{
-    const list=$("#profilePriorityList");
-    const ordered=profiles.map((p,i)=>({p,i,rank:priorityOrder.indexOf(p.id)}))
-      .sort((a,b)=>(a.rank<0?Infinity:a.rank)-(b.rank<0?Infinity:b.rank)||a.i-b.i);
-    ordered.forEach(({p,i,rank})=>{
-      const row=list.querySelector('[data-profile-row="'+i+'"]');
-      row.querySelector("[data-profile-rank]").textContent=rank<0?"不参与":"第 "+(rank+1)+" 优先";
-      row.querySelector("[data-profile-up]").disabled=rank<=0;
-      row.querySelector("[data-profile-down]").disabled=rank<0||rank>=priorityOrder.length-1;
-      const toggle=row.querySelector("[data-profile-participate]");
-      if(toggle){
-        toggle.textContent=rank<0?"加入队列":"移出队列";
-        toggle.disabled=rank>=0&&priorityOrder.length===1;
-      }
-      list.appendChild(row);
-    });
-    const changed=JSON.stringify(priorityOrder)!==JSON.stringify(initialPriority)||!profileSet.automatic_failover;
-    $("#profilePrioritySummary").textContent="顺序："+priorityOrder.map((id,i)=>(i+1)+". "+(profiles.find(p=>p.id===id)?.name||id)).join(" → ")+(changed?"（尚未保存）":"");
-    $("#saveProfilePriority").disabled=!changed||priorityOrder.length===0;
-  };
-  const movePriority=(id,delta)=>{
-    const from=priorityOrder.indexOf(id),to=from+delta;
-    if(from<0||to<0||to>=priorityOrder.length)return;
-    [priorityOrder[from],priorityOrder[to]]=[priorityOrder[to],priorityOrder[from]];
-    syncPriority();
-  };
-  body.querySelectorAll("[data-profile-up]").forEach(btn=>btn.onclick=()=>movePriority(profiles[Number(btn.dataset.profileUp)].id,-1));
-  body.querySelectorAll("[data-profile-down]").forEach(btn=>btn.onclick=()=>movePriority(profiles[Number(btn.dataset.profileDown)].id,1));
-  body.querySelectorAll("[data-profile-participate]").forEach(btn=>btn.onclick=()=>{
-    const p=profiles[Number(btn.dataset.profileParticipate)],rank=priorityOrder.indexOf(p.id);
-    if(rank<0&&p.configured)priorityOrder.push(p.id);
-    else if(rank>=0&&priorityOrder.length>1)priorityOrder.splice(rank,1);
-    syncPriority();
-  });
-  syncPriority();
-  $("#saveProfilePriority").onclick=async()=>{
-    const newly=priorityOrder.filter(id=>id!=="codex"&&!initialPriority.includes(id));
-    if(newly.length&&!confirm("确认加入外部模型 "+newly.map(id=>profiles.find(p=>p.id===id)?.name||id).join("、")+"？后续业务请求可能传递CRM上下文并产生费用。"))return;
-    const out=await guard(()=>post("/api/email-ai/provider-profiles",{action:"set_priority",order:priorityOrder,confirm_external:newly.length>0}),"已保存自动切换优先级");
-    if(out)await loadToolAIProvider();
-  };
-  // Direct enable saves the selected model as first priority while retaining
-  // the persisted fallback queue. Unrelated unsaved edits are not applied.
+  // Owner-selected single Provider; no automatic routing.
   body.querySelectorAll("[data-profile-enable]").forEach(btn=>btn.onclick=async()=>{
     const p=profiles[Number(btn.dataset.profileEnable)];
-    if(!p?.configured||p.id===profileSet.active_id)return;
-    const order=[p.id,...initialPriority.filter(id=>id!==p.id)];
-    const external=p.id!=="codex"&&!initialPriority.includes(p.id);
-    const dirty=JSON.stringify(priorityOrder)!==JSON.stringify(initialPriority);
-    if((external||dirty)&&!confirm("启用 "+p.name+" 并保存为第一优先级？"+
-      (external?" 新加入的外部 API 可能接收 CRM 业务上下文并产生费用。":"")+
-      (dirty?" 其他尚未保存的队列调整不会一并保存。":"")))return;
+    if(!p?.configured||p.id===manualId)return;
+    const external=p.id!=="codex";
+    if(!confirm("手动启用 "+p.name+"？后续任务只使用该模型，不自动切换。"+
+      (external?" 外部 API 可能接收 CRM 业务上下文并产生费用。":"")))return;
     const buttons=[...body.querySelectorAll("[data-profile-enable]")];
     buttons.forEach(b=>b.disabled=true);
     btn.textContent="启用中…";
     try{
-      const out=await post("/api/email-ai/provider-profiles",{action:"set_priority",order,confirm_external:external});
-      if(out?.active_id===p.id)toast("已启用 "+p.name,"ok");
-      else toast("已设为第一优先级；模型暂不可用时仍按队列自动切换。");
+      const out=await post("/api/email-ai/provider-profiles",{action:"set_manual",id:p.id,confirm_external:external});
+      if(out?.manual_id===p.id)toast(out.active_id===p.id?"已手动指定 "+p.name:"已指定；模型暂不可用，等待恢复","ok");
+      else toast("未确认手动指定状态，请刷新核对","bad");
       await loadToolAIProvider();
     }catch(e){
       toast("启用失败："+e.message,"bad");
     }finally{
       buttons.forEach(b=>b.disabled=!profiles[Number(b.dataset.profileEnable)]?.configured);
-      btn.textContent="启用";
+      btn.textContent="手动启用";
     }
   });
   body.querySelectorAll("[data-profile-delete]").forEach(btn=>btn.onclick=async()=>{

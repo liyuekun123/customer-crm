@@ -156,3 +156,54 @@ class PriorityFailover(unittest.TestCase):
         with patch.object(ROUTER,"_provider_profile_admin",side_effect=PermissionError),patch.object(P,"configure_priority") as save:
             with self.assertRaises(PermissionError):ROUTER.update_email_ai_profiles(object(),{"action":"set_priority","order":["codex"]})
             save.assert_not_called()
+
+    def test_manual_selection_retires_automatic_routes_for_all_tasks(self):
+        routes={"simple":[self.ext],"reasoning":["codex",self.ext]}
+        P.configure_task_routes(self.settings,routes,True)
+        before=P.read(self.settings)
+        P.set_manual(self.settings,"codex")
+        saved=P.read(self.settings)
+        self.assertEqual(saved["manual_id"],"codex")
+        self.assertNotIn("task_routes",saved)
+        self.assertNotIn("priority_order",saved)
+        self.assertEqual(saved["retired_auto_routes"]["task_routes"],before["task_routes"])
+        for task in (self.task,"classify_inbound_inquiry_v1"):
+            self.assertEqual([p for p,_ in P.ordered(self.settings,task_name=task)],["codex"])
+            self.assertIsNone(A.active_profile(task))
+        self.assertFalse(A.profile_status()["automatic_failover"])
+        G.trip(self.settings,"quota exhausted")
+        with patch.object(A,"_native_codex_request") as native,patch.object(A,"_compatible_request") as other:
+            with self.assertRaises(A.ProviderQuotaError):
+                A._codex_request(self.task,"manual-v1",{"company":"synthetic"})
+            native.assert_not_called();other.assert_not_called()
+        P.set_manual(self.settings,self.ext,True)
+        self.assertEqual(A.active_profile(self.task)["id"],self.ext)
+        self.assertEqual(A.active_profile("classify_inbound_inquiry_v1")["id"],self.ext)
+        self.assertEqual(P.routed_ids(P.read(self.settings)),{self.ext})
+        with self.assertRaises(ValueError):P.configure_priority(self.settings,["codex"])
+        with self.assertRaises(ValueError):P.configure_task_routes(self.settings,routes,True)
+        self.assertFalse(A.profile_status()["automatic_failover"])
+
+    def test_manual_selection_never_reenables_pause_or_replays_old_receipt(self):
+        P.set_manual(self.settings,"codex")
+        with patch.object(A,"_native_codex_request",return_value={"result":"native"}) as native,patch.object(A,"_compatible_request") as external:
+            self.assertEqual(A._codex_request(self.task,"manual-v2",{"company":"fake"})["result"],"native")
+            P.set_manual(self.settings,self.ext,True)
+            with self.assertRaises(A.ProviderResultUncertain):
+                A._codex_request(self.task,"manual-v2",{"company":"fake"})
+            native.assert_called_once();external.assert_not_called()
+            A.save_provider_enabled(False)
+            P.set_manual(self.settings,"codex")
+            self.assertFalse(A.provider_enabled())
+            with self.assertRaises(A.ProviderPausedError):
+                A._codex_request(self.task,"manual-v3",{})
+            native.assert_called_once()
+
+    def test_manual_api_rejects_automatic_operations(self):
+        import router_email as ROUTER
+        from fastapi import HTTPException
+        with patch.object(ROUTER,"_provider_profile_admin",return_value="usr_alex"):
+            for action in ("restore_auto","set_priority","set_task_routes"):
+                with self.assertRaises(HTTPException) as err:
+                    ROUTER.update_email_ai_profiles(object(),{"action":action})
+                self.assertEqual(err.exception.status_code,400)
