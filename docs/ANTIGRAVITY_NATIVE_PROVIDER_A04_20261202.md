@@ -624,3 +624,31 @@ calls and no real email/customer. 333 backend and 4 frontend tests passed.
 No production activation, settings changes, send or restart. This is
 writing-quality acceptance on one synthetic fixture, not proof of full
 production isolation or every writing scenario.
+
+## Independent research capabilities and missing-domain discovery
+
+Native search and original-page reads now use their independent existing
+budgets. Exhausting one does not discard the other. Dedicated prospect
+and procurement research may search a known public company name when
+its domain is not yet known, or reopen previously authorized exact URLs.
+Unknown newly discovered URLs are still leads, not original evidence.
+The existing first-contact writing identity prerequisite and optional
+context-only writing behavior are unchanged. Zero-read reservations are
+valid and settle to zero; no additional source budget or schema change.
+The name-only anchor requires a full approved company name, and ordinary
+website-discovery vocabulary includes website/homepage/site. The prompt
+describes only the available research capabilities. Do not count search
+snippets as verified original evidence or bypass the CRM's contact and
+outreach gates.
+
+An initial live public IANA search was rejected by the prior vocabulary
+constraint on "website"; fixed and repeated on the synthetic fixture.
+Live search-only with no known domain or read allowance: passed, 23.363118s,
+one search, zero original reads. Live original-read-only with zero search
+allowance: passed, 18.541306s, one verified original, zero searches.
+335 backend and 4 frontend tests passed; the final targeted 43-test
+rerun passed after the vocabulary correction. No actual customer, send,
+production settings, DB schema change, migration or service restart.
+Native activation remains gated on essential production isolation;
+do not add nonessential restrictions or pretend arbitrary public query
+and newly discovered URL access are already fully supported.

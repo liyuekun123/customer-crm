@@ -46,7 +46,7 @@ class ProspectSourceAccount:
         self.conn.commit()
 
     def reserve(self,key,count):
-        if not re.fullmatch(r"[0-9a-f]{64}",key) or type(count) is not int or not 0<count<=12:
+        if not re.fullmatch(r"[0-9a-f]{64}",key) or type(count) is not int or not 0<=count<=12:
             raise ValueError("native_source_reservation")
         raw,note=self._read()
         rows=note.get("native_source_reservations") or {}

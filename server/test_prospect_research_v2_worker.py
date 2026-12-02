@@ -196,6 +196,9 @@ class OwnerResearchWorkerTests(unittest.TestCase):
         self.assertEqual(note()["source_attempts_consumed"],1)
         account.reserve("c"*64,2);account.settle("c"*64,0)
         self.assertEqual(note()["source_attempts_consumed"],1)
+        account.reserve("d"*64,0);account.settle("d"*64,0)
+        account.assert_settled("d"*20,0)
+        self.assertEqual(note()["source_attempts_consumed"],1)
 
     def test_native_worker_reuses_receipt_without_second_network_fetch(self):
         import json

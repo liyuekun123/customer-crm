@@ -21,7 +21,7 @@ from antigravity_public_tool import validate_scope
 
 # Public business research vocabulary, not buyer-use assertions.
 PUBLIC_WORDS = (
-    "official company about business products applications polymer additives plastics",
+    "official company website homepage site about business products applications polymer additives plastics",
     "purchasing procurement sourcing technical production management team contact buyer purchasing manager director head department",
     "masterbatch compound rubber manufacturer distributor industry directory association",
     "exhibition exhibitor trade catalogue materials supplier polyethylene polypropylene LinkedIn profile association members plant factory engineering",
@@ -68,10 +68,7 @@ def _identity_fields(context):
 
 def build_scope(task,context):
     hosts,names=_identity_fields(context)
-    if not hosts:
-        if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
-        raise A.ProviderQuotaError("Neon 公开研究缺少已授权公司域名；未调用")
-    host=next(iter(hosts))
+    host=next(iter(hosts),None)
     # Allow only the recorded domain and its standard www counterpart.
     # Additional public hosts require separate trusted source authorization.
     identity=host
@@ -82,7 +79,7 @@ def build_scope(task,context):
             public_names.append(clean)
     # Use the domain as the anchor rather than private names or contact fields.
     public_names=public_names[:6]
-    queries=[identity]+public_names+list(PUBLIC_WORDS)
+    queries=([identity] if identity else [])+public_names+list(PUBLIC_WORDS)
     # Geographic context supports searches in the actual buyer market.
     public_company=context.get("public_company")
     country=(public_company.get("country") if isinstance(public_company,dict) else None) or context.get("country")
@@ -100,12 +97,15 @@ def build_scope(task,context):
         # Existing procurement original-document ceiling; no new business budget.
         from lanjing_procurement_contact_research_service import MAX_DOCUMENT_FETCH
         reads=min(reads,MAX_DOCUMENT_FETCH)
-    if min(reads,remain)<1 or search<1:
-        if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
-        raise A.ProviderQuotaError("Neon 研究预算已用完；未调用")
-    scope={"allowed_hosts":[host,"www."+host],
+    if not host and task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
+    # Only dedicated public research can seek a missing company domain.
+    # Other writing tasks keep their existing identity prerequisite.
+    if not host and task not in ("research_prospect_business_v2","discover_procurement_contacts_v1"):
+        raise A.ProviderQuotaError("Neon 公开研究缺少已授权公司域名；未调用")
+    scope={"allowed_hosts":[host,"www."+host] if host else [],
         "search_queries":queries,"dynamic_queries":True,"public_identity_names":public_names,
-        "max_searches":min(12,search),"max_reads":min(12,reads,remain)}
+        "max_searches":min(12,search) if host or public_names else 0,
+        "max_reads":min(12,reads,remain)}
     urls=[]
     if task=="research_prospect_business_v2":
         # Only the existing verified secondary-evidence projection may
@@ -134,6 +134,20 @@ def build_scope(task,context):
             if url not in urls and urlsplit(url).hostname not in scope["allowed_hosts"]:
                 urls.append(url)
     if urls:scope["allowed_urls"]=urls
+    # Search and read are separate capabilities. Do not discard a valid
+    # remaining allowance merely because the other has been exhausted.
+    if not scope["allowed_hosts"] and not urls:
+        scope["max_reads"]=0
+    if not scope["max_reads"]:
+        scope["allowed_hosts"]=[]
+        scope.pop("allowed_urls",None)
+    if not scope["max_searches"]:
+        scope["search_queries"]=[]
+        scope.pop("dynamic_queries",None)
+        scope.pop("public_identity_names",None)
+    if not scope["max_searches"] and not scope["max_reads"]:
+        if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
+        raise A.ProviderQuotaError("Neon 没有剩余的授权研究能力；未调用")
     return validate_scope(scope)
 
 

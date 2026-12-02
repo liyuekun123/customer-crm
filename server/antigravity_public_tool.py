@@ -85,7 +85,8 @@ def valid_search(args,scope):
     vocab={word for phrase in scope["search_queries"] for word in phrase.casefold().split()}
     # Either the known public domain or a full public company name is
     # sufficient. Do not force domain-restricted searches.
-    anchors=set(scope["search_queries"][0].casefold().split()) if scope["search_queries"] else set()
+    first=scope["search_queries"][0] if scope["search_queries"] else ""
+    anchors=set(first.casefold().split()) if first not in scope.get("public_identity_names",[]) else set()
     identity_match=anchors.intersection(words) or any(
         set(name.casefold().split())<=set(words) for name in scope.get("public_identity_names",[]))
     return bool(words and set(words)<=vocab and identity_match)

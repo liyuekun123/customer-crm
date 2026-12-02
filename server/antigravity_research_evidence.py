@@ -146,7 +146,8 @@ class PublicSourceReader:
     def __init__(self, allowed_hosts, *, max_reads=3, network=None, allowed_urls=()):
         if type(max_reads) is not int or not 1<=max_reads<=12:
             raise ResearchEvidenceError("invalid_read_budget")
-        if not isinstance(allowed_hosts,(set,frozenset,list,tuple)) or not 1<=len(allowed_hosts)<=24:
+        if (not isinstance(allowed_hosts,(set,frozenset,list,tuple))
+                or len(allowed_hosts)>24 or (not allowed_hosts and not allowed_urls)):
             raise ResearchEvidenceError("invalid_host_scope")
         hosts=set()
         for host in allowed_hosts:

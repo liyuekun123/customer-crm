@@ -77,8 +77,46 @@ class NativeRouteTests(unittest.TestCase):
         self.assertFalse(valid_url({"url":"https://other.example/page"},scope))
         self.assertTrue(valid_url({"url":"https://www.example.org/about"},scope))
         for extra in ({"official_domain":"127.0.0.1"},{"customer":{"domain":"other.example"}},
-                      {"remaining_source_attempts":0},{"official_domain":"example.org/path"}):
+                      {"remaining_source_attempts":-1},{"official_domain":"example.org/path"}):
             with self.assertRaises(A.ProviderQuotaError):ROUTE.build_scope("research_prospect_business_v2",{**self.ctx,**extra})
+
+    def test_independent_allowances_and_missing_domain_research(self):
+        task="research_prospect_business_v2"
+        read_only=ROUTE.build_scope(task,{**self.ctx,"research_budget":{"max_sources":3,"max_search_rounds":0}})
+        self.assertEqual((read_only["max_searches"],read_only["max_reads"]),(0,1))
+        self.assertTrue(valid_url({"url":"https://example.org/about"},read_only))
+        self.assertFalse(valid_search({"query":"example.org products"},read_only))
+        search_only=ROUTE.build_scope(task,{**self.ctx,"remaining_source_attempts":0})
+        self.assertEqual((search_only["max_searches"],search_only["max_reads"]),(2,0))
+        self.assertTrue(valid_search({"query":"Synthetic Fixture products"},search_only))
+        self.assertFalse(valid_url({"url":"https://example.org/about"},search_only))
+        missing=ROUTE.build_scope(task,{**self.ctx,"official_domain":""})
+        self.assertEqual((missing["max_searches"],missing["max_reads"]),(2,0))
+        self.assertTrue(valid_search({"query":"Synthetic Fixture products"},missing))
+        self.assertTrue(valid_search({"query":"Synthetic Fixture official company website"},missing))
+        self.assertFalse(valid_search({"query":"Synthetic products"},missing))
+        self.assertFalse(valid_search({"query":"Synthetic Fixture private quote"},missing))
+        from prospect_research_ledger_v2 import SECONDARY_VERIFICATION
+        url="https://association.example/companies/synthetic"
+        original_only=ROUTE.build_scope(task,{**self.ctx,"official_domain":"",
+            "research_budget":{"max_sources":3,"max_search_rounds":0},
+            "secondary_public_references":[{"source_url":url,"verification":SECONDARY_VERIFICATION}]})
+        self.assertEqual((original_only["max_searches"],original_only["max_reads"]),(0,1))
+        self.assertTrue(valid_url({"url":url},original_only))
+        self.assertFalse(valid_url({"url":"https://association.example/other"},original_only))
+
+    def test_search_only_route_retains_business_schema_and_unverified_leads(self):
+        task="research_prospect_business_v2"
+        ctx={**self.ctx,"official_domain":"","remaining_source_attempts":0}
+        reply=T.AgentResult(fixture(A._codex_schema(task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)
+        with patch.object(RT,"run_isolated",return_value=RT.ResearchResult(reply,1,0,(),1,0)) as run:
+            result=A._codex_request(task,"search-only",ctx)
+            scope=run.call_args.args[2]
+            self.assertEqual(scope["max_reads"],0)
+            self.assertIn("Search results may identify leads",run.call_args.args[0])
+            self.assertEqual(result["_provider_audit"]["research_activity"]["opened_originals"],0)
+            self.assertEqual(result["_provider_audit"]["research_activity"]["source_attempts"],0)
+            run.assert_called_once()
 
     def test_verified_secondary_exact_page_only(self):
         from prospect_research_ledger_v2 import SECONDARY_VERIFICATION
@@ -148,7 +186,7 @@ class NativeRouteTests(unittest.TestCase):
 
     def test_no_call_scope_failure_rearms_without_model_fallback(self):
         task="research_prospect_business_v2"
-        ctx={**self.ctx,"remaining_source_attempts":0}
+        ctx={**self.ctx,"remaining_source_attempts":0,"research_budget":{"max_sources":3,"max_search_rounds":0}}
         with patch.object(RT,"run_isolated") as run,patch.object(A,"_native_codex_request") as codex:
             for _ in range(2):
                 with self.assertRaises(A.ProviderQuotaError):A._codex_request(task,"fixture",ctx)
