@@ -149,7 +149,7 @@ def configure_tool_gate(root,scope):
     (d/"hooks.json").write_text(json.dumps({"crm-pre-tool-gate":{"PreToolUse":[{
         "matcher":"*","hooks":[{"type":"command",
         "command":shlex.join([sys.executable,"-B",str(script),"gate",str(scope_path),str(budget)]),
-        "timeout":5}]}]}}))
+        "timeout":15}]}]}}))
     return scope_path,budget
 
 

@@ -21,6 +21,7 @@ import tempfile
 import time
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
+from agent_web_tools import safe_url
 from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process, terminal_json
 from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope, normalized_args, tool_fingerprint
 
@@ -76,7 +77,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
                     if valid_search(args,scope):
                         label="search"; value=args["query"]
                 elif name==EAGER and valid_url(args,scope):
-                    label="read";value=args["url"]
+                    label="read";value=safe_url(args["url"])
                 state=st.get("state")
                 if state=="ACTIVE":
                     if idx in calls:raise fail("research_duplicate_call")
@@ -131,7 +132,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
                 or not isinstance(row.get("body_sha256"),str)
                 or not re.fullmatch(r"[0-9a-f]{64}",row["body_sha256"])):
                 raise fail("research_original_shape")
-            actual[row["url"]]+=1
+            actual[safe_url(row["url"])]+=1
         if actual!=good_reads:raise fail("research_original_receipt_mismatch")
         usage=final.get("usage")
         duration=final.get("duration_seconds")

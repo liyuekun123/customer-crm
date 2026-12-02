@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 import sys
 
-from antigravity_research_evidence import PublicSourceReader
 from agent_web_tools import safe_url
 from urllib.parse import urlsplit
 
@@ -57,6 +56,7 @@ def validate_scope(data):
         if type(data[key]) is not int or not 1<=data[key]<=12:
             raise ValueError("invalid_budget")
     if data["max_reads"]:
+        from antigravity_research_evidence import PublicSourceReader
         PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"],allowed_urls=data.get("allowed_urls",[]))
     elif data["allowed_hosts"]!=[] or data.get("allowed_urls"):
         raise ValueError("zero_read_scope_requires_no_hosts")
@@ -183,8 +183,11 @@ class PublicMCP:
     def __init__(self,scope,ledger,*,reader=None):
         self.scope=scope
         self.ledger=Path(ledger)
-        self.reader=reader or PublicSourceReader(scope["allowed_hosts"],max_reads=scope["max_reads"],
-                                                allowed_urls=scope.get("allowed_urls",[]))
+        if reader is None:
+            from antigravity_research_evidence import PublicSourceReader
+            reader=PublicSourceReader(scope["allowed_hosts"],max_reads=scope["max_reads"],
+                                      allowed_urls=scope.get("allowed_urls",[]))
+        self.reader=reader
         # Separate durable workspace budget at the MCP boundary. Do not rely
         # on a successful hook or reset the allowance when MCP reconnects.
         self.read_budget=self.ledger.with_name(self.ledger.name+".budget")

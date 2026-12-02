@@ -100,4 +100,18 @@ class ResearchTransportTests(unittest.TestCase):
         rows=events();rows.insert(-1,{"event":"step_update","step_update":{"conversation_id":CID,"step_index":8,"step_type":"user_input"}})
         with self.assertRaises(AgentError):parse(rows)
 
+    def test_canonical_trailing_slash_in_original_matches_bare_origin_call(self):
+        bare="https://www.iana.org"
+        canon="https://www.iana.org/"
+        rows=events()
+        for row in rows:
+            st=row.get("step_update") or {}
+            if st.get("tool_name")==EAGER:
+                st["tool_info"]={"name":EAGER,"parameters":{"url":bare}}
+        read_bare="allow:read:"+tool_fingerprint(EAGER,{"url":bare})
+        orig={**ORIGINAL,"url":canon,"final_url":canon}
+        result=parse(rows,hook_budget=[SEARCH,read_bare],originals=[orig])
+        self.assertEqual((result.searches,result.reads),(1,1))
+        self.assertTrue(verify_original_quote(result,canon,"Literal original."))
+
 if __name__=="__main__":unittest.main()
