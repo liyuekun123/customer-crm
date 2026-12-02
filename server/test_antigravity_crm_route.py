@@ -93,6 +93,28 @@ class NativeRouteTests(unittest.TestCase):
             self.assertNotIn("excerpt",activity["originals"][0])
             run.assert_called_once();http.assert_not_called()
 
+    def test_optional_reply_with_missing_domain_has_zero_network_scope(self):
+        task="analyze_customer_reply_v1"
+        ctx={"company_id":"LANJING","customer":{"name":"Synthetic"},
+            "luoke_business_context":{"customer_copy_policy":{"mandatory":True}}}
+        scope=ROUTE.build_scope(task,ctx)
+        self.assertEqual(scope,ROUTE.no_network_scope())
+        self.assertFalse(valid_search({"query":"Synthetic"},scope))
+        self.assertFalse(valid_url({"url":"https://example.org/"},scope))
+        with self.assertRaises(A.ProviderQuotaError):
+            ROUTE.build_scope("generate_initial_outreach_v1",ctx)
+        data=fixture(A._codex_schema(task))
+        data["research"]["status"]="not_needed"
+        reply=T.AgentResult(data,"fixture-session",self.usage,1.0,P.NEON_MODEL)
+        with patch("antigravity_crm_task.QEV.require_provider_context"),patch.object(RT,"run_isolated",return_value=RT.ResearchResult(reply,0,0,(),0,0)) as run:
+            out=A._codex_request(task,"zero-network-fixture",ctx)
+            self.assertEqual(out["_provider_audit"]["research_activity"]["web_calls"],0)
+            self.assertEqual(run.call_args.args[2],scope)
+        data["research"]["status"]="completed"
+        with patch("antigravity_crm_task.QEV.require_provider_context"),patch.object(RT,"run_isolated",return_value=RT.ResearchResult(reply,0,0,(),0,0)):
+            with self.assertRaises(A.ProviderResultUncertain):
+                A._codex_request(task,"false-research-fixture",ctx)
+
     def test_no_call_scope_failure_rearms_without_model_fallback(self):
         task="research_prospect_business_v2"
         ctx={**self.ctx,"remaining_source_attempts":0}

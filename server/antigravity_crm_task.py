@@ -94,12 +94,13 @@ def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-hi
     core=AIP._CORE_RUNTIME_POLICY.replace(
         "No direct contact research, network, scheduling, approval or sending by Provider.",
         "Only authorized public business research via the two named tools; no scheduling, approval or sending.")
-    policy=RESEARCH.gateway_instructions(task,["web_search","open_webpage"])
+    policy=RESEARCH.gateway_instructions(task,(["web_search"] if scope["max_searches"] else [])+
+                                         (["open_webpage"] if scope["max_reads"] else []))
     policy=policy.replace("open_webpage",EAGER).replace("web_search","search_web")
     prompt=(AIP._shared_semantic_instruction()+core+"\n"
         +AIP._task_instruction(task,context)+policy+
         "\nPublic research scope (trusted CRM): "+json.dumps(scope,ensure_ascii=False,sort_keys=True)
-        +("\nCompose search queries from the approved words in search_queries, including at least one identity word from its first phrase. Plain words only; no search operators, quotes or private details." if scope.get("dynamic_queries") else "\nUse an exact approved search query.")
+        +("\nNo public network tools are authorized for this assignment. Use the supplied CRM context only; research.sources must be empty and research.status must be not_needed or unavailable. If material facts are missing, report uncertainty or prepare an interim response without inventing them." if not scope["max_reads"] and not scope["max_searches"] else "\nCompose search queries from the approved words in search_queries, including at least one identity word from its first phrase. Plain words only; no search operators, quotes or private details." if scope.get("dynamic_queries") else "\nUse an exact approved search query.")
         +"\nChoose relevant searches within this public vocabulary and authorized hosts. "
         "Do not search with private correspondence, credentials, prices or other nonpublic details. "
         "Use search_web with one query field and "+EAGER+" with one url field. "

@@ -253,12 +253,13 @@ def _persist(conn, item: dict, result: dict, *, failure: str | None = None,
         'research_difficulty':strategy['difficulty'],
         'research_budget':strategy['budget'],
         'source_attempts_consumed':strategy['source_attempts_consumed'],
-        'round_source_attempts':round_sources+len((verification or {}).get('crm_prefetch_attempts') or [])+int((verification or {}).get('gateway_source_attempts_reserved') or 0),
+        'round_source_attempts':round_sources+len((verification or {}).get('crm_prefetch_attempts') or [])+int((verification or {}).get('gateway_source_attempts_reserved') or 0)+int((verification or {}).get('native_source_attempts_reserved') or 0),
         'crm_prefetch_attempts':(verification or {}).get('crm_prefetch_attempts') or [],
         'crm_prefetch_search_status':(verification or {}).get('crm_prefetch_search_status'),
         'crm_prefetch_attempted_urls':old_note.get('crm_prefetch_attempted_urls') or [],
         'crm_prefetch_pages':old_note.get('crm_prefetch_pages') or [],
         'gateway_source_reservations':old_note.get('gateway_source_reservations') or {},
+        'native_source_reservations':old_note.get('native_source_reservations') or {},
         'gateway_reused_originals':(verification or {}).get('gateway_reused_originals',0),
         'source_attempts_history_complete':bool((verification or {}).get('source_attempts') is not None and (not int(item.get('attempt_index') or 0) or old_note.get('source_attempts_history_complete'))),
         'research_plan_decision':strategy['decision'],
@@ -724,7 +725,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                     processed.append({'task_id':item['task_id'],'customer_id':item['customer_id'],'status':'prospect_daily_budget_wait','provider_calls':0})
                     continue
                 phase='provider'
-                prefetch=None; cached_pages={}
+                prefetch=None; cached_pages={}; native_account=None
                 selected_profile=AI.active_profile("research_prospect_business_v2") if provider is None else None
                 from agent_research_entrypoints import worker_plan
                 agent_plan=worker_plan("research_prospect_business_v2",context,selected_profile,
@@ -756,7 +757,15 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                             return (previous_reserve(req,info) is True
                                     and _gateway_source_reserve(item,context,req,info))
                         loop.source_reserve=reserve_gateway
-                    try:result=AI.research_prospect_business(context)
+                    try:
+                        if selected_profile.get("kind")=="antigravity":
+                            import antigravity_business_runtime as NATIVE_RUNTIME
+                            from antigravity_worker_budget import ProspectSourceAccount
+                            native_account=ProspectSourceAccount(conn,item,context,owner_user_id)
+                            with NATIVE_RUNTIME.source_accounting(native_account):
+                                result=AI.research_prospect_business(context)
+                        else:
+                            result=AI.research_prospect_business(context)
                     finally:
                         if loop:loop.source_reserve=previous_reserve
                         AI._PINNED_PROFILE.reset(pin)
@@ -770,6 +779,33 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                 if not isinstance(rows,list):raise ValueError('invalid evidence array')
                 if agent_plan is not None:
                     verification=agent_plan.verify_prospect(result,str(item.get("domain") or ""),str(item.get("name") or ""))
+                elif native_account is not None:
+                    import antigravity_crm_route as NATIVE_ROUTE
+                    from html import escape
+                    audit=result.get("_provider_audit") or {}
+                    if audit.get("provider_profile_id")!="antigravity-neon":
+                        raise AI.ProviderResultUncertain("Neon 研究任务回执模型不符")
+                    receipt_id=audit.get("result_receipt_id")
+                    native_receipt=NATIVE_RUNTIME.load_prospect_originals(
+                        AI.RUNTIME_SETTINGS_PATH,receipt_id,
+                        NATIVE_ROUTE.build_scope("research_prospect_business_v2",context),rows)
+                    native_account.assert_settled(receipt_id,native_receipt["read_attempts"])
+                    originals={row["url"]:row["excerpt"] for row in native_receipt["originals"]}
+                    # Existing verifier uses HTML parsing. Escape the exact
+                    # reader excerpt instead of performing a second fetch.
+                    fetch_saved=lambda url:"<p>"+escape(originals[url])+"</p>"
+                    scoped=[r for r in rows if isinstance(r,dict) and r.get("source_url") in originals]
+                    verification=EVIDENCE_VERIFY.verify(str(item.get("domain") or ""),scoped,
+                        fetcher=fetch_saved,dns_checker=lambda host:None,max_sources=len(originals))
+                    verification["source_attempts"]=0
+                    verification["native_source_attempts_reserved"]=native_receipt["read_attempts"]
+                    verification["rejected"] += [{"url":str(r.get("source_url") or "")[:300],
+                        "reason":"not_in_native_original_receipt"} for r in rows if isinstance(r,dict)
+                        and r.get("source_url") not in originals]
+                    verification["secondary"]=EVIDENCE_VERIFY.verify_secondary(
+                        str(item.get("name") or ""),str(item.get("domain") or ""),scoped,
+                        fetcher=fetch_saved,dns_checker=lambda host:None,max_sources=len(originals))
+                    verification["secondary"]["source_attempts"]=0
                 elif prefetch is not None:
                     # Re-check the model's quote against the actual fetched
                     # original, not the model's text. Source attempts already
@@ -789,7 +825,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                 else:
                     verification=verifier(str(item.get('domain') or ''),rows)
                 remaining=max(0,remaining-int(verification.get('source_attempts') or 0))
-                if agent_plan is not None:
+                if agent_plan is not None or native_account is not None:
                     pass # verified against the same authorized originals above
                 elif secondary_verifier is not None:
                     verification['secondary']=secondary_verifier(str(item.get('name') or ''),str(item.get('domain') or ''),rows)

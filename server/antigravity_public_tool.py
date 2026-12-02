@@ -44,9 +44,16 @@ def validate_scope(data):
             for q in data["search_queries"])):
         raise ValueError("invalid_public_vocabulary")
     for key in ("max_searches","max_reads"):
+        if data[key]==0 and type(data[key]) is int:
+            continue
         if type(data[key]) is not int or not 1<=data[key]<=12:
             raise ValueError("invalid_budget")
-    PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"])
+    if data["max_reads"]:
+        PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"])
+    elif data["allowed_hosts"]!=[]:
+        raise ValueError("zero_read_scope_requires_no_hosts")
+    if not data["max_searches"] and (data["search_queries"] or data.get("dynamic_queries")):
+        raise ValueError("zero_search_scope_requires_no_queries")
     return data
 
 
@@ -57,7 +64,7 @@ def valid_search(args,scope):
     private correspondence or let the model enlarge its scope. Exact probes
     retain their old semantics. Public host authorization remains separate.
     """
-    if not isinstance(args,dict) or set(args)!={"query"}:
+    if not scope["max_searches"] or not isinstance(args,dict) or set(args)!={"query"}:
         return False
     query=args["query"]
     if not isinstance(query,str) or not query.strip() or len(query)>240:
@@ -76,7 +83,7 @@ def valid_search(args,scope):
 
 
 def valid_url(args,scope):
-    if not isinstance(args,dict) or set(args)!={"url"}:
+    if not scope["max_reads"] or not isinstance(args,dict) or set(args)!={"url"}:
         return False
     try:
         return urlsplit(safe_url(args["url"])).hostname in scope["allowed_hosts"]

@@ -26,6 +26,11 @@ PUBLIC_WORDS = (
     "masterbatch compound rubber manufacturer distributor industry directory association",
     "exhibition trade catalogue materials supplier polyethylene polypropylene",
 )
+OPTIONAL_CONTEXT_ONLY=frozenset({"analyze_customer_reply_v1","generate_customer_followup_v1",
+    "generate_whatsapp_reply_assist_v1","generate_opportunity_whatsapp_v1"})
+
+def no_network_scope():
+    return {"allowed_hosts":[],"search_queries":[],"max_searches":0,"max_reads":0}
 
 
 def _identity_fields(context):
@@ -59,6 +64,7 @@ def _identity_fields(context):
 def build_scope(task,context):
     hosts,names=_identity_fields(context)
     if not hosts:
+        if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
         raise A.ProviderQuotaError("Neon 公开研究缺少已授权公司域名；未调用")
     host=next(iter(hosts))
     # Allow only the recorded domain and its standard www counterpart.
@@ -79,6 +85,7 @@ def build_scope(task,context):
     if any(type(v) is not int or v<0 for v in (search,reads,remain)):
         raise A.ProviderQuotaError("Neon 研究预算异常；未调用")
     if min(reads,remain)<1 or search<1:
+        if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
         raise A.ProviderQuotaError("Neon 研究预算已用完；未调用")
     return validate_scope({"allowed_hosts":[host,"www."+host],
         "search_queries":queries,"dynamic_queries":True,

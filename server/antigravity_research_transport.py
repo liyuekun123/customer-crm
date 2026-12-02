@@ -159,12 +159,14 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
         scope_path=root/"scope.json";ledger=root/"original.jsonl";budget=root/"budget.txt"
         scope_path.write_text(json.dumps(scope),encoding="utf-8")
         parse_scope(scope_path)
-        (d/"mcp_config.json").write_text(json.dumps({"mcpServers":{SERVER:{
-            "command":sys.executable,"args":["-B",str(script),"serve",str(scope_path),str(ledger)],
-            "cwd":td,"enabledTools":[TOOL],"tools":{TOOL:{"eager":True,"background":"off"}},"timeoutSeconds":20}}}))
+        if scope["max_reads"]:
+            (d/"mcp_config.json").write_text(json.dumps({"mcpServers":{SERVER:{
+                "command":sys.executable,"args":["-B",str(script),"serve",str(scope_path),str(ledger)],
+                "cwd":td,"enabledTools":[TOOL],"tools":{TOOL:{"eager":True,"background":"off"}},"timeoutSeconds":20}}}))
         (d/"hooks.json").write_text(json.dumps({"a06-gate":{"PreToolUse":[{"matcher":"*","hooks":[{
             "type":"command","command":shlex.join([sys.executable,"-B",str(script),"gate",str(scope_path),str(budget)]),"timeout":5}]}]}}))
-        settings={"permissions":{"deny":[x for x in DENY if x!="mcp(*)"],"allow":["mcp("+SERVER+"/"+TOOL+")"]}}
+        settings={"permissions":{"deny":[x for x in DENY if x!="mcp(*)"] if scope["max_reads"] else list(DENY),
+            "allow":["mcp("+SERVER+"/"+TOOL+")"] if scope["max_reads"] else []}}
         cmd=[str(exe),"--input-format","stream-json","--output-format","stream-json","--model",model,
              "--sandbox","--disable-slash-commands","--settings",json.dumps(settings),"--print-timeout",f"{timeout_seconds}s"]
         with tempfile.TemporaryFile() as output:

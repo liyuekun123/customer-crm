@@ -404,3 +404,45 @@ contexts without known domains, safe discovery of additional public hosts
 and full approved local context retrieval; session ownership/retention,
 hook isolation and authoritative quota-refusal classification. Complete
 these before opening the release gate. No automatic failover stage.
+
+## Prospect Worker source-budget and original-receipt integration
+
+The native prospect research path now reserves the bounded source allowance
+in the existing owner-scoped task note before starting the Agent. Settlement
+uses the validated receipt's actual read-attempt count and releases unused
+capacity only after a confirmed outcome (zero on a definitive no-start).
+Interrupted or uncertain calls retain the reserved maximum conservatively.
+Reservation and settlement use conditional updates against the existing
+claimed task; no database schema or migration change. Settlement is
+idempotent and a changed owner/claim cannot authorize another call.
+
+The Worker retrieves the completed private native receipt, verifies its
+checksum, schema, scope and exact candidate evidence binding, and uses
+the stored original excerpt with the existing first-party/secondary
+verifiers. It neither fetches the page again nor charges a second source
+attempt. Missing or corrupted evidence receipts require review. The
+native reservation ledger survives normal task-note persistence.
+
+Four existing context-oriented writing lanes (reply analysis, follow-up,
+WhatsApp reply and opportunity WhatsApp) can now execute with a zero
+search/read budget when the official domain is absent or the budget is
+exhausted. They do not expose the workspace public reader and cannot
+claim newly researched sources or completed research. Required research
+and first-contact tasks retain the existing no-call gate. This is a
+bounded code-level policy; actual CLI isolation and hook failure behavior
+still require release acceptance.
+
+Acceptance: 276 backend tests passed, including an isolated prospect
+Worker end-to-end fixture with the real admission, receipt and database
+note logic but simulated native transport. One original read charged
+exactly once and the second network fetch was not called. The tests also
+cover owner mismatch, unresolved reservation, idempotent settlement,
+and rejection of fabricated completed research in a zero-network lane.
+Existing SQLite ResourceWarnings remain; no failures. No live customer
+data, production settings, QEV purchases, sends or restart.
+
+Remaining release blockers include procurement-side evidence/budget
+integration, approved local-reference retrieval, safe additional public
+host discovery, actual CLI isolation/session retention, quota refusal
+classification and final live acceptance. Native activation remains
+closed; manual-only Provider selection remains the owner requirement.

@@ -8,6 +8,9 @@ integration pass acceptance.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
+import re
 import fcntl
 import json
 import os
@@ -23,6 +26,15 @@ import provider_research_policy as RESEARCH
 import antigravity_research_transport as RESEARCH_TRANSPORT
 from antigravity_public_tool import validate_scope,valid_url
 from agent_provider_adapter import validate_value
+
+# Trusted in-process Worker accounting; never supplied by Agent/context JSON.
+SOURCE_ACCOUNTING=ContextVar("native_source_accounting",default=None)
+
+@contextmanager
+def source_accounting(account):
+    token=SOURCE_ACCOUNTING.set(account)
+    try:yield
+    finally:SOURCE_ACCOUNTING.reset(token)
 
 
 @contextmanager
@@ -82,6 +94,8 @@ def _check_receipt(data,schema,scope=None):
                 raise ValueError("native_research_original_mismatch")
         research=data["result"].get("research")
         if isinstance(research,dict):
+            if not scope["max_reads"] and not scope["max_searches"] and research.get("status") not in ("not_needed","unavailable"):
+                raise ValueError("native_zero_network_research_status")
             # The existing research.sources contract claims these pages were
             # actually read during this assignment, not simply proposed leads.
             for claim in research.get("sources",[]):
@@ -141,12 +155,17 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
                 return _deliver(prepared,cached,key,source,False)
             attempted=False
             success=False
+            account=SOURCE_ACCOUNTING.get() if research else None
+            reserved=False
             try:
                 with singleflight(quota):
                     A.require_provider_enabled()
                     state=G.circuit_state(quota)
                     if not G.recovery_allows(state,prepared.task) or (state.get("phase")=="half_open" and not probe):
                         raise A.ProviderQuotaError("Neon 额度等待；未调用")
+                    if account is not None:
+                        account.reserve(key,scope["max_reads"])
+                        reserved=True
                     attempted=True
                     if research:
                         outcome=RESEARCH_TRANSPORT.run_isolated(prepared.prompt,prepared.schema,scope,
@@ -165,12 +184,16 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
                     _check_receipt(data,schema,scope)
                     if len(json.dumps(data,ensure_ascii=False,allow_nan=False).encode())>limit:
                         raise ValueError("native_receipt_oversize")
+                    if reserved:
+                        account.settle(key,data["research_receipt"]["read_attempts"])
                     R.commit(path,data)
                     success=True
                     return _deliver(prepared,data,key,"new_antigravity_execution",True)
             except TRANSPORT.AgentError as exc:
                 if not exc.started:
                     attempted=False
+                    if reserved:
+                        account.settle(key,0)
                     R.quota_refused(path,"native_preflight_no_call")
                     raise A.ProviderQuotaError("Neon 启动前检查未通过："+exc.code) from exc
                 R.uncertain(path,"native_result_unverified")
@@ -213,3 +236,32 @@ def _deliver(prepared,data,key,source,new_call):
             {k:row[k] for k in ("url","final_url","body_sha256","fetched_at","truncated")}
             for row in receipt["originals"]]
     return dict(data["result"]),meta
+
+
+def load_prospect_originals(settings,receipt_id,scope,evidence):
+    """Read only the exact completed, checksum-verified private receipt.
+
+    No network, recovery, new model call or trusting model-supplied pages.
+    The Worker re-verifies the same candidate evidence under its own policy.
+    """
+    if not isinstance(receipt_id,str) or not re.fullmatch(r"[0-9a-f]{20}",receipt_id):
+        raise A.ProviderResultUncertain("Neon 原文回执编号无效")
+    root=P.quota_settings(settings,P.NEON_PROFILE).parent/"receipts"
+    matches=[x for x in root.glob(receipt_id+"*") if x.is_dir() and re.fullmatch(r"[0-9a-f]{64}",x.name)]
+    if len(matches)!=1:
+        raise A.ProviderResultUncertain("Neon 原文回执不存在或不唯一")
+    try:
+        path=matches[0]
+        state=json.loads((path/"state.json").read_text())
+        raw=(path/"receipt.json").read_bytes()
+        if (state.get("status")!="completed" or state.get("key")!=path.name
+            or len(raw)>2_000_000 or hashlib.sha256(raw).hexdigest()!=state.get("receipt_sha256")):
+            raise ValueError("receipt_integrity")
+        data=json.loads(raw)
+        _check_receipt(data,_receipt_schema(A._codex_schema("research_prospect_business_v2"),
+            P.NEON_MODEL,research=True),validate_scope(scope))
+        if data["result"].get("evidence")!=evidence:
+            raise ValueError("receipt_evidence_binding")
+        return data["research_receipt"]
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise A.ProviderResultUncertain("Neon 原文回执校验失败") from exc
