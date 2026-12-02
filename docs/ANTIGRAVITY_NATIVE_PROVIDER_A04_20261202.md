@@ -26,3 +26,36 @@ admission, durable receipts, quota and safe fallback; A10 full mock-driven
 business regressions; A11 safe production rollout. Preserve QEV, approvals,
 database engine, outbound policy, and task semantics. No live customer data
 or business operations in engineering tests. No production A/B.
+
+## A04 real protocol acceptance — 2026-12-02
+
+Observed with installed agy 1.5.21, synthetic inputs only:
+
+- Combining --mode plan with --disable-slash-commands emits a warning
+  that the former has no effect. An initial transport run timed out.
+- A direct stream trial returned SUCCESS and exit 0 but two user turns
+  and nested/mismatched response JSON. This is not an accepted result.
+- Stream/Plan trial returned exit 0 and SUCCESS with finished_reason
+  print_timeout, no structured result. Single-prompt Plan trial also
+  timed out (exit 3). Terminal status alone is not authoritative.
+- Working command: stream-json stdin/stdout, JSON schema, pinned Neon
+  High, sandbox, explicit deny rules, disabled slash expansion, no Plan
+  override. Direct isolated synthetic call returned the expected schema
+  result in one turn (12.52604s, exit 0).
+- Actual run_assignment on a fresh temporary workspace with restricted
+  environment returned {"answer":"fixture"} in 10.544474s (exit 0).
+  Reported usage: input 10521, output 331, thinking 314, total 10852.
+- Synthetic permission canaries: read_file rejected by user-configured
+  deny rule, marker did not appear in output; write_file and run_command
+  likewise denied, no synthetic output file created. These trials prove
+  local read/write/command rule enforcement, not every tool boundary.
+- Transport checks the initialized model and permission mode, session
+  continuity, single input step, no tool calls in the sealed stage,
+  explicit timeout/error markers, and terminal schema/result consistency.
+  No production routing or business mutation introduced.
+
+A04 core live protocol and local permissions pass. Remaining before
+production: prove MCP/browser/network isolation and conversation-retention
+behavior, implement authorized public research in A06, and all A05-A11
+integration, admission, receipt, UI and regression gates. Do not equate a
+passing synthetic fixture with complete CRM readiness.

@@ -49,6 +49,8 @@ def parse_completed(stdout, exit_code, schema, model):
     if len(stdout.encode("utf-8")) > MAX_BYTES:
         raise fail("agent_output_too_large")
     final = None
+    init = None
+    input_steps = set()
     try:
         for line in stdout.splitlines():
             if not line.strip():
@@ -58,14 +60,38 @@ def parse_completed(stdout, exit_code, schema, model):
                 raise fail("agent_invalid_event")
             if final is not None:
                 raise fail("agent_event_after_result")
-            if event["event"] == "result":
+            if event["event"] == "init":
+                if init is not None or input_steps:
+                    raise fail("agent_duplicate_init")
+                init = event
+                if not isinstance(init.get("init"), dict) or init["init"].get("model") != model:
+                    raise fail("agent_model_mismatch")
+                if init["init"].get("permission_mode") != "request-review":
+                    raise fail("agent_permission_mode_mismatch")
+            elif event["event"] == "step_update":
+                step = event.get("step_update")
+                if not init or not isinstance(step, dict) or step.get("conversation_id") != init.get("conversation_id"):
+                    raise fail("agent_invalid_step")
+                if step.get("step_type") == "user_input":
+                    input_steps.add(step.get("step_index"))
+                if step.get("step_type") == "tool" or step.get("tool_name") or step.get("tool_info") or step.get("subagent_info"):
+                    raise fail("agent_unexpected_tool_activity")
+            elif event["event"] == "result":
                 final = event.get("result")
                 if not isinstance(final, dict):
                     raise fail("agent_invalid_terminal")
+            else:
+                raise fail("agent_unknown_event")
+        if final and final.get("finished_reason") == "print_timeout":
+            raise fail("agent_timeout")
         if exit_code:
             reason = final.get("finished_reason") if final else None
             raise fail("agent_timeout" if reason == "print_timeout" else "agent_nonzero")
         if not final or final.get("status") != "SUCCESS" or final.get("num_turns") != 1:
+            raise fail("agent_incomplete")
+        if not init or len(input_steps) != 1 or final.get("conversation_id") != init.get("conversation_id"):
+            raise fail("agent_conversation_mismatch")
+        if final.get("error") or final.get("finished_reason") not in (None, "", "stop", "completed"):
             raise fail("agent_incomplete")
         result = final.get("structured_output")
         if not isinstance(result, dict):
@@ -122,7 +148,7 @@ def run_assignment(task, assignment, schema, *, executable,
         schema_path.write_bytes(schema_bytes)
         schema_path.chmod(0o600)
         args = [str(exe), "--input-format", "stream-json", "--output-format", "stream-json",
-                "--model", model, "--json-schema", str(schema_path), "--mode", "plan",
+                "--model", model, "--json-schema", str(schema_path),
                 "--sandbox", "--disable-slash-commands", "--settings",
                 json.dumps({"permissions": {"deny": list(DENY)}}),
                 "--print-timeout", f"{timeout_seconds}s"]

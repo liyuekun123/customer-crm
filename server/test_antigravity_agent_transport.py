@@ -21,12 +21,16 @@ def envelope(**overrides):
               "usage":{"input_tokens":100,"output_tokens":10,"thinking_tokens":5,
                        "cache_read_tokens":2,"total_tokens":110}}
     result.update(overrides)
-    return json.dumps({"event":"result","result":result})
+    init = {"event":"init","conversation_id":"fixture-session","init":
+            {"model":MODEL,"permission_mode":"request-review"}}
+    step = {"event":"step_update","step_update":{"conversation_id":"fixture-session",
+            "step_type":"user_input","step_index":0,"state":"DONE"}}
+    return "\n".join(map(json.dumps,(init,step,{"event":"result","result":result})))
 
 
 class TransportTests(unittest.TestCase):
     def test_success(self):
-        result = parse_completed('{"event":"init"}\n' + envelope(), 0, SCHEMA, MODEL)
+        result = parse_completed(envelope(), 0, SCHEMA, MODEL)
         self.assertEqual(result.result, {"answer":"fixture"})
         self.assertEqual(result.usage["total_tokens"], 110)
 
@@ -48,6 +52,30 @@ class TransportTests(unittest.TestCase):
                 parse_completed(data, code, SCHEMA, MODEL)
             self.assertFalse(ctx.exception.fallback_safe)
 
+    def test_real_cli_false_success_timeout(self):
+        with self.assertRaises(AgentError) as ctx:
+            parse_completed(envelope(status="SUCCESS",finished_reason="print_timeout",
+                                      response="",structured_output=None),0,SCHEMA,MODEL)
+        self.assertEqual(ctx.exception.code,"agent_timeout")
+        self.assertFalse(ctx.exception.fallback_safe)
+
+    def test_session_and_tool_integrity(self):
+        events = envelope().splitlines()
+        init = json.loads(events[0])
+        step = json.loads(events[1])
+        for change in (
+            {"step_type":"tool","tool_name":"run_command"},
+            {"step_type":"user_input","step_index":9},
+            {"conversation_id":"different-session"},
+        ):
+            altered = json.loads(events[1])
+            altered["step_update"].update(change)
+            with self.assertRaises(AgentError):
+                parse_completed("\n".join(events[:2]+[json.dumps(altered)]+events[2:]),0,SCHEMA,MODEL)
+        init["init"]["model"]="different-model"
+        with self.assertRaises(AgentError):
+            parse_completed("\n".join([json.dumps(init)]+events[1:]),0,SCHEMA,MODEL)
+
     def test_preflight(self):
         for task, model in (("arbitrary",MODEL),(TASK,"unknown"),(TASK,MODEL)):
             with self.assertRaises(AgentError) as ctx:
@@ -62,7 +90,8 @@ a=sys.argv[1:]
 assert '--dangerously-skip-permissions' not in a
 assert '--continue' not in a
 assert '--sandbox' in a
-assert a[a.index('--mode')+1]=='plan'
+assert '--disable-slash-commands' in a
+assert '--mode' not in a
 assert a[a.index('--model')+1]=='gemini-4-neon-high'
 assert 'synthetic-marker' not in ' '.join(a)
 assert 'GOOGLE_API_KEY' not in os.environ and 'CRM_DB' not in os.environ
