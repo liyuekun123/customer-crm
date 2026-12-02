@@ -205,3 +205,43 @@ result contract for multi-tool research, full autonomous task input and
 evidence binding, bounded dynamic research scope, hook failure isolation,
 conversation retention and then A07-A11. Manual switching remains a
 mandatory A07 deliverable. No production activation or API usage.
+
+## A06 single-result native research acceptance — 2026-12-02
+
+Live single-prompt (-p) test with CLI --json-schema reproduced the
+problem: both tools completed, but CLI inserted three additional user
+inputs and concatenated five JSON objects in response, num_turns=4,
+no structured_output. Exit 0/SUCCESS alone is insufficient.
+Official headless documentation:
+https://antigravity.google/docs/cli/headless/
+
+Successful alternative: one stdin NDJSON user assignment, no internal
+--json-schema repair, explicit existing schema in the assignment, local
+strict single-object JSON parsing and schema validation. Native agent
+remains responsible for the whole assignment and its own tools. No
+extra inference calls, proxy, recovery of fragments, or duplicate
+JSON extraction. Real public probe: one native search, one MCP original
+read, one user input, exit 0, final JSON valid, verified literal quote,
+26.312172s. Hook budget and independent original ledger agreed.
+
+Implemented antigravity_research_transport.py with isolated workspace
+MCP and hook configuration, exact public scope, timeout, strict
+terminal/session/model and local schema validation, tool-event and
+budget/ledger reconciliation, plus explicit original quote validation.
+Existing sealed transport unchanged. 118 isolated unit/regression
+tests passed (4 new transport tests).
+
+Actual new Python adapter live acceptance: 26.615386s, one completed
+native search, one completed original read, literal final quote verified,
+input 17144, output 980, total 18124, cache_read 19326, exit 0.
+Both live tests used public IANA documentation, no actual CRM customers.
+
+Scoped native research execution and final result contract pass.
+This does NOT yet approve unrestricted dynamic research or production
+activation. Remaining critical path: apply full existing task context
+and bounded dynamic public research policy, independently verify
+hook failure and MCP isolation, retain/clean only CRM-owned sessions;
+implement A07 native profile and manual selection/restore Auto, A08/A09
+admission/durable receipts/quota/failover, A10/A11 acceptance and rollout.
+Owner wants earliest safe activation; no unrelated feature expansion.
+Do not alter database migration or commercial policy.
