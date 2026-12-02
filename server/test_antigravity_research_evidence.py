@@ -82,6 +82,20 @@ class NativeResearchTests(unittest.TestCase):
         with self.assertRaises(ResearchEvidenceError):
             reader.read("https://www.iana.org/another")
 
+    def test_exact_secondary_page_cannot_expand_host_or_redirect(self):
+        net=Mock()
+        url="https://directory.example/company/synthetic"
+        other="https://directory.example/company/another"
+        net.fetch.return_value=Fetched(url,url,b"Verified original","text/plain","now")
+        reader=PublicSourceReader({"www.iana.org"},network=net,allowed_urls=[url])
+        self.assertEqual(reader.read(url).excerpt,"Verified original")
+        self.assertFalse(net.fetch.call_args.kwargs["authorize"](other))
+        with self.assertRaises(ResearchEvidenceError):reader.read(other)
+        net.fetch.return_value=Fetched(url,other,b"Unapproved redirect","text/plain","now")
+        reader=PublicSourceReader({"www.iana.org"},network=net,allowed_urls=[url])
+        with self.assertRaises(ResearchEvidenceError):reader.read(url)
+        self.assertFalse(reader.verify_quote(url,"Unapproved redirect"))
+
     def test_failed_fetch_charged_and_no_redirect_evidence(self):
         net=Mock()
         net.fetch.side_effect=WebToolError("nonpublic_dns")

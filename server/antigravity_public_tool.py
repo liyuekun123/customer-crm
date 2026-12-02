@@ -32,7 +32,7 @@ def parse_scope(path):
 
 def validate_scope(data):
     required={"allowed_hosts","search_queries","max_searches","max_reads"}
-    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries"}:
+    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries","allowed_urls"}:
         raise ValueError("invalid_scope")
     if type(data.get("dynamic_queries",False)) is not bool:
         raise ValueError("invalid_dynamic_scope")
@@ -49,8 +49,8 @@ def validate_scope(data):
         if type(data[key]) is not int or not 1<=data[key]<=12:
             raise ValueError("invalid_budget")
     if data["max_reads"]:
-        PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"])
-    elif data["allowed_hosts"]!=[]:
+        PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"],allowed_urls=data.get("allowed_urls",[]))
+    elif data["allowed_hosts"]!=[] or data.get("allowed_urls"):
         raise ValueError("zero_read_scope_requires_no_hosts")
     if not data["max_searches"] and (data["search_queries"] or data.get("dynamic_queries")):
         raise ValueError("zero_search_scope_requires_no_queries")
@@ -86,7 +86,8 @@ def valid_url(args,scope):
     if not scope["max_reads"] or not isinstance(args,dict) or set(args)!={"url"}:
         return False
     try:
-        return urlsplit(safe_url(args["url"])).hostname in scope["allowed_hosts"]
+        canonical=safe_url(args["url"])
+        return urlsplit(canonical).hostname in scope["allowed_hosts"] or canonical in scope.get("allowed_urls",[])
     except (ValueError,TypeError):
         return False
 
@@ -143,7 +144,8 @@ class PublicMCP:
     def __init__(self,scope,ledger,*,reader=None):
         self.scope=scope
         self.ledger=Path(ledger)
-        self.reader=reader or PublicSourceReader(scope["allowed_hosts"],max_reads=scope["max_reads"])
+        self.reader=reader or PublicSourceReader(scope["allowed_hosts"],max_reads=scope["max_reads"],
+                                                allowed_urls=scope.get("allowed_urls",[]))
         # Separate durable workspace budget at the MCP boundary. Do not rely
         # on a successful hook or reset the allowance when MCP reconnects.
         self.read_budget=self.ledger.with_name(self.ledger.name+".budget")

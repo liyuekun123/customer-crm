@@ -79,6 +79,23 @@ class NativeRouteTests(unittest.TestCase):
                       {"remaining_source_attempts":0},{"official_domain":"example.org/path"}):
             with self.assertRaises(A.ProviderQuotaError):ROUTE.build_scope("research_prospect_business_v2",{**self.ctx,**extra})
 
+    def test_verified_secondary_exact_page_only(self):
+        from prospect_research_ledger_v2 import SECONDARY_VERIFICATION
+        url="https://directory.example/companies/synthetic"
+        ctx={**self.ctx,"secondary_public_references":[
+            {"source_url":url,"verification":SECONDARY_VERIFICATION},
+            {"source_url":"https://unknown.example/","verification":"model_reported"},
+            {"source_url":"https://directory.example/private?secret=x","verification":SECONDARY_VERIFICATION}],
+            "previous_source_urls":["https://unknown.example/"]}
+        scope=ROUTE.build_scope("research_prospect_business_v2",ctx)
+        self.assertEqual(scope["allowed_urls"],[url])
+        self.assertTrue(valid_url({"url":url},scope))
+        self.assertFalse(valid_url({"url":"https://directory.example/other"},scope))
+        self.assertFalse(valid_url({"url":"https://unknown.example/"},scope))
+        self.assertFalse(valid_url({"url":"https://directory.example/private?secret=x"},scope))
+        self.assertEqual(scope["max_reads"],1)
+        self.assertNotIn("allowed_urls",ROUTE.build_scope("discover_procurement_contacts_v1",ctx))
+
     def test_research_dispatch_no_http_prefetch_and_actual_audit_counts(self):
         task="research_prospect_business_v2"
         reply=T.AgentResult(fixture(A._codex_schema(task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)

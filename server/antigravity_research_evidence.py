@@ -143,7 +143,7 @@ class PublicSourceReader:
     Existing PublicHTTPS enforces DNS and pinned TLS at each redirect.
     No native URL auto-approval, private data, auth or global MCP changes.
     """
-    def __init__(self, allowed_hosts, *, max_reads=3, network=None):
+    def __init__(self, allowed_hosts, *, max_reads=3, network=None, allowed_urls=()):
         if type(max_reads) is not int or not 1<=max_reads<=12:
             raise ResearchEvidenceError("invalid_read_budget")
         if not isinstance(allowed_hosts,(set,frozenset,list,tuple)) or not 1<=len(allowed_hosts)<=24:
@@ -157,6 +157,9 @@ class PublicSourceReader:
                 raise ResearchEvidenceError("invalid_host_scope")
             hosts.add(host)
         self._hosts=frozenset(hosts)
+        if not isinstance(allowed_urls,(list,tuple)) or len(allowed_urls)>12:
+            raise ResearchEvidenceError("invalid_url_scope")
+        self._urls=frozenset(safe_url(url) for url in allowed_urls)
         self._remaining=max_reads
         # Reuse the existing CRM Fake-IP-aware resolver: only all-Fake-IP
         # answers may trigger authenticated public DNS re-resolution. Neither
@@ -167,7 +170,8 @@ class PublicSourceReader:
 
     def _authorized(self,url):
         try:
-            return urlsplit(safe_url(url)).hostname in self._hosts
+            canonical=safe_url(url)
+            return urlsplit(canonical).hostname in self._hosts or canonical in self._urls
         except ValueError:
             return False
 

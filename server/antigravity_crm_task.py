@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from copy import deepcopy
 import json
+import hashlib
 
 import antigravity_agent_transport as TRANSPORT
 import email_ai_provider as AIP
@@ -32,6 +33,21 @@ class PreparedAssignment:
     knowledge_input_version: str
     research_mode: str = "crm_supplied_evidence"
     research_scope: dict | None = field(default=None,repr=False)
+    context_sources: dict = field(default_factory=dict,repr=False)
+
+
+def inline_sources(task,context):
+    """The existing scoped caller already supplies the original history.
+
+    Inline the entire permitted model projection, rather than generating
+    filesystem pointers that the native Agent cannot safely dereference.
+    Only non-content provenance is returned to audit.
+    """
+    projected=AIP._http_context(AIP._single_owner_voice_context(task,context))
+    raw=json.dumps(projected,ensure_ascii=False,sort_keys=True,allow_nan=False).encode("utf-8")
+    return {"version":"native-inline-context-v1","source_hash":hashlib.sha256(raw).hexdigest(),
+            "inline_context_bytes":len(raw),"reference_count":0,
+            "delivery_mode":"full_authorized_inline_projection"}
 
 
 def prepare(task, prompt_version, context, *, model="gemini-4-neon-high"):
@@ -54,7 +70,7 @@ def prepare(task, prompt_version, context, *, model="gemini-4-neon-high"):
         actual_input_bytes=len(prompt.encode("utf-8")),transport="antigravity",
         prompt_version=prompt_version,actual_skill_text_bytes=len(bundle.encode("utf-8")))
     return PreparedAssignment(task,prompt_version,model,prompt,schema,route,
-                              manifests,metrics,version)
+                              manifests,metrics,version,context_sources=inline_sources(task,context))
 
 
 def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-high"):
@@ -101,7 +117,7 @@ def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-hi
         +AIP._task_instruction(task,context)+policy+
         "\nPublic research scope (trusted CRM): "+json.dumps(scope,ensure_ascii=False,sort_keys=True)
         +("\nNo public network tools are authorized for this assignment. Use the supplied CRM context only; research.sources must be empty and research.status must be not_needed or unavailable. If material facts are missing, report uncertainty or prepare an interim response without inventing them." if not scope["max_reads"] and not scope["max_searches"] else "\nCompose search queries from the approved words in search_queries, including at least one identity word from its first phrase. Plain words only; no search operators, quotes or private details." if scope.get("dynamic_queries") else "\nUse an exact approved search query.")
-        +"\nChoose relevant searches within this public vocabulary and authorized hosts. "
+        +"\nChoose relevant searches within this public vocabulary and authorized hosts or explicitly authorized original URLs. "
         "Do not search with private correspondence, credentials, prices or other nonpublic details. "
         "Use search_web with one query field and "+EAGER+" with one url field. "
         "Search snippets are leads; only actual opened originals belong in research.sources. "
@@ -118,7 +134,8 @@ def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-hi
         actual_input_bytes=len(prompt.encode("utf-8")),transport="antigravity",
         prompt_version=prompt_version,actual_skill_text_bytes=len(bundle.encode("utf-8")))
     return PreparedAssignment(task,prompt_version,model,prompt,schema,route,manifests,
-                              metrics,SOURCES.VERSION,"native_public_research",scope)
+                              metrics,SOURCES.VERSION,"native_public_research",scope,
+                              inline_sources(task,context))
 
 
 def execute_isolated(prepared, *, executable, timeout_seconds=120):

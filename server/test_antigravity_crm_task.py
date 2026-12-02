@@ -93,6 +93,22 @@ class NativeCRMTaskTests(unittest.TestCase):
             with self.assertRaises(A.EmailAIError):N.prepare("classify_prospect_relevance_v1","v",ctx)
             call.assert_not_called()
 
+    def test_long_authorized_history_is_inline_not_a_local_pointer(self):
+        history=[{"body":"Earlier synthetic correspondence "+("x"*10000)+" END "+str(i)}
+                 for i in range(12)]
+        ctx={**self.ctx,"full_historical_relationship":{
+            "chronological_events_most_recent_first":history}}
+        task="analyze_customer_reply_v1"
+        scope={"allowed_hosts":[],"search_queries":[],"max_searches":0,"max_reads":0}
+        with patch.object(N.QEV,"require_provider_context"):
+            prepared=N.prepare_research(task,"long-history",ctx,scope=scope)
+        for row in history:
+            self.assertIn(row["body"],prepared.prompt)
+        self.assertGreater(prepared.context_sources["inline_context_bytes"],120000)
+        self.assertEqual(prepared.context_sources["reference_count"],0)
+        self.assertEqual(len(prepared.context_sources["source_hash"]),64)
+        self.assertNotIn("Earlier synthetic",json.dumps(prepared.context_sources))
+
     def test_timeout_not_retried(self):
         task="classify_prospect_relevance_v1"
         with patch.object(N.QEV,"require_provider_context"):

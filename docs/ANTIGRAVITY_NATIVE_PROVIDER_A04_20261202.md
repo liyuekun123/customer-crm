@@ -482,3 +482,31 @@ paid QEV, production configuration, sends, restart, or automatic switch.
 Remaining release blockers: approved local-reference retrieval, safe
 additional public host discovery, actual CLI isolation/session retention,
 authoritative quota refusal, live full-task acceptance and release.
+
+## Reference scope and live acceptance batch
+
+Use the original, existing customer-scoped context projection inline, not
+arbitrary local filesystem references. Record its content hash and byte
+count in the native audit. Regression verifies a synthetic 120KB history
+is delivered without dropping any records. Unresolved local references
+remain rejected; inputs exceeding the native transport ceiling are not
+silently truncated. No additional mailbox/database access is authorized.
+
+Previously independently verified secondary prospect originals may be
+reopened by exact safe HTTPS URL, under the existing source budget. The
+native pre-tool gate, actual reader, redirect check and result verifier
+share the same scope. Other pages on that secondary host, model-reported
+links and private/query URLs remain unauthorized. This does not authorize
+arbitrary newly discovered third-party domains or change buyer evidence
+standards.
+
+Live native procurement assignment (IANA public documentation, not a
+customer): one original read, one verified source, no invented contacts,
+valid existing CRM business schema, 28.460073s and 20310 total tokens.
+No real contact or QEV purchase. The 326 backend and 4 frontend regression
+tests pass. Live synthetic customer-reply analysis also passed: 41.65966s,
+15729 total tokens, no network tool calls, research.status=not_needed,
+history source hash present. The new conversation's exact UUID matched
+one conversation in official CLI cleanup dry-run; no conversation deleted.
+The native production activation gate is still closed pending
+session-retention/isolation acceptance and reliable quota refusal handling.

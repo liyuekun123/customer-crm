@@ -91,9 +91,27 @@ def build_scope(task,context):
     if min(reads,remain)<1 or search<1:
         if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
         raise A.ProviderQuotaError("Neon 研究预算已用完；未调用")
-    return validate_scope({"allowed_hosts":[host,"www."+host],
+    scope={"allowed_hosts":[host,"www."+host],
         "search_queries":queries,"dynamic_queries":True,
-        "max_searches":min(12,search),"max_reads":min(12,reads,remain)})
+        "max_searches":min(12,search),"max_reads":min(12,reads,remain)}
+    if task=="research_prospect_business_v2":
+        # Only the existing verified secondary-evidence projection may
+        # authorize additional exact public URLs. Never trust a bare lead,
+        # mail body, model-proposed URL or an entire third-party host.
+        from prospect_research_ledger_v2 import SECONDARY_VERIFICATION
+        refs=context.get("secondary_public_references")
+        urls=[]
+        for row in refs[:12] if isinstance(refs,list) else []:
+            if not isinstance(row,dict) or row.get("verification")!=SECONDARY_VERIFICATION:
+                continue
+            try:
+                url=safe_url(row.get("source_url"))
+            except ValueError:
+                continue
+            if url not in urls and urlsplit(url).hostname not in scope["allowed_hosts"]:
+                urls.append(url)
+        if urls:scope["allowed_urls"]=urls
+    return validate_scope(scope)
 
 
 def invoke(task,prompt_version,context,profile):
@@ -123,6 +141,7 @@ def invoke(task,prompt_version,context,profile):
             "knowledge_input_version":prepared.knowledge_input_version,
             "research_mode":prepared.research_mode}
         audit["context_metrics"]=prepared.context_metrics
+        audit["context_sources"]=prepared.context_sources
         launch_reserved=False
         def reserve_audit(key):
             nonlocal launch_reserved
