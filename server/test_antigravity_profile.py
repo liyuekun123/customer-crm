@@ -17,7 +17,8 @@ class NativeProfileTests(unittest.TestCase):
                           ("MODEL","gpt-test"),("resolve_antigravity_bin",lambda:"/fixture/agy")):
             m=patch.object(A,key,value);m.start();self.addCleanup(m.stop)
 
-    def test_native_profile_no_api_key_and_no_activation_before_acceptance(self):
+    @patch.object(P,"native_activation_ready",return_value=False)
+    def test_native_profile_no_api_key_and_no_activation_before_acceptance(self,_gate):
         status=A.profile_status()
         native=[p for p in status["profiles"] if p["id"]==P.NEON_ID]
         self.assertEqual(len(native),1)
@@ -46,13 +47,28 @@ class NativeProfileTests(unittest.TestCase):
         with patch.object(T,"run_assignment",return_value=fake) as run,patch.object(A,"_compatible_chat") as http:
             response=A.test_saved_profile_connectivity(P.NEON_ID)
             self.assertTrue(response["ok"])
-            self.assertFalse(response["activation_ready"])
+            self.assertEqual(response["activation_ready"],P.native_activation_ready())
             self.assertEqual(response["usage"]["total_tokens"],12)
             self.assertEqual(run.call_args.kwargs["model"],P.NEON_MODEL)
             self.assertEqual(run.call_args.kwargs["executable"],"/fixture/agy")
             self.assertIn("Synthetic connectivity",run.call_args.args[1])
             run.assert_called_once();http.assert_not_called()
             self.assertEqual(P.path(self.settings).read_bytes(),before)
+
+    def test_released_profile_requires_explicit_manual_selection(self):
+        self.assertTrue(P.native_activation_ready())
+        status=A.profile_status()
+        native=next(p for p in status["profiles"] if p["id"]==P.NEON_ID)
+        self.assertTrue(native["activation_ready"])
+        self.assertTrue(native["configured"])
+        self.assertEqual(status["active_id"],"codex")
+        with self.assertRaises(ValueError):P.set_manual(self.settings,P.NEON_ID,False)
+        self.assertEqual(A.profile_status()["active_id"],"codex")
+        P.set_manual(self.settings,P.NEON_ID,True)
+        self.assertEqual(A.current_mode(),"antigravity")
+        self.assertFalse(A.profile_status()["automatic_failover"])
+        P.set_manual(self.settings,"codex")
+        self.assertEqual(A.profile_status()["active_id"],"codex")
 
     def test_missing_cli_and_global_pause(self):
         with patch.object(A,"resolve_antigravity_bin",return_value=None),patch.object(T,"run_assignment") as run:

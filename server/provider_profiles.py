@@ -22,8 +22,10 @@ NEON_PROFILE={"id":NEON_ID,"kind":"antigravity","name":"Gemini 4 Neon（Ultra �
               "model":NEON_MODEL}
 
 def native_activation_ready():
-    # Release gate: only changed after full Worker/evidence and isolation acceptance.
-    return False
+    # First manual release: Worker/evidence, live assignment and essential
+    # CLI permission acceptance recorded in the native implementation plan.
+    # Runtime preflight, scope and admission checks remain mandatory.
+    return True
 
 PRESET_ID="agnes-flash"
 PRESET={"id":PRESET_ID,"name":"Agnes 2.5 Flash","model":"agnes-2.5-flash",
@@ -296,8 +298,8 @@ def public(settings,codex_model,quota):
                    {"configured":bool(x.get("api_key")),"has_api_key":bool(x.get("api_key")),
                     "quota":quota(quota_settings(settings,x))})
     # Built-in native profile, never an HTTP profile or editable API secret.
-    # Production admission is deliberately closed until the native route is
-    # integrated and accepted; CLI installation alone is not readiness.
+    # Release readiness is separate from local CLI availability and the
+    # operator's explicit selection. Registration never activates Neon.
     out.append({**NEON_PROFILE,"configured":False,"activation_ready":native_activation_ready(),
                 "activation_blocker":None if native_activation_ready() else "原生业务调用尚未完成上线验收",
                 "has_api_key":False,"quota":quota(quota_settings(settings,NEON_PROFILE))})

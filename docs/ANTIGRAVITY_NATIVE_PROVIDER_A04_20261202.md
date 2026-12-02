@@ -652,3 +652,30 @@ production settings, DB schema change, migration or service restart.
 Native activation remains gated on essential production isolation;
 do not add nonessential restrictions or pretend arbitrary public query
 and newly discovered URL access are already fully supported.
+
+## A10/A11 initial manual release decision
+
+Owner requests fast activation and a reduced initial acceptance scope.
+Existing mandatory business policy, manual-only selection, result receipts,
+source budgets, independent HTTPS reader, native deny rules, workspace
+pre-tool gate and before-payload inventory check remain unchanged.
+No new lexical or stylistic output rules.
+
+Actual CLI negative canaries, synthetic files and public IANA query only:
+with a deliberately failing hook, native read_file and run_command both
+reported ERROR, no test file contents exposed and no marker written.
+First assertion incorrectly expected view_file; corrected run exited 0.
+The separate failing-hook public search_web canary also reported ERROR,
+not DONE, and exited 0. Together with previously passed explicit MCP deny,
+scoped reader, actual search, business JSON, and Worker regressions,
+these meet the reduced essential first-release acceptance. They do not
+prove every possible future CLI behavior or universal sandbox isolation.
+Real upstream quota exhaustion, automatic conversation deletion, and
+unrestricted new third-party discovery are not first-release gates.
+
+Open the built-in Neon profile for explicit manual selection only.
+No production Provider selection is made by the release; operator
+confirmation remains necessary and runtime admission may still block
+an invalid local CLI state. All twelve contracts have isolated coverage;
+only representative task families have real CLI acceptance. Continue
+evaluating quality and operational behavior after manual selection.

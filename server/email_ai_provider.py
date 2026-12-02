@@ -1479,7 +1479,7 @@ def _test_antigravity_connectivity_admitted():
     return {"ok":ok,"kind":"ok" if ok else "unexpected_response","model":model,
             "message":"MODEL_OK" if ok else "原生 Agent 结果不符合测试要求",
             "elapsed_seconds":round(time.monotonic()-started,2),"usage":result.usage,
-            "activation_ready":False}
+            "activation_ready":PROFILES.native_activation_ready()}
 
 
 def test_profile_connectivity(fields):
