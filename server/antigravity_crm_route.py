@@ -36,7 +36,7 @@ def no_network_scope():
 def _identity_fields(context):
     """Only known top-level and nested CRM identity projections."""
     rows=[context]
-    rows.extend(context[k] for k in ("prospect","customer") if isinstance(context.get(k),dict))
+    rows.extend(context[k] for k in ("prospect","customer","public_company") if isinstance(context.get(k),dict))
     hosts=set()
     names=set()
     for row in rows:
@@ -84,6 +84,10 @@ def build_scope(task,context):
     remain=context.get("remaining_source_attempts",reads)
     if any(type(v) is not int or v<0 for v in (search,reads,remain)):
         raise A.ProviderQuotaError("Neon 研究预算异常；未调用")
+    if task=="discover_procurement_contacts_v1":
+        # Existing procurement original-document ceiling; no new business budget.
+        from lanjing_procurement_contact_research_service import MAX_DOCUMENT_FETCH
+        reads=min(reads,MAX_DOCUMENT_FETCH)
     if min(reads,remain)<1 or search<1:
         if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
         raise A.ProviderQuotaError("Neon 研究预算已用完；未调用")
@@ -119,15 +123,30 @@ def invoke(task,prompt_version,context,profile):
             "knowledge_input_version":prepared.knowledge_input_version,
             "research_mode":prepared.research_mode}
         audit["context_metrics"]=prepared.context_metrics
+        launch_reserved=False
+        def reserve_audit(key):
+            nonlocal launch_reserved
+            # The existing owner daily budget depends on durable audit rows.
+            # A crash after this point must count conservatively, not disappear.
+            audit["receipt_source"]="native_execution_reserved"
+            audit["receipt_id"]=key[:20]
+            audit["skill_routing"]["native_research_reservation"]={
+                "max_search_attempts":prepared.research_scope["max_searches"],
+                "max_read_attempts":prepared.research_scope["max_reads"]}
+            if not A._persist_provider_call_audit(audit,status="running"):
+                raise A.ProviderQuotaError("Neon 采购研究调用预算记录失败；未调用")
+            launch_reserved=True
         try:
-            result,meta=RUNTIME.execute_admitted(prepared,settings=A.RUNTIME_SETTINGS_PATH,executable=exe)
+            result,meta=RUNTIME.execute_admitted(prepared,settings=A.RUNTIME_SETTINGS_PATH,executable=exe,
+                before_launch=reserve_audit if task=="discover_procurement_contacts_v1" else None)
         except A.ProviderQuotaError:
             audit["receipt_source"]="deduplicated_no_call"
             audit["receipt_outcome"]="quota_paused"
             A._finish_provider_audit({},audit,error="native quota or admission wait")
             raise
         except A.ProviderResultUncertain:
-            audit["receipt_source"]="deduplicated_no_call"
+            audit["receipt_source"]=("native_result_uncertain" if launch_reserved or task!="discover_procurement_contacts_v1"
+                                     else "deduplicated_no_call")
             audit["receipt_outcome"]="result_uncertain"
             A._finish_provider_audit({},audit,error="native result uncertain")
             raise

@@ -446,3 +446,39 @@ integration, approved local-reference retrieval, safe additional public
 host discovery, actual CLI isolation/session retention, quota refusal
 classification and final live acceptance. Native activation remains
 closed; manual-only Provider selection remains the owner requirement.
+
+## Procurement native research integration
+
+Read the existing public_company identity projection and preserve the
+procurement original-document ceiling (MAX_DOCUMENT_FETCH) for the native
+research assignment. Existing local source discovery stays unchanged.
+The procurement verifier receives original excerpts from the completed,
+checksum-verified, task/schema/contacts-bound native receipt rather than
+fetching model citations again. A missing original remains an unverified
+hint; existing person/role/email association, contact purpose, QEV and
+outreach authorization rules are unchanged. Persist native activity
+counts in the current coverage structure and existing audit, without
+database schema changes.
+
+Before a new procurement native launch, persist an owner-attributed
+running provider audit using the same audit ID that the terminal update
+will replace. Record the authorized search/read ceiling. Failure to
+record admission blocks the model call. Started-but-unconfirmed requests
+count conservatively toward the existing daily model budget; completed
+receipt replay does not take another slot. Fix known pre-launch quota
+refusals to rearm rather than mark an unstarted native request uncertain.
+
+Acceptance: 323 backend tests, including two new simulated native
+procurement integration tests, passed with process-local CRM_TEST_MODE=1
+required by the existing isolated finalization test module. Initial
+expanded run without that flag failed the existing isolation gate; no
+gate was removed. The new tests verify real request/receipt routing,
+budget calculation against a temporary audit table, original text reuse,
+name-only evidence, tampered candidate rejection and no second fetch.
+Audit persistence in these tests is injected; live database and actual
+Neon procurement model acceptance remain release gates. No customer data,
+paid QEV, production configuration, sends, restart, or automatic switch.
+
+Remaining release blockers: approved local-reference retrieval, safe
+additional public host discovery, actual CLI isolation/session retention,
+authoritative quota refusal, live full-task acceptance and release.

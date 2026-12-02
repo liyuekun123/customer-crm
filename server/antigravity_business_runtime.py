@@ -107,7 +107,7 @@ def _check_receipt(data,schema,scope=None):
         # existing worker evidence/QEV verification is a separate authority.
 
 
-def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
+def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_launch=None):
     """Return schema-validated business output only after durable commit.
 
     Isolated acceptance caller for now. All original task-specific checks
@@ -166,6 +166,8 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
                     if account is not None:
                         account.reserve(key,scope["max_reads"])
                         reserved=True
+                    if before_launch is not None:
+                        before_launch(key)
                     attempted=True
                     if research:
                         outcome=RESEARCH_TRANSPORT.run_isolated(prepared.prompt,prepared.schema,scope,
@@ -198,11 +200,13 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
                     raise A.ProviderQuotaError("Neon 启动前检查未通过："+exc.code) from exc
                 R.uncertain(path,"native_result_unverified")
                 raise A.ProviderResultUncertain("Neon 已启动但结果未确认："+exc.code) from exc
-            except (G.QuotaAdmissionPaused,A.ProviderPausedError) as exc:
+            except (G.QuotaAdmissionPaused,A.ProviderPausedError,A.ProviderQuotaError) as exc:
                 if attempted:
                     R.uncertain(path,"native_interrupted")
                     raise A.ProviderResultUncertain("Neon 执行后状态未确认") from exc
                 R.quota_refused(path,"native_local_no_call")
+                if reserved:
+                    account.settle(key,0)
                 if isinstance(exc,G.QuotaAdmissionPaused):
                     raise A.ProviderQuotaError(str(exc)) from exc
                 raise
@@ -238,7 +242,7 @@ def _deliver(prepared,data,key,source,new_call):
     return dict(data["result"]),meta
 
 
-def load_prospect_originals(settings,receipt_id,scope,evidence):
+def load_research_originals(settings,receipt_id,scope,*,task,field,claims):
     """Read only the exact completed, checksum-verified private receipt.
 
     No network, recovery, new model call or trusting model-supplied pages.
@@ -258,10 +262,17 @@ def load_prospect_originals(settings,receipt_id,scope,evidence):
             or len(raw)>2_000_000 or hashlib.sha256(raw).hexdigest()!=state.get("receipt_sha256")):
             raise ValueError("receipt_integrity")
         data=json.loads(raw)
-        _check_receipt(data,_receipt_schema(A._codex_schema("research_prospect_business_v2"),
+        if (task,field) not in (("research_prospect_business_v2","evidence"),("discover_procurement_contacts_v1","contacts")):
+            raise ValueError("receipt_task_binding")
+        _check_receipt(data,_receipt_schema(A._codex_schema(task),
             P.NEON_MODEL,research=True),validate_scope(scope))
-        if data["result"].get("evidence")!=evidence:
+        if data["result"].get(field)!=claims:
             raise ValueError("receipt_evidence_binding")
         return data["research_receipt"]
     except (OSError,ValueError,TypeError,KeyError) as exc:
         raise A.ProviderResultUncertain("Neon 原文回执校验失败") from exc
+
+
+def load_prospect_originals(settings,receipt_id,scope,evidence):
+    return load_research_originals(settings,receipt_id,scope,
+        task="research_prospect_business_v2",field="evidence",claims=evidence)

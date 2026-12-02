@@ -846,6 +846,24 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                         "procurement-public-sources-v1",payload,agent_plan.request.business_schema)
                 report=provider_fn(payload)
                 gateway_originals=agent_plan.opened_originals(report) if agent_plan is not None else None
+                native_activity=None
+                audit=(report.get("_provider_audit") or {}) if isinstance(report,dict) else {}
+                if audit.get("provider_profile_id")=="antigravity-neon":
+                    import antigravity_business_runtime as NATIVE
+                    import antigravity_crm_route as NATIVE_ROUTE
+                    import email_ai_provider as AIP
+                    receipt=NATIVE.load_research_originals(AIP.RUNTIME_SETTINGS_PATH,
+                        audit.get("result_receipt_id"),
+                        NATIVE_ROUTE.build_scope("discover_procurement_contacts_v1",payload),
+                        task="discover_procurement_contacts_v1",field="contacts",
+                        claims=report.get("contacts"))
+                    # Existing extraction sees actual reader text, not the
+                    # model's citation. Missing URLs remain unopened leads.
+                    gateway_originals={r["url"]:(r["final_url"],r["excerpt"]) for r in receipt["originals"]}
+                    native_activity={"receipt_id":audit.get("result_receipt_id"),
+                        "source_attempts":receipt["read_attempts"],"search_attempts":receipt["search_attempts"],
+                        "opened_originals":receipt["reads"],
+                        "new_provider_call":audit.get("new_provider_call") is True}
                 ai_status="completed" if isinstance(report,dict) else "invalid_json"
                 # Do not silently drop the model's 13th+ named lead.
                 # Original-page network verification remains independently
@@ -989,7 +1007,8 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     "status":ai_status,"results":len(findings),
                     "unverified_source_claims":ai_unverified_candidates,
                     "unopened_research_hints":weak_original_unavailable,
-                    "candidate_dispositions":ai_candidate_audit})
+                    "candidate_dispositions":ai_candidate_audit,
+                    **({"native_research_activity":native_activity} if native_activity is not None else {})})
             except Exception as exc:
                 import email_ai_provider as AIP
                 ai_status=("provider_quota_wait" if isinstance(exc,AIP.ProviderQuotaError)

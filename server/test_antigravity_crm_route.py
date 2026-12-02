@@ -123,4 +123,87 @@ class NativeRouteTests(unittest.TestCase):
                 with self.assertRaises(A.ProviderQuotaError):A._codex_request(task,"fixture",ctx)
             run.assert_not_called();codex.assert_not_called()
 
+    def test_procurement_originals_daily_budget_and_cache(self):
+        import lanjing_procurement_contact_research_service as PROC
+        import sqlite3
+        import json
+        import account_limit_config as LIMIT
+        from datetime import datetime
+        from unittest.mock import Mock
+        from antigravity_business_runtime import load_research_originals
+        task="discover_procurement_contacts_v1"
+        url="https://example.org/team"
+        quote="Synthetic Polymer Ltd. Alice Morgan Purchasing Manager."
+        row={**fixture(A._codex_schema(task)["properties"]["contacts"]["items"]),
+             "name":"Alice Morgan","job_title":"Purchasing Manager","source_url":url,
+             "evidence_excerpt":quote,"company_relation":"employee"}
+        data=fixture(A._codex_schema(task))
+        data["contacts"]=[row]
+        data["research"]["status"]="completed"
+        reply=T.AgentResult(data,"fixture-session",self.usage,1.0,P.NEON_MODEL)
+        page={"status":"opened_original","url":url,"final_url":url,"fetched_at":"fixture",
+              "body_sha256":"a"*64,"excerpt":quote,"truncated":False}
+        conn=sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.row_factory=sqlite3.Row
+        conn.execute("""CREATE TABLE provider_call_audit(
+            id TEXT PRIMARY KEY,task_name TEXT,started_at TEXT,status TEXT,receipt_source TEXT,
+            receipt_id TEXT,skill_routing_json TEXT,customer_id TEXT)""")
+        events=[]
+        def persist(meta,*,status,error=None):
+            events.append((status,meta["receipt_source"]))
+            conn.execute("INSERT OR REPLACE INTO provider_call_audit VALUES(?,?,?,?,?,?,?,?)",
+                (meta["audit_id"],meta["task_name"],meta["started_at"],status,meta["receipt_source"],
+                 meta["receipt_id"],json.dumps(meta["skill_routing"]),None))
+            conn.commit()
+            return True
+        customer={"name":"Synthetic Polymer Ltd","domain":"example.org","country":"India"}
+        fetch=Mock(side_effect=AssertionError("no second fetch of native original"))
+        calls=[]
+        def invoke(payload):
+            calls.append(payload)
+            return A.discover_procurement_contacts(payload)
+        def native(*args,**kwargs):
+            self.assertEqual(events,[("running","native_execution_reserved")])
+            self.assertEqual(args[2]["max_reads"],PROC.MAX_DOCUMENT_FETCH)
+            self.assertEqual(PROC._provider_research_budget(conn,datetime.now().isoformat())["new_or_uncertain_calls"],1)
+            return RT.ResearchResult(reply,1,1,(page,),1,1)
+        with patch.object(A,"_persist_provider_call_audit",side_effect=persist),patch.object(RT,"run_isolated",side_effect=native) as run:
+            out=PROC.investigate(customer,search_fn=lambda *_:[],fetch_fn=fetch,provider_fn=invoke)
+            again=PROC.investigate(customer,search_fn=lambda *_:[],fetch_fn=fetch,provider_fn=invoke)
+            run.assert_called_once()
+            fetch.assert_not_called()
+            self.assertEqual(out["ai_fallback_status"],"completed",out)
+            self.assertEqual(len(out["findings"]),1)
+            self.assertEqual(out["findings"][0]["name"],"Alice Morgan")
+            self.assertFalse(out["findings"][0].get("email"))
+            self.assertEqual(again["findings"],out["findings"])
+            first=out["coverage"][-1]["native_research_activity"]
+            self.assertEqual(first["source_attempts"],1)
+            self.assertTrue(first["new_provider_call"])
+            self.assertFalse(again["coverage"][-1]["native_research_activity"]["new_provider_call"])
+            self.assertEqual(PROC._provider_research_budget(conn,datetime.now().isoformat())["new_or_uncertain_calls"],1)
+            self.assertEqual(events,[("running","native_execution_reserved"),("completed","new_antigravity_execution")])
+            scope=ROUTE.build_scope(task,calls[0])
+            self.assertEqual(load_research_originals(self.settings,first["receipt_id"],scope,
+                task=task,field="contacts",claims=[row])["reads"],1)
+            with self.assertRaises(A.ProviderResultUncertain):
+                load_research_originals(self.settings,first["receipt_id"],scope,
+                    task=task,field="contacts",claims=[{**row,"email":"fake@example.org"}])
+
+    def test_procurement_budget_record_failure_blocks_launch_and_uncertain_counts(self):
+        task="discover_procurement_contacts_v1"
+        ctx={"public_company":{"name":"Synthetic","domain":"example.org"}}
+        with patch.object(A,"_persist_provider_call_audit",return_value=False),patch.object(RT,"run_isolated") as run:
+            with self.assertRaises(A.ProviderQuotaError):A._codex_request(task,"no-audit",ctx)
+            run.assert_not_called()
+        events=[]
+        def persist(meta,*,status,error=None):
+            events.append((status,meta["receipt_source"]))
+            return True
+        with patch.object(A,"_persist_provider_call_audit",side_effect=persist),patch.object(RT,"run_isolated",side_effect=T.AgentError("timeout",started=True)) as run:
+            with self.assertRaises(A.ProviderResultUncertain):A._codex_request(task,"no-audit",ctx)
+            run.assert_called_once()
+        self.assertEqual(events,[("running","native_execution_reserved"),("result_uncertain","native_result_uncertain")])
+
 if __name__=="__main__":unittest.main()
