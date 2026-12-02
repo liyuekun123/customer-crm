@@ -1,10 +1,11 @@
 """Read-only local Chrome/Edge CDP fetcher for authenticated/JS-rendered research pages.
 
 Connects ONLY to a user-started loopback Chrome DevTools debugging endpoint
-(e.g. `Google Chrome --remote-debugging-port=9222`) when explicitly available
-outside CRM_TEST_MODE. Always validates target URLs against SSRF/private DNS
-rules, opens a short-lived tab (`Target.createTarget`), closes it in `finally`,
-and fails closed on login/auth-wall/CAPTCHA pages.
+via either `DevToolsActivePort` (Chrome `chrome://inspect/#remote-debugging`)
+or explicit `--remote-debugging-port` HTTP discovery (`9222`/`9223`).
+Always validates target URLs against SSRF/private DNS rules, opens a short-lived
+tab via flattened CDP `Target.attachToTarget`, closes it in `finally`, and fails
+closed on login/auth-wall/CAPTCHA pages.
 """
 from __future__ import annotations
 
@@ -12,7 +13,9 @@ import asyncio
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -90,6 +93,14 @@ def prefers_cdp(url: str) -> bool:
     return any(host == suffix or host.endswith("." + suffix) for suffix in _CDP_PREFERRED_SUFFIXES)
 
 
+def _cdp_enabled() -> bool:
+    if os.environ.get("CRM_CHROME_CDP_ENABLED") == "0":
+        return False
+    if os.environ.get("CRM_TEST_MODE") == "1" and os.environ.get("CRM_CHROME_CDP_TEST_ALLOW") != "1":
+        return False
+    return True
+
+
 def _is_loopback_http_url(raw: str) -> str | None:
     try:
         parsed = urlparse(str(raw or "").strip())
@@ -105,10 +116,60 @@ def _is_loopback_http_url(raw: str) -> str | None:
     return f"http://{host}:{parsed.port}"
 
 
+def _is_loopback_ws_url(raw: str) -> str | None:
+    val = str(raw or "").strip()
+    if val.startswith(("ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:")) and "/devtools/" in val:
+        return val
+    return None
+
+
+def _tcp_listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def _devtools_active_port_files() -> list[Path]:
+    explicit = os.environ.get("CRM_CHROME_DEVTOOLS_PORT_FILE", "").strip()
+    if explicit:
+        return [Path(explicit)]
+    home = Path.home()
+    candidates = [
+        home / "Library/Application Support/Google/Chrome/DevToolsActivePort",
+        home / ".config/google-chrome/DevToolsActivePort",
+        home / ".config/chromium/DevToolsActivePort",
+    ]
+    chrome_dir = home / "Library/Application Support/Google/Chrome"
+    if chrome_dir.is_dir():
+        candidates.extend(sorted(chrome_dir.glob("*/DevToolsActivePort"))[:6])
+    return candidates
+
+
+def _resolve_ws_from_active_port_files() -> str | None:
+    for path in _devtools_active_port_files():
+        try:
+            if not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if len(lines) < 2:
+                continue
+            port_s = lines[0].strip()
+            ws_path = lines[1].strip()
+            if not port_s.isdigit() or not ws_path.startswith("/devtools/"):
+                continue
+            port = int(port_s)
+            if not (1 <= port <= 65535) or not _tcp_listening(port):
+                continue
+            return f"ws://127.0.0.1:{port}{ws_path}"
+        except OSError:
+            continue
+    return None
+
+
 def _candidate_base_urls(base_url: str | None = None) -> list[str]:
-    if os.environ.get("CRM_CHROME_CDP_ENABLED") == "0":
-        return []
-    if os.environ.get("CRM_TEST_MODE") == "1" and os.environ.get("CRM_CHROME_CDP_TEST_ALLOW") != "1":
+    if not _cdp_enabled():
         return []
     if base_url:
         norm = _is_loopback_http_url(base_url)
@@ -141,9 +202,7 @@ def _probe_base_ws(base_url: str) -> str | None:
         with urllib.request.urlopen(req, timeout=1.5) as resp:
             if getattr(resp, "status", 200) == 200:
                 payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
-                candidate = str((payload or {}).get("webSocketDebuggerUrl") or "")
-                if candidate.startswith(("ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:")):
-                    ws_url = candidate
+                ws_url = _is_loopback_ws_url((payload or {}).get("webSocketDebuggerUrl") or "")
     except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError):
         ws_url = None
     with _PROBE_CACHE_LOCK:
@@ -152,7 +211,22 @@ def _probe_base_ws(base_url: str) -> str | None:
 
 
 def resolve_endpoint(base_url: str | None = None) -> tuple[str, str] | None:
-    """Return `(base_http_url, browser_ws_url)` if a local debug browser responds cleanly."""
+    """Return `(source_label, browser_ws_url)` if a local debug browser responds cleanly."""
+    if not _cdp_enabled():
+        return None
+    if base_url:
+        ws = _is_loopback_ws_url(base_url)
+        if ws:
+            return base_url, ws
+    else:
+        explicit = os.environ.get("CRM_CHROME_CDP_URL", "").strip()
+        ws = _is_loopback_ws_url(explicit)
+        if ws:
+            return explicit, ws
+        if not explicit:
+            active_ws = _resolve_ws_from_active_port_files()
+            if active_ws:
+                return "DevToolsActivePort", active_ws
     for base in _candidate_base_urls(base_url):
         ws_url = _probe_base_ws(base)
         if ws_url:
@@ -207,10 +281,21 @@ def _detect_block_reason(final_url: str, title: str, text: str) -> str | None:
     return None
 
 
-async def _cdp_rpc(ws, seq_box: list[int], method: str, params: dict | None = None, *, timeout: float = 8.0) -> dict:
+async def _cdp_rpc(
+    ws,
+    seq_box: list[int],
+    method: str,
+    params: dict | None = None,
+    *,
+    session_id: str | None = None,
+    timeout: float = 8.0,
+) -> dict:
     seq_box[0] += 1
     msg_id = seq_box[0]
-    await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+    frame: dict = {"id": msg_id, "method": method, "params": params or {}}
+    if session_id:
+        frame["sessionId"] = session_id
+    await ws.send(json.dumps(frame))
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
@@ -220,87 +305,91 @@ async def _cdp_rpc(ws, seq_box: list[int], method: str, params: dict | None = No
         event = json.loads(raw)
         if event.get("id") != msg_id:
             continue
+        if session_id and event.get("sessionId") not in (None, session_id):
+            continue
         if event.get("error"):
             err = event["error"]
             raise ChromeCDPError(f"cdp_error:{method}:{err.get('message') or err}")
         return event.get("result") or {}
 
 
-def _find_page_ws(base_url: str, target_id: str) -> str:
-    req = urllib.request.Request(f"{base_url}/json/list", headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=2.0) as resp:
-        items = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
-    for item in items if isinstance(items, list) else []:
-        if item.get("id") == target_id and item.get("webSocketDebuggerUrl"):
-            return str(item["webSocketDebuggerUrl"])
-    raise ChromeCDPUnavailableError("cdp_target_ws_missing")
-
-
-async def _fetch_async(base_url: str, browser_ws_url: str, target_url: str, timeout_seconds: float) -> dict:
+async def _fetch_async(browser_ws_url: str, target_url: str, timeout_seconds: float) -> dict:
     import websockets
 
     target_id: str | None = None
-    async with websockets.connect(browser_ws_url, open_timeout=2.5, close_timeout=1.0, max_size=4_000_000) as bws:
+    async with websockets.connect(browser_ws_url, open_timeout=3.5, close_timeout=1.0, max_size=4_000_000) as bws:
         bseq = [0]
-        created = await _cdp_rpc(bws, bseq, "Target.createTarget", {"url": "about:blank"}, timeout=4.0)
+        created = await _cdp_rpc(bws, bseq, "Target.createTarget", {"url": "about:blank"}, timeout=5.0)
         target_id = str(created.get("targetId") or "")
         if not target_id:
             raise ChromeCDPError("cdp_create_target_failed")
         try:
-            page_ws_url = await asyncio.to_thread(_find_page_ws, base_url, target_id)
-            async with websockets.connect(page_ws_url, open_timeout=2.5, close_timeout=1.0, max_size=4_000_000) as pws:
-                pseq = [0]
-                await _cdp_rpc(pws, pseq, "Page.enable", timeout=4.0)
-                nav = await _cdp_rpc(pws, pseq, "Page.navigate", {"url": target_url}, timeout=10.0)
-                if nav.get("errorText") or nav.get("isDownload"):
-                    raise ChromeCDPError(f"cdp_navigate_failed:{nav.get('errorText') or 'download'}")
-                expr = (
-                    "(() => ({url:location.href,title:document.title||'',"
-                    "ready:document.readyState||'',"
-                    "text:(document.body?.innerText||'').slice(0,200000)}))()"
+            attached = await _cdp_rpc(
+                bws, bseq, "Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=5.0
+            )
+            session_id = str(attached.get("sessionId") or "")
+            if not session_id:
+                raise ChromeCDPError("cdp_attach_target_failed")
+            await _cdp_rpc(bws, bseq, "Page.enable", session_id=session_id, timeout=4.0)
+            nav = await _cdp_rpc(
+                bws, bseq, "Page.navigate", {"url": target_url}, session_id=session_id, timeout=10.0
+            )
+            if nav.get("errorText") or nav.get("isDownload"):
+                raise ChromeCDPError(f"cdp_navigate_failed:{nav.get('errorText') or 'download'}")
+            expr = (
+                "(() => ({url:location.href,title:document.title||'',"
+                "ready:document.readyState||'',"
+                "text:(document.body?.innerText||'').slice(0,200000)}))()"
+            )
+            deadline = time.monotonic() + max(4.0, timeout_seconds - 2.0)
+            await asyncio.sleep(0.9)
+            best: dict | None = None
+            prev_len = -1
+            stable_hits = 0
+            while time.monotonic() < deadline:
+                res = await _cdp_rpc(
+                    bws,
+                    bseq,
+                    "Runtime.evaluate",
+                    {"expression": expr, "returnByValue": True},
+                    session_id=session_id,
+                    timeout=5.0,
                 )
-                deadline = time.monotonic() + max(4.0, timeout_seconds - 2.0)
-                await asyncio.sleep(0.9)
-                best: dict | None = None
-                prev_len = -1
-                stable_hits = 0
-                while time.monotonic() < deadline:
-                    res = await _cdp_rpc(pws, pseq, "Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=5.0)
-                    val = (res.get("result") or {}).get("value")
-                    if isinstance(val, dict):
-                        best = val
-                        cur_text = str(val.get("text") or "")
-                        cur_len = len(cur_text.strip())
-                        cur_url = str(val.get("url") or "")
-                        if _detect_block_reason(cur_url, str(val.get("title") or ""), cur_text):
-                            break
-                        if val.get("ready") == "complete" and cur_len >= 250:
-                            if cur_len == prev_len:
-                                stable_hits += 1
-                                if stable_hits >= 1:
-                                    break
-                            else:
-                                stable_hits = 0
-                        prev_len = cur_len
-                    await asyncio.sleep(0.55)
-                if not best:
-                    raise ChromeCDPError("cdp_empty_dom")
-                final_url = str(best.get("url") or target_url)
-                _validate_target_url(final_url)
-                title = str(best.get("title") or "")
-                text = str(best.get("text") or "")[:MAX_TEXT_CHARS]
-                blocked = _detect_block_reason(final_url, title, text)
-                if blocked:
-                    raise ChromeCDPBlockedError(blocked)
-                if not text.strip():
-                    raise ChromeCDPError("cdp_empty_text")
-                return {
-                    "url": target_url,
-                    "final_url": final_url,
-                    "title": title,
-                    "text": text,
-                    "transport": "local_chrome_cdp",
-                }
+                val = (res.get("result") or {}).get("value")
+                if isinstance(val, dict):
+                    best = val
+                    cur_text = str(val.get("text") or "")
+                    cur_len = len(cur_text.strip())
+                    cur_url = str(val.get("url") or "")
+                    if _detect_block_reason(cur_url, str(val.get("title") or ""), cur_text):
+                        break
+                    if val.get("ready") == "complete" and cur_len >= 250:
+                        if cur_len == prev_len:
+                            stable_hits += 1
+                            if stable_hits >= 1:
+                                break
+                        else:
+                            stable_hits = 0
+                    prev_len = cur_len
+                await asyncio.sleep(0.55)
+            if not best:
+                raise ChromeCDPError("cdp_empty_dom")
+            final_url = str(best.get("url") or target_url)
+            _validate_target_url(final_url)
+            title = str(best.get("title") or "")
+            text = str(best.get("text") or "")[:MAX_TEXT_CHARS]
+            blocked = _detect_block_reason(final_url, title, text)
+            if blocked:
+                raise ChromeCDPBlockedError(blocked)
+            if not text.strip():
+                raise ChromeCDPError("cdp_empty_text")
+            return {
+                "url": target_url,
+                "final_url": final_url,
+                "title": title,
+                "text": text,
+                "transport": "local_chrome_cdp",
+            }
         finally:
             if target_id:
                 try:
@@ -315,14 +404,14 @@ def fetch_page_text(url: str, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECOND
     endpoint = resolve_endpoint(base_url)
     if not endpoint:
         raise ChromeCDPUnavailableError("local_chrome_cdp_unavailable")
-    resolved_base, browser_ws = endpoint
+    _, browser_ws = endpoint
     acquired = _TAB_SEMAPHORE.acquire(timeout=min(10.0, float(timeout_seconds)))
     if not acquired:
         raise ChromeCDPError("local_chrome_cdp_busy")
     try:
         return asyncio.run(
             asyncio.wait_for(
-                _fetch_async(resolved_base, browser_ws, target_url, float(timeout_seconds)),
+                _fetch_async(browser_ws, target_url, float(timeout_seconds)),
                 timeout=float(timeout_seconds) + 2.0,
             )
         )

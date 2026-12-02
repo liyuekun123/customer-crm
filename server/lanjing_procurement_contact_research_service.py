@@ -343,7 +343,7 @@ def _independently_supported_ai_person(original, customer, url, proposed):
             # or slash-joined composite titles and check only for an exact
             # word-bounded literal title present in the source window.
             matched_literal=None
-            clean_role=re.split(r"\s*[（(]",role,1)[0].strip()
+            clean_role=re.split(r"\s*[（(]",role,maxsplit=1)[0].strip()
             candidates=[clean_role] if clean_role else []
             if "/" in clean_role:
                 candidates.extend(part.strip() for part in clean_role.split("/") if part.strip())

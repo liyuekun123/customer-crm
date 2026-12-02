@@ -70,18 +70,21 @@ class LocalChromeCdpTests(unittest.TestCase):
                 method = req.get("method")
                 if method == "Target.createTarget":
                     await ws.send(json.dumps({"id": mid, "result": {"targetId": "T-1"}}))
+                elif method == "Target.attachToTarget":
+                    await ws.send(json.dumps({"id": mid, "result": {"sessionId": "S-1"}}))
                 elif method == "Target.closeTarget":
                     closed_targets.append((req.get("params") or {}).get("targetId"))
                     await ws.send(json.dumps({"id": mid, "result": {"success": True}}))
                 elif method == "Page.enable":
-                    await ws.send(json.dumps({"id": mid, "result": {}}))
+                    await ws.send(json.dumps({"id": mid, "sessionId": "S-1", "result": {}}))
                 elif method == "Page.navigate":
-                    await ws.send(json.dumps({"id": mid, "result": {"frameId": "F-1"}}))
+                    await ws.send(json.dumps({"id": mid, "sessionId": "S-1", "result": {"frameId": "F-1"}}))
                 elif method == "Runtime.evaluate":
                     await ws.send(
                         json.dumps(
                             {
                                 "id": mid,
+                                "sessionId": "S-1",
                                 "result": {
                                     "result": {
                                         "value": {
@@ -177,6 +180,27 @@ class LocalChromeCdpTests(unittest.TestCase):
             )
             self.assertIn("www.linkedin.com", scope["allowed_hosts"])
             self.assertIn("www.tofler.in", scope["allowed_hosts"])
+
+    def test_devtools_active_port_file_discovery(self):
+        import socket, tempfile
+        from pathlib import Path
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        self.addCleanup(sock.close)
+        port = sock.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as td:
+            port_file = Path(td) / "DevToolsActivePort"
+            port_file.write_text(f"{port}\n/devtools/browser/abc-123\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"CRM_CHROME_CDP_TEST_ALLOW": "1", "CRM_CHROME_DEVTOOLS_PORT_FILE": str(port_file)},
+            ):
+                os.environ.pop("CRM_CHROME_CDP_URL", None)
+                ep = CDP.resolve_endpoint()
+                self.assertEqual(ep, ("DevToolsActivePort", f"ws://127.0.0.1:{port}/devtools/browser/abc-123"))
 
 
 if __name__ == "__main__":
