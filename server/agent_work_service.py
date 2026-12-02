@@ -4341,8 +4341,11 @@ def _process_research_only_unlocked(
     finally:
         conn.close()
 
+    import release_drain as DRAIN
     results = []
     for item in selected:
+        if DRAIN.holding("crm"):
+            break
         try:
             conn=get_conn()
             try:
@@ -4499,8 +4502,11 @@ def _process_batch_unlocked(limit: int = 5, *, provider_only: bool = False) -> d
     finally:
         conn.close()
 
+    import release_drain as DRAIN
     results = []
     for item in selected:
+        if DRAIN.holding("crm"):
+            break
         try:
             if RESEARCH_CONTINUITY.research_item(item):
                 conn=get_conn()

@@ -1616,6 +1616,8 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
     try:
         FIRST._scope(conn)
         corrected=reconcile_missing_review_drafts(conn,apply=True)
+        if conn.in_transaction:
+            conn.commit()
         import provider_efficiency_guard as EFFICIENCY
         import provider_skill_retrieval as SOURCE_SKILLS
         skill_revision=SOURCE_SKILLS.source_revision(AIP.LBC.SKILL_PATHS)
@@ -1635,7 +1637,9 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
             str(pair[0].get("role_class") or "") not in ("采购","R&D"),
             not bool(pair[0].get("name")),
             pair[1]["id"]))
+        import release_drain as DRAIN
         for contact,customer in candidates:
+            if DRAIN.holding("crm"):break
             if ai_attempts>=call_budget:break
             generic_check=GENERIC_REVIEW.before_new_cold_draft(
                 conn,customer["id"],contact["email"])
@@ -1694,6 +1698,8 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
                 # Every first-contact email must be authored by the routed
                 # Codex/AI Provider. No deterministic wording fallback.
                 # Do not hold BEGIN IMMEDIATE during inference.
+                if conn.in_transaction:
+                    conn.commit()
                 ai_attempts+=1
                 diagnostics={}
                 context={"full_historical_relationship":historical}

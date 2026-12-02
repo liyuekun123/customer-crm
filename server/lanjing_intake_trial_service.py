@@ -2975,6 +2975,8 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
             "official_evidence_quality":official["source_quality"],
         }
         rejection_info={}
+        if conn.in_transaction:
+            conn.commit()
         if copy_fn is None:
             subject,body,origin=COPY._ai_first_touch_copy(
                 conn,c,contact,warm_context=warm,

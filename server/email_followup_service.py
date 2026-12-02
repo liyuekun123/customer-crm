@@ -770,6 +770,8 @@ def compose_quotation_replacement(conn, customer: dict, contact: dict, task: dic
         ]},
     }
     import ai_writing_correspondence_adapter as THREE_LAYER_REPLY
+    if conn.in_transaction:
+        conn.commit()
     raw=THREE_LAYER_REPLY.generate(
         conn,customer["id"],contact.get("id"),context,
         lane="followup",legacy_provider=AIP.generate_followup,
@@ -2170,6 +2172,8 @@ def generate_for_task(
         if parent and not thread_subject:
             raise EmailFollowupError("verified_parent_missing_subject")
         route_trace={}
+        if conn.in_transaction:
+            conn.commit()
         raw=THREE_LAYER_REPLY.generate(
             conn,task["customer_id"],contact.get("id"),context,
             lane="followup",legacy_provider=AIP.generate_followup,
@@ -2189,6 +2193,8 @@ def generate_for_task(
             # An independent Provider pass reviews the authored draft, not a
             # free-form rewrite. If unavailable, a high-risk repeat stays held.
             try:
+                if conn.in_transaction:
+                    conn.commit()
                 verdict=AIP.review_followup_quality({
                     "customer":{"name":customer.get("name")},
                     "contact":{"email":contact.get("email")},

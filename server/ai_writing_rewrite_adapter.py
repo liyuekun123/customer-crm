@@ -19,6 +19,8 @@ def generate(conn,original,customer,contact,actor,legacy_context,
                    customer_id=customer.get("id"))
     trace["three_layer_mode"]=mode
     if mode=="legacy":
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     # Rewriting is only invoked AFTER _safe_old, hash, actor, thread and
     # contact checks. Owner does not gain automatic approval/send rights.
@@ -35,6 +37,8 @@ def generate(conn,original,customer,contact,actor,legacy_context,
     except Exception as e:
         if mode=="shadow":
             trace["three_layer_context_note"]=type(e).__name__
+            if conn is not None and conn.in_transaction:
+                conn.commit()
             return legacy_provider(legacy_context)
         raise
     # The recipient may be an owner's manually-entered generic inbox.
@@ -49,6 +53,8 @@ def generate(conn,original,customer,contact,actor,legacy_context,
             context_hash="")
     trace["three_layer_context_hash"]=ctx.context_hash
     if mode=="shadow":
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     raw={}
     def portable_provider(payload):
@@ -66,6 +72,8 @@ def generate(conn,original,customer,contact,actor,legacy_context,
         trace["three_layer_model_input_bytes"]=INPUT.json_bytes(merged)
         trace["three_layer_legacy_input_bytes"]=INPUT.json_bytes(
             {**legacy_context,**payload})
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         result=legacy_provider(merged)
         if isinstance(result,dict):raw.update(result)
         return result

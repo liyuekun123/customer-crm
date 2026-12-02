@@ -449,8 +449,10 @@ def run_once(*,limit=MAX_PER_RUN):
             return {"ok":True,"processed":0,"created_drafts":0,"waiting":"pending_approval_capacity_full","no_send":True}
         ids=[r["id"] for r in pending(c) if BUDGET.check(c,"email",customer_id=r["crm_customer_id"])["allowed"]][:max(0,min(int(limit),MAX_PER_RUN))]
     finally:c.close()
+    import release_drain as DRAIN
     results=[]
     for cid in ids:
+        if DRAIN.holding("crm"):break
         try:results.append(prepare_once(cid))
         except Exception as ex:
             results.append({"ok":False,"candidate_id":cid,

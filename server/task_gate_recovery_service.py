@@ -695,6 +695,8 @@ def execute_one(task_id: str, *, research_fn=None) -> dict[str, Any]:
                     "team_page", "distributor_page",
                 )
             ):
+                if conn.in_transaction:
+                    conn.commit()
                 research_result = _research_official(
                     conn, task["customer_id"], research_fn=research_fn
                 )
@@ -763,6 +765,8 @@ def execute_one(task_id: str, *, research_fn=None) -> dict[str, Any]:
         # WA registration lookup is existence-only and never sends a message.
         if gate_type in {"no_confirmed_whatsapp", "no_valid_email", "no_contact"}:
             if "whatsapp_registration" in plan.get("automatic_ready", []):
+                if conn.in_transaction:
+                    conn.commit()
                 wa_lookup = _try_whatsapp_lookup(conn, task["customer_id"])
                 conn.commit()
                 wa_status = str(wa_lookup.get("status") or "")
@@ -885,9 +889,14 @@ def process_batch(limit: int = 5, *, mode: str = "shadow") -> dict[str, Any]:
         from outreach_conversion_recovery import gate_candidates
         # Fetch beyond the requested batch so excluded provider/manual gates
         # cannot starve the executable tail.
+        import release_drain as DRAIN
         preview = TGRS.preview(due_only=True, limit=1000)
         task_ids = [item["task_id"] for item in gate_candidates(preview)][:requested]
-        results = [execute_one(task_id) for task_id in task_ids]
+        results = []
+        for task_id in task_ids:
+            if DRAIN.holding("crm"):
+                break
+            results.append(execute_one(task_id))
         return {
             "ok": True,
             "busy": False,

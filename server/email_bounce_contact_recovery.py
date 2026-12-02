@@ -990,6 +990,8 @@ def work_once(conn, record: dict, *, research_fn=None, provider_fn=None) -> dict
                 conn, customer, {"contacts": [candidate]},
                 allowed_domains={CR._host(customer["domain"])}, allow_official_referral=True,
             )
+        # Persist researched contact candidates before DNS MX lookups or AI drafting.
+        conn.commit()
         for raw in conn.execute("SELECT * FROM contacts WHERE customer_id=? ORDER BY id",
                                 (rec["customer_id"],)).fetchall():
             contact = dict(raw)
@@ -1038,6 +1040,8 @@ def work_once(conn, record: dict, *, research_fn=None, provider_fn=None) -> dict
                 (now_str(), "官网公开邮箱原文 + AI 摘录 + MX 核验；退信补救候选", contact["id"]),
             )
             contact["is_do_not_send"] = 0
+            # Persist independent MX verification before invoking AI replacement drafting.
+            conn.commit()
             draft = _create_replacement_draft(conn, rec, contact, kind)
             result_evidence = {
                 "official_evidence": evidence, "candidate": addr,

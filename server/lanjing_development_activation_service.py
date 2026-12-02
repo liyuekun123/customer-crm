@@ -373,6 +373,8 @@ def _make_approval_draft(conn, task_id, account):
         return {"created":False,"blocked":"identical_provider_copy_rejected",
                 "provider_called":False}
     diagnostics={}
+    if conn.in_transaction:
+        conn.commit()
     subject,body,copy_origin=_ai_first_touch_copy(
         conn,customer,contact,warm_context=warm,
         rejection_info=diagnostics)
@@ -837,6 +839,7 @@ def recover_replacement_contacts(conn=None, *, limit=1, current=None, research_f
                     # the generic company mailbox from scratch.
                     staged=REFERRAL.stage_explicit_referral_candidates(
                         conn,customer,history)
+                    conn.commit()
                     selected=contact_choice(history,customer,conn=conn)
                     chosen=(conn.execute(
                         """SELECT * FROM contacts WHERE customer_id=?
@@ -893,6 +896,8 @@ def recover_replacement_contacts(conn=None, *, limit=1, current=None, research_f
                                 str(r["source"]).split(":",1)[1],customer.get("domain"))]
                     choices = alternatives()
                     if not choices:
+                        if conn.in_transaction:
+                            conn.commit()
                         research = RESEARCH.research_customer_contacts(
                             conn,customer["id"],research_fn=research_fn,allow_official_referral=True)
                         conn.commit()
@@ -902,6 +907,7 @@ def recover_replacement_contacts(conn=None, *, limit=1, current=None, research_f
                     result = {}
                     for contact in choices[:3]:
                         verified = _verify_staged(conn,contact["id"])
+                        conn.commit()
                         if not verified.get("ready"):
                             blocked = verified.get("blocked") or blocked
                             continue

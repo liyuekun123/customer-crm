@@ -410,6 +410,8 @@ def generate(
         }
         context_hash = _hash(context)
     try:
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         if channel=="email":
             import ai_writing_first_touch_adapter as THREE_LAYER
             result=THREE_LAYER.generate(

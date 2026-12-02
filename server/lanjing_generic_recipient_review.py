@@ -1041,6 +1041,8 @@ def replace_one(conn, old_id: str, *, author=None, day: date | None = None) -> d
     diagnostics={}
     # The existing AI copy service does its own historical-context and product
     # truth checks. A callback is provided only for synthetic test fixtures.
+    if conn.in_transaction:
+        conn.commit()
     try:
         subject,body,origin=(
             author(conn,customer,contact) if author else
