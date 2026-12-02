@@ -270,3 +270,23 @@ selects the same profile for both task groups. Quota wait cannot invoke
 another provider; pause and previous result receipts remain protected.
 Frontend source has no automatic configuration or restore control.
 This is development acceptance only; production settings are unchanged.
+
+## A07 native Neon profile and administrator connectivity acceptance
+
+Built-in antigravity-neon profile registered separately from HTTP API
+profiles. Default model gemini-4-neon-high, owner-local official agy path,
+no API key or URL configuration, no editing/deleting the built-in profile.
+CLI presence and business activation readiness are distinct. UI and
+backend refuse activation until native business admission and research
+contracts are accepted. Saved-profile test uses one isolated synthetic
+Agent assignment and a separate quota scope, honors the global pause,
+reports actual model usage, never changes the selected Provider, and
+never falls through to HTTP. Native production invocation remains gated.
+
+126 backend tests and 4 frontend tests passed. Real saved-profile test
+using isolated settings: MODEL_OK, 10.83s, total 10798 tokens, actual
+model gemini-4-neon-high, selected profile and settings bytes unchanged.
+No production database or customer context used. A07 management registration
+and test entry accepted; activation remains a production integration gate.
+Next: integrate existing admission, durable receipts and full dynamic
+research scope; no automatic fallback stage (owner superseded A09).

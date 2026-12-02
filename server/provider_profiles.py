@@ -16,6 +16,10 @@ import uuid
 from pathlib import Path
 
 DEFAULT_ID="codex"
+NEON_ID="antigravity-neon"
+NEON_MODEL="gemini-4-neon-high"
+NEON_PROFILE={"id":NEON_ID,"kind":"antigravity","name":"Gemini 4 Neon（Ultra 订阅）",
+              "model":NEON_MODEL}
 PRESET_ID="agnes-flash"
 PRESET={"id":PRESET_ID,"name":"Agnes 2.5 Flash","model":"agnes-2.5-flash",
         "base_url":"https://apihub.agnes-ai.com/v1","api_key":"","kind":"openai_compatible"}
@@ -280,6 +284,12 @@ def public(settings,codex_model,quota):
         out.append({k:x[k] for k in ("id","kind","name","model","base_url")} |
                    {"configured":bool(x.get("api_key")),"has_api_key":bool(x.get("api_key")),
                     "quota":quota(quota_settings(settings,x))})
+    # Built-in native profile, never an HTTP profile or editable API secret.
+    # Production admission is deliberately closed until the native route is
+    # integrated and accepted; CLI installation alone is not readiness.
+    out.append({**NEON_PROFILE,"configured":False,"activation_ready":False,
+                "activation_blocker":"原生业务调用尚未完成上线验收",
+                "has_api_key":False,"quota":quota(quota_settings(settings,NEON_PROFILE))})
     return {"active_id":data.get("manual_id") or data["active_id"],
             "manual_id":data.get("manual_id"),"routing_mode":"manual" if data.get("manual_id") else "auto",
             "priority_order":data.get("priority_order") or [data["active_id"]],
@@ -317,6 +327,8 @@ def set_manual(settings,pid,confirm_external=False):
     with locked(settings) as data:
         if not isinstance(pid,str):
             raise ValueError("请选择有效的 Provider")
+        if pid==NEON_ID:
+            raise ValueError("Neon 原生业务调用尚未完成上线验收，可先测试连接")
         if pid!=DEFAULT_ID:
             profile=find(data,pid)
             if not profile or not profile.get("api_key"):

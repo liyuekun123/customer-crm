@@ -11331,10 +11331,11 @@ async function loadToolAIProvider() {
       <div id="profilePriorityList" style="margin:12px 0">
         ${profiles.map((p,i)=>`<div class="contact" data-profile-row="${i}" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px">
         <div style="flex:1 1 200px;min-width:0;overflow-wrap:anywhere"><div class="crow"><b>${esc(p.name)}</b><span class="pill ${p.id===manualId?"ok":"info"}">${p.id===manualId?(p.id===profileSet.active_id?"已启用":"已指定 · 等待恢复"):p.configured?"已配置":"待配置"}</span></div>
-        <div class="faint">${esc(p.model||"未指定模型")}${p.base_url?" · "+esc(p.base_url):" · 共享 Codex 订阅额度"}${p.quota?.paused?" · 额度等待":p.quota?.phase==="half_open"?" · 等待恢复探测":""}</div></div>
+        <div class="faint">${esc(p.model||"未指定模型")}${p.kind==="antigravity"?" · Google AI Ultra 原生 Agent":p.base_url?" · "+esc(p.base_url):" · 共享 Codex 订阅额度"}${p.quota?.paused?" · 额度等待":p.quota?.phase==="half_open"?" · 等待恢复探测":""}</div>
+        ${p.activation_ready===false?`<div class="faint">${esc(p.activation_blocker||"尚未完成上线验收")}</div>`:""}</div>
         <div class="row-flex" style="gap:6px;align-items:center;flex-wrap:wrap">
-        ${p.id!==manualId?`<button type="button" class="primary" data-profile-enable="${i}" ${p.configured?"":"disabled title='请先完成模型配置'"}>手动启用</button>`:""}
-        ${p.configured?`<button type="button" class="ghost" data-profile-test="${i}" ${!providerEnabled?"disabled title='Provider 已暂停'":""}>测试连接</button>`:""}${p.kind!=="codex"?`<button class="ghost" data-profile-edit="${i}" ${boundProfiles.has(p.id)?"disabled title='请先手动启用其他模型'":""}>编辑</button><button class="ghost" data-profile-delete="${i}" ${boundProfiles.has(p.id)?"disabled title='请先手动启用其他模型'":""}>删除</button>`:""}</div></div>`).join("")}
+        ${p.id!==manualId?`<button type="button" class="primary" data-profile-enable="${i}" ${p.configured&&p.activation_ready!==false?"":"disabled title='尚未完成配置或上线验收'"}>手动启用</button>`:""}
+        ${p.configured?`<button type="button" class="ghost" data-profile-test="${i}" ${!providerEnabled?"disabled title='Provider 已暂停'":""}>测试连接</button>`:""}${p.kind==="openai_compatible"?`<button class="ghost" data-profile-edit="${i}" ${boundProfiles.has(p.id)?"disabled title='请先手动启用其他模型'":""}>编辑</button><button class="ghost" data-profile-delete="${i}" ${boundProfiles.has(p.id)?"disabled title='请先手动启用其他模型'":""}>删除</button>`:""}</div></div>`).join("")}
       </div>
       <div class="row-flex"><button class="ghost" id="profileAdd">＋ 新增模型</button></div>
       <div id="profileListTestResult" role="status" aria-live="polite" style="margin-top:8px"></div>
@@ -11424,8 +11425,8 @@ async function loadToolAIProvider() {
   // Owner-selected single Provider; no automatic routing.
   body.querySelectorAll("[data-profile-enable]").forEach(btn=>btn.onclick=async()=>{
     const p=profiles[Number(btn.dataset.profileEnable)];
-    if(!p?.configured||p.id===manualId)return;
-    const external=p.id!=="codex";
+    if(!p?.configured||p.activation_ready===false||p.id===manualId)return;
+    const external=p.kind==="openai_compatible"||(!p.kind&&p.id!=="codex");
     if(!confirm("手动启用 "+p.name+"？后续任务只使用该模型，不自动切换。"+
       (external?" 外部 API 可能接收 CRM 业务上下文并产生费用。":"")))return;
     const buttons=[...body.querySelectorAll("[data-profile-enable]")];
@@ -11439,7 +11440,7 @@ async function loadToolAIProvider() {
     }catch(e){
       toast("启用失败："+e.message,"bad");
     }finally{
-      buttons.forEach(b=>b.disabled=!profiles[Number(b.dataset.profileEnable)]?.configured);
+      buttons.forEach(b=>{const item=profiles[Number(b.dataset.profileEnable)];b.disabled=!item?.configured||item.activation_ready===false;});
       btn.textContent="手动启用";
     }
   });

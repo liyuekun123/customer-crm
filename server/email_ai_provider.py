@@ -392,10 +392,17 @@ def resolve_codex_bin() -> str | None:
             return path
     return None
 
+def resolve_antigravity_bin() -> str | None:
+    # Use only the official CLI installed in the owner's known local path.
+    path=Path.home()/".local"/"bin"/"agy"
+    return str(path) if path.is_file() and os.access(path,os.X_OK) else None
+
 
 def profile_status():
     try:
         result=PROFILES.public(RUNTIME_SETTINGS_PATH,native_model(),EFFICIENCY.circuit_state)
+        neon=next(p for p in result["profiles"] if p["id"]==PROFILES.NEON_ID)
+        neon["configured"]=bool(resolve_antigravity_bin())
         if MODE=="codex" and (result.get("manual_id") or result["automatic_failover"] or result.get("task_routes")):
             data,routes=_priority_routes()
             selected=next((x for x in routes if x[3]),None)
@@ -1416,16 +1423,46 @@ def test_saved_profile_connectivity(profile_id):
     require_provider_enabled()
     if profile_id==PROFILES.DEFAULT_ID:
         return test_connectivity(native_model())
+    if profile_id==PROFILES.NEON_ID:
+        return _manual_connectivity(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE),
+                                    _test_antigravity_connectivity_admitted)
     stored=PROFILES.find(PROFILES.read(RUNTIME_SETTINGS_PATH),profile_id)
     if not stored or not stored.get("api_key"):
         return {"ok":False,"kind":"not_configured","message":"请先保存此模型的 API Key"}
     return test_profile_connectivity({"id":stored["id"],"name":stored["name"],
         "base_url":stored["base_url"],"model":stored["model"]})
 
+def _test_antigravity_connectivity_admitted():
+    """Synthetic full Agent assignment; no customer input, writes or API key."""
+    import antigravity_agent_transport as transport
+    require_provider_enabled()
+    exe=resolve_antigravity_bin()
+    model=PROFILES.NEON_MODEL
+    if not exe:
+        return {"ok":False,"kind":"not_configured","model":model,"message":"未找到原生 Antigravity CLI"}
+    started=time.monotonic()
+    schema={"type":"object","properties":{"answer":{"type":"string","enum":["MODEL_OK"]}},
+            "required":["answer"],"additionalProperties":False}
+    try:
+        result=transport.run_assignment("classify_prospect_relevance_v1",
+            "Synthetic connectivity acceptance only. No tools or file access. Set answer to MODEL_OK.",
+            schema,executable=exe,model=model,timeout_seconds=55)
+    except (transport.AgentError,OSError,ValueError) as exc:
+        return {"ok":False,"kind":"native_agent_error","model":model,
+                "message":getattr(exc,"code","agent_test_failed"),
+                "elapsed_seconds":round(time.monotonic()-started,2)}
+    ok=result.model==model and result.result=={"answer":"MODEL_OK"}
+    return {"ok":ok,"kind":"ok" if ok else "unexpected_response","model":model,
+            "message":"MODEL_OK" if ok else "原生 Agent 结果不符合测试要求",
+            "elapsed_seconds":round(time.monotonic()-started,2),"usage":result.usage,
+            "activation_ready":False}
+
 
 def test_profile_connectivity(fields):
     require_provider_enabled()
     try:
+        if fields.get("id")==PROFILES.NEON_ID:
+            raise ValueError("原生 Neon 只支持已保存模型测试，无需 API Key")
         stored=PROFILES.find(PROFILES.read(RUNTIME_SETTINGS_PATH),fields.get("id")) if fields.get("id") else None
         # Never forward stored secret to a different URL during an unsaved edit.
         if stored and not fields.get("api_key") and PROFILES.validate_url(fields.get("base_url"))!=stored["base_url"]:
@@ -2092,6 +2129,8 @@ def load_completed_followup_decision_receipt(receipt_id: str) -> dict[str, Any]:
     return dict(cached)
 
 def _invoke_profile(profile,task_name,prompt_version,context):
+    if profile and profile.get("kind")=="antigravity":
+        raise EmailAIError("Neon 原生业务调用尚未完成上线验收")
     if profile:return _compatible_request(task_name,prompt_version,context,profile)
     import agent_writing_entrypoints as AGENT_WRITING
     if AGENT_WRITING.active():

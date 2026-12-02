@@ -6,8 +6,9 @@ const source=fs.readFileSync(__dirname+"/app.js","utf8");
 const start=source.indexOf("  // Owner-selected single Provider");
 const end=source.indexOf('  body.querySelectorAll("[data-profile-delete]").forEach',start);
 assert(start>=0&&end>start);
-function setup({manualId="codex",selected="agnes",allow=true,actual=selected,fail=false}={}){
+function setup({manualId="codex",selected="agnes",allow=true,actual=selected,fail=false,blocked=false}={}){
  const profiles=["codex","agnes","third"].map(id=>({id,name:id,configured:true}));
+ if(blocked)profiles.find(p=>p.id===selected).activation_ready=false;
  const buttons=profiles.map((p,i)=>({dataset:{profileEnable:String(i)},disabled:false,textContent:"手动启用"})).filter(b=>profiles[Number(b.dataset.profileEnable)].id!==manualId);
  const calls=[],prompts=[],notices=[];let reload=0;
  const ctx={profiles,manualId,body:{querySelectorAll:()=>buttons},confirm:s=>{prompts.push(s);return allow;},
@@ -25,6 +26,9 @@ test("manual enable is a single explicit selection",async()=>{
 });
 test("confirmation cancellation makes no call",async()=>{
  const h=setup({selected:"third",allow:false});await h.run();assert.equal(h.calls.length,0);assert.match(h.prompts[0],/业务上下文/);
+});
+test("installed but unaccepted native profile cannot activate",async()=>{
+ const h=setup({blocked:true});await h.run();assert.equal(h.calls.length,0);assert.equal(h.prompts.length,0);
 });
 test("unavailable waits and errors remain truthful",async()=>{
  const h=setup({actual:null});await h.run();assert.match(h.notices[0][0],/等待恢复/);
