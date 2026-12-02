@@ -198,7 +198,7 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                         account.settle(key,0)
                     R.quota_refused(path,"native_preflight_no_call")
                     raise A.ProviderQuotaError("Neon 启动前检查未通过："+exc.code) from exc
-                R.uncertain(path,"native_result_unverified")
+                R.uncertain(path,exc.code)
                 if exc.code=="agent_upstream_resource_exhausted":
                     G.trip(quota,"quota exhausted: upstream resource refusal",
                            reason="antigravity_upstream_resource_exhausted")

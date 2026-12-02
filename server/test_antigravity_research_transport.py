@@ -4,7 +4,9 @@ import unittest
 
 from antigravity_research_transport import parse_research,verify_original_quote
 from antigravity_agent_transport import AgentError
-from antigravity_public_tool import EAGER
+from antigravity_public_tool import EAGER,tool_fingerprint,gate
+import tempfile
+from pathlib import Path
 
 URL="https://www.iana.org/help/example-domains"
 MODEL="gemini-4-neon-high"
@@ -13,6 +15,8 @@ SCOPE={"allowed_hosts":["www.iana.org"],"search_queries":["IANA Example Domains"
 SCHEMA={"type":"object","properties":{"answer":{"type":"string"},"source_url":{"type":"string"},"evidence_quote":{"type":"string"}},"required":["answer","source_url","evidence_quote"],"additionalProperties":False}
 RESULT={"answer":"Synthetic documentation","source_url":URL,"evidence_quote":"Literal original."}
 ORIGINAL={"status":"opened_original","url":URL,"final_url":URL,"body_sha256":"a"*64,"excerpt":"Literal original. Other text."}
+SEARCH="allow:search:"+tool_fingerprint("search_web",{"query":"IANA Example Domains"})
+READ="allow:read:"+tool_fingerprint(EAGER,{"url":URL})
 
 
 def events(**changes):
@@ -29,7 +33,7 @@ def events(**changes):
 
 
 def parse(rows=None,**changes):
-    args={"exit_code":0,"schema":SCHEMA,"model":MODEL,"scope":SCOPE,"hook_budget":["search","read"],"read_budget":["read"],"originals":[ORIGINAL],**changes}
+    args={"exit_code":0,"schema":SCHEMA,"model":MODEL,"scope":SCOPE,"hook_budget":[SEARCH,READ],"read_budget":["read"],"originals":[ORIGINAL],**changes}
     return parse_research("\n".join(json.dumps(e) for e in (events() if rows is None else rows)),**args)
 
 
@@ -55,10 +59,39 @@ class ResearchTransportTests(unittest.TestCase):
         with self.assertRaises(AgentError):parse(events(response=fenced+"\n"+fenced))
 
     def test_budget_and_ledger_mismatch(self):
-        for kwargs in ({"hook_budget":["search"]},{"read_budget":[]},{"originals":[]},
+        for kwargs in ({"hook_budget":[SEARCH]},{"read_budget":[]},{"originals":[]},
                        {"originals":[{**ORIGINAL,"url":"https://example.org/"}]},
                        {"exit_code":3}):
             with self.assertRaises(AgentError):parse(**kwargs)
+
+    def test_denied_attempt_is_not_a_spent_budget_or_invalid_result(self):
+        rows=events()
+        params={"query":"outside scope"}
+        denied=[]
+        for state in ("ACTIVE","ERROR"):
+            denied.append({"event":"step_update","step_update":{"conversation_id":CID,
+                "step_index":8,"step_type":"tool","state":state,"tool_name":"search_web",
+                "tool_info":{"name":"search_web","parameters":params}}})
+        rows[-1:-1]=denied
+        with tempfile.TemporaryDirectory() as td:
+            ledger=Path(td)/"budget"
+            for name,args in (("search_web",{"query":"IANA Example Domains"}),(EAGER,{"url":URL}),
+                              ("search_web",params)):
+                decision=gate({"hookEventName":"PreToolUse","toolCall":{"name":name,"args":args}},SCOPE,ledger)
+            self.assertEqual(decision["decision"],"deny")
+            hooks=ledger.read_text().splitlines()
+        result=parse(rows,hook_budget=hooks)
+        self.assertEqual((result.search_attempts,result.read_attempts),(1,1))
+        with self.assertRaises(AgentError):parse(rows,hook_budget=hooks[:-1])
+        rows[-2]["step_update"]["state"]="DONE"
+        with self.assertRaises(AgentError):parse(rows,hook_budget=hooks)
+
+    def test_approved_read_that_never_reaches_reader_does_not_count(self):
+        rows=events()
+        rows[-2]["step_update"]["state"]="ERROR"
+        result=parse(rows,originals=[],read_budget=[])
+        self.assertEqual((result.read_attempts,result.reads),(0,0))
+        self.assertEqual(parse(rows,originals=[],read_budget=["read"]).read_attempts,1)
 
     def test_tool_scope_and_session(self):
         for field,value in (("tool_name","run_command"),("conversation_id","other")):

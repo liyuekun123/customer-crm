@@ -658,6 +658,7 @@ def provider_status() -> dict[str, Any]:
     result["active_profile_id"]=profile["id"] if profile else "codex"
     result["active_profile_name"]=profile["name"] if profile else "Codex"
     if profile and profile.get("kind")=="antigravity":
+        import antigravity_crm_route as NATIVE_ROUTE
         q=active_quota_state()
         configured=bool(resolve_antigravity_bin()) and PROFILES.native_activation_ready()
         result.update(mode="antigravity",configured=configured,paused=not enabled or q["paused"],
@@ -668,8 +669,9 @@ def provider_status() -> dict[str, Any]:
             skill_file_tool_exposed_to_model=False,knowledge_input_mode="shared_expert_original_excerpts",
             http_configured=False,remote_allowed=False,http_host=None,codex_bin=None,
             configured_codex_bin=None,codex_cwd=None,hard_timeout_enabled=True,
-            timeout_policy="native_agent_bounded",reply_analysis_timeout_seconds=120,
-            initial_outreach_timeout_seconds=120,prospect_triage_timeout_seconds=120)
+            timeout_policy="native_agent_bounded",reply_analysis_timeout_seconds=NATIVE_ROUTE.RESEARCH_TIMEOUT_SECONDS,
+            initial_outreach_timeout_seconds=NATIVE_ROUTE.RESEARCH_TIMEOUT_SECONDS,
+            prospect_triage_timeout_seconds=NATIVE_ROUTE.SEMANTIC_TIMEOUT_SECONDS)
     elif profile:
         q=active_quota_state()
         result.update(mode="http",configured=bool(profile["api_key"]),paused=not enabled or q["paused"],
@@ -1184,6 +1186,11 @@ def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: st
         return False
 
 
+def flush_native_provider_audits(*,limit=20):
+    import antigravity_audit_outbox as OUTBOX
+    return OUTBOX.flush(RUNTIME_SETTINGS_PATH,_persist_provider_call_audit,limit=limit)
+
+
 def _provider_audit_meta(
     task_name: str, prompt_version: str, context: dict[str, Any],
     route: dict[str, Any], manifests: list[dict[str, Any]], started_at: str,
@@ -1233,7 +1240,12 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
     meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     import ai_mail_validation_log as VALIDATION_LOG
     VALIDATION_LOG.note_provider(meta)
-    persisted = _persist_provider_call_audit(meta, status=meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,meta.get("receipt_source")), error=error)
+    status=meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,meta.get("receipt_source"))
+    if meta.get("provider_mode")=="antigravity":
+        import antigravity_audit_outbox as OUTBOX
+        persisted=OUTBOX.submit(RUNTIME_SETTINGS_PATH,meta,status=status,error=error,writer=_persist_provider_call_audit)
+    else:
+        persisted=_persist_provider_call_audit(meta,status=status,error=error)
     public = {
         "audit_id": meta["audit_id"],
         "provider_mode":meta.get("provider_mode"),"model":meta.get("model"),

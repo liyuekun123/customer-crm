@@ -679,3 +679,37 @@ confirmation remains necessary and runtime admission may still block
 an invalid local CLI state. All twelve contracts have isolated coverage;
 only representative task families have real CLI acceptance. Continue
 evaluating quality and operational behavior after manual selection.
+
+## Production follow-up: execution time, audit recovery and budget reconciliation
+
+Initial production monitoring after manual activation found valid semantic
+and follow-up results alongside unconfirmed results. Several uncertain
+receipts took approximately 120–130 seconds; the old audit error text
+discarded detailed transport reasons, so not every historic error can
+be attributed to a timeout. Set the default production semantic allowance
+to 180 seconds and research-enabled assignments to 300 seconds. Retain
+the original no-replay policy for uncertain outcomes. Persist transport
+failure codes in native receipts and terminal audit metadata; distinguish
+process timeout from I/O failure.
+
+Terminal native audit metadata is durably written to a private local
+outbox before the database write, and replayed by exact audit ID on
+subsequent native calls and orchestrator notification cleanup. A temporary
+SQLite write lock must no longer silently lose newly generated terminal
+audit records. No model invocation or business task is performed by
+replaying the audit. Historical audit gaps are not guessed or rewritten.
+
+Reconcile tool attempts using the trusted hook's per-argument fingerprint
+and allow/deny decisions. A rejected tool proposal does not consume a
+research allowance or invalidate an otherwise valid final result.
+Approved search attempts remain conservatively charged; actual original
+reader attempts are counted at the independent reader boundary. Continue
+requiring explicit approval for every successful tool event and exact
+original-page evidence. No private query or arbitrary URL authorization
+is added.
+
+Acceptance: 339 backend regressions and 4 frontend tests passed. A real
+public non-customer Neon fixture passed in 35.31 seconds with one approved
+search, one reader attempt and one verified original. Temporary SQLite
+writer-lock regression verified durable audit recovery without re-inference.
+No historical uncertain request was automatically replayed.

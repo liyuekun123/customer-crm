@@ -29,6 +29,13 @@ PUBLIC_WORDS = (
 OPTIONAL_CONTEXT_ONLY=frozenset({"analyze_customer_reply_v1","generate_customer_followup_v1",
     "generate_whatsapp_reply_assist_v1","generate_opportunity_whatsapp_v1"})
 
+# Wall-clock allowance, not a reasoning-token cap or a retry.
+SEMANTIC_TIMEOUT_SECONDS=180
+RESEARCH_TIMEOUT_SECONDS=300
+
+def execution_timeout(task):
+    return RESEARCH_TIMEOUT_SECONDS if RESEARCH.enabled(task) else SEMANTIC_TIMEOUT_SECONDS
+
 def no_network_scope():
     return {"allowed_hosts":[],"search_queries":[],"max_searches":0,"max_reads":0}
 
@@ -162,6 +169,7 @@ def invoke(task,prompt_version,context,profile):
         raise A.ProviderQuotaError("Neon CLI 不可用；未调用")
     token=A._PINNED_PROFILE.set(profile)
     try:
+        A.flush_native_provider_audits(limit=8)
         # Scope is built before launching any model or writing a native
         # receipt. The outer logical receipt treats definitive no-call
         # errors as rearmable, never as permission to invoke another model.
@@ -179,6 +187,7 @@ def invoke(task,prompt_version,context,profile):
             "research_mode":prepared.research_mode}
         audit["context_metrics"]=prepared.context_metrics
         audit["context_sources"]=prepared.context_sources
+        audit["skill_routing"]["native_timeout_seconds"]=execution_timeout(task)
         launch_reserved=False
         def reserve_audit(key):
             nonlocal launch_reserved
@@ -194,17 +203,21 @@ def invoke(task,prompt_version,context,profile):
             launch_reserved=True
         try:
             result,meta=RUNTIME.execute_admitted(prepared,settings=A.RUNTIME_SETTINGS_PATH,executable=exe,
+                timeout_seconds=execution_timeout(task),
                 before_launch=reserve_audit if task=="discover_procurement_contacts_v1" else None)
         except A.ProviderQuotaError:
             audit["receipt_source"]="deduplicated_no_call"
             audit["receipt_outcome"]="quota_paused"
             A._finish_provider_audit({},audit,error="native quota or admission wait")
             raise
-        except A.ProviderResultUncertain:
+        except A.ProviderResultUncertain as exc:
             audit["receipt_source"]=("native_result_uncertain" if launch_reserved or task!="discover_procurement_contacts_v1"
                                      else "deduplicated_no_call")
             audit["receipt_outcome"]="result_uncertain"
-            A._finish_provider_audit({},audit,error="native result uncertain")
+            cause=exc.__cause__
+            code=cause.code if isinstance(cause,TRANSPORT.AgentError) else "native_result_uncertain"
+            audit["skill_routing"]["native_error_code"]=code
+            A._finish_provider_audit({},audit,error=code)
             raise
         audit["receipt_source"]=meta["receipt_source"]
         audit["receipt_id"]=meta["receipt_id"]

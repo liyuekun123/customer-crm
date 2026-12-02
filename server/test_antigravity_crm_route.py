@@ -51,6 +51,7 @@ class NativeRouteTests(unittest.TestCase):
         reply=T.AgentResult(fixture(A._codex_schema(self.task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)
         with patch.object(T,"run_assignment",return_value=reply) as run,patch.object(A,"_compatible_request") as http,patch.object(A,"_native_codex_request") as codex:
             first=A._codex_request(self.task,"fixture",self.ctx)
+            self.assertEqual(run.call_args.kwargs["timeout_seconds"],180)
             meta=first["_provider_audit"]
             self.assertEqual(meta["provider_profile_id"],P.NEON_ID)
             self.assertEqual(meta["provider_mode"],"antigravity")
@@ -112,6 +113,7 @@ class NativeRouteTests(unittest.TestCase):
         with patch.object(RT,"run_isolated",return_value=RT.ResearchResult(reply,1,0,(),1,0)) as run:
             result=A._codex_request(task,"search-only",ctx)
             scope=run.call_args.args[2]
+            self.assertEqual(run.call_args.kwargs["timeout_seconds"],300)
             self.assertEqual(scope["max_reads"],0)
             self.assertIn("Search results may identify leads",run.call_args.args[0])
             self.assertEqual(result["_provider_audit"]["research_activity"]["opened_originals"],0)
@@ -273,6 +275,7 @@ class NativeRouteTests(unittest.TestCase):
         with patch.object(A,"_persist_provider_call_audit",side_effect=persist),patch.object(RT,"run_isolated",side_effect=T.AgentError("timeout",started=True)) as run:
             with self.assertRaises(A.ProviderResultUncertain):A._codex_request(task,"no-audit",ctx)
             run.assert_called_once()
-        self.assertEqual(events,[("running","native_execution_reserved"),("result_uncertain","native_result_uncertain")])
+        self.assertEqual(events,[("quota_paused","deduplicated_no_call"),
+                                 ("running","native_execution_reserved"),("result_uncertain","native_result_uncertain")])
 
 if __name__=="__main__":unittest.main()

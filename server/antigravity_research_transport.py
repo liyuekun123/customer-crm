@@ -21,7 +21,7 @@ import tempfile
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
 from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process, terminal_json
-from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope
+from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope, normalized_args, tool_fingerprint
 
 @dataclass(frozen=True)
 class ResearchResult:
@@ -67,24 +67,22 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
                 info=st.get("tool_info")
                 name=st.get("tool_name")
                 if not isinstance(info,dict) or info.get("name")!=name:raise fail("research_tool_shape")
-                args=info.get("parameters")
+                args=normalized_args(info.get("parameters"))
+                fingerprint=tool_fingerprint(name,args)
+                label=None;value=None
                 if name=="search_web":
-                    if not valid_search(args,scope):
-                        raise fail("research_query_scope")
-                    label="search"; value=args["query"]
+                    if valid_search(args,scope):
+                        label="search"; value=args["query"]
                 elif name==EAGER and valid_url(args,scope):
                     label="read";value=args["url"]
-                else:raise fail("research_tool_scope")
                 state=st.get("state")
                 if state=="ACTIVE":
                     if idx in calls:raise fail("research_duplicate_call")
-                    calls[idx]=(label,value,state)
-                    if sum(c[0]==label for c in calls.values())>scope["max_searches" if label=="search" else "max_reads"]:
-                        raise fail("research_budget")
+                    calls[idx]=(label,value,state,fingerprint)
                 elif state in ("DONE","ERROR"):
-                    if calls.get(idx)!=(label,value,"ACTIVE") or (state=="DONE" and info.get("error")):
+                    if calls.get(idx)!=(label,value,"ACTIVE",fingerprint) or (state=="DONE" and (info.get("error") or label is None)):
                         raise fail("research_tool_transition")
-                    calls[idx]=(label,value,state)
+                    calls[idx]=(label,value,state,fingerprint)
                 else:raise fail("research_tool_state")
             elif kind=="result":
                 final=e.get("result")
@@ -100,10 +98,27 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
         result=terminal_json(final.get("response"))
         if not isinstance(result,dict):raise fail("research_result_not_object")
         validate_value(result,schema)
-        expected=Counter(c[0] for c in calls.values())
-        if Counter(hook_budget)!=expected or list(read_budget)!=["read"]*expected["read"]:
-            raise fail("research_budget_receipt_mismatch")
+        # Compare against the trusted hook decisions, not all model proposals.
+        # DONE must have an exact approval; ERROR may have been denied before
+        # execution. Every decision and event must still be accounted for.
+        pending=Counter(hook_budget)
+        approved=Counter()
+        for label,value,state,fingerprint in sorted(calls.values(),key=lambda c:c[2]!="DONE"):
+            allow="allow:"+str(label)+":"+fingerprint
+            deny="deny:"+fingerprint
+            if label is not None and pending[allow]>0:
+                pending[allow]-=1
+                approved[label]+=1
+            elif state=="ERROR" and pending[deny]>0:
+                pending[deny]-=1
+            else:
+                raise fail("research_budget_receipt_mismatch")
         good_reads=Counter(c[1] for c in calls.values() if c[0]=="read" and c[2]=="DONE")
+        if (any(pending.values()) or approved["search"]>scope["max_searches"]
+                or approved["read"]>scope["max_reads"]
+                or any(x!="read" for x in read_budget)
+                or not sum(good_reads.values())<=len(read_budget)<=approved["read"]):
+            raise fail("research_budget_receipt_mismatch")
         if len(originals)>scope["max_reads"]:raise fail("research_ledger_oversize")
         actual=Counter()
         for row in originals:
@@ -125,7 +140,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
         raise fail("research_invalid_protocol") from exc
     agent=AgentResult(result,init["conversation_id"],{k:usage[k] for k in USAGE},float(duration),model)
     return ResearchResult(agent,sum(c[0]=="search" and c[2]=="DONE" for c in calls.values()),
-                          sum(good_reads.values()),tuple(originals),expected["search"],expected["read"])
+                          sum(good_reads.values()),tuple(originals),approved["search"],len(read_budget))
 
 
 def verify_original_quote(result,url,quote):
@@ -180,11 +195,12 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
                 if proc.stdin:proc.stdin.close()
                 raise
             try:proc.communicate(payload,timeout=timeout_seconds+5)
-            except (subprocess.TimeoutExpired,OSError):
+            except (subprocess.TimeoutExpired,OSError) as exc:
                 try:os.killpg(proc.pid,signal.SIGKILL)
                 except ProcessLookupError:pass
                 proc.wait()
-                raise fail("research_process_incomplete") from None
+                raise fail("research_process_timeout" if isinstance(exc,subprocess.TimeoutExpired)
+                           else "research_process_io") from None
             failure=inspect_stderr(errors,proc.returncode)
             if failure:raise fail(failure)
             output.seek(0,os.SEEK_END)
@@ -195,5 +211,5 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
             if path.stat().st_size>limit:raise fail("research_state_oversize")
             return path.read_text(encoding="utf-8").splitlines()
         return parse_research(stdout,proc.returncode,schema,model,scope,
-            read_state(budget,4096),read_state(ledger.with_name(ledger.name+".budget"),4096),
+            read_state(budget,32769),read_state(ledger.with_name(ledger.name+".budget"),4096),
             [strict_json(line) for line in read_state(ledger,MAX_BYTES)])

@@ -7,6 +7,7 @@ The minimal MCP stdio surface implements one tool and no resources or prompts.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -115,6 +116,40 @@ def reserve(path,kind,maximum):
         return True
 
 
+def normalized_args(args):
+    if isinstance(args,dict) and "toolSummary" in args and isinstance(args["toolSummary"],str) and len(args["toolSummary"])<=1024:
+        return {k:v for k,v in args.items() if k!="toolSummary"}
+    return args
+
+
+def tool_fingerprint(name,args):
+    return hashlib.sha256(json.dumps([name,normalized_args(args)],sort_keys=True,
+        ensure_ascii=False,allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def record_decision(path,name,args,label,maximum,reason):
+    """Record trusted hook decisions, without storing arguments or private text.
+
+    A denied proposal consumes no budget. An approved proposal is charged
+    conservatively even if CLI execution subsequently fails.
+    """
+    fingerprint=tool_fingerprint(name,args)
+    with Path(path).open("a+",encoding="utf-8") as stream:
+        fcntl.flock(stream,fcntl.LOCK_EX)
+        stream.seek(0)
+        history=stream.read(32769).splitlines()
+        if len(history)>=200:
+            return {"decision":"deny","reason":"hook_ledger_capacity"}
+        if not reason and sum(row.startswith("allow:"+label+":") for row in history)>=maximum:
+            reason=label+"_budget_exhausted"
+        if reason:
+            stream.write("deny:"+fingerprint+"\n")
+        else:
+            stream.write("allow:"+label+":"+fingerprint+"\n")
+        stream.flush()
+        return {"decision":"deny","reason":reason} if reason else {"decision":"allow"}
+
+
 def gate(event,scope,budget_path):
     """Fail closed for unknown inputs; hook is supplementary to CLI/tool policy."""
     if not isinstance(event,dict) or event.get("hookEventName")!="PreToolUse":
@@ -126,23 +161,16 @@ def gate(event,scope,budget_path):
     # agy 1.5.21 injects toolSummary into the hook envelope, but the
     # actual MCP arguments do not include that CLI-generated metadata.
     # Strip only the observed bounded string field, never arbitrary extras.
+    args=normalized_args(args)
     if isinstance(args,dict) and "toolSummary" in args:
-        if not isinstance(args["toolSummary"],str) or len(args["toolSummary"])>1024:
-            return {"decision":"deny","reason":"invalid_tool_summary"}
-        args={k:v for k,v in args.items() if k!="toolSummary"}
+        return record_decision(budget_path,name,args,"",0,"invalid_tool_summary")
     if name=="search_web":
-        if not valid_search(args,scope):
-            return {"decision":"deny","reason":"query_outside_probe_scope"}
-        if not reserve(budget_path,"search",scope["max_searches"]):
-            return {"decision":"deny","reason":"search_budget_exhausted"}
-    elif name==EAGER:
-        if not valid_url(args,scope):
-            return {"decision":"deny","reason":"url_outside_probe_scope"}
-        if not reserve(budget_path,"read",scope["max_reads"]):
-            return {"decision":"deny","reason":"read_budget_exhausted"}
-    else:
-        return {"decision":"deny","reason":"tool_not_allowlisted"}
-    return {"decision":"allow"}
+        return record_decision(budget_path,name,args,"search",scope["max_searches"],
+            None if valid_search(args,scope) else "query_outside_probe_scope")
+    if name==EAGER:
+        return record_decision(budget_path,name,args,"read",scope["max_reads"],
+            None if valid_url(args,scope) else "url_outside_probe_scope")
+    return record_decision(budget_path,name,args,"",0,"tool_not_allowlisted")
 
 
 def tool_result(payload,error=False):
