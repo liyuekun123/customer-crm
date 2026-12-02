@@ -47,6 +47,13 @@ class ResearchTransportTests(unittest.TestCase):
                     events(finished_reason="print_timeout"),events(response='{"answer":"x"}')):
             with self.assertRaises(AgentError):parse(row)
 
+    def test_presentation_only_json_fence_preserves_evidence(self):
+        fenced="\x60\x60\x60json\n"+json.dumps(RESULT)+"\n\x60\x60\x60"
+        result=parse(events(response=fenced))
+        self.assertEqual(result.agent.result,RESULT)
+        self.assertTrue(verify_original_quote(result,URL,"Literal original."))
+        with self.assertRaises(AgentError):parse(events(response=fenced+"\n"+fenced))
+
     def test_budget_and_ledger_mismatch(self):
         for kwargs in ({"hook_budget":["search"]},{"read_budget":[]},{"originals":[]},
                        {"originals":[{**ORIGINAL,"url":"https://example.org/"}]},

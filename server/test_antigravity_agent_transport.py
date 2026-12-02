@@ -44,6 +44,15 @@ class TransportTests(unittest.TestCase):
         local=parse_completed(envelope(structured_output=None,json_schema=None),0,SCHEMA,MODEL)
         self.assertEqual(local.result,result.result)
 
+    def test_presentation_only_json_fence_is_accepted(self):
+        fenced="\x60\x60\x60json\n{\"answer\":\"fixture\"}\n\x60\x60\x60"
+        result=parse_completed(envelope(response=fenced,structured_output=None,json_schema=None),0,SCHEMA,MODEL)
+        self.assertEqual(result.result,{"answer":"fixture"})
+        for response in ("extra prose\n"+fenced,fenced+"\n"+fenced,
+                         fenced.replace('"fixture"','42')):
+            with self.assertRaises(AgentError):
+                parse_completed(envelope(response=response,structured_output=None,json_schema=None),0,SCHEMA,MODEL)
+
     def test_fail_closed(self):
         for value in ("", "not json", envelope(status="RUNNING"), envelope(status="ERROR"),
                       envelope(num_turns=2), envelope(structured_output=None,response='{"answer":"fixture"}{"answer":"fixture"}'),

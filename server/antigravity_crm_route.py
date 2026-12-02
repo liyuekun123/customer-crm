@@ -56,6 +56,11 @@ def _identity_fields(context):
         name=row.get("company_name") or (row.get("name") if row is not context else None)
         if isinstance(name,str) and name.strip():
             names.add(name.strip())
+        # Only the existing public company projection may supply aliases.
+        if row is context.get("public_company"):
+            aliases=row.get("official_identity_aliases")
+            for alias in aliases[:4] if isinstance(aliases,list) else []:
+                if isinstance(alias,str) and alias.strip():names.add(alias.strip())
     if len(hosts)>1:
         raise A.ProviderQuotaError("Neon 公开研究公司域名存在冲突；未调用")
     return hosts,names
@@ -76,7 +81,14 @@ def build_scope(task,context):
         if clean and len(clean)<=160:
             public_names.append(clean)
     # Use the domain as the anchor rather than private names or contact fields.
+    public_names=public_names[:6]
     queries=[identity]+public_names+list(PUBLIC_WORDS)
+    # Geographic context supports searches in the actual buyer market.
+    public_company=context.get("public_company")
+    country=(public_company.get("country") if isinstance(public_company,dict) else None) or context.get("country")
+    if isinstance(country,str) and country.strip() and len(country)<=80:
+        clean=" ".join(re.sub(r"[^\w .-]"," ",country).split())
+        if clean and len(queries)<12:queries.append(clean)
     budget=context.get("research_budget")
     budget=budget if isinstance(budget,dict) else {}
     search=budget.get("max_search_rounds",2)
@@ -94,13 +106,13 @@ def build_scope(task,context):
     scope={"allowed_hosts":[host,"www."+host],
         "search_queries":queries,"dynamic_queries":True,"public_identity_names":public_names,
         "max_searches":min(12,search),"max_reads":min(12,reads,remain)}
+    urls=[]
     if task=="research_prospect_business_v2":
         # Only the existing verified secondary-evidence projection may
         # authorize additional exact public URLs. Never trust a bare lead,
         # mail body, model-proposed URL or an entire third-party host.
         from prospect_research_ledger_v2 import SECONDARY_VERIFICATION
         refs=context.get("secondary_public_references")
-        urls=[]
         for row in refs[:12] if isinstance(refs,list) else []:
             if not isinstance(row,dict) or row.get("verification")!=SECONDARY_VERIFICATION:
                 continue
@@ -110,7 +122,18 @@ def build_scope(task,context):
                 continue
             if url not in urls and urlsplit(url).hostname not in scope["allowed_hosts"]:
                 urls.append(url)
-        if urls:scope["allowed_urls"]=urls
+    elif task=="discover_procurement_contacts_v1":
+        # The existing Worker has opened these originals. They are still
+        # evidence candidates, not verified role/email or sending authority.
+        leads=context.get("original_source_leads")
+        for row in leads[:12] if isinstance(leads,list) else []:
+            if not isinstance(row,dict) or row.get("source_is_original") is not True:
+                continue
+            try:url=safe_url(row.get("source_url"))
+            except ValueError:continue
+            if url not in urls and urlsplit(url).hostname not in scope["allowed_hosts"]:
+                urls.append(url)
+    if urls:scope["allowed_urls"]=urls
     return validate_scope(scope)
 
 

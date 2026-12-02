@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import re
 from pathlib import Path
 import signal
 import shlex
@@ -174,6 +175,21 @@ def inspect_stderr(stream,exit_code):
     except UnicodeError:return None
 
 
+def terminal_json(text):
+    """Accept a single JSON object, optionally wrapped in a Markdown fence.
+
+    A presentation-only wrapper must not invalidate a complete business
+    result. Still reject duplicate objects, prose, fragments, invalid JSON
+    and schema failures. Never repair the model's actual fields.
+    """
+    if isinstance(text,str):
+        text=text.strip()
+        match=re.fullmatch(r"\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}",text,re.S|re.I)
+        if match:
+            text=match.group(1)
+    return strict_json(text)
+
+
 def parse_completed(stdout, exit_code, schema, model):
     """Require one terminal, locally schema-validated result, not partial text."""
     if len(stdout.encode("utf-8")) > MAX_BYTES:
@@ -226,7 +242,7 @@ def parse_completed(stdout, exit_code, schema, model):
         # Use the same single-object terminal contract as research. The CLI
         # schema-repair loop has been observed to inject turns and duplicate
         # results even for tool-free tasks. Never extract or repair fragments.
-        result = strict_json(final.get("response"))
+        result = terminal_json(final.get("response"))
         if not isinstance(result, dict):
             raise fail("agent_missing_structured_output")
         validate_value(result, schema)

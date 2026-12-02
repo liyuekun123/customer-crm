@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
-from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process
+from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process, terminal_json
 from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope
 
 @dataclass(frozen=True)
@@ -97,7 +97,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
             raise fail("research_incomplete")
         # The actual response must be ONE JSON object; no extraction, repairs,
         # duplicate concatenation, or second model invocation.
-        result=strict_json(final.get("response"))
+        result=terminal_json(final.get("response"))
         if not isinstance(result,dict):raise fail("research_result_not_object")
         validate_value(result,schema)
         expected=Counter(c[0] for c in calls.values())

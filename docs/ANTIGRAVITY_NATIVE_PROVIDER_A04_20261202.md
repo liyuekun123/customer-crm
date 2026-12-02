@@ -599,3 +599,28 @@ verified original, passed in 22.944353s. 330 backend regressions and
 essential isolation and stable actual result delivery; no further
 nonessential features should be added before release. No production
 configuration/database change, real-customer test, send or restart.
+
+## Preserve normal output and existing public research context
+
+Owner reiterates that normal model output and autonomous business judgment
+must not be impaired by artificial restrictions. Keep the CRM's existing
+business rules, evidence and approval authority; avoid additional lexical
+or stylistic quality gates. Both native transports accept a complete
+schema-valid JSON object enclosed in a single Markdown fence, without
+rewriting any content or extracting fragments. Multiple objects, extra
+prose, invalid JSON and wrong field types remain rejected. Procurement
+research may use the existing public company aliases and country and
+reopen the exact original URLs already opened by its trusted Worker,
+including third-party pages. These sources are not automatically verified
+contact or purchase evidence. Unopened model leads do not grant arbitrary
+third-party egress. Public query vocabulary and safe URL constraints
+remain in the current implementation.
+
+Live synthetic follow-up using generate_customer_followup_v1: 42.945252s,
+18041 total tokens, send_candidate, research.status=not_needed, AO-1010
+focus, natural English follow-up asking whether technical specifications
+would be useful, without invented price or lead time. No network tool
+calls and no real email/customer. 333 backend and 4 frontend tests passed.
+No production activation, settings changes, send or restart. This is
+writing-quality acceptance on one synthetic fixture, not proof of full
+production isolation or every writing scenario.

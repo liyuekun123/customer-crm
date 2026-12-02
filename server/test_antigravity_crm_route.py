@@ -97,6 +97,19 @@ class NativeRouteTests(unittest.TestCase):
         self.assertEqual(scope["max_reads"],1)
         self.assertNotIn("allowed_urls",ROUTE.build_scope("discover_procurement_contacts_v1",ctx))
 
+    def test_procurement_scope_reuses_public_alias_country_and_opened_sources(self):
+        url="https://association.example/members/synthetic"
+        ctx={"public_company":{"name":"Synthetic Fixture","domain":"example.org",
+              "official_identity_aliases":["Synthetic Polymers"],"country":"Türkiye"},
+             "original_source_leads":[{"source_url":url,"source_is_original":True},
+                {"source_url":"https://unopened.example/team","source_is_original":False}],
+             "prior_unopened_leads":[{"source_url":"https://unopened.example/team"}]}
+        scope=ROUTE.build_scope("discover_procurement_contacts_v1",ctx)
+        self.assertTrue(valid_search({"query":"Synthetic Polymers Türkiye purchasing manager"},scope))
+        self.assertTrue(valid_url({"url":url},scope))
+        self.assertFalse(valid_url({"url":"https://association.example/other"},scope))
+        self.assertFalse(valid_url({"url":"https://unopened.example/team"},scope))
+
     def test_research_dispatch_no_http_prefetch_and_actual_audit_counts(self):
         task="research_prospect_business_v2"
         reply=T.AgentResult(fixture(A._codex_schema(task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)
