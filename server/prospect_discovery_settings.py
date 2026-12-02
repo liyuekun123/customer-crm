@@ -54,20 +54,46 @@ def _public_urls(values)->list[str]:
 
 
 def seed_defaults(conn, now:str|None=None)->None:
+    from database_access import sql_for
     now=now or now_str()
     PSEED.sync_catalog_products(conn, now)
-    conn.execute("INSERT OR IGNORE INTO discovery_settings(setting_key,value_json,updated_at) VALUES('core',?,?)",(json.dumps(DEFAULT_CORE),now))
+    conn.execute(
+        sql_for(
+            conn,
+            sqlite="INSERT OR IGNORE INTO discovery_settings(setting_key,value_json,updated_at) VALUES('core',?,?)",
+            pg="INSERT INTO discovery_settings(setting_key,value_json,updated_at) VALUES('core',%s,%s) ON CONFLICT (setting_key) DO NOTHING",
+        ),
+        (json.dumps(DEFAULT_CORE),now),
+    )
     for region,countries in PDS.COUNTRY_REGIONS.items():
         for country in countries:
-            conn.execute("""INSERT OR IGNORE INTO discovery_countries(country,region,is_enabled,priority,created_at,updated_at)
-                            VALUES(?,?,1,'normal',?,?)""",(country,region,now,now))
+            conn.execute(
+                sql_for(
+                    conn,
+                    sqlite="""INSERT OR IGNORE INTO discovery_countries(country,region,is_enabled,priority,created_at,updated_at)
+                                VALUES(?,?,1,'normal',?,?)""",
+                    pg="""INSERT INTO discovery_countries(country,region,is_enabled,priority,created_at,updated_at)
+                          VALUES(%s,%s,1,'normal',%s,%s)
+                          ON CONFLICT (country) DO NOTHING""",
+                ),
+                (country,region,now,now),
+            )
     for pid,ptype,label in (
       ("exhibition-public","exhibition_directory","Public Exhibition Directories"),
       ("association-public","association_directory","Public Association Directories"),
       ("public-directory","public_directory","Public Company Directories"),
     ):
-        conn.execute("""INSERT OR IGNORE INTO discovery_providers(provider_id,provider_type,display_name,is_enabled,config_json,created_at,updated_at)
-                        VALUES(?,?,?,0,'{"directory_urls":[]}',?,?)""",(pid,ptype,label,now,now))
+        conn.execute(
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO discovery_providers(provider_id,provider_type,display_name,is_enabled,config_json,created_at,updated_at)
+                            VALUES(?,?,?,0,'{"directory_urls":[]}',?,?)""",
+                pg="""INSERT INTO discovery_providers(provider_id,provider_type,display_name,is_enabled,config_json,created_at,updated_at)
+                      VALUES(%s,%s,%s,0,'{"directory_urls":[]}',%s,%s)
+                      ON CONFLICT (provider_id) DO NOTHING""",
+            ),
+            (pid,ptype,label,now,now),
+        )
 
 
 def get_core(conn,*,repository=None)->dict:

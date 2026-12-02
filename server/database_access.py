@@ -68,7 +68,57 @@ QUEUE_ROW=Statement("SELECT * FROM outbox WHERE external_id=:email_id",
                     "SELECT * FROM outbox WHERE external_id=%(email_id)s",("email_id",))
 
 
+def db_dialect(conn) -> str:
+    """Return 'postgresql' or 'sqlite' explicitly from the connection object."""
+    if conn is None:
+        return "sqlite"
+    dialect = getattr(conn, "dialect", None)
+    if dialect in ("sqlite", "postgresql"):
+        return dialect
+    mod = type(conn).__module__ or ""
+    if mod.startswith("psycopg"):
+        return "postgresql"
+    return "sqlite"
+
+
+def conn_in_transaction(conn) -> bool:
+    if conn is None:
+        return False
+    return bool(getattr(conn, "in_transaction", False))
+
+
+def sql_for(conn, *, sqlite: str, pg: str) -> str:
+    return pg if db_dialect(conn) == "postgresql" else sqlite
+
+
+def table_columns(conn, table: str) -> set[str]:
+    ident = identifier(table)
+    if db_dialect(conn) == "postgresql":
+        rows = conn.execute(
+            """SELECT column_name FROM information_schema.columns
+               WHERE table_schema = ANY(current_schemas(false)) AND table_name = %s""",
+            (table,),
+        ).fetchall()
+        return {str(r[0]) for r in rows}
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({ident})").fetchall()}
+
+
+def is_lock_conflict(exc: BaseException) -> bool:
+    if SQLITE.is_lock_conflict(exc):
+        return True
+    try:
+        from postgres_runtime_pool import error_kind
+        return error_kind(exc) in ("lock_timeout", "deadlock", "serialization")
+    except Exception:
+        return False
+
+
 def table_exists(conn,table):
+    if db_dialect(conn)=="postgresql":
+        return conn.execute(
+            """SELECT 1 FROM information_schema.tables
+               WHERE table_schema = ANY(current_schemas(false)) AND table_name = %s LIMIT 1""",
+            (table,)).fetchone() is not None
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                         (table,)).fetchone() is not None
 
@@ -87,14 +137,35 @@ def reserve_approval_write(conn):
     and company/per-account mode changes, not merely lock an existing row.
     No automatic transaction retry, no external work under this boundary.
     """
+    if db_dialect(conn)=="postgresql":
+        if not conn_in_transaction(conn):
+            conn.execute("BEGIN")
+        return
     if not conn.in_transaction:SQLITE.begin_write(conn)
 
 
+def begin_write(conn):
+    if db_dialect(conn)=="postgresql":
+        if hasattr(conn,"begin_write"):
+            return conn.begin_write()
+        from postgres_runtime_pool import _transaction_on
+        return _transaction_on(conn,read_only=False)
+    return SQLITE.begin_write(conn)
+
+
 def read_snapshot(conn):
+    if db_dialect(conn)=="postgresql":
+        if hasattr(conn,"read_snapshot"):
+            return conn.read_snapshot()
+        from postgres_runtime_pool import _transaction_on
+        return _transaction_on(conn,read_only=True)
     return SQLITE.read_snapshot(conn)
 
 
 def require_write_transaction(conn):
+    if db_dialect(conn)=="postgresql":
+        from postgres_rehearsal_adapter import require_transaction
+        return require_transaction(conn)
     if not conn.in_transaction:raise RuntimeError("Caller must own a write transaction")
 
 
@@ -129,12 +200,19 @@ def identifier(value):
 def last_display_id(conn,table,prefix):
     # Preserve historical numeric display ID ordering; this is NOT an atomic
     # ID allocator. PG must use a sequence or locked counter for allocation.
-    return conn.execute(f"SELECT id FROM {identifier(table)} WHERE id LIKE ? "
+    tbl=identifier(table)
+    if db_dialect(conn)=="postgresql":
+        return conn.execute(f"SELECT id FROM {tbl} WHERE id LIKE %s "
+                            "ORDER BY LENGTH(id) DESC, id DESC LIMIT 1",(prefix+"-%",)).fetchone()
+    return conn.execute(f"SELECT id FROM {tbl} WHERE id LIKE ? "
                         "ORDER BY LENGTH(id) DESC, id DESC LIMIT 1",(prefix+"-%",)).fetchone()
 
 
 def display_id_exists(conn,table,candidate):
-    return conn.execute(f"SELECT 1 FROM {identifier(table)} WHERE id=?",(candidate,)).fetchone() is not None
+    tbl=identifier(table)
+    if db_dialect(conn)=="postgresql":
+        return conn.execute(f"SELECT 1 FROM {tbl} WHERE id=%s",(candidate,)).fetchone() is not None
+    return conn.execute(f"SELECT 1 FROM {tbl} WHERE id=?",(candidate,)).fetchone() is not None
 
 _APPROVAL_TABLES={
     "email_outbox":("COALESCE(NULLIF(e.sales_owner_user_id,''),c.owner_user_id)"," AND e.review_held_at IS NULL"),
@@ -142,11 +220,12 @@ _APPROVAL_TABLES={
 }
 
 
-def pending_approval_count(conn,table,*,owner_user_id=None,dialect="sqlite"):
+def pending_approval_count(conn,table,*,owner_user_id=None,dialect=None):
+    effective_dialect=dialect or db_dialect(conn)
     owner,held=_APPROVAL_TABLES[table]
     where=" WHERE e.approval_status='awaiting_approval' AND e.status NOT IN ('sent','cancelled')"+held
     if owner_user_id:
-        marker={"sqlite":":owner","postgresql":"%(owner)s"}[dialect]
+        marker={"sqlite":":owner","postgresql":"%(owner)s"}[effective_dialect]
         sql="SELECT COUNT(*) FROM "+table+" e JOIN customers c ON c.id=e.customer_id"+where+" AND "+owner+"="+marker
         return int(conn.execute(sql,{"owner":owner_user_id}).fetchone()[0])
     return int(conn.execute("SELECT COUNT(*) FROM "+table+" e"+where).fetchone()[0])

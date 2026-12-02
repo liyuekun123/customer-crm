@@ -66,11 +66,12 @@ def source_catalog(*,source_path=None):
         return data,dict(stats),details
 
 
-def verify_shape(conn,*,extended=False,schema="catalog_shape_only",keep=False,source_path=None):
+def verify_shape(conn,*,extended=False,schema="catalog_shape_only",keep=False,source_path=None,allow_existing=False):
     from psycopg import sql
     data,stats,details=source_catalog(source_path=source_path)
     with conn.transaction():
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        stmt="CREATE SCHEMA IF NOT EXISTS {}" if allow_existing else "CREATE SCHEMA {}"
+        conn.execute(sql.SQL(stmt).format(sql.Identifier(schema)))
         for table,cols in data.items():
             fields=[sql.SQL("{} {}{}").format(sql.Identifier(x["name"]),sql.SQL(x["type"]),
                 sql.SQL(" NOT NULL" if x["notnull"] else "")) for x in cols]
