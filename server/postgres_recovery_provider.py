@@ -31,6 +31,7 @@ class Scope:
     def __init__(self,fixture,reader,writer,snapshot,token):
         self.fixture=fixture;self.reader=reader;self.writer=writer
         self.snapshot=snapshot;self.token=token;self.context=None;self.responses=[]
+        self.replayed=False
     def receipt_path(self):return claim_receipt(self.fixture,self.snapshot["job_id"],self.token)
     def check(self):
         import email_ai_provider as A
@@ -167,9 +168,13 @@ def _generate(scope,context,*,copy_digest,source_revision):
         binding=base/(key+".input")
         if not binding.exists():RECEIPTS._write_atomic(binding,digest.encode())
         if binding.read_text()!=digest:raise RuntimeError("recovery_provider_input_changed")
+        if isinstance(scope,TrialScope):
+            scope.record_customer(base,key)
+            scope.check_cross_attempt_uncertain(base,key)
     if not A.provider_enabled():raise A.ProviderPausedError("Provider paused")
     path,cached,_=RECEIPTS.reserve(base,key,schema={"type":"object"},max_bytes=A.CODEX_MAX_OUTPUT,allow_new=True)
     if cached is not None:
+        scope.replayed=True
         if cached.get("input_hash")!=digest:raise RuntimeError("recovery_provider_input_changed")
         if cached.get("cached_rejection")==rejection:
             raise CachedRejection(rejection)
@@ -268,6 +273,33 @@ class TrialScope(Scope):
     def receipt_path(self):
         key=hashlib.sha256(("trial:"+self.snapshot["customer_id"]+":"+self.token).encode()).hexdigest()
         return self.fixture.root/"trial_provider_fixture_receipts"/key
+    def record_customer(self,base,key):
+        marker=base/(key+".customer")
+        cid=str(self.snapshot["customer_id"])
+        if not marker.exists():
+            RECEIPTS._write_atomic(marker,cid.encode())
+        elif marker.read_text()!=cid:
+            raise RuntimeError("trial_provider_customer_mismatch")
+    def check_cross_attempt_uncertain(self,base,current_key):
+        cid=str(self.snapshot["customer_id"])
+        for marker in sorted(base.glob("*.customer")):
+            other_key=marker.name[:-len(".customer")]
+            if other_key==current_key:
+                continue
+            try:
+                if marker.read_text()!=cid:
+                    continue
+            except OSError:
+                continue
+            state_path=base/other_key/"state.json"
+            if not state_path.is_file():
+                continue
+            try:
+                meta=RECEIPTS._read_json(state_path)
+            except (OSError,ValueError):
+                raise RECEIPTS.OutcomeUncertain("Previous Provider call has unreadable receipt")
+            if str(meta.get("status") or "") in ("running","uncertain"):
+                raise RECEIPTS.OutcomeUncertain("Previous Provider call has uncertain receipt")
     def recipient(self,task,context):
         self.check()
         from multi_sales_email_policy import writer_identity
@@ -287,6 +319,11 @@ class TrialScope(Scope):
                 or context.get("sender_identity")!=writer_identity(prepared[1])["sender_identity"]):
                 raise RuntimeError("trial_provider_context_mismatch")
         self.context=context
+
+def _trial_yield_recorded(repo,cid,digest):
+    row=repo.copy_attempt(cid,YIELD_TASK)
+    return bool(row and row["evidence_hash"]==digest and row["last_outcome"] in ("accepted","provider_copy_rejected","approval_policy"))
+
 
 def exercise_trial_provider(fixture,writer,cid,ct,*,knowledge):
     """Explicit ordinary synthetic Provider execution and original review.
@@ -335,8 +372,10 @@ def exercise_trial_provider(fixture,writer,cid,ct,*,knowledge):
             return (None,None,"provider_copy_rejected_cached"),trace
         except Exception as exc:
             with bundle.verify_current(),writer.transaction() as c:
-                result=COPY._copy_provider_failure(c,customer,digest,exc,trace,True,
-                    yield_repository=ProviderAuditRepository(c,dialect="postgresql"))
+                repo=ProviderAuditRepository(c,dialect="postgresql")
+                already=bool(scope.replayed and _trial_yield_recorded(repo,cid,digest))
+                result=COPY._copy_provider_failure(c,customer,digest,exc,trace,not already,
+                    yield_repository=repo)
             return result,trace
         with bundle.verify_current(),writer.transaction() as c:
             base=RecoverySwapPort(c)
@@ -345,8 +384,11 @@ def exercise_trial_provider(fixture,writer,cid,ct,*,knowledge):
             acquire(c)
             current=_trial_prepared(c,cid,ct,knowledge,base=base)
             if current[2]!=job or current[-1]!=digest:raise RuntimeError("trial_provider_context_changed")
+            repo=ProviderAuditRepository(c,dialect="postgresql")
+            already=bool(scope.replayed and _trial_yield_recorded(repo,cid,digest))
             result=COPY.review_copy_proposal(c,current[0],current[1],proposal,current[4],
                 historical=current[3]["full_historical_relationship"],warm_context=current[3],
                 trial_inquiry_mode=True,rejection_info=trace,copy_digest=digest,
-                repository=ContextPort(c,base=base),yield_repository=ProviderAuditRepository(c,dialect="postgresql"))
+                record_yield=not already,
+                repository=ContextPort(c,base=base),yield_repository=repo)
         return result,trace

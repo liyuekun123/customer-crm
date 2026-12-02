@@ -3959,6 +3959,11 @@ def run(admin,root,source):
                                         row=admin.execute("SELECT evidence_hash,last_outcome,attempt_count,accepted_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid,YIELD_TASK)).fetchone()
                                         assert row and tuple(row[1:])==("accepted",1,1),row;checks+=1
                                         digest=row[0]
+                                    replayed,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
+                                    assert replayed[2]=="ai_provider" and len(mock_calls)==start+1,(replayed,trace);checks+=1
+                                    with admin.transaction():
+                                        row2=admin.execute("SELECT evidence_hash,last_outcome,attempt_count,accepted_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid,YIELD_TASK)).fetchone()
+                                        assert row2 and tuple(row2)==(digest,"accepted",1,1),row2;checks+=1
                                     with swap_pool.transaction() as c:
                                         EFF.mark(c,cid,digest,"provider_copy_rejected",reason="fixture central reject",task_name=YIELD_TASK,repository=ProviderAuditRepository(c,dialect="postgresql"))
                                     result,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
@@ -3977,7 +3982,52 @@ def run(admin,root,source):
                                         admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid,))
                                     second,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
                                     assert second[2]=="provider_receipt_unsettled" and len(mock_calls)==start+2,(second,trace);checks+=1
+                                    # Increment attempts across retry; prior uncertain receipt must still block a new call.
+                                    both("UPDATE crm_intake_trial_jobs SET attempts=2 WHERE customer_id=?",(cid,))
+                                    third,trace=exercise_trial_provider(fixture,swap_pool,cid,ct,knowledge=knowledge)
+                                    assert third[2]=="provider_receipt_unsettled" and len(mock_calls)==start+2,(third,trace);checks+=1
                                     response_mode[0]="ok"
+                                    # Three-layer shadow and v3 active modes on a clean synthetic trial customer.
+                                    cid2="trial-draft-fixture-provider-3layer";ct2=cid2+"-contact";email2="buyer@trial-3layer.com"
+                                    both("INSERT INTO customers(id,name,domain,country,tz,owner_user_id,source_primary,status,excluded,exclude_reason) VALUES(?,'Fixture 3Layer Manufacturer','trial-3layer.com','Turkey','Europe/Istanbul','usr_recovery_fixture','Customer Intake','待背调',1,?)",(cid2,INTAKE.HOLD))
+                                    both("INSERT INTO contacts(id,customer_id,name,role,role_class,email,source,verify_result,email_mx,verified_at,is_do_not_send) VALUES(?,?,'Fixture Buyer 2','Purchasing Manager','采购',?,'Agent官网研究:https://trial-3layer.com/contact','通过',1,?,0)",(ct2,cid2,email2,STAMP))
+                                    both("INSERT INTO crm_customer_intake(id,customer_id,owner_user_id,source,request_key,status,created_at,updated_at) VALUES('trial-3layer-source',?,'usr_recovery_fixture','manual_quick','trial-3layer-source','created_hold',?,?)",(cid2,STAMP,STAMP))
+                                    both("INSERT INTO crm_intake_trial_jobs(customer_id,stage,attempts,next_attempt_at,updated_at) VALUES(?,'pending',0,?,?)",(cid2,STAMP,STAMP))
+                                    both("INSERT INTO crm_qev_verifications(email,status,verdict,safe_to_send,accept_all,disposable,checked_at,updated_at,valid_until) VALUES(?,'passed','valid',1,0,0,?,?,'2026-12-14 00:00:00')",(email2,STAMP,STAMP))
+                                    prev_modes=os.environ.get("AI_WRITING_PIPELINE_MODES")
+                                    try:
+                                        os.environ["AI_WRITING_PIPELINE_MODES"]=json.dumps({"first_touch":"shadow"})
+                                        sh_res,sh_trace=exercise_trial_provider(fixture,swap_pool,cid2,ct2,knowledge=knowledge)
+                                        assert sh_res[2]=="ai_provider" and sh_trace.get("three_layer_mode")=="shadow" and sh_trace.get("three_layer_context_hash") and len(mock_calls)==start+3,(sh_res,sh_trace);checks+=1
+                                        both("UPDATE crm_intake_trial_jobs SET attempts=1 WHERE customer_id=?",(cid2,))
+                                        with admin.transaction():
+                                            admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid2,))
+                                        os.environ["AI_WRITING_PIPELINE_MODES"]=json.dumps({"first_touch":"v3"})
+                                        v3_res,v3_trace=exercise_trial_provider(fixture,swap_pool,cid2,ct2,knowledge=knowledge)
+                                        assert v3_res[2]=="ai_provider" and v3_trace.get("three_layer_mode")=="v3" and v3_trace.get("three_layer_context_hash") and len(mock_calls)==start+4,(v3_res,v3_trace);checks+=1
+                                        both("UPDATE crm_intake_trial_jobs SET attempts=2 WHERE customer_id=?",(cid2,))
+                                        both("UPDATE customers SET profile_md=? WHERE id=?",("Layer 3 rejection fixture source",cid2))
+                                        with admin.transaction():
+                                            admin.execute("DELETE FROM p3_prospect.provider_copy_yield WHERE customer_id=%s",(cid2,))
+                                        response_mode[0]="layer_reject"
+                                        lr_res,lr_trace=exercise_trial_provider(fixture,swap_pool,cid2,ct2,knowledge=knowledge)
+                                        assert lr_res[2]=="provider_result_evidence_review" and len(mock_calls)==start+5,(lr_res,lr_trace);checks+=1
+                                        with admin.transaction():
+                                            lr_row=admin.execute("SELECT last_outcome,attempt_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid2,YIELD_TASK)).fetchone()
+                                            assert lr_row,(cid2,lr_row)
+                                        lr_rep,lr_rep_trace=exercise_trial_provider(fixture,swap_pool,cid2,ct2,knowledge=knowledge)
+                                        assert lr_rep[2]=="provider_copy_rejected_cached" and len(mock_calls)==start+5,(lr_rep,lr_rep_trace);checks+=1
+                                        with admin.transaction():
+                                            lr_row2=admin.execute("SELECT last_outcome,attempt_count FROM p3_prospect.provider_copy_yield WHERE customer_id=%s AND task_name=%s",(cid2,YIELD_TASK)).fetchone()
+                                            assert tuple(lr_row2)==tuple(lr_row) and lr_row2[0]=="provider_copy_rejected",(tuple(lr_row),tuple(lr_row2));checks+=1
+                                    finally:
+                                        response_mode[0]="ok"
+                                        if prev_modes is None:os.environ.pop("AI_WRITING_PIPELINE_MODES",None)
+                                        else:os.environ["AI_WRITING_PIPELINE_MODES"]=prev_modes
+                                    for table in ("crm_intake_trial_jobs","crm_customer_intake","contacts"):
+                                        both(f"DELETE FROM {table} WHERE customer_id=?",(cid2,))
+                                    both("DELETE FROM crm_qev_verifications WHERE email=?",(email2,))
+                                    both("DELETE FROM customers WHERE id=?",(cid2,))
                                 both("DELETE FROM crm_intake_trial_jobs WHERE customer_id=?",(cid,))
                                 both("DELETE FROM crm_customer_intake WHERE customer_id=?",(cid,))
                                 both("DELETE FROM crm_qev_verifications WHERE email=?",(email,))
