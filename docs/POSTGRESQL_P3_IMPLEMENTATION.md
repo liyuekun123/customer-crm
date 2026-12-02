@@ -1005,3 +1005,36 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] 私有普通试开发Provider练习入口复用原Scope/_generate、原Provider路由及独立审计、原请求回执和ContextPort、原PRE/GENERIC/额度/历史及原COPY审核；显式MockTransport、同私有集群档案、普通技术挂起客户及合成fixture限定，调用前重查原任务及copy fingerprint，原legacy上下文不新增邮箱/ID字段。原活动三层模式通过既有prepare_first_touch/generate_prepared接口接线，但本轮实际Provider测试为legacy模式，非完整三层试开发执行验收。正式Worker未接入。
 - [x] 私有PG恢复及普通首封专项1351/1351（1325+26）：原失败状态8组（未知回执过期/未过期、QEV等待/复核、证据复核、缓存拒绝及普通失败耗尽/过期）双库字段及attempts对照；原模拟Codex执行1次、Provider完成审计及prompt统计、原accepted效率记录、中央拒绝缓存不再调用、变化输入后模拟上游异常及同一尝试未结算回执不重复调用、不产生草稿。测试期间修复原局部DEP导入、RC/RR端口与审批锁、原legacy输入不含联系人ID/邮箱的核对、第二次新输入夹具仍命中原Provider缓存的问题，完整复验通过。SQLite原试开发75/75、依赖恢复10/10、研究写信8/8、Provider效率9/9，共102/102；其他历史专项（含既有失败）未重跑。154张映射表，0生产业务行、0真实外部调用，私有集群清理。
 - [ ] 隔离Provider入口仅显式练习，不是原Worker的正式执行授权；同一尝试回执防重复已验证，但首次503可按原分类返回provider_error，跨attempt未知回执保护、已完成回执重放时效率计数幂等、异常后原任务结算与Provider调用的连续事务编排仍待验证，不应把本入口直接接入调度。原QEV无效替代、quota及三层active/shadow等试开发专项未独立覆盖；原拒绝后草稿事务状态结算、历史重写/额度例外、批量名片及人工放行、正式权限和原完整run_once仍未完成。下一步只完成原试开发现有失败状态写入及旧稿/名片特殊分支数据库适配，随后按原文档统一Worker；不新增业务、调度或基础设施，不修改模型/写信/审批/发送规则，不部署、不重启、不切换、不双写。
+
+## 实施计划合理性审计与架构收敛调整（2026-12-02 接手复盘）
+
+### 1. 现状客观盘点
+- **已有隔离资产**：截至 `0153d2d`（149个迁移分支提交），已完成154表结构候选映射、P3-2连接池/错误分类契约、`approval_repository`、`crm_business_repository`、`qev_repository`、`provider_audit_repository`、`daily_acquisition_repository`、`prospect_promotion_repository`、`task_claim_repository`、`task_context_queries`、`task_queue_queries`、`postgres_display_ids` 等核心双库仓库，以及1351+项隔离PG专项验收。
+- **结构性瓶颈**：`server/` 已累积56个 `postgres_*.py`（7878行）与30个 `scripts/postgres_p3_*.py` 脚本，创建了34+个隔离演练角色（`p3_*`）及大量仅限 `CRM_TEST_MODE=1` + `/tmp/crm-pg-rehearsal-*` 的单函数 `Port`；但真实运行入口（`db.get_conn`、`app.py`、`worker_orchestrator_service.py`、244个可达业务模块）仍处于 `require_legacy_sqlite()` 阻塞状态，尚无任一真实CRM服务可通过 `CRM_DB_ENGINE=postgresql` 启动。
+- **主线基线漂移**：生产 `main` 已领先43个提交（截至 `0f273f2`），新增 Antigravity Native (`Neon`) Provider、AI/网络 I/O 前主动释放 SQLite 写锁（`conn.in_transaction` 提交）、4193发送前恢复与线程父邮件修复、`schema.sql` 10个新性能索引（含 `instr()` / `json_valid()` / `json_type()` 表达式/部分索引）及 `prospect_inventory_v3.py` 的 SQLite 专用 `INDEXED BY`。
+- **演练工具链易失性**：macOS `$TMPDIR` 自动清理导致原 `/var/folders/.../crm-pg-toolchain.*` 丢失 `share/postgresql/postgres.bki`；后续私有 PG 17.12 编译产物统一安置于 `.gitignore` 覆盖的 `runtime/pg_rehearsal/pg17/install/bin`，不进入 Git、不影响生产环境。
+
+### 2. 合理性调整原则（严守不改业务逻辑、不双写、不擅自切换）
+1. **保留既有资产，停止继续增殖碎片演练角色**：不再为每个子函数新建 `p3_*` 登录角色与仅测试可用的微 `Port`。既有隔离脚本与测试继续保留用于回归；新适配直接面向真实业务函数与统一双引擎运行入口。
+2. **生产权限收敛为 3 角色最小权限模型**：替代34+个演练微角色，正式 PostgreSQL 运行采用清晰的3角色契约：
+   - `crm_migrator`：Schema DDL、版本化迁移、序列/高水位初始化与全量 COPY 导入。
+   - `crm_app`：FastAPI `app.py`、`worker_orchestrator_service.py`、`auth_gateway.py` 统一运行角色；继续由 `SECURITY DEFINER` 触发器/受控函数保护 `customers` 排除/合并、`aq04b` 不可变、`active_task_reservations` 跨渠道互斥、`display_ids` 原子编号及审批关键状态转换，应用层继续保留 `auth_gateway` + `sales_auth_context` 员工隔离。
+   - `crm_readonly`：只读审计、预检与诊断。
+3. **建立统一双引擎运行时适配器（禁盲目正则翻译，亦不手写244套 Port）**：
+   - 在 `database_engine_config.py` / `database_runtime_factory.py` / `db.py` 统一接通 `CRM_DB_ENGINE=sqlite|postgresql`（默认仍 `sqlite`，配置缺失或异常禁止回退），提供统一 `db_dialect(conn)`、统一 `Row` 契约、统一事务控制（`begin_write` / `read_snapshot` / 外部 I/O 前显式 `commit()` 解耦）、统一 `IdGen`（SQLite `id_sequences` / PG `allocate_display_id`）及元数据查询（`table_exists` / `table_columns`）。
+   - 逐模块审计244个可达运行时模块中的 SQLite 专有语法（`?` vs `%s`、`INSERT OR IGNORE/REPLACE`、`COLLATE NOCASE`、`date/datetime/strftime`、`json_extract/json_valid/json_type`、`instr`、`IFNULL`、`GROUP_CONCAT`、`rowid`、`last_insert_rowid`、`PRAGMA`、`sqlite_master`、`INDEXED BY`、`BEGIN IMMEDIATE`），显式使用双库 SQL（`sql_for` 或 Repository 方法），保留原语义与事务边界。
+4. **明确外部 SQLite 文件架构边界**：
+   - `lanjing_crm.db`：唯一权威业务主库 → 适配并迁移至 PostgreSQL。
+   - `luoke_crm.db`：永久冻结只读历史知识归档 → 保持 SQLite 只读（`legacy_archive_guard.py`）。
+   - `4193 私有邮件队列/本地凭据存储`（`multi_sales_mail_hub_*`）：在 P3-3E 逐项盘点；读写 CRM 业务表（`email_outbox`/`email_inbound`/`email_bounces`/`events`/`tasks`/`change_log`/`email_account_sync_leases`）统一遵循 `CRM_DB_ENGINE`；任何独立本地传输队列 SQLite 文件必须记录明确边界与幂等对账契约。
+5. **先完成 P3-3D-10 收尾并立即对齐 `main` (`0f273f2`)**：避免在旧基线上继续累加差异，确保 Neon Provider、锁解耦及新索引同步纳入 PG 映射与适配。
+
+### 3. 调整后的收尾及切换执行路线
+- **Stage 1（当前）**：P3-3D-10 收尾（Intake 失败结算边界、历史旧稿重写、名片/人工放行、3-layer 与 `run_once` 真实双库入口）→ 安全合并 `main` (`0f273f2`)（适配新索引、`INDEXED BY` 与 Neon PG 账本调用）→ P3-3D 退出验收。
+- **Stage 2（P3-3 统一双引擎基础与 PG DDL）**：生产级 PG 连接池（`database_runtime_factory.py` + `db.py`）、完整版本化 PG DDL 安装器（全量表/索引/外键/CHECK/触发器/`display_ids`、`crm_migrator`/`crm_app`/`crm_readonly`）、统一 `IdGen` 与锁/事务契约。
+- **Stage 3（P3-3E 邮件/4193/WhatsApp 全业务兼容）**：收件/退信/回复同步、发信队列/4193 对账、WhatsApp outbox/同步/历史、发件人身份与签名。
+- **Stage 4（P3-3F 剩余 API/Worker/系统兼容）**：`app.py` 全部路由、客户详情与时间线、商机、通知、报表、启动回填与懒 DDL 收敛、`worker_orchestrator_service.py` 12步全量运行。
+- **Stage 5（P3-4 语义全面审计）**：`NOCASE` ASCII 排序、`NULLS`、北京时间业务日、JSON/无效文本、FTS vs PG 搜索、`rowid`、`REAL/INTEGER` 精度、`OR REPLACE` 逐项验证。
+- **Stage 6（P3-5 全业务双库综合验收）**：真实 FastAPI + 真实 Orchestrator 双引擎结果对照、并发竞争、连接池耗尽/断线/重启恢复、性能基线。
+- **Stage 7（P3-6，须 Owner 另行授权）**：全量迁移工具（`COPY` 批量导入 + 逐表行数/SHA-256/主外键/序列高水位/显示ID/线程与文件引用核对）及真实快照隔离演练。
+- **Stage 8（P3-7，须 Owner 另行授权）**：维护窗口停写排空→最终全量迁移→对账→Owner 手动切换 `CRM_DB_ENGINE=postgresql`→受控重载→只读健康检查→恢复业务。

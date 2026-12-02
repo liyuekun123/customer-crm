@@ -5,6 +5,9 @@
 Homebrew dry-run 显示会升级8个既有依赖（另安装PG及3个依赖），故不安装/升级系统软件，不启动brew services。使用官方源包17.12、发布SHA-256 9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55，私有临时目录编译（-j2，without-icu/readline/zlib，未启用SSL）；用于Unix socket单机实验，非拟上线安全/功能配置。Python驱动3.2.12独立venv，不改CRM .venv。
 ```bash
 bash scripts/build_postgres_rehearsal_toolchain.sh
+# 注：macOS 会定期清理 $TMPDIR 下长期未访问的临时文件（例如导致 install/share/postgresql/postgres.bki 丢失）。
+# 若需长期保留私有 PG 17.12 工具链，可将其编译安装到已被 .gitignore 排除的 runtime/pg_rehearsal/pg17/install/bin，
+# 并在后续 --bin 参数中指向该目录。
 .venv/bin/python -m venv runtime/pg_rehearsal/driver_env
 runtime/pg_rehearsal/driver_env/bin/python -m pip install --only-binary=:all: -r scripts/requirements-postgres-rehearsal.txt
 # --bin 指向上一步真实输出的私有 install/bin
