@@ -16,6 +16,30 @@ import company_runtime_scope as SCOPE
 import crm_contact_research_service as CONTACT
 import customer_intake as INTAKE
 from db import get_conn, now_str
+import database_access as DB_ACCESS
+
+
+class _PgDirectRecoveryRepo:
+    """Routes direct PG recovery_query calls to audited postgres_intake_recovery_queries."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.recovery_audit = None
+
+    def recovery_query(self, key, args):
+        from postgres_intake_recovery_queries import QUERIES
+
+        return self.conn.execute(QUERIES[key], args)
+
+
+def _recovery_repo(conn, repository):
+    if repository is not None:
+        if repository.conn is not conn:
+            raise ValueError("Intake recovery connection mismatch")
+        return repository
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        return _PgDirectRecoveryRepo(conn)
+    return None
 
 VERSION = "lanjing-intake-research-v1"
 DOMAIN_SEARCH_VERSION = "intake_official_domain_from_company_name_v4_multilingual"
@@ -59,7 +83,7 @@ def _valid_customer(conn, cid,*,repository=None):
     row = conn.execute(
         """SELECT * FROM customers c
            WHERE c.id=? AND c.source_primary='Customer Intake'
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND (
                  (c.excluded=1 AND c.status='待背调'
                   AND c.exclude_reason=?)
@@ -153,7 +177,7 @@ def enqueue(conn, *, limit=40, due_at=None,repository=None):
            JOIN customers c ON c.id=i.customer_id
            WHERE i.status='created_hold' AND c.excluded=1
              AND c.status='待背调' AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(SELECT 1 FROM crm_intake_research_jobs j
                             WHERE j.customer_id=c.id)
            ORDER BY i.created_at,i.id LIMIT ?""",
@@ -162,9 +186,16 @@ def enqueue(conn, *, limit=40, due_at=None,repository=None):
     for row in rows:
         now = now_str()
         created += repository.enqueue_row(row,due_at or now,now) if repository else conn.execute(
-            """INSERT OR IGNORE INTO crm_intake_research_jobs
-               (id,intake_id,customer_id,status,due_at,created_at,updated_at)
-               VALUES(?,?,?,'pending',?,?,?)""",
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO crm_intake_research_jobs
+                   (id,intake_id,customer_id,status,due_at,created_at,updated_at)
+                   VALUES(?,?,?,'pending',?,?,?)""",
+                pg="""INSERT INTO crm_intake_research_jobs
+                   (id,intake_id,customer_id,status,due_at,created_at,updated_at)
+                   VALUES(%s,%s,%s,'pending',%s,%s,%s)
+                   ON CONFLICT DO NOTHING""",
+            ),
             ("IRJ-"+row["intake_id"],row["intake_id"],row["customer_id"],
              due_at or now,now,now)
         ).rowcount
@@ -292,7 +323,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3,repository=None):
     remains in the historical profile (visibly invalidated) and change log.
     No human-supplied site, reply, draft or other customer state is touched.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError('Intake recovery connection mismatch')
+    repository=_recovery_repo(conn,repository)
     import prospect_source_identity_resolver as RESOLVER
     rows=(repository.recovery_query("requeue_wrong_country_official_domains_0",(INTAKE.HOLD,REPORT_MARKER,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT c.id,c.name,c.country,c.domain,c.profile_md,
@@ -303,7 +334,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3,repository=None):
            WHERE c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND COALESCE(trim(c.domain),'')<>''
              AND j.status='done'
              AND json_valid(j.result_json)
@@ -360,7 +391,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3,repository=None):
             """UPDATE customers SET domain=NULL,profile_md=?,updated_at=?
                WHERE id=? AND domain=? AND excluded=1
                  AND status='待背调' AND source_primary='Customer Intake'
-                 AND exclude_reason=? AND IFNULL(merged_into,'')=''""",
+                 AND exclude_reason=? AND COALESCE(merged_into,'')=''""",
             (invalidated,stamp,cid,domain,INTAKE.HOLD)
         )).rowcount
         if not updated:
@@ -572,8 +603,8 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         geo_country=geo_tz=""
     collision=repository.domain_collision(customer["id"],domain) if repository else conn.execute(
         """SELECT id FROM customers WHERE id<>?
-           AND lower(trim(IFNULL(domain,'')))=?
-           AND IFNULL(merged_into,'')='' LIMIT 1""",
+           AND lower(trim(COALESCE(domain,'')))=?
+           AND COALESCE(merged_into,'')='' LIMIT 1""",
         (customer["id"],domain)).fetchone()
     if collision:
         return {"ok":False,"reason":"official_domain_conflicts_with_existing_customer",
@@ -589,7 +620,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
                   updated_at=?
            WHERE id=? AND (domain IS NULL OR trim(domain)='')
              AND source_primary='Customer Intake'
-             AND IFNULL(merged_into,'')=''
+             AND COALESCE(merged_into,'')=''
              AND trim(ifnull(country,''))=?
              AND trim(ifnull(tz,''))=?
              AND (
@@ -647,7 +678,7 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3,repository=None):
     This retries using distinct Korean business/registry terms only once,
     with existing attempts retained, without fabricating a Hangul legal name.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_korean_local_registry_strategy_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -659,7 +690,7 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3,repository=None):
                                'Republic of Korea','대한민국')
              AND COALESCE(trim(c.domain),'')=''
              AND c.source_primary='Customer Intake'
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND ( (c.excluded=1 AND c.status='待背调'
                     AND c.exclude_reason=?)
                 OR (c.excluded=0 AND c.status='待开发'
@@ -705,7 +736,7 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3,repository=None):
 
 def _korean_card_context_queries(conn, customer_id: str, name: str,*,repository=None) -> list[str]:
     """Original card data is search context, never identity or buyer proof."""
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("_korean_card_context_queries_0",(customer_id,)) if repository else conn.execute(
         """SELECT notes FROM crm_customer_intake
            WHERE customer_id=? AND status='created_hold'
@@ -734,7 +765,7 @@ def _korean_card_context_queries(conn, customer_id: str, name: str,*,repository=
 
 def requeue_korean_card_context_once(conn, *, limit=3,repository=None):
     """One different autonomous search after the Korean registry probe fails."""
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_korean_card_context_once_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,c.name FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -745,7 +776,7 @@ def requeue_korean_card_context_once(conn, *, limit=3,repository=None):
              AND COALESCE(trim(c.domain),'')=''
              AND c.source_primary='Customer Intake'
              AND c.excluded=1 AND c.status='待背调'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND EXISTS(SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_research_jobs' AND l.entity_id=j.id
                   AND l.field='korean_local_registry_query_recovery')
@@ -787,7 +818,7 @@ def requeue_alternate_domain_search(conn, *, limit=5,repository=None):
     An official domain still needs actual first-party legal-identity proof;
     external customs directories cannot become a company homepage.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_alternate_domain_search_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),12)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -796,7 +827,7 @@ def requeue_alternate_domain_search(conn, *, limit=5,repository=None):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -841,7 +872,7 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4,repository=None):
     Never copy a submitted URL or contact into customer records, grant sending,
     reset attempts, or loop after this bounded strategy is tried.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_localized_weak_domain_candidate_0",(INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -850,7 +881,7 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4,repository=None):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND json_valid(j.result_json)
              AND EXISTS(
                  SELECT 1 FROM json_each(
@@ -901,7 +932,7 @@ def requeue_short_company_name_site_path_recovery(conn, *, limit=3,repository=No
     URLs qualifies. A third-party hit remains a lead, not official proof.
     No resets, drafted mail, sender permissions or manual overrides.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     import prospect_source_identity_resolver as RESOLVER
     rows=(repository.recovery_query("requeue_short_company_name_site_path_recovery_0",(INTAKE.HOLD,max(1,min(int(limit),12)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,c.name
@@ -912,7 +943,7 @@ def requeue_short_company_name_site_path_recovery(conn, *, limit=3,repository=No
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND json_valid(j.result_json)
              AND EXISTS(
                  SELECT 1 FROM json_each(
@@ -969,7 +1000,7 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2,repository=None):
     was never checked by the latest attempt. This is not indefinite retry:
     one audit marker per job, unchanged attempts, no contact/outreach effect.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     import prospect_public_source_crawler as PSC
     import prospect_source_identity_resolver as RESOLVER
     rows=(repository.recovery_query("requeue_country_tld_prior_candidate_once_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
@@ -981,7 +1012,7 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2,repository=None):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND json_valid(j.result_json)
              AND EXISTS(
                  SELECT 1 FROM change_log l
@@ -1055,7 +1086,7 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2,repository=None):
     an independently verified customer domain, a done research job with the
     old trader label, and no outbox. No manual company edit or email release.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     import lanjing_intake_progress_service as PROGRESS
     rows=(repository.recovery_query("requeue_false_korean_trade_day_type_once_0",(INTAKE.HOLD,max(1,min(int(limit),6)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,c.domain,c.profile_md
@@ -1069,7 +1100,7 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2,repository=None):
              AND COALESCE(trim(c.domain),'')<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS (
                  SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id)
              AND NOT EXISTS (
@@ -1113,7 +1144,7 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2,repository=None):
 
 def requeue_periodic_domain_refresh(conn, *, current=None, limit=2,repository=None):
     """Evidence-free leads get at most two short, strategy-bounded recrawls."""
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     current=current or _now()
     stamp=current.strftime("%Y-%m-%d %H:%M:%S")
     rows=(repository.recovery_query("requeue_periodic_domain_refresh_0",(stamp,stamp,INTAKE.HOLD,max(1,min(limit,5)))) if repository else conn.execute(
@@ -1135,7 +1166,7 @@ def requeue_periodic_domain_refresh(conn, *, current=None, limit=2,repository=No
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY j.due_at,j.id LIMIT ?""",
         (stamp,stamp,INTAKE.HOLD,max(1,min(limit,5)))
     )).fetchall()
@@ -1177,7 +1208,7 @@ def requeue_late_enrichment_evidence(conn, *, limit=8,repository=None):
     this means the same event cannot keep triggering paid research on every
     scheduler pass. Only the exact intake technical hold is eligible.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_late_enrichment_evidence_0",(INTAKE.HOLD,max(1,min(limit,25)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,j.status,c.domain
            FROM crm_intake_research_jobs j
@@ -1186,7 +1217,7 @@ def requeue_late_enrichment_evidence(conn, *, limit=8,repository=None):
            WHERE j.status IN ('done','auto_deferred','needs_human','evidence_exhausted')
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND (
                   (j.status IN ('auto_deferred','evidence_exhausted')
                    AND j.last_error='official_company_domain_unverified')
@@ -1247,7 +1278,7 @@ def requeue_corrected_intake_inputs(conn, *, limit=8,repository=None):
     Source evidence is a separate recovery lane from company-name/country
     correction. Both preserve attempts, customer holds and human approval.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_corrected_intake_inputs_0",(INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,j.last_error,
                   CASE WHEN j.last_error='official_company_domain_unverified'
@@ -1276,7 +1307,7 @@ def requeue_corrected_intake_inputs(conn, *, limit=8,repository=None):
                 'official_company_domain_unverified')
              AND i.status='created_hold' AND c.excluded=1
              AND c.status='待背调' AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND (
                (
                  (COALESCE(TRIM(c.domain),'')<>'')
@@ -1363,7 +1394,7 @@ def requeue_card_country_hint_once(conn, *, limit=5,repository=None):
     business ccTLD; do not set country, domain, tz or contact flags here.
     The normal domain resolver must still fetch first-party evidence.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_card_country_hint_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80)))) if repository else conn.execute("""SELECT j.id,j.customer_id,j.attempts
          FROM crm_intake_research_jobs j
          JOIN customers c ON c.id=j.customer_id
@@ -1424,7 +1455,7 @@ def requeue_unresearched_country_once(conn, *, limit=5,repository=None):
     auditable replay of the *research* lane only, never a license to send
     or change customer status. Original-source identity remains mandatory.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_unresearched_country_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80)))) if repository else conn.execute("""SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
          JOIN customers c ON c.id=j.customer_id
          JOIN crm_customer_intake i ON i.id=j.intake_id
@@ -1483,7 +1514,7 @@ def requeue_card_direct_site_once(conn, *, limit=3,repository=None):
     never fetched the EXACT original card mail host. The new path does a
     strict SSRF-guarded first-party site fetch, not another broad search.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_card_direct_site_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,40)))) if repository else conn.execute("""SELECT j.id,j.customer_id,j.result_json
          FROM crm_intake_research_jobs j
          JOIN customers c ON c.id=j.customer_id
@@ -1553,7 +1584,7 @@ def requeue_card_fakeip_doh_once(conn, *, limit=2,repository=None):
     No private subnet is eligible; the resolver now requires two independent
     public DoH answers and pins a globally-routable agreed IP with TLS SNI.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_card_fakeip_doh_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*6,30)))) if repository else conn.execute("""SELECT j.id,j.customer_id,j.result_json
          FROM crm_intake_research_jobs j JOIN customers c
            ON c.id=j.customer_id
@@ -1630,7 +1661,7 @@ def requeue_official_403_www_recovery(conn, *, limit=8,repository=None):
     Prior failed attempts remain recorded; do not blindly reset the research
     budget, bypass official source checks or override the technical hold.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_403_www_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -1638,7 +1669,7 @@ def requeue_official_403_www_recovery(conn, *, limit=8,repository=None):
              AND j.last_error LIKE '%403%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                 SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_research_jobs'
@@ -1672,7 +1703,7 @@ def requeue_official_sitemap_recovery(conn, *, limit=8,repository=None):
     a bounded official sitemap/robots subpage discovery path. No customer
     unhold, mail, or verified-contact mutation happens in this reconciler.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_sitemap_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -1680,7 +1711,7 @@ def requeue_official_sitemap_recovery(conn, *, limit=8,repository=None):
              AND j.last_error LIKE '%403%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(SELECT 1 FROM change_log l WHERE
                  l.entity='crm_intake_research_jobs' AND l.entity_id=j.id
                  AND l.field='official_www_403_recovery')
@@ -1718,7 +1749,7 @@ def requeue_official_oversize_recovery(conn, *, limit=8,repository=None):
     reset, promotion or draft is authorized here. Future scheduled CRM workers
     may retry ONE time under the new 1 Mi-character strict fetch ceiling.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_oversize_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -1726,7 +1757,7 @@ def requeue_official_oversize_recovery(conn, *, limit=8,repository=None):
              AND j.last_error LIKE '%official document exceeds size cap%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                SELECT 1 FROM change_log l
                WHERE l.entity='crm_intake_research_jobs'
@@ -1766,7 +1797,7 @@ def requeue_official_semantic_extraction_recovery(conn, *, limit=8,repository=No
     earlier one-time oversize recovery are eligible; never reset attempts
     or create a recipient/outbound message from this engineering change.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_semantic_extraction_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -1774,7 +1805,7 @@ def requeue_official_semantic_extraction_recovery(conn, *, limit=8,repository=No
              AND j.last_error LIKE '%official document exceeds size cap%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                SELECT 1 FROM change_log l WHERE
                  l.entity='crm_intake_research_jobs'
@@ -1818,7 +1849,7 @@ def requeue_exhausted_official_gateway_discovery(conn, *, limit=5,repository=Non
     miss a public mailbox. New strategy fetches bounded linked/sitemap HTML.
     Never infer addresses or lift contact/customer holds in the reconciler.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_exhausted_official_gateway_discovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(limit,15)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -1833,7 +1864,7 @@ def requeue_exhausted_official_gateway_discovery(conn, *, limit=5,repository=Non
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                 SELECT 1 FROM contacts ct WHERE ct.customer_id=j.customer_id
                   AND ct.email IS NOT NULL AND trim(ct.email)<>'')
@@ -1876,7 +1907,7 @@ def requeue_official_gateway_after_contact_gap(conn, *, limit=8,repository=None)
     no-email first-touch error. Do not reset attempt counters, create drafts,
     lift holds, or accept an unverified email submitted by an Agent.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_gateway_after_contact_gap_0",(MAX_ATTEMPTS-1,INTAKE.HOLD,max(1,min(int(limit),20)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -1890,7 +1921,7 @@ def requeue_official_gateway_after_contact_gap(conn, *, limit=8,repository=None)
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS (
                  SELECT 1 FROM contacts ct
                  WHERE ct.customer_id=j.customer_id
@@ -1933,7 +1964,7 @@ def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8,reposito
     Only independently fetched first-party pages qualify as new evidence.
     Preserve the entire attempt count, contact suppression and draft gates.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_deep_navigation_after_gateway_gap_0",(MAX_ATTEMPTS-1,INTAKE.HOLD,max(1,min(int(limit),20)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -1947,7 +1978,7 @@ def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8,reposito
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -1997,7 +2028,7 @@ def requeue_locale_footer_contact_gap(conn, *, limit=3,repository=None):
     emails or bypass MX/hard DNC/approval. A one-time audit marker ensures
     that a missing mailbox does not produce an infinite research loop.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_locale_footer_contact_gap_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2013,7 +2044,7 @@ def requeue_locale_footer_contact_gap(conn, *, limit=3,repository=None):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (
                SELECT 1 FROM json_each(j.result_json,'$.official_findings') f
                WHERE json_valid(f.value)
@@ -2085,7 +2116,7 @@ def requeue_rendered_locale_footer_gap(conn, *, limit=2,repository=None):
     outbound status changes; a missing browser causes an audited failed
     strategy instead of unbounded retries.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_rendered_locale_footer_gap_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2098,7 +2129,7 @@ def requeue_rendered_locale_footer_gap(conn, *, limit=2,repository=None):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                 SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_research_jobs'
@@ -2160,7 +2191,7 @@ def requeue_fake_ip_render_recovery(conn, *, limit=2,repository=None):
     the normal research counter, import an unverified address, alter exclusions
     or loop on a real private-IP/DoH failure.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_fake_ip_render_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -2174,7 +2205,7 @@ def requeue_fake_ip_render_recovery(conn, *, limit=2,repository=None):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -2226,7 +2257,7 @@ def requeue_browser_startup_timeout_recovery(conn, *, limit=2,repository=None):
     first-party evidence. The browser retry is strictly once per intake job.
     It does not change source provenance, contact verification, or send gates.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_browser_startup_timeout_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),5)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -2239,7 +2270,7 @@ def requeue_browser_startup_timeout_recovery(conn, *, limit=2,repository=None):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -2295,7 +2326,7 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3,repository=None):
     crawler now prioritizes sector pages plus precise branded AO grades.
     Neither company/channel proof nor contact verification is bypassed.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_official_sector_evidence_gap_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2307,7 +2338,7 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3,repository=None):
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND COALESCE(trim(c.domain),'')<>''
              AND json_valid(j.result_json)
              AND CAST(json_extract(
@@ -2315,9 +2346,9 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3,repository=None):
              AND EXISTS(
                  SELECT 1 FROM json_each(
                      j.result_json,'$.official_findings') f
-                 WHERE IFNULL(json_array_length(
+                 WHERE COALESCE(json_array_length(
                          f.value,'$.product_matches'),0)=0
-                   AND IFNULL(json_array_length(
+                   AND COALESCE(json_array_length(
                          f.value,'$.application_keywords'),0)=0)
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
@@ -2362,7 +2393,7 @@ def requeue_automatic_contact_refresh(conn, *, limit=3, current=None,repository=
     released. Previous attempts and every recovery decision stay auditable.
     This is a new monthly evidence-check, not a reset of the initial budget.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     current=current or _now()
     stamp=current.strftime("%Y-%m-%d %H:%M:%S")
     rows=(repository.recovery_query("requeue_automatic_contact_refresh_0",(stamp,stamp,MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(limit,10)))) if repository else conn.execute(
@@ -2389,7 +2420,7 @@ def requeue_automatic_contact_refresh(conn, *, limit=3, current=None,repository=
                       AS INTEGER)>0
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS (
                  SELECT 1 FROM contacts ct WHERE ct.customer_id=j.customer_id
                  AND ct.email IS NOT NULL AND trim(ct.email)<>''
@@ -2445,7 +2476,7 @@ def requeue_imported_mailbox_evidence(conn, *, limit=4,repository=None):
     submission; do not make that fresh clue wait 30 days. This is ONE audited
     additional official crawl, not a reset of the original research budget.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_imported_mailbox_evidence_0",(MAX_ATTEMPTS,INTAKE.HOLD,100)) if repository else conn.execute(
         """SELECT j.id AS job_id,j.customer_id,c.* FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2460,7 +2491,7 @@ def requeue_imported_mailbox_evidence(conn, *, limit=4,repository=None):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (
                  SELECT 1 FROM contacts hint
                  WHERE hint.customer_id=j.customer_id
@@ -2521,7 +2552,7 @@ def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3,repository=None):
     the prior audited targeted run. Never reset attempts, create a draft,
     lift a contact hold, or retry the same strategy indefinitely.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_imported_mailbox_sitemap_recovery_0",(MAX_ATTEMPTS+1,INTAKE.HOLD)) if repository else conn.execute(
         """SELECT j.id AS job_id,j.customer_id,c.* FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2536,7 +2567,7 @@ def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3,repository=None):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
                    AND l.entity_id=j.id
@@ -2887,7 +2918,7 @@ def requeue_invalid_research_json(conn, *, limit=3,repository=None):
     a failed first-touch category decision and zero drafted/sent messages.
     Never parse a broken fragment as proof, reset attempts, or change DNC.
     """
-    if repository is not None and repository.conn is not conn:raise ValueError("Intake recovery connection mismatch")
+    repository=_recovery_repo(conn,repository)
     rows=(repository.recovery_query("requeue_invalid_research_json_0",(RESEARCH_JSON_BUDGET-100,INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2901,7 +2932,7 @@ def requeue_invalid_research_json(conn, *, limit=3,repository=None):
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -3037,13 +3068,23 @@ def _prepare_due(conn,current,*,repository=None):
         # this would make due_at > captured 'current' and starve every cycle.
         stamp=current.strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
-            """UPDATE crm_intake_research_jobs SET due_at=?,updated_at=?
-               WHERE status='retry' AND due_at > ?
-                 AND due_at >
-                   (SELECT datetime(i.created_at,'+30 minutes')
-                    FROM crm_customer_intake i WHERE i.id=intake_id)
-                 AND (SELECT datetime(i.created_at,'+30 minutes')
-                      FROM crm_customer_intake i WHERE i.id=intake_id)<=?""",
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""UPDATE crm_intake_research_jobs SET due_at=?,updated_at=?
+                   WHERE status='retry' AND due_at > ?
+                     AND due_at >
+                       (SELECT datetime(i.created_at,'+30 minutes')
+                        FROM crm_customer_intake i WHERE i.id=intake_id)
+                     AND (SELECT datetime(i.created_at,'+30 minutes')
+                          FROM crm_customer_intake i WHERE i.id=intake_id)<=?""",
+                pg="""UPDATE crm_intake_research_jobs SET due_at=%s,updated_at=%s
+                   WHERE status='retry' AND due_at > %s
+                     AND due_at >
+                       (SELECT to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS')
+                        FROM crm_customer_intake i WHERE i.id=intake_id)
+                     AND (SELECT to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS')
+                          FROM crm_customer_intake i WHERE i.id=intake_id)<=%s""",
+            ),
             (stamp,now_str(),stamp,stamp)
         )
     return stamp,enqueue(conn,due_at=stamp,repository=repository)

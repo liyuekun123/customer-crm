@@ -33,9 +33,8 @@ DDL = """CREATE TABLE IF NOT EXISTS prospect_held_contact_cache_recoveries(
 
 
 def _has_table(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_held_contact_cache_recoveries'"
-    ).fetchone())
+    from database_access import table_exists
+    return table_exists(conn,"prospect_held_contact_cache_recoveries")
 
 
 def _host(value):

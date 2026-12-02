@@ -94,7 +94,9 @@ V3_UPSERT=(V3_INSERT+"("+",".join(["?"]*14)+")"+V3_UPDATE,V3_INSERT+"("+",".join
 
 
 class ProspectScoreRepository:
-    def __init__(self,conn,*,dialect):
+    def __init__(self,conn,*,dialect=None):
+        from database_access import db_dialect
+        dialect=dialect or db_dialect(conn)
         if dialect not in ("sqlite","postgresql"):raise ValueError("Invalid prospect score dialect")
         self.conn=conn
         self.index=int(dialect=="postgresql")

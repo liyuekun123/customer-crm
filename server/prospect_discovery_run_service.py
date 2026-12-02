@@ -2918,10 +2918,23 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
 
                 for match in _specific_product_matches(match_rows):
                     mt = match.get("match_type")
+                    from database_access import sql_for
                     conn.execute(
-                        """INSERT OR REPLACE INTO prospect_product_matches
-                           (id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at)
-                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        sql_for(
+                            conn,
+                            sqlite="""INSERT OR REPLACE INTO prospect_product_matches
+                               (id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at)
+                               VALUES(?,?,?,?,?,?,?,?,?)""",
+                            pg="""INSERT INTO prospect_product_matches
+                               (id,candidate_id,product_code,match_type,match_score,reason,evidence_count,created_at,updated_at)
+                               VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                               ON CONFLICT (candidate_id, product_code) DO UPDATE SET
+                                 match_type=excluded.match_type,
+                                 match_score=excluded.match_score,
+                                 reason=excluded.reason,
+                                 evidence_count=excluded.evidence_count,
+                                 updated_at=excluded.updated_at""",
+                        ),
                         (
                             match_gen.next(), cid, match["product_code"], mt,
                             int(match.get("match_score") or 0), match.get("reason") or "",

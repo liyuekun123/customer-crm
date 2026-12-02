@@ -14,7 +14,8 @@ def addresses(row):
     return list(dict.fromkeys(a.lower() for _,a in getaddresses([str(row.get("to_addr") or "")]) if a))
 
 def available(conn):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone())
+    from database_access import table_exists
+    return table_exists(conn,"crm_qev_verifications")
 
 def errors(conn,row,*,require_missing=False,repository=None):
     from approval_evidence_repository import EvidenceRepository

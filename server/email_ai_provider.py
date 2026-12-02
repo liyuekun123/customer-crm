@@ -1367,11 +1367,10 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
 def recent_provider_call_audits(limit: int = 30) -> list[dict[str, Any]]:
     try:
         import db as CRM_DB
+        import database_access as DB_ACCESS
         conn = CRM_DB.get_conn()
         try:
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_call_audit'"
-            ).fetchone():
+            if not DB_ACCESS.table_exists(conn, "provider_call_audit"):
                 return []
             return _recent_provider_audits(conn,limit)
         finally:

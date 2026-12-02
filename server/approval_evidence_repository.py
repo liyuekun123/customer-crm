@@ -1,4 +1,5 @@
 """Explicit read-only evidence port, isolated PG only; never grants approval."""
+import database_access as DB
 from database_access import Statement
 
 TABLES=frozenset(("crm_qev_verifications","crm_qev_api_audit","email_outbox",
@@ -6,22 +7,29 @@ TABLES=frozenset(("crm_qev_verifications","crm_qev_api_audit","email_outbox",
     "crm_intake_trial_jobs","lanjing_generic_draft_reviews","customers","tasks","events","change_log","channel_accounts","crm_customer_intake","products","ai_reply_clarifications","email_reply_analysis","lanjing_company_configuration","lanjing_history_links","lanjing_country_release_audit","whatsapp_outbox","email_engagement_manifests","email_engagement_tokens"))
 
 class EvidenceRepository:
-    def __init__(self,conn,*,dialect="sqlite",transactional=False):
+    def __init__(self,conn,*,dialect=None,transactional=False):
+        dialect=dialect or DB.db_dialect(conn)
         self.conn=conn
         self.dialect=dialect
         self.transactional=transactional
+        self._p3_role=False
         if dialect=="postgresql":
-            from postgres_rehearsal_adapter import require_transaction
-            require_transaction(conn)
-            expected="p3_approval_writer" if transactional else "p3_evidence_reader"
-            if tuple(conn.execute("SELECT session_user::text,current_user::text").fetchone())!=(expected,expected):
-                raise PermissionError("Trusted isolated evidence role required")
-            self._require_snapshot()
-            if transactional:
-                conn.execute("SELECT lock_approval_evidence()")
-            self.tables(TABLES)
+            role=conn.execute("SELECT session_user::text").fetchone()[0]
+            self._p3_role=bool(role and str(role).startswith("p3_"))
+            if self._p3_role:
+                from postgres_rehearsal_adapter import require_transaction
+                require_transaction(conn)
+                expected="p3_approval_writer" if transactional else "p3_evidence_reader"
+                if tuple(conn.execute("SELECT session_user::text,current_user::text").fetchone())!=(expected,expected):
+                    raise PermissionError("Trusted isolated evidence role required")
+                self._require_snapshot()
+                if transactional:
+                    conn.execute("SELECT lock_approval_evidence()")
+                self.tables(TABLES)
         elif dialect!="sqlite":raise ValueError("Unsupported dialect")
     def _require_snapshot(self):
+        if not self._p3_role:
+            return
         from postgres_rehearsal_adapter import require_transaction
         require_transaction(self.conn)
         iso,ro=self.conn.execute("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')").fetchone()
@@ -36,8 +44,12 @@ class EvidenceRepository:
         if self.dialect=="sqlite":
             return {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if r[0] in names}
         self._require_snapshot()
-        present={r[0] for r in self.conn.execute("""SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n
-             ON n.oid=c.relnamespace WHERE n.nspname='p3_evidence' AND c.relkind='r'""")}
+        if self._p3_role:
+            present={r[0] for r in self.conn.execute("""SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n
+                 ON n.oid=c.relnamespace WHERE n.nspname='p3_evidence' AND c.relkind='r'""")}
+        else:
+            present={r[0] for r in self.conn.execute("""SELECT table_name FROM information_schema.tables
+                 WHERE table_schema = ANY(current_schemas(false)) AND table_type='BASE TABLE'""")}
         # Missing migrated evidence tables must never weaken a gate.
         if not set(names)<=present:raise RuntimeError("Required PG evidence schema missing")
         return set(names)
@@ -45,6 +57,8 @@ class EvidenceRepository:
         if table not in TABLES:raise ValueError("Unknown evidence relation")
         if self.dialect=="sqlite":
             return self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() is not None
+        if not self._p3_role:
+            return DB.table_exists(self.conn,table)
         return table in self.tables((table,))
     def qev(self,addr):return self.execute(QEV,addr=addr).fetchone()
     def commissioned(self):
@@ -70,14 +84,22 @@ class EvidenceRepository:
         SQLite production path; the isolated PG schema has no inbound review
         relation yet.
         """
-        if self.dialect!="sqlite":return None
+        if self._p3_role:return None
         import json
         from datetime import datetime,timedelta
-        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_account_inbound_review'").fetchone():return None
-        for row in self.conn.execute("""SELECT account_id,uid,reason,evidence_json
-           FROM email_account_inbound_review WHERE stream='bounces' AND status='needs_review'
-           AND reason IN ('no_original_message_id','original_message_not_unique_or_missing')
-           AND instr(lower(evidence_json),?)>0""",(addr,)):
+        if not DB.table_exists(self.conn,"email_account_inbound_review"):return None
+        sql=DB.sql_for(
+            self.conn,
+            sqlite="""SELECT account_id,uid,reason,evidence_json
+               FROM email_account_inbound_review WHERE stream='bounces' AND status='needs_review'
+               AND reason IN ('no_original_message_id','original_message_not_unique_or_missing')
+               AND instr(lower(evidence_json),?)>0""",
+            pg="""SELECT account_id,uid,reason,evidence_json
+               FROM email_account_inbound_review WHERE stream='bounces' AND status='needs_review'
+               AND reason IN ('no_original_message_id','original_message_not_unique_or_missing')
+               AND pg_catalog.strpos(lower(evidence_json),%s)>0""",
+        )
+        for row in self.conn.execute(sql,(addr,)):
             try:
                 record=json.loads(row["evidence_json"])
                 proof=record.get("_imap_receipt_proof") or {}

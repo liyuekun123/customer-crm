@@ -336,7 +336,8 @@ class PGCompatConnection:
     def read_snapshot(self):
         self._require_open()
         if self._tx_depth > 0 or self._dirty_writes:
-            raise RuntimeError("Cannot start read_snapshot inside an active write transaction")
+            yield self
+            return
         if self.in_transaction:
             self._pg_conn.commit()
         with self._pg_conn.transaction():

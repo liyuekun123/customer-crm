@@ -146,7 +146,7 @@ def _customer_eligible(conn, contact: dict, customer: dict, legacy_id: str) -> b
     if conn.execute(
         """SELECT 1 FROM contacts ct JOIN customers c ON c.id=ct.customer_id
            WHERE lower(trim(ct.email))=lower(trim(?))
-             AND ct.customer_id<>? AND IFNULL(c.merged_into,'')=''
+             AND ct.customer_id<>? AND COALESCE(c.merged_into,'')=''
            LIMIT 1""",(contact.get("email"),customer["id"])
     ).fetchone():return False
     return True
@@ -177,7 +177,7 @@ def _rows(conn, *, unverified: bool, limit: int) -> list[tuple]:
              AND ct.email IS NOT NULL AND trim(ct.email)<>''
              AND """+allowed_sources+"""
              AND cu.status='待开发' AND cu.excluded=0
-             AND IFNULL(cu.merged_into,'')=''
+             AND COALESCE(cu.merged_into,'')=''
            ORDER BY CASE WHEN lower(cu.customer_type) LIKE '%masterbatch%'
                   OR cu.customer_type LIKE '%母粒%' THEN 0 ELSE 1 END,
                     cu.id, CASE WHEN ct.role_class='采购' THEN 0 WHEN ct.role_class='R&D' THEN 1 ELSE 2 END, ct.is_primary DESC, ct.id
@@ -211,7 +211,7 @@ def preview_backfill(conn, *, limit=150) -> dict:
     source_rows=conn.execute(
         """SELECT DISTINCT c.id FROM customers c JOIN contacts ct
              ON ct.customer_id=c.id
-            WHERE c.excluded=0 AND IFNULL(c.merged_into,'')=''
+            WHERE c.excluded=0 AND COALESCE(c.merged_into,'')=''
               AND c.status='待开发' AND ct.verify_result='通过'
               AND ct.email_mx=1 AND ct.verified_at IS NOT NULL
               AND ct.is_do_not_send=0
@@ -223,8 +223,8 @@ def preview_backfill(conn, *, limit=150) -> dict:
             ORDER BY c.id LIMIT ?""",(max(1,min(int(limit),500)),)).fetchall()
     # Bootstrap/synthetic databases can lack the optional legacy link table.
     # No established owner/history -> no qualified first touch.
-    has_links=bool(conn.execute("SELECT 1 FROM sqlite_master WHERE "
-                 "type='table' AND name='lanjing_history_links'").fetchone())
+    from database_access import table_exists
+    has_links=table_exists(conn,"lanjing_history_links")
     eligible_pairs=(
         _rows(conn,unverified=False,limit=max(1,min(int(limit),500)))
         if source_rows and has_links else set())
@@ -239,8 +239,7 @@ def preview_backfill(conn, *, limit=150) -> dict:
         from lanjing_retained_ai_fit_service import grounded_evidence
         revision=SKILLS.source_revision(AIP.LBC.SKILL_PATHS)
         model=AIP.current_model()
-        stored=bool(conn.execute("SELECT 1 FROM sqlite_master WHERE "
-                "type='table' AND name='provider_copy_yield'").fetchone())
+        stored=table_exists(conn,"provider_copy_yield")
         for contact,company in eligible_pairs:
             try:
                 checked,history=FIRST._facts(
@@ -295,9 +294,7 @@ def preview_backfill(conn, *, limit=150) -> dict:
             prior=conn.execute(
                 "SELECT evidence_hash,decision,provider_status FROM "
                 "lanjing_retained_ai_fit_audit WHERE customer_id=?",
-                (cid,)).fetchone() if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='lanjing_retained_ai_fit_audit'").fetchone() else None
+                (cid,)).fetchone() if table_exists(conn,"lanjing_retained_ai_fit_audit") else None
             pages=_official_pages(conn,company)
             if not prior:
                 key="no_buyer_fit_review"

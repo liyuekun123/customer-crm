@@ -73,7 +73,7 @@ def preview(conn, *, owner_user_id: str | None = None, limit: int = 10) -> dict:
                   c.name,c.domain,c.country,c.owner_user_id
            FROM tasks t JOIN customers c ON c.id=t.customer_id
            WHERE c.source_primary='Prospect Discovery' AND c.excluded=0
-             AND IFNULL(c.merged_into,'')='' AND t.status='open'
+             AND COALESCE(c.merged_into,'')='' AND t.status='open'
              AND t.task_type=?
              AND t.action LIKE ?
              AND COALESCE(t.attempt_index,0)<?
@@ -371,7 +371,7 @@ def reconcile_saved_evidence(conn, *, owner_user_id: str,
            FROM tasks t JOIN customers c ON c.id=t.customer_id
            WHERE t.task_type=? AND t.status='open'
              AND c.owner_user_id=? AND c.source_primary='Prospect Discovery'
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND COALESCE(t.attempt_index,0)>=1
              AND t.processing_state IN ('research_review','research_retry_due',
                                         'needs_human')""" + cohort_sql +
@@ -478,7 +478,7 @@ def reconcile_replayed_review_gaps(conn, *, owner_user_id: str,
              AND t.processing_state='research_review'
              AND c.source_primary='Prospect Discovery'
              AND c.owner_user_id=? AND c.excluded=0
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND t.note LIKE '%saved_evidence_replay_v2%'""" + cohort_sql +
         """ ORDER BY t.id LIMIT 30""",
         (TASK_TYPE,owner_user_id,*cohort),
@@ -674,7 +674,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                       processing_state IN ('research_due','research_retry_due'))
                      AND COALESCE(attempt_index,0)=?
                      AND EXISTS(SELECT 1 FROM customers c WHERE c.id=tasks.customer_id
-                       AND c.owner_user_id=? AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+                       AND c.owner_user_id=? AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
                        AND c.source_primary='Prospect Discovery')""",
                 (now_str(), item['task_id'],int(item.get('attempt_index') or 0),owner_user_id),
             ).rowcount

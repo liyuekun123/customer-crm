@@ -141,12 +141,25 @@ def reconcile(conn, *, dry_run=False):
         if dry_run:
             continue
         now=now_str()
-        n=conn.execute("""UPDATE crm_intake_trial_jobs SET stage=?,
-            outbox_id=NULL,next_attempt_at=?,last_error=?,
-            updated_at=? WHERE customer_id=? AND stage='awaiting_approval'
-            AND (outbox_id=? OR outbox_id=(
-                SELECT json_extract(ai_metadata_json,'$.supersedes_email_id')
-                FROM email_outbox WHERE id=?))""",
+        from database_access import sql_for
+        sql = sql_for(
+            conn,
+            sqlite="""UPDATE crm_intake_trial_jobs SET stage=?,
+                outbox_id=NULL,next_attempt_at=?,last_error=?,
+                updated_at=? WHERE customer_id=? AND stage='awaiting_approval'
+                AND (outbox_id=? OR outbox_id=(
+                    SELECT json_extract(ai_metadata_json,'$.supersedes_email_id')
+                    FROM email_outbox WHERE id=?))""",
+            pg="""UPDATE crm_intake_trial_jobs SET stage=%s,
+                outbox_id=NULL,next_attempt_at=%s,last_error=%s,
+                updated_at=%s WHERE customer_id=%s AND stage='awaiting_approval'
+                AND (outbox_id=%s OR outbox_id=(
+                    SELECT CASE WHEN ai_metadata_json ~ '^\\s*\\{'
+                                THEN CAST(ai_metadata_json AS jsonb)->>'supersedes_email_id'
+                           END
+                    FROM email_outbox WHERE id=%s))""",
+        )
+        n=conn.execute(sql,
             (STAGE,now,"business_scope_requires_new_provider_review",
              now,cid,source_id,source_id)).rowcount
         if n!=1:

@@ -35,11 +35,14 @@ ACCOUNTS=Statement("""SELECT a.id FROM channel_accounts a JOIN user_channel_bind
  ("uid","channel"))
 
 class IdentityRepository:
-    def __init__(self,conn,*,dialect="sqlite"):
+    def __init__(self,conn,*,dialect=None):
+        from database_access import db_dialect
+        dialect=dialect or db_dialect(conn)
         self.conn=conn;self.dialect=dialect
         if dialect=="postgresql":
-            from postgres_rehearsal_adapter import require_transaction
-            require_transaction(conn)
+            if not hasattr(conn,"begin_write"):
+                from postgres_rehearsal_adapter import require_transaction
+                require_transaction(conn)
         elif dialect!="sqlite":raise ValueError("Unsupported dialect")
     def execute(self,statement,**values):
         sql,args=statement.bind(values,dialect=self.dialect)

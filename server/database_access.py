@@ -5,6 +5,7 @@ PostgreSQL templates below are review candidates for the isolated P2-3
 adapter, not a runnable PostgreSQL backend. SQLite transaction and row
 semantics are preserved by the active implementation.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -144,13 +145,27 @@ def reserve_approval_write(conn):
     if not conn.in_transaction:SQLITE.begin_write(conn)
 
 
+@contextmanager
 def begin_write(conn):
     if db_dialect(conn)=="postgresql":
         if hasattr(conn,"begin_write"):
-            return conn.begin_write()
+            with conn.begin_write():
+                yield conn
+            return
         from postgres_runtime_pool import _transaction_on
-        return _transaction_on(conn,read_only=False)
-    return SQLITE.begin_write(conn)
+        with _transaction_on(conn,read_only=False):
+            yield conn
+        return
+    if conn.in_transaction:
+        yield conn
+        return
+    SQLITE.begin_write(conn)
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def read_snapshot(conn):

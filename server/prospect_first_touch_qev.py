@@ -29,7 +29,8 @@ def active(task):
     return d if last and last[-1].startswith(PREFIX) and d and d.get('state') in {'waiting','review','alternative'} else None
 
 def table(conn,name):
-    return bool(conn.execute('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?',(name,)).fetchone())
+    from database_access import table_exists
+    return table_exists(conn,name)
 
 def _record(conn,t,d,state,reason,*,repository=None):
     prev=dependency(t)
@@ -49,7 +50,9 @@ def _record(conn,t,d,state,reason,*,repository=None):
         # waiting, not user-owned manual work. Review is explicit uncertainty.
         sql="processing_state=?,kind='waiting',is_send=0,requires_approval=1,worker_state='pending',next_worker_at=NULL"
         args=('needs_human' if state=='review' else 'deferred',)
-    changed=conn.execute(f"UPDATE tasks SET {sql},note=COALESCE(note,'')||char(10)||?,updated_at=? WHERE id=? AND status='open' AND note=? AND processing_state=? AND is_send=?",(*args,PREFIX+json.dumps(payload,ensure_ascii=False,sort_keys=True),stamp,t['id'],t['note'],t['processing_state'],t['is_send'])).rowcount
+    from database_access import sql_for
+    nl = sql_for(conn, sqlite="char(10)", pg="chr(10)")
+    changed=conn.execute(f"UPDATE tasks SET {sql},note=COALESCE(note,'')||{nl}||?,updated_at=? WHERE id=? AND status='open' AND note=? AND processing_state=? AND is_send=?",(*args,PREFIX+json.dumps(payload,ensure_ascii=False,sort_keys=True),stamp,t['id'],t['note'],t['processing_state'],t['is_send'])).rowcount
     if changed:SV.log_change(conn,'tasks',t['id'],'qev_dependency',prev,payload,reason=reason,actor=ACTOR,evidence=payload)
     return bool(changed)
 
@@ -81,7 +84,10 @@ def _legacy(conn,t,c,*,repository=None):
     d={'contact_id':ct['id'],'email':Q.normalize(ct['email']),'owner':c['owner_user_id'],'addresses':[Q.normalize(ct['email'])]}
     if not _record(conn,t,d,'waiting' if reason in WAIT else 'review',reason,repository=repository):return None
     if repository:repository.close_human(h,'QEV dependency transferred to '+t['id'])
-    else:conn.execute("UPDATE tasks SET status='closed',processing_state='done',done_at=?,updated_at=?,note=note||char(10)||? WHERE id=? AND status='open'",(now_str(),now_str(),'QEV dependency transferred to '+t['id'],h['id']))
+    else:
+        from database_access import sql_for
+        nl = sql_for(conn, sqlite="char(10)", pg="chr(10)")
+        conn.execute(f"UPDATE tasks SET status='closed',processing_state='done',done_at=?,updated_at=?,note=note||{nl}||? WHERE id=? AND status='open'",(now_str(),now_str(),'QEV dependency transferred to '+t['id'],h['id']))
     return d
 
 def reconcile(conn,limit=30,*,repository=None):
@@ -176,9 +182,19 @@ def reconcile(conn,limit=30,*,repository=None):
                 stamp=now_str()
                 if repository:repository.request_research(c['id'],R.VERSION,stamp)
                 else:
+                    from database_access import sql_for
                     R.ensure_schema(conn)
-                    conn.execute("""INSERT OR IGNORE INTO crm_procurement_research(customer_id,version,status,next_due_at,created_at,updated_at)
-                    VALUES(?,?,'deferred',?,?,?)""",(c['id'],R.VERSION,stamp,stamp,stamp))
+                    conn.execute(
+                        sql_for(
+                            conn,
+                            sqlite="""INSERT OR IGNORE INTO crm_procurement_research(customer_id,version,status,next_due_at,created_at,updated_at)
+                            VALUES(?,?,'deferred',?,?,?)""",
+                            pg="""INSERT INTO crm_procurement_research(customer_id,version,status,next_due_at,created_at,updated_at)
+                            VALUES(%s,%s,'deferred',%s,%s,%s)
+                            ON CONFLICT (customer_id) DO NOTHING""",
+                        ),
+                        (c['id'],R.VERSION,stamp,stamp,stamp),
+                    )
                     conn.execute("""UPDATE crm_procurement_research SET status='deferred',next_due_at=?,updated_at=?
                     WHERE customer_id=? AND status IN ('done','done_no_buyer')""",(stamp,stamp,c['id']))
                 d={**d,'alternative_requested':True}

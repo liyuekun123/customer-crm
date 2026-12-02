@@ -43,8 +43,20 @@ def audit_scope(pool):
 
 def persist(meta,*,status,error=None):
     pool=_POOL.get()
-    if pool is None:raise RuntimeError("Explicit PostgreSQL Provider audit scope required")
     from email_ai_provider import _write_provider_audit
+    if pool is None:
+        from postgres_config import postgres_config
+        if postgres_config(require=False) is None:
+            raise RuntimeError("Explicit PostgreSQL Provider audit scope required")
+        import database_access as DB_ACCESS
+        from database_runtime_factory import open_pg_connection
+        conn=open_pg_connection()
+        try:
+            with DB_ACCESS.begin_write(conn):
+                _write_provider_audit(conn,meta,status=status,error=error,repository=ProviderAuditRepository(conn,dialect="postgresql"))
+            return True
+        finally:
+            conn.close()
     with pool.transaction() as c:
         _check(c,read_only=False)
         _write_provider_audit(c,meta,status=status,error=error,repository=ProviderAuditRepository(c,dialect="postgresql"))

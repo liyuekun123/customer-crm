@@ -300,13 +300,14 @@ QUERIES.update({
 
 
 class PromotionRepository(ProspectScoreRepository):
-    def __init__(self,conn,*,dialect,id_allocator=None):
-        super().__init__(conn,dialect=dialect)
+    def __init__(self,conn,*,dialect=None,id_allocator=None):
+        from database_access import db_dialect
+        super().__init__(conn,dialect=dialect or db_dialect(conn))
         self.id_allocator=id_allocator
 
     def idgen(self,table,prefix):
         from db import IdGen
-        if not self.index:return IdGen(self.conn,table,prefix)
+        if not self.index or hasattr(self.conn,"begin_write"):return IdGen(self.conn,table,prefix)
         if self.id_allocator is None:raise ValueError("PostgreSQL ID allocator required")
         return _AllocatedId(self.id_allocator,table,prefix)
 

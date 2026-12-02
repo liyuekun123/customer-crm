@@ -295,13 +295,23 @@ def build_dashboard(conn, *, source_health_model=None) -> dict:
         )
     }
     source_ids = tuple(registry)
+    from database_access import sql_for
     raw_runs = [
         dict(row) for row in conn.execute(
-            """SELECT id,country_scope,product_scope,started_at,completed_at,status,progress_json
-               FROM discovery_runs
-               WHERE json_valid(progress_json)
-                 AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL
-               ORDER BY COALESCE(completed_at,started_at),id"""
+            sql_for(
+                conn,
+                sqlite="""SELECT id,country_scope,product_scope,started_at,completed_at,status,progress_json
+                   FROM discovery_runs
+                   WHERE json_valid(progress_json)
+                     AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL
+                   ORDER BY COALESCE(completed_at,started_at),id""",
+                pg="""SELECT id,country_scope,product_scope,started_at,completed_at,status,progress_json
+                   FROM discovery_runs
+                   WHERE pg_input_is_valid(progress_json,'jsonb')
+                     AND (progress_json::jsonb->'source_pilot_stats') IS NOT NULL
+                     AND jsonb_typeof(progress_json::jsonb->'source_pilot_stats')<>'null'
+                   ORDER BY COALESCE(completed_at,started_at),id""",
+            )
         )
     ]
     # SLO-04 Daily Acquisition runs count only when they actually consumed

@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import database_access as DB_ACCESS
+
 VERSION = "qev-bounded-technical-retry-v5"
 ENDPOINT = "https://api.quickemailverification.com/v1/verify"
 KEY_ENV = "CRM_QEV_API_KEY"
@@ -139,6 +141,8 @@ def required():
 
 
 def ensure_schema(conn):
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS crm_qev_verifications(
         email TEXT PRIMARY KEY COLLATE NOCASE,
         status TEXT NOT NULL,
@@ -589,6 +593,32 @@ def require_provider_context(task_name, context):
     # work item and misclassify a deterministic QEV wait as WriterError.
     # Preflight queues independently; this boundary verifies a committed,
     # exact-address verdict using a read-only connection.
+    from database_engine_config import selected_engine
+    try:
+        engine = selected_engine()
+    except RuntimeError:
+        raise VerificationBlocked("qev_provider_database_unavailable") from None
+    if engine == "postgresql":
+        try:
+            from database_runtime_factory import open_pg_connection
+            conn = open_pg_connection()
+        except Exception:
+            raise VerificationBlocked("qev_provider_database_unavailable") from None
+        try:
+            with DB_ACCESS.read_snapshot(conn):
+                _require_committed_recipient(
+                    conn,
+                    recipient,
+                    customer_id=customer.get("id") or data.get("customer_id"),
+                    contact_id=person.get("id") or data.get("contact_id"),
+                )
+        except VerificationBlocked:
+            raise
+        except Exception:
+            raise VerificationBlocked("qev_provider_database_unavailable") from None
+        finally:
+            conn.close()
+        return
     from database_engine_config import require_legacy_sqlite
     try:require_legacy_sqlite()
     except RuntimeError:
@@ -673,7 +703,7 @@ def status_snapshot(conn):
     ensure_schema(conn)
     core=_verification_statistics(conn)
     from qev_delivery_policy import outcome_stats
-    has_mail=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_outbox'").fetchone()
+    has_mail=DB_ACCESS.table_exists(conn,"email_outbox")
     comparison=outcome_stats(conn) if has_mail else {}
     return {**core,"delivery_comparison":comparison}
 

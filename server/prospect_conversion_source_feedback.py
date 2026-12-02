@@ -49,7 +49,8 @@ def _first_touch_outcomes(conn):
     awaiting_approval state. Count each customer once across re-generated drafts.
     Legacy schemas in isolated tests may not have newer metadata columns.
     """
-    columns = {r[1] for r in conn.execute("PRAGMA table_info(email_outbox)")}
+    from database_access import table_columns
+    columns = table_columns(conn, "email_outbox")
     fields = ["customer_id", "status"]
     if "approval_status" in columns:
         fields.append("approval_status")

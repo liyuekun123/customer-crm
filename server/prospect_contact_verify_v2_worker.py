@@ -42,7 +42,7 @@ def preview(conn, *, owner_user_id: str, limit: int = 5) -> dict:
             AND parent.task_type='prospect_business_research_v2'
             AND parent.customer_id=t.customer_id
             AND c.owner_user_id=? AND c.source_primary='Prospect Discovery'
-            AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+            AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
             AND t.processing_state IN ('contact_due','contact_retry_due')
             AND COALESCE(t.attempt_index,0)<?
             AND (t.due_date IS NULL OR t.due_date<=?)"""+cohort_clause+

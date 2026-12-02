@@ -29,6 +29,7 @@ import lanjing_historical_referral_intelligence as REFERRAL
 import luoke_business_context as LBC
 import services as SV
 from db import IdGen,get_conn,now_str
+import database_access as DB_ACCESS
 
 VERSION = "lanjing-intake-timeboxed-first-touch-v1"
 COPY_RECOVERY_VERSION = "official_gateway_inquiry_v2"
@@ -74,7 +75,7 @@ def _entry(conn, cid, *, manually_authorized=False,repository=None):
              ON i.customer_id=c.id AND i.status='created_hold'
            WHERE c.id=? AND {status_sql}
              AND c.source_primary='Customer Intake'
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY i.created_at LIMIT 1""",values
     ).fetchone()
     return dict(r) if r else None
@@ -336,11 +337,11 @@ def normalize_original_contacts(conn,cid,*,normalized_ids=None,repository=None):
         if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
         if c.get('verify_result')=='通过' and c.get('email_mx')==1 and c.get('verified_at'):
             if c.get('source')==lead['source']:continue
-            changed=repository.update_original_contact(c,cid,lead["source"],CARD_PENDING_NOTE,verified=True) if repository else conn.execute("UPDATE contacts SET source=? WHERE id=? AND customer_id=? AND is_do_not_send=0 AND IFNULL(source,'')=?",(lead['source'],c['id'],cid,c.get('source') or '')).rowcount
+            changed=repository.update_original_contact(c,cid,lead["source"],CARD_PENDING_NOTE,verified=True) if repository else conn.execute("UPDATE contacts SET source=? WHERE id=? AND customer_id=? AND is_do_not_send=0 AND COALESCE(source,'')=?",(lead['source'],c['id'],cid,c.get('source') or '')).rowcount
         else:
             if c.get('source')==lead['source'] and c.get('verify_note')==CARD_PENDING_NOTE:continue
             changed=repository.update_original_contact(c,cid,lead["source"],CARD_PENDING_NOTE,verified=False) if repository else conn.execute("""UPDATE contacts SET source=?,verify_result='待核验',verify_note=?
-                WHERE id=? AND customer_id=? AND is_do_not_send=0 AND IFNULL(source,'')=? AND IFNULL(verify_result,'') IN ('','待核验','通过')""",(lead['source'],CARD_PENDING_NOTE,c['id'],cid,c.get('source') or '')).rowcount
+                WHERE id=? AND customer_id=? AND is_do_not_send=0 AND COALESCE(source,'')=? AND COALESCE(verify_result,'') IN ('','待核验','通过')""",(lead['source'],CARD_PENDING_NOTE,c['id'],cid,c.get('source') or '')).rowcount
         if changed:
             SV.log_change(conn,"contacts",c['id'],"source",c.get('source'),lead['source'],reason="Exact original supplied contact; independent verification required",actor="lanjing_intake_trial_worker",write_row=repository.original_contact_audit if repository else None)
             n+=1
@@ -434,7 +435,7 @@ def reconcile_card_prefixed_seller_grade_gate_once(conn, *, limit=4):
                  'draft_approval_gate:首封产品 % 未通过当前独立官方应用证据复核%'
              AND c.status='待背调' AND c.excluded=1
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                SELECT 1 FROM change_log l
                WHERE l.entity='crm_intake_trial_jobs'
@@ -509,9 +510,7 @@ def reconcile_card_only_false_demand_copy_once(conn,*,limit=4):
     independently passed MX. Fresh Provider prompt must be buyer-neutral;
     the central unsupported-demand/other actual safety gates stay unchanged.
     """
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='provider_copy_yield' "
-        "AND type='table'").fetchone():
+    if not DB_ACCESS.table_exists(conn,"provider_copy_yield"):
         return []
     rows=conn.execute(
         """SELECT t.customer_id
@@ -527,7 +526,7 @@ def reconcile_card_only_false_demand_copy_once(conn,*,limit=4):
              AND p.reason='asserted_unverified_customer_demand'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                SELECT 1 FROM change_log l
                WHERE l.entity='crm_intake_trial_jobs'
@@ -606,7 +605,7 @@ def reconcile_retired_v3_copy_failures(conn,*,limit=2,apply=False):
     The normal orchestrator is the only caller allowed to set apply=True.
     """
     import provider_efficiency_guard as COPY_GUARD
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='provider_copy_yield'").fetchone():
+    if not DB_ACCESS.table_exists(conn,"provider_copy_yield"):
         return {"eligible":0,"requeued":0,"reason":"no_copy_ledger"}
     sql="""SELECT t.customer_id,p.reason,p.guard_version
            FROM crm_intake_trial_jobs t JOIN customers c ON c.id=t.customer_id
@@ -618,7 +617,7 @@ def reconcile_retired_v3_copy_failures(conn,*,limit=2,apply=False):
              AND p.guard_version<>?
              AND c.source_primary='Customer Intake'
              AND c.status='待背调' AND c.excluded=1
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_trial_jobs' AND l.entity_id=c.id
                   AND l.field=?)
@@ -737,7 +736,7 @@ def reconcile_card_phone_new_verified_company_evidence(conn,*,limit=25):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
            ORDER BY t.updated_at,t.customer_id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),75)))
     ).fetchall()
@@ -796,7 +795,7 @@ def reconcile_card_phone_leads(conn,*,limit=20):
                   'evidence_insufficient_no_domain')
              AND c.source_primary='Customer Intake'
              AND c.excluded=1 AND c.status='待背调'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND (t.stage!='needs_human'
                   OR t.last_error='company_category_not_established')
              AND EXISTS (
@@ -900,7 +899,7 @@ def reconcile_card_first_touch(conn,*,limit=16):
                   'auto_deferred_no_contact','evidence_insufficient_no_contact')
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND (t.stage!='needs_human'
                   OR t.last_error='company_category_not_established')
              AND NOT EXISTS(
@@ -983,7 +982,7 @@ def reconcile_card_first_touch(conn,*,limit=16):
                        verify_note=?,is_do_not_send=0
                        WHERE id=? AND customer_id=?
                          AND is_do_not_send IN (0,1)
-                         AND IFNULL(trim(source),'')=''
+                         AND COALESCE(trim(source),'')=''
                          AND (verify_result IS NULL OR verify_result=''
                               OR verify_result='待核验')""",
                     (lead["source"],CARD_PENDING_NOTE,existing["id"],cid)
@@ -1052,7 +1051,7 @@ def reconcile_card_person_for_existing_sales_review(conn,*,limit=6):
          FROM email_outbox m JOIN customers a ON a.id=m.customer_id
          JOIN crm_intake_trial_jobs t ON t.customer_id=m.customer_id
          WHERE a.source_primary='Customer Intake' AND a.excluded=0
-           AND IFNULL(a.merged_into,'')=''
+           AND COALESCE(a.merged_into,'')=''
            AND t.stage='awaiting_approval' AND t.outbox_id=m.id
            AND m.status='awaiting_approval'
            AND m.approval_status='awaiting_approval'
@@ -1105,16 +1104,16 @@ def reconcile_card_person_for_existing_sales_review(conn,*,limit=6):
             if not hold:
                 continue
             if conn.execute("""SELECT 1 FROM events
-                 WHERE lower(trim(IFNULL(bounce_addr,'')))=? LIMIT 1""",
+                 WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1""",
                  (lead["email"],)).fetchone():
                 continue
             stamp=now_str()
             changed=conn.execute("""UPDATE contacts
                 SET source=?,verify_result='待核验',verify_note=?,
                     is_do_not_send=0,verified_at=NULL,email_mx=NULL
-                WHERE id=? AND customer_id=? AND IFNULL(trim(source),'')=''
+                WHERE id=? AND customer_id=? AND COALESCE(trim(source),'')=''
                   AND is_do_not_send=1 AND email_status='unverified'
-                  AND IFNULL(verify_result,'') IN ('','待核验')""",
+                  AND COALESCE(verify_result,'') IN ('','待核验')""",
                 (lead["source"],CARD_PENDING_NOTE,contact["id"],cid)).rowcount
             if changed:
                 SV.log_change(conn,"contacts",contact["id"],"source",None,
@@ -1146,7 +1145,7 @@ def reconcile_card_review_policy_v2(conn,*,limit=60):
                              'evidence_insufficient_no_domain')
              AND c.source_primary='Customer Intake'
              AND c.status='待背调' AND c.excluded=1
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND EXISTS(SELECT 1 FROM crm_customer_intake i
                         WHERE i.customer_id=c.id AND i.status='created_hold'
                           AND i.notes LIKE '%EXHIBITION-ARCHIVE-ID:%')
@@ -1179,7 +1178,7 @@ def reconcile_card_review_policy_v2(conn,*,limit=60):
             """SELECT 1 FROM contacts ct JOIN customers cu
                  ON cu.id=ct.customer_id
                WHERE ct.customer_id<>? AND lower(trim(ct.email))=lower(trim(?))
-                 AND IFNULL(cu.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(cu.merged_into,'')='' LIMIT 1""",
             (cid,contact["email"])).fetchone():
             continue
         if (contact.get("verify_result")=="通过"
@@ -1261,7 +1260,7 @@ def _candidate(conn,customer,*,repository=None):
         import quickemailverification_service as QEV
         if QEV.explicitly_invalid(conn,c.get("email"),repository=evidence):
             continue
-        if (repository.mx_blocked(QEV.normalize(c.get("email"))) if repository else conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone() and conn.execute("SELECT 1 FROM crm_qev_verifications WHERE email=? AND status='mx_blocked'",(QEV.normalize(c.get("email")),)).fetchone()):
+        if (repository.mx_blocked(QEV.normalize(c.get("email"))) if repository else DB_ACCESS.table_exists(conn,"crm_qev_verifications") and conn.execute("SELECT 1 FROM crm_qev_verifications WHERE email=? AND status='mx_blocked'",(QEV.normalize(c.get("email")),)).fetchone()):
             continue
         import lanjing_contact_priority as PRIORITY
         if not PRIORITY.cold_referral_eligible(c):
@@ -1393,9 +1392,9 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None,repository
             ) and not card_first:
         blockers.append("company_domain_invalid")
     rows=repository.trial_duplicate(c) if repository else conn.execute(
-        """SELECT id FROM customers WHERE id<>? AND IFNULL(merged_into,'')=''
+        """SELECT id FROM customers WHERE id<>? AND COALESCE(merged_into,'')=''
            AND (lower(trim(coalesce(domain,'')))=lower(trim(?))
-                OR (IFNULL(norm_name,'')<>'' AND norm_name=?))
+                OR (COALESCE(norm_name,'')<>'' AND norm_name=?))
            LIMIT 2""",
         (c["id"],c.get("domain"),c.get("norm_name") or "")
     ).fetchall()
@@ -1405,7 +1404,7 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None,repository
         another=repository.trial_shared_recipient(c["id"],contact["email"]) if repository else conn.execute(
             """SELECT 1 FROM contacts ct JOIN customers cu ON cu.id=ct.customer_id
                WHERE ct.customer_id<>? AND lower(trim(ct.email))=lower(trim(?))
-                 AND IFNULL(cu.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(cu.merged_into,'')='' LIMIT 1""",
             (c["id"],contact["email"])
         ).fetchone()
         if another:
@@ -1471,7 +1470,7 @@ def reconcile_missing_official_domain(conn, *, limit=60):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY t.updated_at,t.customer_id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(limit,100)))
     ).fetchall()
@@ -1914,7 +1913,7 @@ def reconcile_sender_identity_false_rejections(conn, *, limit=6):
              AND c.source_primary='Customer Intake'
              AND c.excluded=1 AND c.status='待背调'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_trial_jobs'
@@ -2068,10 +2067,7 @@ def reconcile_named_referral_false_rejections(conn, *, limit=3):
     """
     # Old and isolated bootstrap databases may not have the optional shared
     # Provider efficiency cache. Never fail the entire intake worker for it.
-    if not conn.execute(
-        """SELECT 1 FROM sqlite_master
-           WHERE type='table' AND name='provider_copy_yield'"""
-    ).fetchone():
+    if not DB_ACCESS.table_exists(conn,"provider_copy_yield"):
         return {"requeued":0,"reason":"provider_cache_table_absent"}
     rows=conn.execute(
         """SELECT t.customer_id,t.outbox_id
@@ -2155,7 +2151,7 @@ def reconcile_named_priority_existing_reviews(conn, *, limit=3):
            WHERE t.stage='awaiting_approval'
              AND c.source_primary='Customer Intake'
              AND c.status='待开发' AND c.excluded=0
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND m.status='awaiting_approval'
              AND m.approval_status='awaiting_approval'
              AND m.approved_at IS NULL AND m.sent_at IS NULL
@@ -2250,14 +2246,26 @@ def _prepare_trial_jobs(conn,*,repository=None):
     if repository is not None:return repository.prepare_trial_jobs(now_str(),INTAKE.HOLD,"policy_revision:"+COPY_RECOVERY_VERSION)
     # Reconcile even pre-existing intake customers.
     conn.execute(
-        """INSERT OR IGNORE INTO crm_intake_trial_jobs
-           (customer_id,stage,next_attempt_at,updated_at)
-           SELECT i.customer_id,'pending',?,?
-           FROM crm_customer_intake i JOIN customers c
-             ON c.id=i.customer_id
-           WHERE i.status='created_hold' AND c.excluded=1
-             AND c.status='待背调' AND c.exclude_reason=?
-             AND c.source_primary='Customer Intake'""",
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO crm_intake_trial_jobs
+               (customer_id,stage,next_attempt_at,updated_at)
+               SELECT i.customer_id,'pending',?,?
+               FROM crm_customer_intake i JOIN customers c
+                 ON c.id=i.customer_id
+               WHERE i.status='created_hold' AND c.excluded=1
+                 AND c.status='待背调' AND c.exclude_reason=?
+                 AND c.source_primary='Customer Intake'""",
+            pg="""INSERT INTO crm_intake_trial_jobs
+               (customer_id,stage,next_attempt_at,updated_at)
+               SELECT i.customer_id,'pending',%s,%s
+               FROM crm_customer_intake i JOIN customers c
+                 ON c.id=i.customer_id
+               WHERE i.status='created_hold' AND c.excluded=1
+                 AND c.status='待背调' AND c.exclude_reason=%s
+                 AND c.source_primary='Customer Intake'
+               ON CONFLICT (customer_id) DO NOTHING""",
+        ),
         (now_str(),now_str(),INTAKE.HOLD))
     # One controlled policy transition: rejected old generic prompt
     # => materially different official-gateway inquiry prompt. Do NOT
@@ -2277,25 +2285,47 @@ def _normalize_trial_deadline(conn,*,repository=None):
     # policy must never sleep through the new 30-minute decision deadline.
     # Only affects retry *scheduling*, never contact suppression or sends.
     conn.execute(
-        """UPDATE crm_intake_trial_jobs
-           SET next_attempt_at=CASE
-               WHEN (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""UPDATE crm_intake_trial_jobs
+               SET next_attempt_at=CASE
+                   WHEN (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold') < ?
+                   THEN ?
+                   ELSE (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold')
+               END,
+               updated_at=?
+                WHERE stage='retry' AND next_attempt_at > ?
+                  AND next_attempt_at >
+                    (SELECT MIN(datetime(i.created_at,'+30 minutes'))
                      FROM crm_customer_intake i
                      WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                       AND i.status='created_hold') < ?
-               THEN ?
-               ELSE (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                       AND i.status='created_hold')""",
+            pg="""UPDATE crm_intake_trial_jobs
+               SET next_attempt_at=CASE
+                   WHEN (SELECT MIN(to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold') < %s
+                   THEN %s
+                   ELSE (SELECT MIN(to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold')
+               END,
+               updated_at=%s
+                WHERE stage='retry' AND next_attempt_at > %s
+                  AND next_attempt_at >
+                    (SELECT MIN(to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS'))
                      FROM crm_customer_intake i
                      WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                       AND i.status='created_hold')
-           END,
-           updated_at=?
-            WHERE stage='retry' AND next_attempt_at > ?
-              AND next_attempt_at >
-                (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                 FROM crm_customer_intake i
-                 WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                   AND i.status='created_hold')""",
+                       AND i.status='created_hold')""",
+        ),
         (now_str(),now_str(),now_str(),now_str()))
 
 
@@ -2689,19 +2719,28 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                  AND t.outbox_id IS NULL
                  AND c.source_primary='Customer Intake'
                  AND c.status='待背调' AND c.excluded=1
-                 AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+                 AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
                ORDER BY t.updated_at,t.customer_id LIMIT 60""",
             (INTAKE.HOLD,)
         ).fetchall()
         for waiting_row in waiting:
             waiting_id=waiting_row["customer_id"]
             changed=conn.execute(
-                """UPDATE crm_intake_trial_jobs
-                   SET stage='category_evidence_waiting',
-                       last_error='insufficient_verified_business_category',
-                       next_attempt_at=datetime('now','+1 day'),updated_at=?
-                   WHERE customer_id=? AND stage='needs_human'
-                     AND last_error='company_category_not_established'""",
+                DB_ACCESS.sql_for(
+                    conn,
+                    sqlite="""UPDATE crm_intake_trial_jobs
+                       SET stage='category_evidence_waiting',
+                           last_error='insufficient_verified_business_category',
+                           next_attempt_at=datetime('now','+1 day'),updated_at=?
+                       WHERE customer_id=? AND stage='needs_human'
+                         AND last_error='company_category_not_established'""",
+                    pg="""UPDATE crm_intake_trial_jobs
+                       SET stage='category_evidence_waiting',
+                           last_error='insufficient_verified_business_category',
+                           next_attempt_at=to_char(now() AT TIME ZONE 'UTC' + interval '1 day','YYYY-MM-DD HH24:MI:SS'),updated_at=%s
+                       WHERE customer_id=%s AND stage='needs_human'
+                         AND last_error='company_category_not_established'""",
+                ),
                 (now_str(),waiting_id)
             ).rowcount
             if changed:

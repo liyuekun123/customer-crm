@@ -30,6 +30,9 @@ def later(minutes=20):
 
 
 def ensure_schema(conn):
+    from database_access import db_dialect
+    if db_dialect(conn) == "postgresql":
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS crm_contact_recovery_jobs(
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        customer_id TEXT NOT NULL,

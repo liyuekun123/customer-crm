@@ -8,9 +8,11 @@ AUDIT_FIELDS=("id","task_name","prompt_version","provider_mode","model","status"
     "prospect_candidate_id")
 
 class ProviderAuditRepository(PromotionRepository):
-    def __init__(self,conn,*,dialect="sqlite"):
+    def __init__(self,conn,*,dialect=None):
+        from database_access import db_dialect
+        dialect=dialect or db_dialect(conn)
         super().__init__(conn,dialect=dialect)
-        if self.index:
+        if self.index and not hasattr(conn,"begin_write"):
             from postgres_rehearsal_adapter import require_transaction
             require_transaction(conn)
 

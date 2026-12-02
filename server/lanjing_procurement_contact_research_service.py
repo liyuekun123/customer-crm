@@ -104,6 +104,9 @@ LEGAL=re.compile(r"\b(?:PRIVATE|PVT|LTD|LIMITED|INC|LLC|CO|COMPANY|"
 
 
 def ensure_schema(conn):
+    from database_access import db_dialect
+    if db_dialect(conn)=="postgresql":
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS crm_procurement_research (
        customer_id TEXT PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
        version TEXT NOT NULL, status TEXT NOT NULL,
@@ -1922,11 +1925,10 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
     if _running_test_process() and (fetch_fn is None or check_fn is None):
         return {"checked":0,"verified":0,"reason":"mock_required_in_tests"}
     import emailcheck as EC
+    from database_access import table_exists
     fetch=fetch_fn or _safe_fetch
     check=check_fn or EC.check
-    manual_exists=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='lanjing_manual_info_followup_requests'").fetchone())
+    manual_exists=table_exists(conn,"lanjing_manual_info_followup_requests")
     manual_clause=(
         """ OR EXISTS(
             SELECT 1 FROM lanjing_manual_info_followup_requests mr
@@ -1942,7 +1944,7 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
            WHERE ct.source LIKE ? AND ct.verify_result='待核验'
              AND ct.name IS NOT NULL AND ct.email IS NOT NULL
              AND ct.role IS NOT NULL AND ct.is_do_not_send=0
-             AND IFNULL(c.merged_into,'')='' AND c.excluded=0
+             AND COALESCE(c.merged_into,'')='' AND c.excluded=0
              AND (EXISTS(SELECT 1 FROM lanjing_generic_draft_reviews g
                         WHERE g.customer_id=ct.customer_id
                           AND g.state IN ('research','waiting_qualified_contact'))

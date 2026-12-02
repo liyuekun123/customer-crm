@@ -20,7 +20,8 @@ INVALID={"qev_blocked","qev_email_syntax_invalid","qev_mx_blocked"}
 ACTOR="lanjing_intake_dependency_recovery"
 
 def table(conn,name):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone())
+    from database_access import table_exists
+    return table_exists(conn,name)
 
 def enabled():
     import os
@@ -40,7 +41,7 @@ def _move(conn,j,stage,reason,contact_id=None,delay=0,*,repository=None):
     if j["stage"]==stage and j["last_error"]==reason and contact_id in (None,j["contact_id"]):
         return False
     changed=repository.move(j,stage,reason,contact_id,due,stamp) if repository else conn.execute("""UPDATE crm_intake_trial_jobs SET stage=?,last_error=?,contact_id=COALESCE(?,contact_id),
-        next_attempt_at=?,updated_at=? WHERE customer_id=? AND stage=? AND IFNULL(last_error,'')=?
+        next_attempt_at=?,updated_at=? WHERE customer_id=? AND stage=? AND COALESCE(last_error,'')=?
         AND outbox_id IS NULL""",(stage,reason,contact_id,due,stamp,j["customer_id"],j["stage"],j["last_error"] or "")).rowcount
     if changed:SV.log_change(conn,"crm_intake_trial_jobs",j["customer_id"],"dependency_state",j["stage"],stage,
         reason=reason,actor=ACTOR,evidence={"contact_id":contact_id or j["contact_id"]},write_row=repository.audit_row if repository else None)
@@ -90,7 +91,7 @@ def reconcile_qev(conn,limit=200,*,repository=None):
     if repository is None and (not table(conn,"crm_intake_trial_jobs") or not table(conn,"crm_qev_verifications")):return {}
     rows=repository.due_qev() if repository else conn.execute("""SELECT j.* FROM crm_intake_trial_jobs j JOIN customers c ON c.id=j.customer_id
         WHERE c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
-        AND c.exclude_reason=? AND IFNULL(c.merged_into,'')='' AND j.outbox_id IS NULL
+        AND c.exclude_reason=? AND COALESCE(c.merged_into,'')='' AND j.outbox_id IS NULL
         AND (j.stage IN (?,?) OR (j.stage IN ('needs_human','retry') AND j.last_error LIKE 'copy_generation:qev_%'))
         ORDER BY j.updated_at,j.customer_id""",(INTAKE.HOLD,WAIT,REVIEW)).fetchall()
     counts=Counter()
@@ -133,7 +134,7 @@ def category_audit(conn,owner=None,*,due_only=False,limit=None,repository=None,r
         LEFT JOIN crm_intake_research_jobs r ON r.customer_id=c.id
         WHERE j.stage='category_evidence_waiting' AND j.outbox_id IS NULL
         AND c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
-        AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+        AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
         AND (? IS NULL OR c.owner_user_id=?)""" +
         (" AND (j.next_attempt_at<=? OR c.updated_at>j.updated_at OR r.updated_at>j.updated_at)" if due_only else "") +
         " ORDER BY j.next_attempt_at,j.customer_id" + (" LIMIT ?" if limit is not None else ""),
@@ -225,11 +226,11 @@ def recover_known_domain_country(conn,c,*,resolver=None,repository=None):
         return {"ok":False,"reason":"same_site_office_geo_unverified"}
     try:ZoneInfo(geo["tz"])
     except (ValueError,KeyError):return {"ok":False,"reason":"invalid_office_timezone"}
-    if (repository.domain_collision(c["id"],c["domain"]) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND lower(trim(domain))=lower(trim(?)) LIMIT 1",(c["id"],c["domain"])).fetchone()):
+    if (repository.domain_collision(c["id"],c["domain"]) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND COALESCE(merged_into,'')='' AND lower(trim(domain))=lower(trim(?)) LIMIT 1",(c["id"],c["domain"])).fetchone()):
         return {"ok":False,"reason":"official_domain_collision"}
-    changed=repository.save_country(c,geo["country"],geo["tz"],now_str()) if repository else conn.execute("""UPDATE customers SET country=?,tz=CASE WHEN trim(IFNULL(tz,''))='' THEN ? ELSE tz END,updated_at=?
-        WHERE id=? AND domain=? AND trim(IFNULL(country,''))='' AND source_primary='Customer Intake'
-        AND excluded=1 AND status='待背调' AND exclude_reason=? AND IFNULL(merged_into,'')=''""",
+    changed=repository.save_country(c,geo["country"],geo["tz"],now_str()) if repository else conn.execute("""UPDATE customers SET country=?,tz=CASE WHEN trim(COALESCE(tz,''))='' THEN ? ELSE tz END,updated_at=?
+        WHERE id=? AND domain=? AND trim(COALESCE(country,''))='' AND source_primary='Customer Intake'
+        AND excluded=1 AND status='待背调' AND exclude_reason=? AND COALESCE(merged_into,'')=''""",
         (geo["country"],geo["tz"],now_str(),c["id"],c["domain"],INTAKE.HOLD)).rowcount
     if changed:
         SV.log_change(conn,"customers",c["id"],"country",None,geo["country"],reason="verified first-party office address",actor=ACTOR,evidence={"source_url":geo["source_url"],"excerpt":str(geo.get("excerpt") or "")[:260]},write_row=repository.audit_row if repository else None)

@@ -146,7 +146,7 @@ QUERIES.update({
         reason=excluded.reason,checked_at=excluded.checked_at,next_due_at=NULL,updated_at=excluded.updated_at
         WHERE crm_qev_verifications.verdict IS NULL AND crm_qev_verifications.status<>'verifying'
         AND NOT EXISTS(SELECT 1 FROM crm_qev_api_audit WHERE email=excluded.email)
-        AND (crm_qev_verifications.status<>'historical_reachable' OR IFNULL(crm_qev_verifications.reason,'')<>excluded.reason)""",
+        AND (crm_qev_verifications.status<>'historical_reachable' OR COALESCE(crm_qev_verifications.reason,'')<>excluded.reason)""",
         """INSERT INTO crm_qev_verifications(email,status,reason,checked_at,updated_at)
         VALUES(%s,'historical_reachable',%s,%s,%s)
         ON CONFLICT((translate(email,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'))) DO UPDATE SET status='historical_reachable',
@@ -184,11 +184,13 @@ QEV_ADMISSION_LOCK=76431007
 
 
 class QEVRepository:
-    def __init__(self,conn,*,dialect="sqlite"):
+    def __init__(self,conn,*,dialect=None):
+        from database_access import db_dialect
+        dialect=dialect or db_dialect(conn)
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")
         self.conn=conn
         self.index=int(dialect=="postgresql")
-        if self.index:
+        if self.index and not hasattr(conn,"begin_write"):
             from postgres_rehearsal_adapter import require_transaction
             require_transaction(conn)
 

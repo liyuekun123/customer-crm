@@ -35,7 +35,9 @@ INSERT_FIELDS={
 
 
 class DiscoveryRepository:
-    def __init__(self,conn,*,dialect):
+    def __init__(self,conn,*,dialect=None):
+        from database_access import db_dialect
+        dialect=dialect or db_dialect(conn)
         if dialect not in ("sqlite","postgresql"):raise ValueError("Invalid discovery dialect")
         self.conn=conn
         self.pg=dialect=="postgresql"

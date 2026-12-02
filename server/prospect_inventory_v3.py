@@ -102,9 +102,14 @@ def recheck(conn,item):
     return row['contact_research_outcome']=='provider_retry' or not unchanged_exhausted(previous_attempts(conn),item)
 
 def previous_attempts(conn):
+    from database_access import sql_for
     counts=Counter()
-    for r in conn.execute("""SELECT result_json FROM agent_work_runs
-        WHERE status IN ('completed','completed_with_errors') AND instr(result_json,'inventory_fingerprint')>0"""):
+    for r in conn.execute(sql_for(conn,
+        sqlite="""SELECT result_json FROM agent_work_runs
+            WHERE status IN ('completed','completed_with_errors') AND instr(result_json,'inventory_fingerprint')>0""",
+        pg="""SELECT result_json FROM agent_work_runs
+            WHERE status IN ('completed','completed_with_errors') AND pg_catalog.strpos(COALESCE(result_json,''),'inventory_fingerprint')>0""",
+    )):
         for v in _obj(r[0]).get("results") or []:
             if not isinstance(v,dict) or v.get("inventory_skipped"):continue
             item=v.get("item") or {};fp=item.get("inventory_fingerprint")
@@ -296,10 +301,15 @@ def touched_ids(result):
 
 def sidecar_history(conn,key):
     # Use existing completed orchestrator results; no new ledger or worker.
+    from database_access import sql_for
     history=set()
-    for row in conn.execute("""SELECT result_json FROM worker_orchestrator_steps
-        INDEXED BY idx_wos_daily_acq_inv
-        WHERE step_name='daily_acquisition' AND instr(result_json,'inventory_fingerprint')>0"""):
+    for row in conn.execute(sql_for(conn,
+        sqlite="""SELECT result_json FROM worker_orchestrator_steps
+            INDEXED BY idx_wos_daily_acq_inv
+            WHERE step_name='daily_acquisition' AND instr(result_json,'inventory_fingerprint')>0""",
+        pg="""SELECT result_json FROM worker_orchestrator_steps
+            WHERE step_name='daily_acquisition' AND pg_catalog.strpos(result_json,'inventory_fingerprint')>0""",
+    )):
         payload=_obj(row[0])
         block=payload.get(key) or {}
         for r in block.get("results") or []:

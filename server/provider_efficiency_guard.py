@@ -291,6 +291,10 @@ def audit_counts(rows):
             "unknown_execution_provenance":sum(not x.get("receipt_source") for x in rows)}
 
 def ensure_tables(conn,*,repository=None):
+    from database_access import db_dialect
+    if repository is None and db_dialect(conn)=="postgresql":
+        from provider_audit_repository import ProviderAuditRepository
+        repository=ProviderAuditRepository(conn,dialect="postgresql")
     if repository is not None and repository.index:
         if not repository.copy_yield_exists():
             raise RuntimeError("Provider copy yield schema migration required")

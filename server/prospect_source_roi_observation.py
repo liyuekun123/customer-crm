@@ -36,9 +36,8 @@ METRICS = (
 
 
 def _table_exists(conn) -> bool:
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_roi_daily'"
-    ).fetchone())
+    from database_access import table_exists
+    return table_exists(conn, "source_roi_daily")
 
 
 def _date(value: str | None) -> str:
