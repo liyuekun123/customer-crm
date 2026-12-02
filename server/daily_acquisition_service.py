@@ -457,8 +457,9 @@ def _research_yield_health(conn, day: str, productive: int) -> dict[str, Any]:
         DB_ACCESS.sql_for(
             conn,
             sqlite="""SELECT COUNT(DISTINCT json_extract(j.value,'$.item.source_ref'))
-                FROM agent_work_runs aw, json_each(aw.result_json,'$.results') j
+                FROM agent_work_runs aw, json_each(CASE WHEN json_valid(aw.result_json) AND json_type(aw.result_json)='object' THEN aw.result_json ELSE '{}' END,'$.results') j
                 WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
+                  AND json_valid(j.value) AND json_type(j.value)='object'
                   AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''""",
             pg="""SELECT COUNT(DISTINCT j.value->'item'->>'source_ref')
                 FROM agent_work_runs aw, LATERAL jsonb_array_elements(
@@ -472,6 +473,7 @@ def _research_yield_health(conn, day: str, productive: int) -> dict[str, Any]:
                   END
                 ) AS j(value)
                 WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
+                  AND jsonb_typeof(j.value)='object'
                   AND COALESCE(j.value->'item'->>'source_ref','')<>''""",
         ),
         (start, end),

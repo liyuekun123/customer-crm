@@ -5,7 +5,7 @@
 - [x] P3-1 首批剩余Schema候选映射、实际PG安全触发器回归、生产只读值域/序列预检。尚需完整语义与角色审计，不标记可切换。
 - [x] P3-2 核心隔离契约：驱动/连接池/事务/读快照/错误分类、实际最小权限登录角色和队列隔离、配置存储锁域。完整业务授权/生产驱动接入仍由P3-3/5验收。明确不支持的操作，不静默回退；真实PG角色拒绝篡改互斥账本/关闭保护或TRUNCATE/DISABLE TRIGGER。连接断开与未知提交不重放外部动作。逐模块迁移入口而非正则全局替换。生产环境不引入PG默认连接。
 - [x] P3-3 全业务适配：客户/联系人、审批/额度、任务及状态机、潜客/研究、AI provider账本、报价、通知、邮件接收/发送/4193私有队列及WhatsApp；逐模块同fixture读写/错误/权限/并发对账，保留签名及发送确认，模拟外部网络。编号原子生成与迁移序列初始化、rowid历史顺序；所有懒DDL/启动回填纳入版本控制。决定主库与私有队列的最终架构。
-- [ ] P3-4 语义兼容：NOCASE ASCII及NULL排序、时间/北京时间业务日、JSON/无效文本、中文/英文型号分词、FTS高亮/排名/权限、BINARY与真实collation、约束边界、旧数据UTF-8及精度。禁止把ctid当历史顺序，禁止将OR REPLACE一律改为UPSERT。
+- [x] P3-4 语义兼容：NOCASE ASCII及NULL排序、时间/北京时间业务日、JSON/无效文本、中文/英文型号分词、FTS高亮/排名/权限、BINARY与真实collation、约束边界、旧数据UTF-8及精度。禁止把ctid当历史顺序，禁止将OR REPLACE一律改为UPSERT。
 - [ ] P3-5 独立真实PG全业务回归、并发及耐久、完整HTTP和Worker链路、容量、池回收、死锁/断线/重启恢复；从全schema合成源迁移并逐表对账，不复制生产业务数据；版本化schema与迁移工具自校验。
 - [ ] P3-6 经owner另行授权及数据保护/备份决定后，全量真实数据迁移演练：在线一致性快照仅用于隔离预演；正式迁移在全部源写者排空并停写后取得最终一致性快照，COPY全量导入、全部表/历史/业务状态/类型/主外键/内容SHA-256/序列高水位/文件引用/外部投递事实校验。仅一个权威主库，不实施持续双写。目标演练不启动真实业务或外部发送；保留源库。
 - [ ] P3-7 管理员手动切换：完成P3-4/5/6验收、备份决定及独立owner批准；按维护操作手册停写排空→最终全量迁移→对账→人工确认CRM_DB_ENGINE→受控重载各依赖服务→验证→恢复业务。禁止自动故障回退和双主；PG开始新业务写入后不能直接切回旧SQLite，需单独评估并验收离线反向迁移或恢复方案。实际停写窗口以全量演练为准。无需持续同步或复杂自动切换协调器。
@@ -1080,4 +1080,19 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] **P3-3F 与 P3-3 总阶段退出验证**：
   - `test_db_safety` + `test_postgres_unified_runtime` + `test_postgres_p3d_parity` + `test_postgres_p3e_parity` + `test_postgres_p3f_parity` 在真实 PG17.12（`crm_app`）与 SQLite 间 **17/17** 全部通过（`25.422s`），FastAPI 启动钩子 + 13 个核心读写端点、中英文事件搜索、幂等契约、Schema 迁移检查及 `worker_orchestrator_service.run_once` **12/12 步**在双引擎输出完全一致；
   - SQLite 回归测试套件（Orchestrator、Idempotency、Log Lifecycle、Daily Acquisition、Opportunity API、Notifications、Sales API Scope）全量通过。
-- [ ] 待完成：进入 **Stage 5（P3-4：数据库语义兼容专项审计与双库对等验证）**，随后推进 P3-5 / P3-6 / P3-7。
+
+### 10. Stage 5：P3-4 数据库语义兼容专项审计与双库对等验证（2026-12-02）
+- [x] **逐行语义兼容审计与修正**：
+  - **全文检索词边界对齐**（`server/sqlite_search_repository.py`）：PostgreSQL 对 ASCII 字母数字词元改用整词边界正则 `~* '(^|[^0-9A-Za-z])<tok>($|[^0-9A-Za-z])'`，对 CJK 字符使用 `pg_catalog.strpos(...) > 0` 并补齐确定性次序 `ORDER BY e.occurred_at_bj DESC NULLS LAST, e.id ASC`，与 SQLite FTS5 `unicode61`（如搜 `292` 命中 `HALS-292` 与 `测试292样品`、排除 `2925`）精确一致；
+  - **时间运算与历史顺序收敛**（`server/queries.py`、`server/migrate.py`、`server/multi_sales_employee_imap_m696.py`、`server/multi_sales_formal_channels.py`、`server/seed_ds09_plexconcil_source.py`）：消除剩余 `datetime(..., '-60 seconds')`、`datetime(..., '+30 days')`、审计表 `rowid DESC`（统一改用显式主键 `id DESC`）及 `INSERT OR REPLACE`（改为原地更新 `ON CONFLICT(id) DO UPDATE` 保留外键）；
+  - **异常/标量 JSON 双库对称容错**（`server/daily_acquisition_service.py`、`server/daily_acquisition_repository.py`、`server/p3_work_budget.py`）：SQLite 与 PostgreSQL 同步使用 `json_valid + json_type='object'/'array'` 与 `pg_input_is_valid(..., 'jsonb') + jsonb_typeof` 跳过空串、损坏文本或标量 JSON，避免单行脏 JSON 导致整条统计查询崩溃或双库行为分叉。
+- [x] **P3-4 八大语义类别双引擎对等验证**（`server/test_postgres_p3_semantics.py`）：在真实 PG17.12（`crm_app`）与 SQLite 间 **1/1（覆盖 22 组断言矩阵，`3.304s`）** 完全相等通过，涵盖：
+  1. ASCII `COLLATE NOCASE`（含 `[` ASCII-91 先于 `Alpha`/`alpha` 字节序）及 `NULLS FIRST/LAST`；
+  2. 有效/非法任务日期判定、`Asia/Shanghai` 业务日切分（`23:59:59` vs `00:00:00`）与 `-60s` 幻影日志过滤；
+  3. 有效、空串、标量与损坏 JSON 容错；
+  4. CJK 子串 + ASCII 化工牌号词边界（`292` vs `2925`、`HALS-292`、`碳氢树脂`）、`「...」` 高亮及 `signed_manual_private` 私有可见域；
+  5. 不依赖 `rowid`/`ctid` 的历史分析与变更顺序；
+  6. `CHECK` 约束、外键完整性与开放客户禁删/禁排除触发器；
+  7. 中/韩/德多语种 UTF-8 字节长度（`octet_length` vs `CAST AS BLOB`）、`REAL` 小数与 64 位 `BIGINT` 租约精度；
+  8. `ON CONFLICT DO UPDATE` 原地更新保留外键与 `migrate` `+30 days` 回填一致性。
+- [ ] 待完成：进入 **Stage 6（P3-5：并发竞争、锁冲突/连接池回收与崩溃恢复全业务验收）**，随后交付 P3-6 离线迁移工具合成演练与 P3-7 手动切换手册。

@@ -109,11 +109,11 @@ def same_scope_backoff(
                 sqlite="""SELECT id,completed_at,new_candidates,qualified_candidates
                    FROM discovery_runs
                    WHERE created_by='daily_acquisition' AND status='completed'
-                     AND EXISTS (SELECT 1 FROM json_each(country_scope) WHERE lower(trim(value))=lower(trim(?)))
-                     AND (SELECT count(DISTINCT upper(trim(value))) FROM json_each(product_scope))=
-                         (SELECT count(DISTINCT upper(trim(value))) FROM json_each(?))
-                     AND NOT EXISTS (SELECT upper(trim(value)) FROM json_each(product_scope)
-                         EXCEPT SELECT upper(trim(value)) FROM json_each(?))
+                     AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(country_scope) AND json_type(country_scope)='array' THEN country_scope ELSE '[]' END) WHERE lower(trim(value))=lower(trim(?)))
+                     AND (SELECT count(DISTINCT upper(trim(value))) FROM json_each(CASE WHEN json_valid(product_scope) AND json_type(product_scope)='array' THEN product_scope ELSE '[]' END))=
+                         (SELECT count(DISTINCT upper(trim(value))) FROM json_each(CASE WHEN json_valid(?) AND json_type(?)='array' THEN ? ELSE '[]' END))
+                     AND NOT EXISTS (SELECT upper(trim(value)) FROM json_each(CASE WHEN json_valid(product_scope) AND json_type(product_scope)='array' THEN product_scope ELSE '[]' END)
+                         EXCEPT SELECT upper(trim(value)) FROM json_each(CASE WHEN json_valid(?) AND json_type(?)='array' THEN ? ELSE '[]' END))
                      AND completed_at>=? AND completed_at<=?
                    ORDER BY completed_at DESC,id DESC LIMIT 1""",
                 pg="""SELECT id,completed_at,new_candidates,qualified_candidates
@@ -138,23 +138,14 @@ def same_scope_backoff(
                    ORDER BY completed_at DESC,id DESC LIMIT 1""",
             ),
             (
-                (
-                    country,
-                    json.dumps(product_codes, ensure_ascii=False),
-                    json.dumps(product_codes, ensure_ascii=False),
-                    cutoff, current.strftime("%Y-%m-%d %H:%M:%S"),
-                )
-                if DB_ACCESS.db_dialect(conn) == "sqlite"
-                else (
-                    country,
-                    json.dumps(product_codes, ensure_ascii=False),
-                    json.dumps(product_codes, ensure_ascii=False),
-                    json.dumps(product_codes, ensure_ascii=False),
-                    json.dumps(product_codes, ensure_ascii=False),
-                    json.dumps(product_codes, ensure_ascii=False),
-                    json.dumps(product_codes, ensure_ascii=False),
-                    cutoff, current.strftime("%Y-%m-%d %H:%M:%S"),
-                )
+                country,
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                cutoff, current.strftime("%Y-%m-%d %H:%M:%S"),
             ),
         ).fetchone()
     except (sqlite3.OperationalError, DB_ACCESS.DBError):

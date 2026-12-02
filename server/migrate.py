@@ -11,6 +11,7 @@ import json
 import os
 import sys
 
+import database_access as DB_ACCESS  # noqa: E402
 from db import get_conn, init_db, DB_PATH  # noqa: E402
 from email_outbox_service import backfill_content_hashes  # noqa: E402
 
@@ -292,15 +293,76 @@ def missing_expected_tables(conn) -> list[str]:
     return [name for name in EXPECTED_TABLES if name not in rows]
 
 
+def run_data_backfills(conn) -> int:
+    moved_classifier_versions = backfill_task_rule_schema(conn)
+    backfill_content_hashes(conn)
+    if "contact_research_attempts" in existing_cols(conn, "prospect_candidates"):
+        conn.execute(
+            """UPDATE prospect_candidates
+               SET contact_research_attempts=1,
+                   last_contact_research_at=COALESCE(last_contact_research_at,updated_at),
+                   contact_research_outcome=COALESCE(
+                       contact_research_outcome,
+                       CASE contact_research_status
+                         WHEN 'general_contact_only' THEN 'general_contact_only'
+                         WHEN 'no_contact_found' THEN 'no_contact_found'
+                         WHEN 'needs_manual_review' THEN 'needs_manual_review'
+                         WHEN 'contact_found' THEN 'historical_candidates_found'
+                         WHEN 'researching' THEN 'researching'
+                         ELSE NULL
+                       END
+                   )
+               WHERE COALESCE(contact_research_attempts,0)=0
+                 AND COALESCE(contact_research_status,'not_started')<>'not_started'"""
+        )
+        conn.execute(
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""UPDATE prospect_candidates
+                   SET next_contact_review_at=datetime(COALESCE(updated_at,created_at,CURRENT_TIMESTAMP), '+30 days'),
+                       hold_reason=COALESCE(NULLIF(hold_reason,''),'历史暂缓记录 · 自动补30天复查')
+                   WHERE discovery_status='on_hold'
+                     AND (next_contact_review_at IS NULL OR trim(next_contact_review_at)='')""",
+                pg="""UPDATE prospect_candidates
+                   SET next_contact_review_at=to_char(
+                           (CASE WHEN pg_input_is_valid(COALESCE(updated_at,created_at),'timestamp')
+                                 THEN COALESCE(updated_at,created_at)::timestamp
+                                 ELSE now() AT TIME ZONE 'UTC' END) + interval '30 days',
+                           'YYYY-MM-DD HH24:MI:SS'),
+                       hold_reason=COALESCE(NULLIF(hold_reason,''),'历史暂缓记录 · 自动补30天复查')
+                   WHERE discovery_status='on_hold'
+                     AND (next_contact_review_at IS NULL OR trim(next_contact_review_at)='')""",
+            )
+        )
+    if "base_context_hash" in existing_cols(conn, "email_reply_analysis_revision"):
+        rows = conn.execute(
+            """SELECT id,revision_no,previous_snapshot_json
+               FROM email_reply_analysis_revision
+               WHERE base_context_hash IS NULL OR base_context_hash=''"""
+        ).fetchall()
+        for row in rows:
+            try:
+                snap = json.loads(row["previous_snapshot_json"] or "{}")
+            except Exception:
+                snap = {}
+            prior_hash = str(snap.get("input_hash") or "").strip()
+            if prior_hash and int(row["revision_no"] or 0) == 2:
+                conn.execute(
+                    "UPDATE email_reply_analysis_revision SET base_context_hash=? WHERE id=?",
+                    (prior_hash, row["id"]),
+                )
+    conn.commit()
+    return moved_classifier_versions
+
+
 def main():
     check_only = "--check" in sys.argv
     if check_only:
         # The historical --check path used get_conn(), which opens a writable
         # database and may create an empty file. Audit never needs that.
         from contextlib import closing
-        import sqlite_connection_policy as SQLITE
-        with closing(SQLITE.read_only(DB_PATH,rows=True)) as conn:
-            with SQLITE.read_snapshot(conn):
+        with closing(DB_ACCESS.open_readonly(DB_PATH, rows=True)) as conn:
+            with DB_ACCESS.read_snapshot(conn):
                 added=ensure_wanted_columns(conn,check_only=True)
                 missing=missing_expected_tables(conn)
         print(f"数据库：{os.path.basename(DB_PATH)}")
@@ -325,55 +387,7 @@ def main():
     if not check_only:
         conn.commit()
         init_db(conn)         # 建新表 / 新索引 / FTS 虚表
-        moved_classifier_versions = backfill_task_rule_schema(conn)
-        backfill_content_hashes(conn)
-        if "contact_research_attempts" in existing_cols(conn, "prospect_candidates"):
-            conn.execute(
-                """UPDATE prospect_candidates
-                   SET contact_research_attempts=1,
-                       last_contact_research_at=COALESCE(last_contact_research_at,updated_at),
-                       contact_research_outcome=COALESCE(
-                           contact_research_outcome,
-                           CASE contact_research_status
-                             WHEN 'general_contact_only' THEN 'general_contact_only'
-                             WHEN 'no_contact_found' THEN 'no_contact_found'
-                             WHEN 'needs_manual_review' THEN 'needs_manual_review'
-                             WHEN 'contact_found' THEN 'historical_candidates_found'
-                             WHEN 'researching' THEN 'researching'
-                             ELSE NULL
-                           END
-                       )
-                   WHERE COALESCE(contact_research_attempts,0)=0
-                     AND COALESCE(contact_research_status,'not_started')<>'not_started'"""
-            )
-            conn.execute(
-                """UPDATE prospect_candidates
-                   SET next_contact_review_at=datetime(COALESCE(updated_at,created_at,CURRENT_TIMESTAMP), '+30 days'),
-                       hold_reason=COALESCE(NULLIF(hold_reason,''),'历史暂缓记录 · 自动补30天复查')
-                   WHERE discovery_status='on_hold'
-                     AND (next_contact_review_at IS NULL OR trim(next_contact_review_at)='')"""
-            )
-        # First-generation human-feedback revisions created before
-        # base_context_hash existed can recover it from the archived v1 snapshot.
-        # New revisions always persist the base hash explicitly.
-        if "base_context_hash" in existing_cols(conn, "email_reply_analysis_revision"):
-            rows = conn.execute(
-                """SELECT id,revision_no,previous_snapshot_json
-                   FROM email_reply_analysis_revision
-                   WHERE base_context_hash IS NULL OR base_context_hash=''"""
-            ).fetchall()
-            for row in rows:
-                try:
-                    snap = json.loads(row["previous_snapshot_json"] or "{}")
-                except Exception:
-                    snap = {}
-                prior_hash = str(snap.get("input_hash") or "").strip()
-                if prior_hash and int(row["revision_no"] or 0) == 2:
-                    conn.execute(
-                        "UPDATE email_reply_analysis_revision SET base_context_hash=? WHERE id=?",
-                        (prior_hash, row["id"]),
-                    )
-        conn.commit()
+        moved_classifier_versions = run_data_backfills(conn)
 
     if not check_only and moved_classifier_versions:
         print(f"P1 classifier rule_version 已迁移 {moved_classifier_versions} 条到 inference_rule_version")

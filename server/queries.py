@@ -901,14 +901,26 @@ def agent_daily_activity(conn, date: Optional[str] = None, limit: int = 30) -> d
     next_day = (day_obj + datetime.timedelta(days=1)).isoformat()
     cap = max(1, min(int(limit), 100))
 
+    import database_access as DB_ACCESS
     # A materializer bug logged status NULL->open each tick for the SAME
     # cancelled task. The audit stays immutable, but it is not new work.
-    phantom_sql = """entity='tasks' AND field='status'
+    phantom_sql = DB_ACCESS.sql_for(
+        conn,
+        sqlite="""entity='tasks' AND field='status'
              AND old_value IS NULL AND new_value='open'
              AND actor='opportunity_task_worker'
              AND reason LIKE 'opportunity-task-materializer-%'
              AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=change_log.entity_id
-               AND t.created_at < datetime(change_log.changed_at,'-60 seconds'))"""
+               AND t.created_at < datetime(change_log.changed_at,'-60 seconds'))""",
+        pg="""entity='tasks' AND field='status'
+             AND old_value IS NULL AND new_value='open'
+             AND actor='opportunity_task_worker'
+             AND reason LIKE 'opportunity-task-materializer-%'
+             AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=change_log.entity_id
+               AND CASE WHEN pg_input_is_valid(change_log.changed_at,'timestamp')
+                        THEN t.created_at < to_char(change_log.changed_at::timestamp - interval '60 seconds', 'YYYY-MM-DD HH24:MI:SS')
+                        ELSE FALSE END)""",
+    )
     phantom_materializer_logs = conn.execute(
         f"""SELECT COUNT(*) n FROM change_log
             WHERE {phantom_sql} AND changed_at>=? AND changed_at<?""",

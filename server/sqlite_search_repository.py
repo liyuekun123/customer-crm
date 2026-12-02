@@ -81,8 +81,15 @@ def search_rows(conn, expr, limit, manual_author):
             "COALESCE(c.name,'') || ' ' || COALESCE(e.subject,'') || ' ' || "
             "COALESCE(e.body,'') || ' ' || COALESCE(e.outcome,'') || ' ' || COALESCE(e.related_products,'')"
         )
-        preds = [f"{hay} ILIKE %s" for _ in tokens]
-        args = [f"%{t}%" for t in tokens]
+        preds = []
+        args = []
+        for tok in tokens:
+            if re.fullmatch(r"[0-9A-Za-z]+", tok):
+                preds.append(f"({hay}) ~* %s")
+                args.append(f"(^|[^0-9A-Za-z]){re.escape(tok)}($|[^0-9A-Za-z])")
+            else:
+                preds.append(f"pg_catalog.strpos({hay}, %s) > 0")
+                args.append(tok)
         rows = conn.execute(
             f"""SELECT e.id AS event_id, e.customer_id, e.subject, e.body,
                        c.name AS customer_name, c.country, c.priority, c.status,
@@ -93,7 +100,7 @@ def search_rows(conn, expr, limit, manual_author):
                   AND (e.source IS NULL OR
                        e.source NOT LIKE 'signed_manual_private:%%' OR
                        e.source LIKE %s)
-                ORDER BY e.occurred_at_bj DESC NULLS LAST
+                ORDER BY e.occurred_at_bj DESC NULLS LAST, e.id ASC
                 LIMIT %s""",
             (*args, "signed_manual_private:" + (manual_author or "<no-author>") + ":%", limit),
         ).fetchall()
@@ -115,7 +122,7 @@ def search_rows(conn, expr, limit, manual_author):
           AND (e.source IS NULL OR
                e.source NOT LIKE 'signed_manual_private:%' OR
                e.source LIKE ?)
-        ORDER BY e.occurred_at_bj DESC
+        ORDER BY e.occurred_at_bj DESC, e.id ASC
         LIMIT ?
     """, (expr,"signed_manual_private:"+(manual_author or "<no-author>")+":%",
           limit)).fetchall()
