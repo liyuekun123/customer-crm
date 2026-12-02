@@ -135,7 +135,7 @@ def category_audit(conn,owner=None,*,due_only=False,limit=None,repository=None,r
         WHERE j.stage='category_evidence_waiting' AND j.outbox_id IS NULL
         AND c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
         AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
-        AND (? IS NULL OR c.owner_user_id=?)""" +
+        AND (CAST(? AS TEXT) IS NULL OR c.owner_user_id=?)""" +
         (" AND (j.next_attempt_at<=? OR c.updated_at>j.updated_at OR r.updated_at>j.updated_at)" if due_only else "") +
         " ORDER BY j.next_attempt_at,j.customer_id" + (" LIMIT ?" if limit is not None else ""),
         (INTAKE.HOLD,owner,owner,*([now_str()] if due_only else []),*([limit] if limit is not None else []))).fetchall()

@@ -2345,7 +2345,7 @@ def _select_trial_job(conn,target_customer_id=None,*,repository=None):
                    'grade_redraft','inplace_grade_redraft',
                    'inplace_natural_redraft',
                    'card_first_touch_pending'))
-             AND (? IS NULL OR t.customer_id=?)
+             AND (CAST(? AS TEXT) IS NULL OR t.customer_id=?)
            ORDER BY CASE WHEN t.stage='named_priority_redraft' THEN -7
                          WHEN t.stage='card_first_touch_pending' THEN -6
                          WHEN t.stage='inplace_natural_redraft' THEN -4

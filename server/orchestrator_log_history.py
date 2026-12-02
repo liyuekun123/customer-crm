@@ -31,7 +31,7 @@ def candidates(conn, *, limit=MAX_BATCH, after_id="", through_id=None):
     return conn.execute(
         """SELECT id,result_json FROM worker_orchestrator_runs
            WHERE status IN ('completed','failed') AND finished_at IS NOT NULL
-             AND id>? AND (? IS NULL OR id<=?) ORDER BY id LIMIT ?""", (after_id, through_id, through_id, cap)).fetchall()
+             AND id>? AND (CAST(? AS TEXT) IS NULL OR id<=?) ORDER BY id LIMIT ?""", (after_id, through_id, through_id, cap)).fetchall()
 
 
 def plan(conn, *, limit=MAX_BATCH, after_id="", through_id=None):

@@ -63,7 +63,7 @@ def listing(conn: sqlite3.Connection, *, actor_user_id: str,
            FROM email_suspended_outbox_reviews r
            JOIN email_outbox e ON e.id=r.email_id
            LEFT JOIN channel_accounts c ON c.id=r.mailbox_account_id
-           WHERE (? IS NULL OR r.owner_user_id=?)
+           WHERE (CAST(? AS TEXT) IS NULL OR r.owner_user_id=?)
            ORDER BY r.created_at DESC,r.email_id""",
         (owner_user_id,owner_user_id),
     ).fetchall()

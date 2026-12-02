@@ -115,7 +115,7 @@ def is_lock_conflict(exc: BaseException) -> bool:
         return True
     try:
         from postgres_runtime_pool import error_kind
-        return error_kind(exc) in ("lock_timeout", "deadlock", "serialization")
+        return error_kind(exc) in ("lock_timeout", "transaction_conflict", "deadlock", "serialization")
     except Exception:
         return False
 
@@ -140,13 +140,16 @@ def main_database_path(conn):
 def reserve_approval_write(conn):
     """Same caller-owned transaction boundary as before.
 
-    Future PG implementation must serialize cap+insert across all owners
-    and company/per-account mode changes, not merely lock an existing row.
+    Serializes approval cap + insert across all owners and company/per-account
+    mode changes via transaction-scoped advisory lock on PostgreSQL.
     No automatic transaction retry, no external work under this boundary.
     """
     if db_dialect(conn)=="postgresql":
-        if not conn_in_transaction(conn):
+        if getattr(conn, "_is_pg_compat", False):
+            conn.execute("BEGIN IMMEDIATE")
+        elif not conn_in_transaction(conn):
             conn.execute("BEGIN")
+        conn.execute("SELECT pg_advisory_xact_lock(76431001)")
         return
     if not conn.in_transaction:SQLITE.begin_write(conn)
 

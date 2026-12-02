@@ -604,7 +604,7 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
                JOIN web_push_alert_state a ON a.source_key=d.source_key
               WHERE s.enabled=1
                 AND d.status IN ('pending','retry')
-                AND (? IS NULL OR d.source_key=?)
+                AND (CAST(? AS TEXT) IS NULL OR d.source_key=?)
                 AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?)
               ORDER BY a.priority ASC,d.created_at ASC
               LIMIT ?""",

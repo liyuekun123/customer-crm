@@ -67,6 +67,7 @@ def _create_pg_pool(cfg: dict):
         open=True,
         configure=configure,
         reset=reset,
+        check=ConnectionPool.check_connection,
         kwargs={
             "connect_timeout": cfg["connect_timeout"],
             "autocommit": False,
@@ -88,7 +89,7 @@ def open_pg_connection(*, schema: str | None = None, read_only: bool = False):
             _PG_POOLS[key] = (pool, cfg["schema"])
         else:
             pool = entry[0]
-    raw_conn = pool.getconn(timeout=max(5.0, float(cfg["connect_timeout"])))
+    raw_conn = pool.getconn(timeout=max(0.2, float(cfg["connect_timeout"])))
     try:
         return PGCompatConnection(raw_conn, schema=cfg["schema"], pool=pool, read_only=read_only)
     except BaseException:

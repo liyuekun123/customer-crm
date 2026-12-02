@@ -613,9 +613,9 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     geo_marker=geo_country or None
     updated=repository.save_domain(customer,domain,geo_country,geo_tz,now_str()) if repository else conn.execute(
         """UPDATE customers SET domain=?,
-                  country=CASE WHEN ? IS NOT NULL
+                  country=CASE WHEN CAST(? AS TEXT) IS NOT NULL
                       AND trim(COALESCE(country,''))='' THEN ? ELSE country END,
-                  tz=CASE WHEN ? IS NOT NULL
+                  tz=CASE WHEN CAST(? AS TEXT) IS NOT NULL
                       AND trim(COALESCE(tz,''))='' THEN ? ELSE tz END,
                   updated_at=?
            WHERE id=? AND (domain IS NULL OR trim(domain)='')

@@ -185,7 +185,7 @@ def finish(conn,tid,*,state,reason=None):
     import database_access as DB_ACCESS
     nl=DB_ACCESS.sql_for(conn,sqlite="char(10)",pg="chr(10)")
     conn.execute(f"""UPDATE tasks SET processing_state=?,updated_at=?,
-        note=COALESCE(note,'') || CASE WHEN ? IS NULL THEN '' ELSE {nl}||'v3_first_touch_result='||? END
+        note=COALESCE(note,'') || CASE WHEN CAST(? AS TEXT) IS NULL THEN '' ELSE {nl}||'v3_first_touch_result='||CAST(? AS TEXT) END
         WHERE id=? AND status='open' AND processing_state='prospect_draft_running'""",
         (state,now_str(),reason,reason,tid))
 

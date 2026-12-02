@@ -821,7 +821,7 @@ def next_best_action(
                  'lanjing_existing_country_research',
                  'lanjing_existing_entity_check',
                  'opportunity_research_dependency')
-               AND (? IS NULL OR id<>?)
+               AND (CAST(? AS TEXT) IS NULL OR id<>?)
                ORDER BY (due_date IS NULL),due_date,created_at LIMIT 1""",
             (opp["customer_id"],opportunity_id,exclude_task_id,exclude_task_id))
     else:

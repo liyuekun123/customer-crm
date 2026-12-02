@@ -102,7 +102,7 @@ def check_device_binding(payload: BindingCheckIn, request: Request = None):
             PUSH_SCOPE.status_mine(conn,user_id=who[0],role=who[1])
         row=conn.execute(
             """SELECT 1 FROM web_push_subscriptions WHERE endpoint=? AND enabled=1
-                 AND (? IS NULL OR user_id=?) LIMIT 1""",
+                 AND (CAST(? AS TEXT) IS NULL OR user_id=?) LIMIT 1""",
             (payload.endpoint,who[0] if who else None,who[0] if who else None),
         ).fetchone()
         return {'ok':True,'bound':bool(row)}
