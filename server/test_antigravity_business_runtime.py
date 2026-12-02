@@ -223,12 +223,14 @@ class NativeAdmissionTests(unittest.TestCase):
             self.assertEqual(r_lane,"research")
             with B.lane_slot(self.quota,task_name="generate_customer_followup_v1",wait_seconds=0) as i_lane:
                 self.assertEqual(i_lane,"interactive")
-                with self.assertRaises(B.G.QuotaAdmissionPaused):
-                    with B.lane_slot(self.quota,task_name="generate_initial_outreach_v1",wait_seconds=0):
-                        pass
-                with self.assertRaises(B.G.QuotaAdmissionPaused):
-                    with B.singleflight(self.quota):
-                        pass
+                with B.lane_slot(self.quota,task_name="generate_initial_outreach_v1",wait_seconds=0) as i_lane2:
+                    self.assertEqual(i_lane2,"interactive")
+                    with self.assertRaises(B.G.QuotaAdmissionPaused):
+                        with B.lane_slot(self.quota,task_name="analyze_customer_reply_v1",wait_seconds=0):
+                            pass
+                    with self.assertRaises(B.G.QuotaAdmissionPaused):
+                        with B.singleflight(self.quota):
+                            pass
             with self.assertRaises(B.G.QuotaAdmissionPaused):
                 with B.lane_slot(self.quota,task_name="research_prospect_business_v2",wait_seconds=0):
                     pass

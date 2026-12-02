@@ -44,11 +44,31 @@ BACKGROUND_RESEARCH_TASKS=frozenset({
     "research_prospect_business_v2",
     "discover_procurement_contacts_v1",
 })
+LANE_CAPACITIES={
+    "interactive":2,
+    "research":1,
+}
 
 
 def execution_lane(task_name:str|None)->str:
     """Separate interactive/writing work from background research."""
     return "research" if task_name in BACKGROUND_RESEARCH_TASKS else "interactive"
+
+
+def _try_acquire_lane_slot(root:Path,lane:str,capacity:int):
+    for idx in range(max(1,int(capacity))):
+        slot_path=root/f"native-agent-{lane}-{idx}.lock"
+        fd=os.open(slot_path,os.O_CREAT|os.O_RDWR,0o600)
+        lock_file=os.fdopen(fd,"a")
+        try:
+            fcntl.flock(lock_file,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return lock_file
+        except BlockingIOError:
+            lock_file.close()
+        except Exception:
+            lock_file.close()
+            raise
+    return None
 
 
 @contextmanager
@@ -70,12 +90,12 @@ def singleflight(quota_path):
 
 @contextmanager
 def lane_slot(quota_path,*,task_name=None,wait_seconds=None):
-    """Dual-slot concurrency: allow one interactive and one research Neon call in parallel."""
+    """Controlled 3-slot concurrency: 2 interactive slots + 1 background research slot."""
     lane=execution_lane(task_name)
+    capacity=LANE_CAPACITIES.get(lane,1)
     root=Path(quota_path).parent
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
     global_path=root/"native-agent.lock"
-    lane_path=root/f"native-agent-{lane}.lock"
     if wait_seconds is None:
         wait_seconds=3.0 if lane=="interactive" else 0.0
     gfd=os.open(global_path,os.O_CREAT|os.O_RDWR,0o600)
@@ -85,23 +105,24 @@ def lane_slot(quota_path,*,task_name=None,wait_seconds=None):
         except BlockingIOError:
             raise G.QuotaAdmissionPaused("Neon 已有任务执行中；本次未调用") from None
         try:
-            lfd=os.open(lane_path,os.O_CREAT|os.O_RDWR,0o600)
-            with os.fdopen(lfd,"a") as slot_lock:
-                deadline=time.monotonic()+max(0.0,float(wait_seconds))
-                while True:
-                    try:
-                        fcntl.flock(slot_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic()>=deadline:
-                            raise G.QuotaAdmissionPaused(
-                                f"Neon {lane} 通道忙；本次未调用"
-                            ) from None
-                        time.sleep(0.1)
+            deadline=time.monotonic()+max(0.0,float(wait_seconds))
+            slot_lock=None
+            while True:
+                slot_lock=_try_acquire_lane_slot(root,lane,capacity)
+                if slot_lock is not None:
+                    break
+                if time.monotonic()>=deadline:
+                    raise G.QuotaAdmissionPaused(
+                        f"Neon {lane} 通道忙；本次未调用"
+                    ) from None
+                time.sleep(0.1)
+            try:
+                yield lane
+            finally:
                 try:
-                    yield lane
-                finally:
                     fcntl.flock(slot_lock,fcntl.LOCK_UN)
+                finally:
+                    slot_lock.close()
         finally:
             fcntl.flock(global_lock,fcntl.LOCK_UN)
 

@@ -176,7 +176,7 @@ def verify_init(event,cwd,model,*,optional_tools=()):
 
 def await_init(proc,output,cwd,model,*,optional_tools=()):
     """Peek at the file without changing the shared child write offset."""
-    deadline=time.monotonic()+10
+    deadline=time.monotonic()+20
     try:
         while time.monotonic()<deadline:
             raw=os.pread(output.fileno(),65537,0)
