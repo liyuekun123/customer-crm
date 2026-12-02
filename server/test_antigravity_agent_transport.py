@@ -166,6 +166,34 @@ if sys.stdin.buffer.read():pathlib.Path(%r).write_text('received')
         self.assertIn("analyze_customer_reply_v1",TASKS)
         self.assertEqual(len(MODELS),4)
 
+    def test_verify_inventory_cache_and_stage_timings(self):
+        from antigravity_agent_transport import clear_inventory_cache,verify_inventory
+        with tempfile.TemporaryDirectory() as td:
+            marker=Path(td)/"calls.log"
+            binary=Path(td)/"fake-agy"
+            script="""import pathlib,sys
+pathlib.Path(%r).open("a").write(" ".join(sys.argv[1:])+"\\n")
+args=sys.argv[1:]
+if args==["mcp","list"]:
+    print("No MCP servers configured.")
+elif args==["plugin","list"]:
+    print("No plugins installed.")
+elif args==["agents"]:
+    print("")
+""" % str(marker)
+            binary.write_text("#!"+sys.executable+"\n"+script);binary.chmod(0o700)
+            env={"HOME":td}
+            clear_inventory_cache()
+            first=verify_inventory(binary,td,env,use_cache=True)
+            second=verify_inventory(binary,td,env,use_cache=True)
+            self.assertFalse(first)
+            self.assertTrue(second)
+            self.assertEqual(len(marker.read_text().splitlines()),3)
+            clear_inventory_cache()
+            third=verify_inventory(binary,td,env,use_cache=True)
+            self.assertFalse(third)
+            self.assertEqual(len(marker.read_text().splitlines()),6)
+
 
 if __name__ == "__main__":
     unittest.main()

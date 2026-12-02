@@ -20,6 +20,26 @@ NEON_ID="antigravity-neon"
 NEON_MODEL="gemini-4-neon-high"
 NEON_PROFILE={"id":NEON_ID,"kind":"antigravity","name":"Gemini 4 Neon（Ultra 订阅）",
               "model":NEON_MODEL}
+NEON_TASK_MODELS={
+    "classify_inbound_inquiry_v1":"gemini-4-neon-low",
+    "extract_bounce_replacement_contacts_v1":"gemini-4-neon-low",
+    "classify_prospect_relevance_v1":"gemini-4-neon-medium",
+    "generate_customer_followup_v1":"gemini-4-neon-medium",
+    "generate_linkedin_outreach_v1":"gemini-4-neon-medium",
+    "generate_whatsapp_reply_assist_v1":"gemini-4-neon-medium",
+    "generate_bounce_recovery_whatsapp_v1":"gemini-4-neon-medium",
+    "generate_opportunity_whatsapp_v1":"gemini-4-neon-medium",
+    "generate_initial_outreach_v1":"gemini-4-neon-high",
+    "research_prospect_business_v2":"gemini-4-neon-high",
+    "discover_procurement_contacts_v1":"gemini-4-neon-high",
+    "analyze_customer_reply_v1":"gemini-4-neon-high",
+}
+
+def neon_model_for_task(task_name,*,prompt_version=None):
+    """Route each CRM task to the minimum Neon reasoning effort that preserves quality."""
+    if task_name=="generate_customer_followup_v1" and prompt_version=="customer-followup-v5-independent-quality-review":
+        return "gemini-4-neon-low"
+    return NEON_TASK_MODELS.get(task_name,NEON_MODEL)
 
 def native_activation_ready():
     # First manual release: Worker/evidence, live assignment and essential

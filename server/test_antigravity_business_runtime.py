@@ -200,6 +200,21 @@ class NativeAdmissionTests(unittest.TestCase):
                 self.assertEqual(result["kind"],"test_not_executed")
                 run.assert_not_called()
 
+    def test_dual_lane_concurrency_allows_research_and_interactive_together(self):
+        with B.lane_slot(self.quota,task_name="classify_prospect_relevance_v1",wait_seconds=0) as r_lane:
+            self.assertEqual(r_lane,"research")
+            with B.lane_slot(self.quota,task_name="generate_customer_followup_v1",wait_seconds=0) as i_lane:
+                self.assertEqual(i_lane,"interactive")
+                with self.assertRaises(B.G.QuotaAdmissionPaused):
+                    with B.lane_slot(self.quota,task_name="generate_initial_outreach_v1",wait_seconds=0):
+                        pass
+                with self.assertRaises(B.G.QuotaAdmissionPaused):
+                    with B.singleflight(self.quota):
+                        pass
+            with self.assertRaises(B.G.QuotaAdmissionPaused):
+                with B.lane_slot(self.quota,task_name="research_prospect_business_v2",wait_seconds=0):
+                    pass
+
 
 if __name__=="__main__":
     unittest.main()

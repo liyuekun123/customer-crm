@@ -48,13 +48,19 @@ class NativeRouteTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_manual_native_routes_existing_logical_receipt_and_audit(self):
-        reply=T.AgentResult(fixture(A._codex_schema(self.task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)
-        with patch.object(T,"run_assignment",return_value=reply) as run,patch.object(A,"_compatible_request") as http,patch.object(A,"_native_codex_request") as codex:
+        reply=T.AgentResult(fixture(A._codex_schema(self.task)),"fixture-session",self.usage,1.0,P.neon_model_for_task(self.task))
+        with patch.object(A,"_persist_provider_call_audit",return_value=True) as persist,patch.object(T,"run_assignment",return_value=reply) as run,patch.object(A,"_compatible_request") as http,patch.object(A,"_native_codex_request") as codex:
             first=A._codex_request(self.task,"fixture",self.ctx)
             self.assertEqual(run.call_args.kwargs["timeout_seconds"],180)
+            self.assertEqual(run.call_args.kwargs["model"],"gemini-4-neon-medium")
             meta=first["_provider_audit"]
             self.assertEqual(meta["provider_profile_id"],P.NEON_ID)
             self.assertEqual(meta["provider_mode"],"antigravity")
+            persisted=persist.call_args_list[0].args[0]
+            self.assertEqual(persisted["model"],"gemini-4-neon-medium")
+            self.assertEqual(persisted["skill_routing"]["native_effort_model"],"gemini-4-neon-medium")
+            self.assertIn("total_ms",persisted["skill_routing"]["native_stage_timings_ms"])
+            self.assertEqual(persisted["skill_routing"]["native_stage_timings_ms"]["execution_lane"],"research")
             self.assertEqual(meta["result_delivery_source"],"new_antigravity_execution")
             self.assertTrue(meta["new_provider_call"])
             self.assertEqual(meta["native_usage"],self.usage)

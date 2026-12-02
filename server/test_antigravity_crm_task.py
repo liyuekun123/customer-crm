@@ -119,6 +119,29 @@ class NativeCRMTaskTests(unittest.TestCase):
             self.assertFalse(exc.exception.fallback_safe)
             call.assert_called_once()
 
+    def test_internal_task_context_compaction_preserves_original_and_shrinks_prompt(self):
+        big_catalog=[{"code":f"AO-{i}","name":f"AO-{i}","cas":f"100-{i}-1",
+                      "category":"抗氧化剂" if i%2==0 else "光稳定剂","source":"目录"}
+                     for i in range(60)]
+        ctx={**self.ctx,
+             "luoke_business_context":{
+                 "company":{"name":"Qingdao Lanjing Chemical Co., Ltd."},
+                 "public_brand":"lanjing",
+                 "customer_copy_policy":{"mandatory":True,"writing_rules":["rule "*40]*10},
+                 "outreach_policy":{"rules":["outreach "*30]*10},
+                 "expert_routing":{"required_sequence":["step"]*8,"skill_status":{"ok":True}},
+                 "product_policy":{"sellable_product_count":60,"sellable_product_catalog":big_catalog,
+                                   "rules":["rule1","rule2"]}}}
+        before=deepcopy(ctx)
+        with patch.object(N.QEV,"require_provider_context"):
+            triage=N.prepare("classify_prospect_relevance_v1","v",ctx)
+            inbound=N.prepare("classify_inbound_inquiry_v1","v",ctx)
+        self.assertEqual(ctx,before)
+        self.assertNotIn("writing_rules",triage.prompt)
+        self.assertIn("sellable_product_groups",triage.prompt)
+        self.assertNotIn("sellable_product_catalog",triage.prompt)
+        self.assertNotIn("AO-59",inbound.prompt)
+
 
 if __name__=="__main__":
     unittest.main()

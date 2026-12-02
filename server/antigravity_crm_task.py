@@ -36,15 +36,18 @@ class PreparedAssignment:
     context_sources: dict = field(default_factory=dict,repr=False)
 
 
-def inline_sources(task,context):
+def inline_sources(task,context,*,serialized_bytes=None):
     """The existing scoped caller already supplies the original history.
 
     Inline the entire permitted model projection, rather than generating
     filesystem pointers that the native Agent cannot safely dereference.
     Only non-content provenance is returned to audit.
     """
-    projected=AIP._http_context(AIP._single_owner_voice_context(task,context))
-    raw=json.dumps(projected,ensure_ascii=False,sort_keys=True,allow_nan=False).encode("utf-8")
+    if serialized_bytes is None:
+        projected=AIP._http_context(AIP._single_owner_voice_context(task,context))
+        raw=json.dumps(projected,ensure_ascii=False,sort_keys=True,allow_nan=False).encode("utf-8")
+    else:
+        raw=serialized_bytes
     return {"version":"native-inline-context-v1","source_hash":hashlib.sha256(raw).hexdigest(),
             "inline_context_bytes":len(raw),"reference_count":0,
             "delivery_mode":"full_authorized_inline_projection"}
@@ -113,6 +116,9 @@ def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-hi
     policy=RESEARCH.gateway_instructions(task,(["web_search"] if scope["max_searches"] else [])+
                                          (["open_webpage"] if scope["max_reads"] else []))
     policy=policy.replace("open_webpage",EAGER).replace("web_search","search_web")
+    context_json_text=json.dumps(
+        AIP._http_context(AIP._compact_provider_context(task,deepcopy(context))),
+        ensure_ascii=False,sort_keys=True,allow_nan=False)
     prompt=(AIP._shared_semantic_instruction()+core+"\n"
         +AIP._task_instruction(task,context)+policy+
         "\nPublic research scope (trusted CRM): "+json.dumps(scope,ensure_ascii=False,sort_keys=True)
@@ -135,13 +141,13 @@ def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-hi
         +("" if task in AIP.WRITING_POLICY.EMAIL_TASKS else AIP.commercial_posture_guardrail(task))
         +AIP.WRITING_POLICY.instructions(task)+"\n"+bundle+"\nTask: "+task
         +"\nPrompt version: "+prompt_version+"\nContext JSON:\n"
-        +json.dumps(AIP._http_context(AIP._single_owner_voice_context(task,deepcopy(context))),ensure_ascii=False,sort_keys=True))
+        +context_json_text)
     metrics=CONTEXT_MONITOR.measure(task,context,manifests,
         actual_input_bytes=len(prompt.encode("utf-8")),transport="antigravity",
         prompt_version=prompt_version,actual_skill_text_bytes=len(bundle.encode("utf-8")))
     return PreparedAssignment(task,prompt_version,model,prompt,schema,route,manifests,
                               metrics,SOURCES.VERSION,"native_public_research",scope,
-                              inline_sources(task,context))
+                              inline_sources(task,context,serialized_bytes=context_json_text.encode("utf-8")))
 
 
 def execute_isolated(prepared, *, executable, timeout_seconds=120):

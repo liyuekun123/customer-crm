@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
 from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process, terminal_json
@@ -31,6 +32,7 @@ class ResearchResult:
     originals: tuple
     search_attempts: int = 0
     read_attempts: int = 0
+    stage_timings_ms: dict | None = None
 
 
 def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_budget, originals):
@@ -169,8 +171,18 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
     env={k:os.environ[k] for k in ("HOME","USER","LOGNAME","LANG","LC_ALL","TMPDIR") if k in os.environ}
     env["PATH"]="/usr/bin:/bin:/usr/sbin:/sbin"
     script=Path(__file__).with_name("antigravity_public_tool.py").resolve()
+    timings={}
     with tempfile.TemporaryDirectory(prefix="lanjing-neon-research-") as td:
-        verify_inventory(exe,td,env)
+        t0=time.monotonic()
+        try:
+            cache_hit=bool(verify_inventory(exe,td,env))
+        except AgentError as exc:
+            timings["inventory_verify_ms"]=round((time.monotonic()-t0)*1000,2)
+            exc.stage_timings_ms=dict(timings)
+            raise
+        timings["inventory_verify_ms"]=round((time.monotonic()-t0)*1000,2)
+        timings["inventory_cache_hit"]=cache_hit
+        t_setup=time.monotonic()
         root=Path(td);d=root/".agents"
         scope_path,budget=configure_tool_gate(root,scope)
         ledger=root/"original.jsonl"
@@ -179,37 +191,54 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
             (d/"mcp_config.json").write_text(json.dumps({"mcpServers":{SERVER:{
                 "command":sys.executable,"args":["-B",str(script),"serve",str(scope_path),str(ledger)],
                 "cwd":td,"enabledTools":[TOOL],"tools":{TOOL:{"eager":True,"background":"off"}},"timeoutSeconds":20}}}))
+        timings["scope_setup_ms"]=round((time.monotonic()-t_setup)*1000,2)
         settings=session_settings(deny=[x for x in DENY if x!="mcp(*)"] if scope["max_reads"] else DENY,
             allow=["mcp("+SERVER+"/"+TOOL+")"] if scope["max_reads"] else [])
         cmd=[str(exe),"--input-format","stream-json","--output-format","stream-json","--model",model,
              "--sandbox","--disable-slash-commands","--settings",json.dumps(settings),"--print-timeout",f"{timeout_seconds}s"]
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            t_spawn=time.monotonic()
             try:
                 proc=subprocess.Popen(cmd,cwd=td,env=env,stdin=subprocess.PIPE,stdout=output,
                     stderr=errors,start_new_session=True)
-            except OSError:raise AgentError("research_start_failed",started=False) from None
+            except OSError:raise AgentError("research_start_failed",started=False,stage_timings_ms=dict(timings)) from None
             try:
                 await_init(proc,output,td,model,optional_tools=[EAGER] if scope["max_reads"] else [])
-            except AgentError:
+            except AgentError as exc:
+                timings["cli_init_ms"]=round((time.monotonic()-t_spawn)*1000,2)
+                exc.stage_timings_ms=dict(timings)
                 stop_process(proc)
                 if proc.stdin:proc.stdin.close()
                 raise
+            timings["cli_init_ms"]=round((time.monotonic()-t_spawn)*1000,2)
+            t_comm=time.monotonic()
             try:proc.communicate(payload,timeout=timeout_seconds+5)
             except (subprocess.TimeoutExpired,OSError) as exc:
+                timings["communicate_ms"]=round((time.monotonic()-t_comm)*1000,2)
                 try:os.killpg(proc.pid,signal.SIGKILL)
                 except ProcessLookupError:pass
                 proc.wait()
                 raise fail("research_process_timeout" if isinstance(exc,subprocess.TimeoutExpired)
-                           else "research_process_io") from None
+                           else "research_process_io",stage_timings_ms=dict(timings)) from None
+            timings["communicate_ms"]=round((time.monotonic()-t_comm)*1000,2)
             failure=inspect_stderr(errors,proc.returncode)
-            if failure:raise fail(failure)
+            if failure:raise fail(failure,stage_timings_ms=dict(timings))
             output.seek(0,os.SEEK_END)
-            if output.tell()>MAX_BYTES:raise fail("research_output_oversize")
+            if output.tell()>MAX_BYTES:raise fail("research_output_oversize",stage_timings_ms=dict(timings))
             output.seek(0);stdout=output.read().decode("utf-8",errors="strict")
         def read_state(path,limit):
             if not path.exists():return []
-            if path.stat().st_size>limit:raise fail("research_state_oversize")
+            if path.stat().st_size>limit:raise fail("research_state_oversize",stage_timings_ms=dict(timings))
             return path.read_text(encoding="utf-8").splitlines()
-        return parse_research(stdout,proc.returncode,schema,model,scope,
-            read_state(budget,32769),read_state(ledger.with_name(ledger.name+".budget"),4096),
-            [strict_json(line) for line in read_state(ledger,MAX_BYTES)])
+        t_parse=time.monotonic()
+        try:
+            parsed=parse_research(stdout,proc.returncode,schema,model,scope,
+                read_state(budget,32769),read_state(ledger.with_name(ledger.name+".budget"),4096),
+                [strict_json(line) for line in read_state(ledger,MAX_BYTES)])
+        except AgentError as exc:
+            timings["parse_ms"]=round((time.monotonic()-t_parse)*1000,2)
+            exc.stage_timings_ms=dict(timings)
+            raise
+        timings["parse_ms"]=round((time.monotonic()-t_parse)*1000,2)
+        return ResearchResult(parsed.agent,parsed.searches,parsed.reads,parsed.originals,
+                              parsed.search_attempts,parsed.read_attempts,stage_timings_ms=dict(timings))

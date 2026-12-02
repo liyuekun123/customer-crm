@@ -119,9 +119,20 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
                     "purchase or product use, and retain normal D7 cadence.")
         # Preserve real previously quoted grade focus separately; it is a
         # business commitment, not the complete seller SKU permission list.
+        # Omit when legacy_context merely passed the full sellable catalogue.
         offered=legacy_context.get("allowed_products") or []
         if offered:
-            enriched["historical_focused_products"]=offered
+            catalogue_codes={
+                str(item.get("code") or "").strip()
+                for item in (payload.get("seller_catalogue") or [])
+                if isinstance(item,dict) and item.get("code")
+            }
+            offered_codes={
+                str(item.get("code") if isinstance(item,dict) else item or "").strip()
+                for item in offered
+            } - {""}
+            if not (catalogue_codes and offered_codes >= catalogue_codes):
+                enriched["historical_focused_products"]=offered
         trace["three_layer_model_input_bytes"]=INPUT.json_bytes(enriched)
         trace["three_layer_legacy_input_bytes"]=INPUT.json_bytes(
             {**legacy_context,**payload})

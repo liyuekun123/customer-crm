@@ -914,6 +914,92 @@ def _single_owner_voice_context(task_name: str, context: dict[str, Any]) -> dict
     return body
 
 
+_NO_CATALOG_INTERNAL_TASKS = frozenset({
+    "classify_inbound_inquiry_v1",
+    "extract_bounce_replacement_contacts_v1",
+    "discover_procurement_contacts_v1",
+})
+_NON_COPY_INTERNAL_TASKS = _NO_CATALOG_INTERNAL_TASKS | frozenset({"classify_prospect_relevance_v1"})
+
+
+def _compact_provider_context(task_name: str, context: dict[str, Any]) -> dict[str, Any]:
+    """Trim non-task-relevant catalog/policy boilerplate before JSON serialization.
+
+    Original context remains untouched for deterministic gates and audit metrics.
+    """
+    body = _single_owner_voice_context(task_name, context)
+    if not isinstance(body, dict):
+        return body
+    biz = body.get("luoke_business_context")
+    if not isinstance(biz, dict):
+        return body
+    if task_name not in _NON_COPY_INTERNAL_TASKS and task_name not in {
+        "research_prospect_business_v2",
+        "generate_linkedin_outreach_v1",
+        "generate_whatsapp_reply_assist_v1",
+        "generate_bounce_recovery_whatsapp_v1",
+        "generate_opportunity_whatsapp_v1",
+    }:
+        return body
+
+    out = dict(body)
+    compact_biz = dict(biz)
+    if task_name in _NON_COPY_INTERNAL_TASKS:
+        for drop_key in (
+            "customer_copy_policy",
+            "outreach_policy",
+            "send_policy",
+            "approval_policy",
+            "expert_routing",
+            "legacy_customer_development",
+        ):
+            compact_biz.pop(drop_key, None)
+    else:
+        compact_biz.pop("send_policy", None)
+        compact_biz.pop("approval_policy", None)
+        routing = compact_biz.get("expert_routing")
+        if isinstance(routing, dict):
+            routing = dict(routing)
+            routing.pop("required_sequence", None)
+            routing.pop("skill_status", None)
+            compact_biz["expert_routing"] = routing
+
+    prod = compact_biz.get("product_policy")
+    if isinstance(prod, dict):
+        compact_prod = dict(prod)
+        cat = compact_prod.get("sellable_product_catalog")
+        if task_name in _NO_CATALOG_INTERNAL_TASKS:
+            compact_prod.pop("sellable_product_catalog", None)
+            if isinstance(compact_prod.get("rules"), list):
+                compact_prod["rules"] = compact_prod["rules"][:1]
+        elif task_name == "classify_prospect_relevance_v1" and isinstance(cat, list) and len(cat) > 10:
+            groups: dict[str, list[str]] = {}
+            for item in cat:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("code") or "").strip()
+                if not code:
+                    continue
+                category = str(item.get("category") or "其他助剂").strip()
+                groups.setdefault(category, []).append(code)
+            compact_prod.pop("sellable_product_catalog", None)
+            compact_prod["sellable_product_groups"] = groups
+        elif isinstance(cat, list) and len(cat) > 10:
+            compact_prod["sellable_product_catalog"] = [
+                {
+                    k: item[k]
+                    for k in ("code", "name", "cas", "category")
+                    if item.get(k) and (k != "name" or item.get("name") != item.get("code"))
+                }
+                for item in cat
+                if isinstance(item, dict) and item.get("code")
+            ]
+        compact_biz["product_policy"] = compact_prod
+
+    out["luoke_business_context"] = compact_biz
+    return out
+
+
 def _require_customer_copy_policy(task_name: str, context: dict[str, Any]) -> None:
     if task_name not in _CUSTOMER_FACING_TASKS:
         return
@@ -1829,7 +1915,7 @@ def _assemble_sealed_provider_task(task_name,prompt_version,context):
         + "Human approval and all deterministic CRM gates remain mandatory.\n"
         + ("" if task_name in WRITING_POLICY.EMAIL_TASKS else commercial_posture_guardrail(task_name))
         + WRITING_POLICY.instructions(task_name)+"\n"+bundle+"\nTask: "+task_name+"\nSchema: "
-        +json.dumps(schema,ensure_ascii=False)+"\nContext: "+json.dumps(_http_context(_single_owner_voice_context(task_name,context)),ensure_ascii=False,sort_keys=True))
+        +json.dumps(schema,ensure_ascii=False)+"\nContext: "+json.dumps(_http_context(_compact_provider_context(task_name,context)),ensure_ascii=False,sort_keys=True))
     return route,bundle,manifests,schema,prompt,PROMPT_SOURCES.VERSION
 
 

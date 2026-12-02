@@ -65,6 +65,7 @@ def flush(settings,writer,*,limit=20):
     path=root(settings)
     result={"replayed":0,"pending":0,"invalid":0}
     if not path.is_dir():return result
+    if not any(path.glob("PCA-*.json")):return result
     try:
         with locked(path,blocking=False):
             files=sorted(path.glob("PCA-*.json"))

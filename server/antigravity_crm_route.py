@@ -169,25 +169,33 @@ def invoke(task,prompt_version,context,profile):
         raise A.ProviderQuotaError("Neon CLI 不可用；未调用")
     token=A._PINNED_PROFILE.set(profile)
     try:
+        t_start=time.monotonic()
+        t_flush=time.monotonic()
         A.flush_native_provider_audits(limit=8)
+        flush_ms=round((time.monotonic()-t_flush)*1000,2)
         # Scope is built before launching any model or writing a native
         # receipt. The outer logical receipt treats definitive no-call
         # errors as rearmable, never as permission to invoke another model.
+        model=P.neon_model_for_task(task,prompt_version=prompt_version)
+        t_prep=time.monotonic()
         if RESEARCH.enabled(task):
-            prepared=TASK.prepare_research(task,prompt_version,context,scope=build_scope(task,context))
+            prepared=TASK.prepare_research(task,prompt_version,context,scope=build_scope(task,context),model=model)
         else:
-            prepared=TASK.prepare(task,prompt_version,context)
+            prepared=TASK.prepare(task,prompt_version,context,model=model)
+        prepare_ms=round((time.monotonic()-t_prep)*1000,2)
         audit=A._provider_audit_meta(task,prompt_version,context,prepared.skill_route,
                                     prepared.skill_manifests,time.strftime("%Y-%m-%d %H:%M:%S"))
         audit["provider_mode"]="antigravity"
-        audit["model"]=profile["model"]
+        audit["model"]=model
         audit["skill_routing"]={**audit["skill_routing"],
             "provider_profile_id":profile["id"],"provider_profile_name":profile["name"],
+            "native_effort_model":model,
             "knowledge_input_version":prepared.knowledge_input_version,
             "research_mode":prepared.research_mode}
         audit["context_metrics"]=prepared.context_metrics
         audit["context_sources"]=prepared.context_sources
         audit["skill_routing"]["native_timeout_seconds"]=execution_timeout(task)
+        stage_timings={"audit_flush_ms":flush_ms,"prepare_ms":prepare_ms}
         launch_reserved=False
         def reserve_audit(key):
             nonlocal launch_reserved
@@ -204,13 +212,18 @@ def invoke(task,prompt_version,context,profile):
         try:
             result,meta=RUNTIME.execute_admitted(prepared,settings=A.RUNTIME_SETTINGS_PATH,executable=exe,
                 timeout_seconds=execution_timeout(task),
-                before_launch=reserve_audit if task=="discover_procurement_contacts_v1" else None)
+                before_launch=reserve_audit if task=="discover_procurement_contacts_v1" else None,
+                stage_timings=stage_timings)
         except A.ProviderQuotaError:
+            stage_timings["total_ms"]=round((time.monotonic()-t_start)*1000,2)
+            audit["skill_routing"]["native_stage_timings_ms"]=stage_timings
             audit["receipt_source"]="deduplicated_no_call"
             audit["receipt_outcome"]="quota_paused"
             A._finish_provider_audit({},audit,error="native quota or admission wait")
             raise
         except A.ProviderResultUncertain as exc:
+            stage_timings["total_ms"]=round((time.monotonic()-t_start)*1000,2)
+            audit["skill_routing"]["native_stage_timings_ms"]=stage_timings
             audit["receipt_source"]=("native_result_uncertain" if launch_reserved or task!="discover_procurement_contacts_v1"
                                      else "deduplicated_no_call")
             audit["receipt_outcome"]="result_uncertain"
@@ -219,10 +232,12 @@ def invoke(task,prompt_version,context,profile):
             audit["skill_routing"]["native_error_code"]=code
             A._finish_provider_audit({},audit,error=code)
             raise
+        stage_timings["total_ms"]=round((time.monotonic()-t_start)*1000,2)
         audit["receipt_source"]=meta["receipt_source"]
         audit["receipt_id"]=meta["receipt_id"]
         audit["skill_routing"]["native_usage"]={**meta["usage"],"new_provider_call":meta["new_provider_call"]}
         audit["skill_routing"]["native_duration_seconds"]=meta["duration_seconds"]
+        audit["skill_routing"]["native_stage_timings_ms"]=stage_timings
         if "research_activity" in meta:
             activity=meta["research_activity"]
             audit["research_activity"]={

@@ -92,3 +92,18 @@ class NativeProfileTests(unittest.TestCase):
             out=A.test_profile_connectivity({"id":P.NEON_ID,"api_key":"synthetic"})
             self.assertFalse(out["ok"])
             http.assert_not_called()
+
+    def test_neon_model_for_task_effort_routing(self):
+        self.assertEqual(P.neon_model_for_task("classify_inbound_inquiry_v1"),"gemini-4-neon-low")
+        self.assertEqual(P.neon_model_for_task("extract_bounce_replacement_contacts_v1"),"gemini-4-neon-low")
+        self.assertEqual(
+            P.neon_model_for_task("generate_customer_followup_v1",prompt_version=A.FOLLOWUP_REVIEW_PROMPT_VERSION),
+            "gemini-4-neon-low",
+        )
+        self.assertEqual(P.neon_model_for_task("classify_prospect_relevance_v1"),"gemini-4-neon-medium")
+        self.assertEqual(P.neon_model_for_task("generate_customer_followup_v1"),"gemini-4-neon-medium")
+        self.assertEqual(P.neon_model_for_task("generate_linkedin_outreach_v1"),"gemini-4-neon-medium")
+        self.assertEqual(P.neon_model_for_task("generate_initial_outreach_v1"),"gemini-4-neon-high")
+        self.assertEqual(P.neon_model_for_task("research_prospect_business_v2"),"gemini-4-neon-high")
+        self.assertEqual(P.neon_model_for_task("discover_procurement_contacts_v1"),"gemini-4-neon-high")
+        self.assertEqual(P.neon_model_for_task("analyze_customer_reply_v1"),"gemini-4-neon-high")

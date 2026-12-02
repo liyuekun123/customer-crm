@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import time
 
 import antigravity_crm_task as TASK
 import antigravity_agent_transport as TRANSPORT
@@ -37,9 +38,21 @@ def source_accounting(account):
     finally:SOURCE_ACCOUNTING.reset(token)
 
 
+BACKGROUND_RESEARCH_TASKS=frozenset({
+    "classify_prospect_relevance_v1",
+    "research_prospect_business_v2",
+    "discover_procurement_contacts_v1",
+})
+
+
+def execution_lane(task_name:str|None)->str:
+    """Separate interactive/writing work from background research."""
+    return "research" if task_name in BACKGROUND_RESEARCH_TASKS else "interactive"
+
+
 @contextmanager
 def singleflight(quota_path):
-    """Serialize actual native CLI launches, including manual connectivity."""
+    """Exclusive global native CLI fence (used by manual connectivity checks & tests)."""
     lockpath=Path(quota_path).parent/"native-agent.lock"
     lockpath.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     fd=os.open(lockpath,os.O_CREAT|os.O_RDWR,0o600)
@@ -52,6 +65,44 @@ def singleflight(quota_path):
             yield
         finally:
             fcntl.flock(lock,fcntl.LOCK_UN)
+
+
+@contextmanager
+def lane_slot(quota_path,*,task_name=None,wait_seconds=None):
+    """Dual-slot concurrency: allow one interactive and one research Neon call in parallel."""
+    lane=execution_lane(task_name)
+    root=Path(quota_path).parent
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    global_path=root/"native-agent.lock"
+    lane_path=root/f"native-agent-{lane}.lock"
+    if wait_seconds is None:
+        wait_seconds=3.0 if lane=="interactive" else 0.0
+    gfd=os.open(global_path,os.O_CREAT|os.O_RDWR,0o600)
+    with os.fdopen(gfd,"a") as global_lock:
+        try:
+            fcntl.flock(global_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise G.QuotaAdmissionPaused("Neon 已有任务执行中；本次未调用") from None
+        try:
+            lfd=os.open(lane_path,os.O_CREAT|os.O_RDWR,0o600)
+            with os.fdopen(lfd,"a") as slot_lock:
+                deadline=time.monotonic()+max(0.0,float(wait_seconds))
+                while True:
+                    try:
+                        fcntl.flock(slot_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic()>=deadline:
+                            raise G.QuotaAdmissionPaused(
+                                f"Neon {lane} 通道忙；本次未调用"
+                            ) from None
+                        time.sleep(0.1)
+                try:
+                    yield lane
+                finally:
+                    fcntl.flock(slot_lock,fcntl.LOCK_UN)
+        finally:
+            fcntl.flock(global_lock,fcntl.LOCK_UN)
 
 
 def _receipt_schema(schema,model,*,research=False):
@@ -107,7 +158,7 @@ def _check_receipt(data,schema,scope=None):
         # existing worker evidence/QEV verification is a separate authority.
 
 
-def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_launch=None):
+def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_launch=None,stage_timings=None):
     """Return schema-validated business output only after durable commit.
 
     Isolated acceptance caller for now. All original task-specific checks
@@ -115,6 +166,8 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
     before launching. The outer CRM logical receipt remains responsible
     for cross-provider deduplication when the full route is integrated.
     """
+    t_admit=time.monotonic()
+    timings=stage_timings if stage_timings is not None else {}
     if not isinstance(prepared,TASK.PreparedAssignment):
         raise A.EmailAIError("Neon 未准备任务")
     research=RESEARCH.enabled(prepared.task)
@@ -141,24 +194,34 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
             # waiting; it must never count as a fresh recovery probe.
             state=G.circuit_state(quota)
             allowed=G.recovery_allows(state,prepared.task) and (state.get("phase")!="half_open" or bool(probe))
+            t_res=time.monotonic()
             try:
                 path,cached,source=R.reserve(root,key,schema=schema,max_bytes=limit,allow_new=allowed)
             except R.CircuitPausedNoCall as exc:
+                timings["receipt_reserve_ms"]=round((time.monotonic()-t_res)*1000,2)
                 raise A.ProviderQuotaError("Neon 额度等待；未调用") from exc
             except (R.DuplicatePending,R.OutcomeUncertain) as exc:
+                timings["receipt_reserve_ms"]=round((time.monotonic()-t_res)*1000,2)
                 raise A.ProviderResultUncertain("Neon 请求结果未确认；禁止自动重复调用") from exc
+            timings["receipt_reserve_ms"]=round((time.monotonic()-t_res)*1000,2)
             if cached is not None:
                 try:
                     _check_receipt(cached,schema,scope)
                 except (ValueError,TypeError,KeyError) as exc:
                     raise A.ProviderResultUncertain("Neon 已保存回执校验失败") from exc
-                return _deliver(prepared,cached,key,source,False)
+                timings["execute_admitted_ms"]=round((time.monotonic()-t_admit)*1000,2)
+                return _deliver(prepared,cached,key,source,False,stage_timings=dict(timings))
             attempted=False
             success=False
             account=SOURCE_ACCOUNTING.get() if research else None
             reserved=False
             try:
-                with singleflight(quota):
+                t_lock=time.monotonic()
+                with lane_slot(quota,task_name=prepared.task) as lane:
+                    wait_ms=round((time.monotonic()-t_lock)*1000,2)
+                    timings["execution_lane"]=lane
+                    timings["lane_wait_ms"]=wait_ms
+                    timings["singleflight_wait_ms"]=wait_ms
                     A.require_provider_enabled()
                     state=G.circuit_state(quota)
                     if not G.recovery_allows(state,prepared.task) or (state.get("phase")=="half_open" and not probe):
@@ -169,13 +232,19 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                     if before_launch is not None:
                         before_launch(key)
                     attempted=True
+                    t_exec=time.monotonic()
                     if research:
                         outcome=RESEARCH_TRANSPORT.run_isolated(prepared.prompt,prepared.schema,scope,
                             executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
                         reply=outcome.agent
+                        if getattr(outcome,"stage_timings_ms",None):
+                            timings["transport"]=dict(outcome.stage_timings_ms)
                     else:
                         reply=TRANSPORT.run_assignment(prepared.task,prepared.prompt,prepared.schema,
                             executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
+                        if getattr(reply,"stage_timings_ms",None):
+                            timings["transport"]=dict(reply.stage_timings_ms)
+                    timings["transport_wall_ms"]=round((time.monotonic()-t_exec)*1000,2)
                     data={"result":reply.result,"model":reply.model,
                           "conversation_id":reply.conversation_id,"usage":reply.usage,
                           "duration_seconds":reply.duration_seconds}
@@ -183,15 +252,21 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                         data["research_receipt"]={"searches":outcome.searches,"reads":outcome.reads,
                             "search_attempts":outcome.search_attempts,"read_attempts":outcome.read_attempts,
                             "originals":list(outcome.originals)}
+                    t_commit=time.monotonic()
                     _check_receipt(data,schema,scope)
                     if len(json.dumps(data,ensure_ascii=False,allow_nan=False).encode())>limit:
                         raise ValueError("native_receipt_oversize")
                     if reserved:
                         account.settle(key,data["research_receipt"]["read_attempts"])
                     R.commit(path,data)
+                    timings["receipt_commit_ms"]=round((time.monotonic()-t_commit)*1000,2)
+                    timings["execute_admitted_ms"]=round((time.monotonic()-t_admit)*1000,2)
                     success=True
-                    return _deliver(prepared,data,key,"new_antigravity_execution",True)
+                    return _deliver(prepared,data,key,"new_antigravity_execution",True,stage_timings=dict(timings))
             except TRANSPORT.AgentError as exc:
+                if getattr(exc,"stage_timings_ms",None):
+                    timings["transport"]=dict(exc.stage_timings_ms)
+                timings["execute_admitted_ms"]=round((time.monotonic()-t_admit)*1000,2)
                 if not exc.started:
                     attempted=False
                     if reserved:
@@ -204,6 +279,7 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                            reason="antigravity_upstream_resource_exhausted")
                 raise A.ProviderResultUncertain("Neon 已启动但结果未确认："+exc.code) from exc
             except (G.QuotaAdmissionPaused,A.ProviderPausedError,A.ProviderQuotaError) as exc:
+                timings["execute_admitted_ms"]=round((time.monotonic()-t_admit)*1000,2)
                 if attempted:
                     R.uncertain(path,"native_interrupted")
                     raise A.ProviderResultUncertain("Neon 执行后状态未确认") from exc
@@ -214,6 +290,7 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                     raise A.ProviderQuotaError(str(exc)) from exc
                 raise
             except Exception as exc:
+                timings["execute_admitted_ms"]=round((time.monotonic()-t_admit)*1000,2)
                 R.uncertain(path,"native_receipt_or_result_unverified")
                 raise A.ProviderResultUncertain("Neon 回执或结果未确认；禁止自动重试") from exc
             finally:
@@ -221,10 +298,11 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                     G.finish_probe(quota,probe,success=success,
                                    failure_reason="antigravity_recovery_probe_failed")
     except G.QuotaAdmissionPaused as exc:
+        timings["execute_admitted_ms"]=round((time.monotonic()-t_admit)*1000,2)
         raise A.ProviderQuotaError(str(exc)) from exc
 
 
-def _deliver(prepared,data,key,source,new_call):
+def _deliver(prepared,data,key,source,new_call,*,stage_timings=None):
     meta={
         "provider_mode":"antigravity","provider_profile_id":P.NEON_ID,
         "model":data["model"],"task_name":prepared.task,
@@ -235,6 +313,8 @@ def _deliver(prepared,data,key,source,new_call):
         "research_mode":prepared.research_mode,"context_metrics":prepared.context_metrics,
         "knowledge_input_version":prepared.knowledge_input_version,
     }
+    if stage_timings is not None:
+        meta["stage_timings_ms"]=stage_timings
     if "research_receipt" in data:
         receipt=data["research_receipt"]
         meta["research_activity"]={k:receipt[k] for k in

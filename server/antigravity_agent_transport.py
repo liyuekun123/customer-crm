@@ -1,6 +1,7 @@
 """Dormant native full-Agent transport; no production routing or API proxy."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
 import math
@@ -12,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from agent_provider_adapter import ProtocolError, strict_json, validate_value
@@ -28,14 +30,6 @@ DENY = ("read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
         "read_url(*)", "execute_url(*)", "download_url(*)")
 
 
-class AgentError(RuntimeError):
-    def __init__(self, code, *, started):
-        super().__init__(code)
-        self.code = code
-        self.started = started
-        self.fallback_safe = not started
-
-
 @dataclass(frozen=True)
 class AgentResult:
     result: dict
@@ -43,10 +37,20 @@ class AgentResult:
     usage: dict
     duration_seconds: float
     model: str
+    stage_timings_ms: dict | None = None
 
 
-def fail(code):
-    return AgentError(code, started=True)
+class AgentError(RuntimeError):
+    def __init__(self, code, *, started, stage_timings_ms=None):
+        super().__init__(code)
+        self.code = code
+        self.started = started
+        self.fallback_safe = not started
+        self.stage_timings_ms = stage_timings_ms
+
+
+def fail(code, *, stage_timings_ms=None):
+    return AgentError(code, started=True, stage_timings_ms=stage_timings_ms)
 
 
 def session_settings(*,deny=DENY,allow=()):
@@ -55,7 +59,37 @@ def session_settings(*,deny=DENY,allow=()):
             "permissions":{"deny":list(deny),"allow":list(allow)}}
 
 
-def verify_inventory(exe,cwd,env):
+INVENTORY_CACHE_TTL_SECONDS = 120.0
+_INVENTORY_LOCK = threading.Lock()
+_INVENTORY_CACHE: dict[tuple, float] = {}
+
+
+def clear_inventory_cache() -> None:
+    with _INVENTORY_LOCK:
+        _INVENTORY_CACHE.clear()
+
+
+def _inventory_fingerprint(exe, env):
+    exe_path = Path(exe)
+    exe_st = exe_path.stat()
+    home = Path(env["HOME"])
+    gemini = home / ".gemini"
+    dir_mtimes = []
+    for base in (gemini / "config", gemini / "antigravity-cli", gemini):
+        try:
+            dir_mtimes.append(base.stat().st_mtime_ns)
+        except OSError:
+            dir_mtimes.append(None)
+    return (
+        str(exe_path),
+        exe_st.st_mtime_ns,
+        exe_st.st_size,
+        os.path.realpath(str(home)),
+        tuple(dir_mtimes),
+    )
+
+
+def verify_inventory(exe, cwd, env, *, use_cache=True):
     """Reject inherited customization before handing any assignment to CLI.
 
     Read only presence metadata of documented customization paths and
@@ -63,22 +97,44 @@ def verify_inventory(exe,cwd,env):
     Never expose their output, modify configuration, or read credentials.
     """
     try:
-        home=Path(env["HOME"])/".gemini"
-        for base in (home/"config",home/"antigravity-cli",home):
-            for name in ("hooks.json","customizations.json","agents","rules","skills","plugins","mcp_config.json"):
-                path=base/name
+        home = Path(env["HOME"]) / ".gemini"
+        for base in (home / "config", home / "antigravity-cli", home):
+            for name in ("hooks.json", "customizations.json", "agents", "rules", "skills", "plugins", "mcp_config.json"):
+                path = base / name
                 if path.is_symlink() or (path.exists() and
-                    (any(path.iterdir()) if path.is_dir() else path.stat().st_size>0)):
-                    raise AgentError("agent_inherited_customization",started=False)
-        for args,expected in ((["mcp","list"],"No MCP servers configured."),
-                (["plugin","list"],"No plugins installed."),
-                (["agents"],"")):
-            probe=subprocess.run([str(exe),*args],cwd=cwd,env=env,
-                stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=10)
-            if probe.returncode or (probe.stdout+probe.stderr).strip()!=expected:
-                raise AgentError("agent_inventory_not_accepted",started=False)
-    except (OSError,KeyError,UnicodeError,subprocess.TimeoutExpired) as exc:
-        raise AgentError("agent_inventory_unavailable",started=False) from exc
+                    (any(path.iterdir()) if path.is_dir() else path.stat().st_size > 0)):
+                    raise AgentError("agent_inherited_customization", started=False)
+        fingerprint = _inventory_fingerprint(exe, env) if use_cache else None
+        now = time.monotonic()
+        if fingerprint is not None:
+            with _INVENTORY_LOCK:
+                expires_at = _INVENTORY_CACHE.get(fingerprint)
+                if expires_at is not None and now < expires_at:
+                    return True
+        probes = ((["mcp", "list"], "No MCP servers configured."),
+                  (["plugin", "list"], "No plugins installed."),
+                  (["agents"], ""))
+
+        def run_probe(args, expected):
+            probe = subprocess.run([str(exe), *args], cwd=cwd, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            if probe.returncode or (probe.stdout + probe.stderr).strip() != expected:
+                raise AgentError("agent_inventory_not_accepted", started=False)
+
+        with ThreadPoolExecutor(max_workers=len(probes)) as pool:
+            futures = [pool.submit(run_probe, args, expected) for args, expected in probes]
+            for fut in as_completed(futures):
+                fut.result()
+        if fingerprint is not None:
+            with _INVENTORY_LOCK:
+                if len(_INVENTORY_CACHE) >= 32:
+                    _INVENTORY_CACHE.clear()
+                _INVENTORY_CACHE[fingerprint] = time.monotonic() + INVENTORY_CACHE_TTL_SECONDS
+        return False
+    except AgentError:
+        raise
+    except (OSError, KeyError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise AgentError("agent_inventory_unavailable", started=False) from exc
 
 
 def configure_tool_gate(root,scope):
@@ -295,44 +351,71 @@ def run_assignment(task, assignment, schema, *, executable,
     # Official cached login only. Do not inherit CRM secrets or API keys.
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    timings = {}
     with tempfile.TemporaryDirectory(prefix="lanjing-neon-agent-") as td:
-        verify_inventory(exe,td,env)
-        configure_tool_gate(td,{"allowed_hosts":[],"search_queries":[],"max_searches":0,"max_reads":0})
+        t0 = time.monotonic()
+        try:
+            cache_hit = bool(verify_inventory(exe, td, env))
+        except AgentError as exc:
+            timings["inventory_verify_ms"] = round((time.monotonic() - t0) * 1000, 2)
+            exc.stage_timings_ms = dict(timings)
+            raise
+        timings["inventory_verify_ms"] = round((time.monotonic() - t0) * 1000, 2)
+        timings["inventory_cache_hit"] = cache_hit
+        configure_tool_gate(td, {"allowed_hosts": [], "search_queries": [], "max_searches": 0, "max_reads": 0})
         args = [str(exe), "--input-format", "stream-json", "--output-format", "stream-json",
                 "--model", model,
                 "--sandbox", "--disable-slash-commands", "--settings",
                 json.dumps(session_settings()),
                 "--print-timeout", f"{timeout_seconds}s"]
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            t_spawn = time.monotonic()
             try:
                 proc = subprocess.Popen(args, cwd=td, env=env, stdin=subprocess.PIPE,
                     stdout=output, stderr=errors, start_new_session=True)
             except OSError:
-                raise AgentError("agent_start_failed", started=False) from None
+                raise AgentError("agent_start_failed", started=False, stage_timings_ms=dict(timings)) from None
             try:
-                await_init(proc,output,td,model)
-            except AgentError:
+                await_init(proc, output, td, model)
+            except AgentError as exc:
+                timings["cli_init_ms"] = round((time.monotonic() - t_spawn) * 1000, 2)
+                exc.stage_timings_ms = dict(timings)
                 stop_process(proc)
-                if proc.stdin:proc.stdin.close()
+                if proc.stdin:
+                    proc.stdin.close()
                 raise
+            timings["cli_init_ms"] = round((time.monotonic() - t_spawn) * 1000, 2)
+            t_comm = time.monotonic()
             try:
                 proc.communicate(payload, timeout=timeout_seconds + 5)
             except (subprocess.TimeoutExpired, OSError) as exc:
+                timings["communicate_ms"] = round((time.monotonic() - t_comm) * 1000, 2)
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 proc.wait()
                 raise fail("agent_process_timeout" if isinstance(exc, subprocess.TimeoutExpired)
-                           else "agent_process_io") from None
-            failure=inspect_stderr(errors,proc.returncode)
-            if failure:raise fail(failure)
+                           else "agent_process_io", stage_timings_ms=dict(timings)) from None
+            timings["communicate_ms"] = round((time.monotonic() - t_comm) * 1000, 2)
+            failure = inspect_stderr(errors, proc.returncode)
+            if failure:
+                raise fail(failure, stage_timings_ms=dict(timings))
             output.seek(0, os.SEEK_END)
             if output.tell() > MAX_BYTES:
-                raise fail("agent_output_too_large")
+                raise fail("agent_output_too_large", stage_timings_ms=dict(timings))
             output.seek(0)
             try:
                 stdout = output.read().decode("utf-8", errors="strict")
             except UnicodeError:
-                raise fail("agent_invalid_encoding") from None
-        return parse_completed(stdout, proc.returncode, schema, model)
+                raise fail("agent_invalid_encoding", stage_timings_ms=dict(timings)) from None
+        t_parse = time.monotonic()
+        try:
+            parsed = parse_completed(stdout, proc.returncode, schema, model)
+        except AgentError as exc:
+            timings["parse_ms"] = round((time.monotonic() - t_parse) * 1000, 2)
+            exc.stage_timings_ms = dict(timings)
+            raise
+        timings["parse_ms"] = round((time.monotonic() - t_parse) * 1000, 2)
+        return AgentResult(parsed.result, parsed.conversation_id, parsed.usage,
+                           parsed.duration_seconds, parsed.model, stage_timings_ms=dict(timings))
