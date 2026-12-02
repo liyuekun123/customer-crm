@@ -364,7 +364,7 @@ TECHNICAL_TRIGGERS = (
 )
 
 _PRODUCT_PREFIX_RE = re.compile(
-    r"\b(?:AO|UV|HALS|FR)[-\s][A-Z0-9]+(?:[-/][A-Z0-9]+)?\b", re.I
+    r"\b(?:AO|UV|HALS|FR)[-\s][A-Z0-9]+(?:-[A-Z0-9]+)?\b", re.I
 )
 _EXPLICIT_PRODUCT_RE = re.compile(
     r"\b(?:KCB|FP-127|CEPPA|TBC|ADP|APP|MCA|MPP|DBDPE|BDDP|BPS|THOP|SEED|"

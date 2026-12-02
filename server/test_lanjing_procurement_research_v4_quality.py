@@ -873,3 +873,74 @@ class BetterResearchBenchmark(unittest.TestCase):
                                    "domain":"synthetic-polymer.example"},
                  "known_contacts":[]}
         self.assertEqual(AI._audit_refs(context)["customer_id"],"CUS-SYN")
+
+    def test_bilingual_parenthetical_and_slash_job_titles_match_literal_window(self):
+        customer={"name":"Aditya Polyspin Pvt. Ltd. (Aditya Group)",
+                  "domain":"adityagroupraj.com","country":"India"}
+        text=("Aditya Group Ajmer. Mr. Ranjeet Kumar Pandey Director Age: 57 years "
+              "Diploma in Production Technology.")
+        proposed={"name":"Ranjeet Kumar Pandey",
+                  "job_title":"Director（生产技术与塑料加工方向董事；无公开个人邮箱）",
+                  "email":""}
+        person=P._independently_supported_ai_person(
+            text,customer,"https://adityagroupraj.com/pages/about",proposed)
+        self.assertIsNotNone(person)
+        self.assertEqual(person["role"],"Director")
+        self.assertEqual(person["role_class"],"管理层")
+
+        text_ceo="Anuman Engineering Industries. Mr. Manish Maheshwari CEO Kolkata."
+        proposed_ceo={"name":"Manish Maheshwari","job_title":"CEO / Promoter","email":""}
+        person_ceo=P._independently_supported_ai_person(
+            text_ceo,{"name":"Anuman Engineering Industries","domain":"anuman.co"},
+            "https://anuman.co/about-us.php",proposed_ceo)
+        self.assertIsNotNone(person_ceo)
+        self.assertEqual(person_ceo["role"],"CEO")
+
+    def test_neon_gateway_fallback_fetches_external_urls_and_reports_source_opened(self):
+        customer={"name":"Eurotec Engineering Plastics",
+                  "domain":"eurotec-ep.com","country":"Turkey"}
+        li_url="https://www.linkedin.com/in/umutcan-ozkan/"
+        unconfirmed_url="https://eurotec-ep.com/about"
+        report={
+            "_provider_audit":{"provider_profile_id":"antigravity-neon","result_receipt_id":"a"*20,"new_provider_call":True},
+            "contacts":[
+                {"name":"Umutcan Ozkan","job_title":"Head of Raw Material Purchasing",
+                 "email":"","source_url":li_url,
+                 "evidence_excerpt":"Umutcan Ozkan Head of Raw Material Purchasing at Eurotec Engineering Plastics"},
+                {"name":"Selin Arican","job_title":"Nonexistent Title",
+                 "email":"","source_url":unconfirmed_url,
+                 "evidence_excerpt":"Selin Arican at Eurotec Engineering Plastics"},
+            ],
+        }
+        fake_receipt={
+            "originals":[{"url":unconfirmed_url,"final_url":unconfirmed_url,"excerpt":"Eurotec Engineering Plastics official page without Selin title."}],
+            "read_attempts":1,"search_attempts":1,"reads":1,
+        }
+        fetched_urls=[]
+        def fake_fetch(url):
+            fetched_urls.append(url)
+            if url==li_url:
+                return "Eurotec Engineering Plastics profile: Umutcan Ozkan Head of Raw Material Purchasing"
+            return "Eurotec Engineering Plastics homepage"
+
+        fake_plan=type("FakePlan",(),{
+            "request":type("Req",(),{"business_schema":"procurement-public-sources-v1"})(),
+            "validate_input":lambda *a,**k:None,
+            "opened_originals":lambda *a,**k:{},
+        })()
+        from unittest.mock import patch
+        import agent_research_entrypoints as ENTRY
+        import antigravity_business_runtime as ABR
+        with patch.object(ENTRY,"active_plan",return_value=fake_plan),patch.object(
+                ABR,"load_research_originals",return_value=fake_receipt):
+            res=P.investigate(
+                customer,search_fn=lambda *_:[],fetch_fn=fake_fetch,
+                provider_fn=lambda _:report,
+                research_context={"customer_id":"CUS-SYN","known_contacts":[],"existing_source_urls":[]})
+        self.assertIn(li_url,fetched_urls)
+        self.assertTrue(any(f["name"]=="Umutcan Ozkan" and f["role"]=="Head of Raw Material Purchasing" for f in res["findings"]))
+        ai_cov=res["coverage"][-1]
+        hints=ai_cov["unopened_research_hints"]
+        selin_hint=next(h for h in hints if h["name"]=="Selin Arican")
+        self.assertTrue(selin_hint["source_opened"])
+        self.assertEqual(selin_hint["evidence_grade"],"opened_original_unconfirmed")

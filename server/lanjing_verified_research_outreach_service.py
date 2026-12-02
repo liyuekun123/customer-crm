@@ -1575,6 +1575,10 @@ def _copy_provider_failure(conn,customer,copy_digest,exc,rejection_info,guard_ac
             rejection_info["reasons"]=["provider_receipt_unsettled"]
         return None,None,"provider_receipt_unsettled"
     if isinstance(exc,AIP.ProviderQuotaError):
+        if "缺少已授权公司域名" in str(exc):
+            if rejection_info is not None:
+                rejection_info["reasons"]=["official_company_domain_unverified"]
+            return None,None,"official_company_domain_unverified"
         return None,None,"provider_quota_wait"
     from ai_mail_validation_log import safe
     if rejection_info is not None:

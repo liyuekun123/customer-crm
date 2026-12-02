@@ -152,7 +152,11 @@ def generate_due(*, limit: int | None = None,
                 summary['skipped']='provider_quota_wait';break
             conn = connect()
             try:
-                if DEP.active_task_email(conn,item["task_id"],item["customer_id"]) or DEP.followup_wait(conn,item):
+                live_state = conn.execute(
+                    "SELECT COALESCE(processing_state,'idle') FROM tasks WHERE id=?",
+                    (item["task_id"],),
+                ).fetchone()
+                if (live_state and live_state[0] in ("claimed", "needs_human", "loop_frozen", "awaiting_approval")) or DEP.active_task_email(conn,item["task_id"],item["customer_id"]) or DEP.followup_wait(conn,item):
                     continue
                 summary["checked"] += 1
                 run_id = f"email-followup-sync:{item['task_id']}:{now_str()}"
@@ -169,6 +173,8 @@ def generate_due(*, limit: int | None = None,
                         kwargs["expected_owner_user_id"]=owner_user_id
                     result = EFS.generate_for_task(conn, item["task_id"], **kwargs)
                 conn.commit()
+                if result.get("block_reason") == "generation_in_flight":
+                    continue
                 status = result.get("status")
                 if status in summary:
                     summary[status] += 1

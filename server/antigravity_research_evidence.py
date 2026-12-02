@@ -7,6 +7,7 @@ source list or a DONE tool event with proof of the reported claim.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 from urllib.parse import urlsplit
 
@@ -176,6 +177,25 @@ class PublicSourceReader:
         except ValueError:
             return False
 
+    def _read_via_cdp(self, canonical, cdp_mod):
+        cdp_page=cdp_mod.fetch_page_text(canonical)
+        final_url=safe_url(cdp_page.get("final_url") or canonical)
+        if not self._authorized(final_url):
+            raise ResearchEvidenceError("source_binding_mismatch")
+        content=str(cdp_page.get("text") or "")
+        if not content.strip():
+            raise ResearchEvidenceError("empty_original")
+        page=OriginalPage(
+            canonical,
+            final_url,
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            content[:MAX_EXCERPT],
+            len(content)>MAX_EXCERPT,
+        )
+        self._pages[canonical]=page
+        return page
+
     def read(self,url):
         canonical=safe_url(url)
         if not self._authorized(canonical):
@@ -186,7 +206,29 @@ class PublicSourceReader:
             raise ResearchEvidenceError("read_budget_exceeded")
         # Consume budget on each attempt, including failures.
         self._remaining-=1
-        fetched=self._network.fetch(canonical,authorize=self._authorized)
+        import local_chrome_cdp as CDP
+        cdp_ready=CDP.is_available()
+        if cdp_ready and CDP.prefers_cdp(canonical):
+            try:
+                return self._read_via_cdp(canonical,CDP)
+            except ResearchEvidenceError:
+                raise
+            except CDP.ChromeCDPBlockedError as exc:
+                raise ResearchEvidenceError("cdp_blocked:"+str(exc)) from exc
+            except Exception:
+                pass
+        try:
+            fetched=self._network.fetch(canonical,authorize=self._authorized)
+        except Exception as exc:
+            if cdp_ready and not isinstance(exc,ResearchEvidenceError) and getattr(exc,"code","") not in (
+                    "invalid_url","unsafe_url","unsafe_host","literal_ip_denied","unsafe_path","query_url_denied","nonpublic_dns"):
+                try:
+                    return self._read_via_cdp(canonical,CDP)
+                except ResearchEvidenceError:
+                    raise
+                except Exception:
+                    pass
+            raise
         if fetched.requested_url!=canonical or not self._authorized(fetched.final_url):
             raise ResearchEvidenceError("source_binding_mismatch")
         raw,encoding=decode_page(fetched)
@@ -194,6 +236,23 @@ class PublicSourceReader:
             content=raw
         else:
             content,_=_parse_html(raw)
+        if (not content or len(content.strip())<180) and cdp_ready:
+            try:
+                cdp_page=CDP.fetch_page_text(canonical)
+                cdp_final=safe_url(cdp_page.get("final_url") or canonical)
+                if not self._authorized(cdp_final):
+                    raise ResearchEvidenceError("source_binding_mismatch")
+                cdp_text=str(cdp_page.get("text") or "")
+                if len(cdp_text.strip())>len((content or "").strip()):
+                    page=OriginalPage(canonical,cdp_final,datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        hashlib.sha256(cdp_text.encode("utf-8")).hexdigest(),cdp_text[:MAX_EXCERPT],
+                        len(cdp_text)>MAX_EXCERPT)
+                    self._pages[canonical]=page
+                    return page
+            except ResearchEvidenceError:
+                raise
+            except Exception:
+                pass
         if not content or not content.strip():
             raise ResearchEvidenceError("empty_original")
         page=OriginalPage(canonical,fetched.final_url,fetched.fetched_at,

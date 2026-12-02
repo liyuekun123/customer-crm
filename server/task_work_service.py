@@ -7716,6 +7716,19 @@ def _draft_items(selected: list[dict], *, run_id: str) -> list[dict]:
                 conn.commit()
                 results.append({**item,**classification,"draft_mode":{"executed":True,"action":"wait_for_email_verification","reason":blocker,"provider_called":False,"approved":False,"scheduled":False,"sent":False}})
                 continue
+            if blocker == "generation_in_flight":
+                release_task(conn, item["id"], worker_id=worker_id, run_id=run_id, state="idle")
+                conn.commit()
+                results.append({
+                    **item, **classification, "facts": facts,
+                    "context_refs": _context_refs(context), "planned_action": plan,
+                    "draft_mode": {
+                        "executed": False, "action": "generation_in_flight",
+                        "reason": blocker, "provider_called": False,
+                        "approved": False, "scheduled": False, "sent": False,
+                    },
+                })
+                continue
             if str(blocker or "").startswith("qev_"):
                 # Waiting for an independent verification worker is not a
                 # WriterError and must not consume the Provider retry budget.

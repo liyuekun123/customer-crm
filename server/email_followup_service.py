@@ -6,12 +6,14 @@ Nothing in this module approves, schedules, sends SMTP, or sends WhatsApp.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import difflib
 import hashlib
 import json
 import os
 import re
+import threading
 from email.utils import getaddresses
 from typing import Any
 
@@ -40,6 +42,30 @@ _WA_RE = re.compile(r"(?:whatsapp|\bwa\b|微信)", re.I)
 
 class EmailFollowupError(RuntimeError):
     pass
+
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_TASKS: set[str] = set()
+
+
+@contextlib.contextmanager
+def _claim_inflight_task(task_id: str):
+    key = str(task_id or "").strip()
+    if not key:
+        yield True
+        return
+    with _INFLIGHT_LOCK:
+        if key in _INFLIGHT_TASKS:
+            acquired = False
+        else:
+            _INFLIGHT_TASKS.add(key)
+            acquired = True
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT_TASKS.discard(key)
 
 
 def _loads(value: Any) -> list[Any]:
@@ -1094,8 +1120,20 @@ def _upsert_state(conn, *, task: dict[str, Any], existing: dict[str, Any] | None
                   outbox_id: str | None = None, error: str | None = None) -> str:
     now = now_str()
     gid = existing.get("id") if existing else IdGen(conn, "email_followup_generation", "FUP").next()
+    provider_audit = (
+        (provider_payload or {}).get("_provider_audit")
+        if isinstance(provider_payload, dict) else None
+    )
+    actual_mode = (
+        str((provider_audit or {}).get("provider_mode") or "").strip()
+        or AIP.current_mode()
+    )
+    actual_model = (
+        str((provider_audit or {}).get("model") or "").strip()
+        or AIP.current_model()
+    )
     values = (
-        task["customer_id"], contact_id, AIP.current_mode(), AIP.current_model(), AIP.FOLLOWUP_PROMPT_VERSION,
+        task["customer_id"], contact_id, actual_mode, actual_model, AIP.FOLLOWUP_PROMPT_VERSION,
         input_hash, anchor_at, status, block_reason, summary,
         json.dumps(focus_products or [], ensure_ascii=False),
         json.dumps(unsupported_products or [], ensure_ascii=False),
@@ -1207,16 +1245,9 @@ def _normalize(raw: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         and _body_similarity(comparable_body, comparable_previous) >= 0.78
     ):
         risks.append("followup_too_similar_to_latest_outbound")
-    task_text = " ".join([
-        str((context.get("task") or {}).get("action") or ""),
-        str((context.get("task") or {}).get("note") or ""),
-    ])
-    if (
-        body
-        and re.search(r"不重复(?:完整)?(?:产品|牌号)(?:列表|清单)", task_text)
-        and len(_mentioned_product_codes(body, allowed)) >= 3
-    ):
-        risks.append("repeated_product_list_in_followup")
+    # Owner retired product-count gates on 2026-11-11: research-backed follow-ups
+    # may legitimately introduce or reference 3+ relevant sellable grades.
+    # Verbatim repetition is still caught above by _body_similarity >= 0.78.
     if body:
         policy_catalog = (
             ((context.get("luoke_business_context") or {}).get("product_policy") or {})
@@ -1402,8 +1433,8 @@ def _create_draft(
             draft["to_addr"], draft["cc"], draft["subject"], draft["body_text"], draft["body_html"], attachments_json,
             send_at_beijing, None, initial_status, "awaiting_approval", content_hash,
             draft["in_reply_to"], draft["references_json"], now, now,
-            AIP.current_mode() if provider_meta else None,
-            AIP.current_model() if provider_meta else None,
+            (provider_meta.get("provider_mode") or AIP.current_mode()) if provider_meta else None,
+            (provider_meta.get("model") or AIP.current_model()) if provider_meta else None,
             AIP.FOLLOWUP_PROMPT_VERSION if provider_meta else None,
             ai_context_hash if provider_meta else None,
             ai_metadata_json,
@@ -1706,10 +1737,12 @@ def _followup_copy_repair(existing,task):
     attempt=followup_copy_repair_attempt(existing)+1
     if attempt>MAX_FOLLOWUP_COPY_REPAIRS:return None
     return {"attempt":attempt,"prior_risk_flags":list(existing["risk_flags"]),
-            "objective":"Rewrite the previous rejected copy as a natural short follow-up. "
-            "Do not repeat the product list or paraphrase the previous sent message. "
-            "A short question about the previously discussed supply category is sufficient; "
-            "no newly invented application, stock, order, or purchasing evidence. "
+            "objective":"Rewrite the previous rejected copy as a natural, distinct follow-up. "
+            "Do not repeat the previous sent message verbatim or copy its phrasing. "
+            "Keep or introduce concrete, buyer-relevant sellable grades, physical-form or "
+            "application angles, or one practical sourcing/evaluation question grounded in "
+            "verified evidence rather than stripping specifics into an empty check-in; "
+            "no newly invented customer usage, stock, order, or purchasing evidence. "
             "Preserve the verified recipient, thread, facts, and existing approvals."}
 
 
@@ -1767,6 +1800,31 @@ def native_sender_history_safe(conn,customer_id:str,personal_sender:dict)->bool:
 from ai_mail_validation_log import audited as _audit_ai_mail
 @_audit_ai_mail("followup")
 def generate_for_task(
+    conn, task_id: str, *, create_draft: bool = True,
+    preferred_contact_id: str | None = None,
+    allow_same_day_early_prepare: bool = False,
+    expected_owner_user_id: str | None = None,
+) -> dict[str, Any]:
+    with _claim_inflight_task(task_id) as acquired:
+        if not acquired:
+            return {
+                "status": "blocked",
+                "block_reason": "generation_in_flight",
+                "outbox_id": None,
+                "created_draft": False,
+                "reused": False,
+                "provider_called": False,
+            }
+        return _generate_for_task_locked(
+            conn, task_id,
+            create_draft=create_draft,
+            preferred_contact_id=preferred_contact_id,
+            allow_same_day_early_prepare=allow_same_day_early_prepare,
+            expected_owner_user_id=expected_owner_user_id,
+        )
+
+
+def _generate_for_task_locked(
     conn, task_id: str, *, create_draft: bool = True,
     preferred_contact_id: str | None = None,
     allow_same_day_early_prepare: bool = False,

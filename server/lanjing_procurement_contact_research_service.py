@@ -328,7 +328,7 @@ def _independently_supported_ai_person(original, customer, url, proposed):
     name=" ".join(str(proposed.get("name") or "").split())
     role=" ".join(str(proposed.get("job_title") or "").split())
     email=str(proposed.get("email") or "").strip().lower()
-    if (not name or not role or len(name)>110 or len(role)>110
+    if (not name or not role or len(name)>110 or len(role)>180
             or not (len(name.split())>=2 or re.search(r"[\u4e00-\u9fff]{2,}",name))):
         return None
     if email and (not PWR.EMAIL_RE.fullmatch(email)
@@ -342,18 +342,38 @@ def _independently_supported_ai_person(original, customer, url, proposed):
         window=text[max(0,match.start()-520):min(len(text),match.end()+390)]
         literal_role=role
         if role.casefold() not in window.casefold():
-            # The Provider may translate a job title (业务董事) while the
-            # official original says "Business Director". Re-check the
-            # original page with the existing literal name/role extractor.
-            # A model translation alone never establishes a job title.
-            corroborated=next((lead for lead in _extract(
-                text,customer,url,"ai_original_role_recheck",fetched=True)
-                if str(lead.get("name") or "").casefold()==name.casefold()
-                and lead.get("role")
-                and str(lead["role"]).casefold() in window.casefold()),None)
-            if not corroborated:
-                continue
-            literal_role=str(corroborated["role"])
+            # Strip trailing parenthetical model annotations (e.g. "Director（...）")
+            # or slash-joined composite titles and check only for an exact
+            # word-bounded literal title present in the source window.
+            matched_literal=None
+            clean_role=re.split(r"\s*[（(]",role,maxsplit=1)[0].strip()
+            candidates=[clean_role] if clean_role else []
+            if "/" in clean_role:
+                candidates.extend(part.strip() for part in clean_role.split("/") if part.strip())
+            for seg in candidates:
+                if len(seg)<2 or len(seg)>110:
+                    continue
+                found=re.search(rf"(?<!\w){re.escape(seg)}(?!\w)",window,re.I)
+                if found:
+                    matched_literal=found.group(0)
+                    break
+            if matched_literal:
+                literal_role=matched_literal
+            else:
+                # The Provider may translate a job title (业务董事) while the
+                # official original says "Business Director". Re-check the
+                # original page with the existing literal name/role extractor.
+                # A model translation alone never establishes a job title.
+                corroborated=next((lead for lead in _extract(
+                    text,customer,url,"ai_original_role_recheck",fetched=True)
+                    if str(lead.get("name") or "").casefold()==name.casefold()
+                    and lead.get("role")
+                    and str(lead["role"]).casefold() in window.casefold()),None)
+                if not corroborated:
+                    continue
+                literal_role=str(corroborated["role"])
+        if len(literal_role)>110:
+            continue
         if not _company_attributed(window,customer,url,True):
             continue
         # Missing or separately published mail must NEVER erase an otherwise
@@ -456,48 +476,107 @@ def _pdf_company_text(raw,company_name=""):
         return raw_text[:170000]
 
 
+def _cdp_fetch_text(url):
+    """Fetch HTML/JS-rendered page visible text via local debug Chrome if available."""
+    if ".pdf" in urlparse(str(url or "")).path.lower():
+        return None
+    import local_chrome_cdp as CDP
+    if not CDP.is_available():
+        return None
+    page=CDP.fetch_page_text(url)
+    text=str((page or {}).get("text") or "")
+    return text[:160000] if text.strip() else None
+
+
 def _safe_fetch(url,company_name="",_redirect_count=0):
     """Small HTTPS public document; allow at most one safe www-only redirect."""
     if not _safe_url(url):raise ValueError("invalid_external_document_url")
-    import shared_business_transport as TRANSPORT
-    if TRANSPORT.enabled():
-        raw,kind=TRANSPORT.fetch(url,document=True)
-        if raw.startswith(b"%PDF"):return _pdf_company_text(raw,company_name)
-        if ".pdf" in urlparse(url).path.lower() or "application/pdf" in kind:
-            raise ValueError("invalid_pdf_original")
-        decoded=raw.decode("utf-8",errors="replace")
-        if "<html" in decoded[:1200].lower() or "text/html" in kind or "application/xhtml+xml" in kind:
-            return PWR._parse_html(decoded)[0][:160000]
-        if "text/plain" not in kind:raise ValueError("not_public_text_document")
-        return decoded[:160000]
     host=urlparse(url).hostname
     PWR._assert_safe_browser_dns(host)  # DNS rebinding / FakeIP guard
-    with httpx.Client(timeout=httpx.Timeout(7,connect=4),
-                      follow_redirects=False,
-                      headers={"User-Agent":"LanjingCRM-PublicBuyerResearch/1.0"}) as client:
-        with client.stream("GET",url) as response:
-            if response.is_redirect:
-                target=urljoin(url,str(response.headers.get("location") or ""))
-                old_host=str(urlparse(url).hostname or "").lower().removeprefix("www.")
-                new_host=str(urlparse(target).hostname or "").lower().removeprefix("www.")
-                if (_redirect_count>=1 or not _safe_url(target)
-                        or new_host!=old_host):
-                    raise ValueError("cross_host_redirect_not_followed")
-                return _safe_fetch(target,company_name,_redirect_count+1)
-            response.raise_for_status()
-            kind=str(response.headers.get("content-type") or "").lower()
-            if not any(s in kind for s in ("html","pdf","text/plain","octet-stream")):
-                raise ValueError("not_public_text_document")
-            raw=b""
-            for chunk in response.iter_bytes(32768):
-                raw+=chunk
-                if len(raw)>2_200_000:raise ValueError("document_exceeds_cap")
-    if ("%PDF" in raw[:12].decode("latin1",errors="ignore")
-            or ".pdf" in urlparse(url).path.lower()):
+    is_pdf=".pdf" in urlparse(url).path.lower()
+    if not is_pdf:
+        import local_chrome_cdp as CDP
+        if CDP.prefers_cdp(url) and CDP.is_available():
+            try:
+                cdp_text=_cdp_fetch_text(url)
+                if cdp_text:
+                    return cdp_text
+            except CDP.ChromeCDPBlockedError:
+                raise
+            except Exception:
+                pass
+    import shared_business_transport as TRANSPORT
+    if TRANSPORT.enabled():
+        try:
+            raw,kind=TRANSPORT.fetch(url,document=True)
+            if raw.startswith(b"%PDF"):return _pdf_company_text(raw,company_name)
+            if is_pdf or "application/pdf" in kind:
+                raise ValueError("invalid_pdf_original")
+            decoded=raw.decode("utf-8",errors="replace")
+            if "<html" in decoded[:1200].lower() or "text/html" in kind or "application/xhtml+xml" in kind:
+                parsed_text=PWR._parse_html(decoded)[0][:160000]
+                if len(parsed_text.strip())<220:
+                    try:
+                        cdp_text=_cdp_fetch_text(url)
+                        if cdp_text and len(cdp_text.strip())>len(parsed_text.strip()):
+                            return cdp_text
+                    except Exception:
+                        pass
+                return parsed_text
+            if "text/plain" not in kind:raise ValueError("not_public_text_document")
+            return decoded[:160000]
+        except Exception as exc:
+            if not is_pdf and "unsafe_" not in str(exc) and "nonpublic_dns" not in str(exc) and "ip_literal" not in str(exc):
+                try:
+                    cdp_text=_cdp_fetch_text(url)
+                    if cdp_text:
+                        return cdp_text
+                except Exception:
+                    pass
+            raise
+    try:
+        with httpx.Client(timeout=httpx.Timeout(7,connect=4),
+                          follow_redirects=False,
+                          headers={"User-Agent":"LanjingCRM-PublicBuyerResearch/1.0"}) as client:
+            with client.stream("GET",url) as response:
+                if response.is_redirect:
+                    target=urljoin(url,str(response.headers.get("location") or ""))
+                    old_host=str(urlparse(url).hostname or "").lower().removeprefix("www.")
+                    new_host=str(urlparse(target).hostname or "").lower().removeprefix("www.")
+                    if (_redirect_count>=1 or not _safe_url(target)
+                            or new_host!=old_host):
+                        raise ValueError("cross_host_redirect_not_followed")
+                    return _safe_fetch(target,company_name,_redirect_count+1)
+                response.raise_for_status()
+                kind=str(response.headers.get("content-type") or "").lower()
+                if not any(s in kind for s in ("html","pdf","text/plain","octet-stream")):
+                    raise ValueError("not_public_text_document")
+                raw=b""
+                for chunk in response.iter_bytes(32768):
+                    raw+=chunk
+                    if len(raw)>2_200_000:raise ValueError("document_exceeds_cap")
+    except Exception as exc:
+        if not is_pdf and not isinstance(exc,ValueError):
+            try:
+                cdp_text=_cdp_fetch_text(url)
+                if cdp_text:
+                    return cdp_text
+            except Exception:
+                pass
+        raise
+    if ("%PDF" in raw[:12].decode("latin1",errors="ignore") or is_pdf):
         return _pdf_company_text(raw,company_name)
     decoded=raw.decode("utf-8",errors="replace")
     if "<html" in decoded[:1200].lower() or "text/html" in kind:
-        return PWR._parse_html(decoded)[0][:160000]
+        parsed_text=PWR._parse_html(decoded)[0][:160000]
+        if len(parsed_text.strip())<220:
+            try:
+                cdp_text=_cdp_fetch_text(url)
+                if cdp_text and len(cdp_text.strip())>len(parsed_text.strip()):
+                    return cdp_text
+            except Exception:
+                pass
+        return parsed_text
     return decoded[:160000]
 
 
@@ -637,13 +716,22 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
              "https://"+domain+"/contact"]
             if official_home else [])
         known=list(research_context.get("existing_source_urls") or [])[:6]
+        import local_chrome_cdp as CDP
+        cdp_retry_urls=[]
+        if CDP.is_available():
+            for row in (research_context.get("prior_unopened_leads") or []):
+                u=str((row or {}).get("source_url") or "").strip() if isinstance(row,dict) else ""
+                if u and _safe_url(u) and u not in known and u not in cdp_retry_urls:
+                    cdp_retry_urls.append(u)
+                    if len(cdp_retry_urls)>=3:
+                        break
         # Explicit previously identified source URLs outrank guessed page
         # slugs. One original association lead is more useful than four
         # 404s when the research request is budget- and time-bounded.
-        source_urls=list(dict.fromkeys(official_home+known+official_fallbacks))[:8]
+        source_urls=list(dict.fromkeys(official_home+known+cdp_retry_urls+official_fallbacks))[:8+len(cdp_retry_urls)]
         checked=0;matches=0;failures=0
         for url in source_urls:
-            if checked>=5:break
+            if checked>=5+len(cdp_retry_urls):break
             if not _safe_url(url) or url in seen:continue
             seen.add(url);checked+=1
             try:
@@ -909,11 +997,15 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     # trusted fetch of the original URL with the actual
                     # literal buyer + company + email shown in its body.
                     entries=[]
-                    if gateway_originals is not None or fetch_count<MAX_DOCUMENT_FETCH:
-                        if gateway_originals is None:
+                    opened_via_gateway=gateway_originals is not None and url in gateway_originals
+                    source_opened=opened_via_gateway
+                    if opened_via_gateway or fetch_count<MAX_DOCUMENT_FETCH:
+                        if not opened_via_gateway:
                             fetch_count+=1
                         try:
-                            actual=gateway_originals[url][1] if gateway_originals is not None else fetcher(url)
+                            actual=gateway_originals[url][1] if opened_via_gateway else fetcher(url)
+                            if actual is not None:
+                                source_opened=True
                             person=_independently_supported_ai_person(
                                 actual,customer,url,row)
                             if person is not None:
@@ -929,8 +1021,8 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                             pass
                     if not entries:
                         ai_unverified_candidates+=1
-                        # IMPORTANT: Preserve a blocked original (e.g. a
-                        # professional profile returning 403) ONLY as a
+                        # IMPORTANT: Preserve a blocked or unconfirmed original
+                        # (e.g. a professional profile returning 403) ONLY as a
                         # non-sendable, non-verified RESEARCH hint. The
                         # model's citation is NOT independently verified.
                         # No email is promoted and no contact is inserted.
@@ -955,8 +1047,8 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                                 weak_original_unavailable.append({
                                     "name":name,"reported_role":title,
                                     "source_url":url,
-                                    "evidence_grade":"model_citation_unopened",
-                                    "source_opened":False,
+                                    "evidence_grade":("opened_original_unconfirmed" if source_opened else "model_citation_unopened"),
+                                    "source_opened":source_opened,
                                     "mailbox_verified":False,
                                     "may_create_outreach":False,
                                     "reason":"original_person_role_not_independently_confirmed",

@@ -180,6 +180,8 @@ class NativeRouteTests(unittest.TestCase):
         self.assertFalse(valid_url({"url":"https://example.org/"},scope))
         with self.assertRaises(A.ProviderQuotaError):
             ROUTE.build_scope("generate_initial_outreach_v1",ctx)
+        card_ctx={**ctx,"strategy":{"first_contact_mode":"named_card_first_without_verified_website"}}
+        self.assertEqual(ROUTE.build_scope("generate_initial_outreach_v1",card_ctx),ROUTE.no_network_scope())
         data=fixture(A._codex_schema(task))
         data["research"]["status"]="not_needed"
         reply=T.AgentResult(data,"fixture-session",self.usage,1.0,P.NEON_MODEL)

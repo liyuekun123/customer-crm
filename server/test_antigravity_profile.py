@@ -101,7 +101,7 @@ class NativeProfileTests(unittest.TestCase):
             "gemini-4-neon-low",
         )
         self.assertEqual(P.neon_model_for_task("classify_prospect_relevance_v1"),"gemini-4-neon-medium")
-        self.assertEqual(P.neon_model_for_task("generate_customer_followup_v1"),"gemini-4-neon-medium")
+        self.assertEqual(P.neon_model_for_task("generate_customer_followup_v1"),"gemini-4-neon-high")
         self.assertEqual(P.neon_model_for_task("generate_linkedin_outreach_v1"),"gemini-4-neon-medium")
         self.assertEqual(P.neon_model_for_task("generate_initial_outreach_v1"),"gemini-4-neon-high")
         self.assertEqual(P.neon_model_for_task("research_prospect_business_v2"),"gemini-4-neon-high")
