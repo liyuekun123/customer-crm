@@ -166,8 +166,14 @@ def gate(event,scope,budget_path):
     if isinstance(args,dict) and "toolSummary" in args:
         return record_decision(budget_path,name,args,"",0,"invalid_tool_summary")
     if name=="search_web":
-        return record_decision(budget_path,name,args,"search",scope["max_searches"],
-            None if valid_search(args,scope) else "query_outside_probe_scope")
+        reason=None if valid_search(args,scope) else "query_outside_probe_scope"
+        # agy omits optional "domain" from stream-json step_update.parameters;
+        # still deny any call with "domain", while recording the deny receipt
+        # under the step_update-observable {"query": ...} shape.
+        ledger_args=({"query":args["query"]}
+                     if reason and isinstance(args,dict) and set(args)=={"query","domain"} and isinstance(args.get("query"),str)
+                     else args)
+        return record_decision(budget_path,name,ledger_args,"search",scope["max_searches"],reason)
     if name==EAGER:
         return record_decision(budget_path,name,args,"read",scope["max_reads"],
             None if valid_url(args,scope) else "url_outside_probe_scope")

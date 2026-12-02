@@ -76,10 +76,11 @@ def _inventory_fingerprint(exe, env):
     gemini = home / ".gemini"
     dir_mtimes = []
     for base in (gemini / "config", gemini / "antigravity-cli", gemini):
-        try:
-            dir_mtimes.append(base.stat().st_mtime_ns)
-        except OSError:
-            dir_mtimes.append(None)
+        for name in ("hooks.json", "customizations.json", "agents", "rules", "skills", "plugins", "mcp_config.json"):
+            try:
+                dir_mtimes.append((base / name).stat().st_mtime_ns)
+            except OSError:
+                dir_mtimes.append(None)
     return (
         str(exe_path),
         exe_st.st_mtime_ns,

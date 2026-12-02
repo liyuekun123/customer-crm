@@ -185,6 +185,8 @@ elif args==["agents"]:
             env={"HOME":td}
             clear_inventory_cache()
             first=verify_inventory(binary,td,env,use_cache=True)
+            # Writing unrelated brain/ files under .gemini/antigravity-cli must not bust cache.
+            (Path(td)/".gemini"/"antigravity-cli"/"brain"/"run-1").mkdir(parents=True)
             second=verify_inventory(binary,td,env,use_cache=True)
             self.assertFalse(first)
             self.assertTrue(second)

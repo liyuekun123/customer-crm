@@ -129,7 +129,7 @@ def prepare_research(task,prompt_version,context,*,scope,model="gemini-4-neon-hi
         +("\nOriginal-page reading is not authorized in this assignment. Search results may identify leads, but do not claim they are opened originals or verified contacts. Report material gaps in the existing schema." if scope["max_searches"] and not scope["max_reads"] else "")
         +"\nChoose relevant searches within this public vocabulary and authorized hosts or explicitly authorized original URLs. "
         "Do not search with private correspondence, credentials, prices or other nonpublic details. "
-        +("Use search_web with one query field. " if scope["max_searches"] else "")
+        +("Use search_web with ONLY one query field (never pass a domain parameter or quotes). " if scope["max_searches"] else "")
         +("Use "+EAGER+" with one url field. " if scope["max_reads"] else "")
         +
         "Search snippets are leads; only actual opened originals belong in research.sources. "

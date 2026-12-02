@@ -111,6 +111,17 @@ class PublicToolTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout.decode("utf-8")),{"decision":"allow"})
         self.assertEqual(len(budget_path.read_text(encoding="utf-8").splitlines()),1)
 
+    def test_gate_denies_search_with_domain_and_records_query_fingerprint(self):
+        from antigravity_public_tool import tool_fingerprint
+        budget_path=self.root/"domain-budget.txt"
+        decision=gate({"hookEventName":"PreToolUse","toolCall":{"name":"search_web",
+                      "args":{"domain":"www.iana.org","query":"IANA Example Domains"}}},
+                      SCOPE,budget_path)
+        self.assertEqual(decision["decision"],"deny")
+        self.assertEqual(decision["reason"],"query_outside_probe_scope")
+        expected="deny:"+tool_fingerprint("search_web",{"query":"IANA Example Domains"})
+        self.assertEqual(budget_path.read_text(encoding="utf-8").splitlines(),[expected])
+
 
 if __name__=="__main__":
     unittest.main()
