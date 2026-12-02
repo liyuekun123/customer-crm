@@ -124,6 +124,13 @@ def _populate_synthetic_full_schema(sqlite_path: Path) -> None:
                    (95, 'customers', 'CUS-0042', 'notes', '', 'temp', 'usr_alex', 'Deleted later', '2026-12-01 14:35:00')"""
             )
             conn.execute("DELETE FROM change_log WHERE id=95")
+
+            # Scraped HTML text containing embedded NUL bytes (mirrors real lanjing_crm.db finding)
+            conn.execute(
+                """INSERT INTO prospect_candidates(id, company_name, normalized_name, domain, country, description, discovery_status, created_at, updated_at)
+                   VALUES('PRO-NUL-1', 'Scraped Co', 'scraped co', 'scraped.example', 'Germany', ?, 'rejected', '2026-12-01 10:00:00', '2026-12-01 10:00:00')""",
+                ("Alpha\x00Beta\x00Gamma",),
+            )
     finally:
         conn.close()
 
@@ -152,9 +159,13 @@ class SyntheticFullSchemaMigrationTests(unittest.TestCase):
             src_sqlite = Path(tmp) / "synthetic_snapshot.db"
             _populate_synthetic_full_schema(src_sqlite)
 
-            pre = MIGRATOR.preflight_sqlite(src_sqlite)
+            # Default preflight fails closed on embedded NUL bytes; explicit allow_nul_bytes reports exact hits
+            with self.assertRaises(RuntimeError):
+                MIGRATOR.preflight_sqlite(src_sqlite)
+            pre = MIGRATOR.preflight_sqlite(src_sqlite, allow_nul_bytes=True)
             self.assertEqual(pre["quick_check"], "ok")
             self.assertEqual(pre["table_count"], 158)
+            self.assertEqual(pre["nul_byte_hits"], {"prospect_candidates.description": 1})
             self.assertEqual(pre["sqlite_sequences"]["change_log"], 95)
 
             pg_bin = _find_pg_bin()
@@ -182,6 +193,7 @@ class SyntheticFullSchemaMigrationTests(unittest.TestCase):
                             src_sqlite,
                             m_conn,
                             schema="crm_migrated_test",
+                            strip_nul_bytes=True,
                         )
                     finally:
                         m_conn.close()
@@ -189,6 +201,8 @@ class SyntheticFullSchemaMigrationTests(unittest.TestCase):
 
                 self.assertTrue(report["ok"])
                 self.assertEqual(report["copied_tables"], 158)
+                self.assertEqual(report["nul_rows_sanitized"], 1)
+                self.assertEqual(report["nul_bytes_stripped"], {"prospect_candidates.description": 2})
                 self.assertTrue(report["verification"]["ok"])
                 self.assertEqual(report["verification"]["row_mismatches"], [])
                 self.assertEqual(report["verification"]["digest_mismatches"], [])
@@ -208,9 +222,16 @@ class SyntheticFullSchemaMigrationTests(unittest.TestCase):
                     ro_conn = open_pg_connection(schema="crm_migrated_test", read_only=True)
                     try:
                         ro_ver = MIGRATOR.verify_migration(
-                            src_sqlite, ro_conn, schema="crm_migrated_test"
+                            src_sqlite,
+                            ro_conn,
+                            schema="crm_migrated_test",
+                            strip_nul_bytes=True,
                         )
                         self.assertTrue(ro_ver["ok"])
+                        cleaned_desc = ro_conn.execute(
+                            "SELECT description FROM prospect_candidates WHERE id='PRO-NUL-1'"
+                        ).fetchone()[0]
+                        self.assertEqual(cleaned_desc, "AlphaBetaGamma")
                     finally:
                         ro_conn.close()
                         close_pg_pools()

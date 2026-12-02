@@ -115,12 +115,14 @@ def fetch_customers(conn, q: str = "", country: str = "", priority: str = "",
             args += want
     clause = ("WHERE " + " AND ".join(where)) if where else ""
 
+    import database_access as DB_ACCESS
+    name_ord = DB_ACCESS.sql_for(conn, sqlite="c.name", pg='c.name COLLATE "C" NULLS FIRST')
     order_sql = {
-        "priority": "ORDER BY (c.priority IS NULL), c.priority, (c.score IS NULL), c.score DESC, c.name",
-        "recent": "ORDER BY (last_event_at IS NULL), last_event_at DESC, c.name",
-        "name": "ORDER BY c.name",
-        "country": "ORDER BY COALESCE(c.country,'zz'), c.name",
-    }.get(order, "ORDER BY (c.priority IS NULL), c.priority, c.name")
+        "priority": f"ORDER BY (c.priority IS NULL), c.priority, (c.score IS NULL), c.score DESC, {name_ord}, c.id",
+        "recent": f"ORDER BY last_event_at DESC NULLS LAST, {name_ord}, c.id",
+        "name": f"ORDER BY {name_ord}, c.id",
+        "country": f"ORDER BY COALESCE(c.country,'zz'), {name_ord}, c.id",
+    }.get(order, f"ORDER BY (c.priority IS NULL), c.priority, {name_ord}, c.id")
 
     sql = f"SELECT c.*, {COUNT_SQL}, {PRIMARY_SQL} FROM customers c {clause} {order_sql} LIMIT ? OFFSET ?"
     rows = [enrich(dict(r)) for r in conn.execute(sql, args + [limit, offset])]
@@ -336,8 +338,8 @@ def board(conn, excluded: str = "0", limit_per_col: int = 60) -> dict:
         rows = [enrich(dict(r)) for r in conn.execute(
             f"""SELECT c.id, c.name, c.country, c.priority, c.score, c.status_raw,
                        {COUNT_SQL} {base} AND c.status=? 
-                ORDER BY (c.priority IS NULL), c.priority, (last_event_at IS NULL),
-                         last_event_at DESC LIMIT ?""", (st, limit_per_col))]
+                ORDER BY (c.priority IS NULL), c.priority,
+                         last_event_at DESC NULLS LAST, c.id LIMIT ?""", (st, limit_per_col))]
         cols.append({"status": st, "stage": STAGE_OF.get(st, "—"),
                      "n": counts.get(st, 0), "items": rows})
     return {

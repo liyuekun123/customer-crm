@@ -35,7 +35,7 @@ def _quote_sqlite(ident: str) -> str:
     return '"' + ident.replace('"', '""') + '"'
 
 
-def _canonical_cell(val: Any, pg_type: str | None = None) -> Any:
+def _canonical_cell(val: Any, pg_type: str | None = None, *, strip_nul: bool = False) -> Any:
     if val is None:
         return None
     if isinstance(val, bool):
@@ -48,22 +48,39 @@ def _canonical_cell(val: Any, pg_type: str | None = None) -> Any:
         if math.isnan(val) or math.isinf(val):
             return str(val)
         return f"F:{round(val, 10):.10g}"
-    return str(val)
+    s = str(val)
+    return s.replace("\x00", "") if strip_nul and "\x00" in s else s
 
 
-def _table_digest(rows: list[tuple], col_types: list[str]) -> str:
-    canonical_rows = [
-        tuple(_canonical_cell(v, t) for v, t in zip(row, col_types))
-        for row in rows
-    ]
-    canonical_rows.sort(
-        key=lambda r: tuple((0, "") if x is None else (1, str(x)) for x in r)
-    )
-    h = hashlib.sha256()
-    for r in canonical_rows:
-        h.update(json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()
+_MASK_256 = (1 << 256) - 1
+
+
+def _stream_table_digest(
+    cursor, col_types: list[str], *, batch_size: int = 1000, strip_nul: bool = False
+) -> tuple[int, str]:
+    """Constant-memory, order-independent 256-bit cryptographic multiset digest.
+
+    Streams rows in bounded batches so multi-GB tables never spike RAM, while
+    guaranteeing any 1-bit change, dropped row, or extra duplicate changes the digest.
+    """
+    count = 0
+    sum_mod = 0
+    xor_acc = 0
+    while True:
+        batch = cursor.fetchmany(batch_size)
+        if not batch:
+            break
+        for row in batch:
+            canon = tuple(_canonical_cell(v, t, strip_nul=strip_nul) for v, t in zip(row, col_types))
+            row_h = hashlib.sha256(
+                json.dumps(canon, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).digest()
+            val = int.from_bytes(row_h, "big")
+            sum_mod = (sum_mod + val) & _MASK_256
+            xor_acc ^= val
+            count += 1
+    final = hashlib.sha256(f"{count}:{sum_mod:064x}:{xor_acc:064x}".encode("ascii")).hexdigest()
+    return count, final
 
 
 def _guard_source_path(source_path: str | Path, *, owner_authorized: bool = False) -> Path:
@@ -101,6 +118,7 @@ def preflight_sqlite(
     source_path: str | Path,
     *,
     owner_authorized: bool = False,
+    allow_nul_bytes: bool = False,
 ) -> dict[str, Any]:
     """Read-only integrity, FK, NUL-byte, and cross-channel reservation preflight."""
     resolved = _guard_source_path(source_path, owner_authorized=owner_authorized)
@@ -129,7 +147,7 @@ def preflight_sqlite(
                 )
                 if bad:
                     nul_byte_hits[f"{tbl}.{col}"] = bad
-        if nul_byte_hits:
+        if nul_byte_hits and not allow_nul_bytes:
             raise RuntimeError(f"NUL bytes found in text columns: {nul_byte_hits}")
 
         cross_conflicts = 0
@@ -163,7 +181,8 @@ def preflight_sqlite(
             "source_path": str(resolved),
             "quick_check": "ok",
             "fk_violations": 0,
-            "nul_byte_columns": 0,
+            "nul_byte_columns": len(nul_byte_hits),
+            "nul_byte_hits": nul_byte_hits,
             "cross_channel_conflicts": 0,
             "table_count": len(tables),
             "total_rows": sum(row_counts.values()),
@@ -182,6 +201,7 @@ def migrate_sqlite_to_postgres(
     readonly_role: str = "crm_readonly",
     apply_three_roles: bool = True,
     owner_authorized: bool = False,
+    strip_nul_bytes: bool = False,
 ) -> dict[str, Any]:
     """Install versioned PG schema, stream all rows via COPY, set HWMs, and verify."""
     from psycopg import sql
@@ -189,7 +209,9 @@ def migrate_sqlite_to_postgres(
     import postgres_display_ids as DISPLAY
     from postgres_schema_installer import grant_converged_roles, install_schema
 
-    preflight = preflight_sqlite(source_path, owner_authorized=owner_authorized)
+    preflight = preflight_sqlite(
+        source_path, owner_authorized=owner_authorized, allow_nul_bytes=strip_nul_bytes
+    )
     resolved = Path(preflight["source_path"])
     target_schema = validate_pg_ident(schema, "schema")
     mig_ident = validate_pg_ident(migrator_role, "migrator role")
@@ -203,6 +225,7 @@ def migrate_sqlite_to_postgres(
         src_tables = _ordinary_sqlite_tables(sq)
 
         with raw.transaction():
+            raw.execute("SET LOCAL statement_timeout = 0")
             # 1. Install full versioned PG schema (without display_ids yet; seeded after data load)
             installed = install_schema(
                 raw,
@@ -279,6 +302,8 @@ def migrate_sqlite_to_postgres(
                 ),
             )
             copied_counts: dict[str, int] = {}
+            nul_bytes_stripped: dict[str, int] = {}
+            nul_rows_sanitized = 0
             with raw.cursor() as cur:
                 for tbl in ordered_tables:
                     qt = _quote_sqlite(tbl)
@@ -292,7 +317,20 @@ def migrate_sqlite_to_postgres(
                     n_loaded = 0
                     with cur.copy(copy_stmt) as copy:
                         for row in sq.execute(f"SELECT {sel_cols} FROM {qt}"):
-                            copy.write_row(row)
+                            if strip_nul_bytes and any(isinstance(v, str) and "\x00" in v for v in row):
+                                cleaned = []
+                                for col_name, v in zip(sq_cols, row):
+                                    if isinstance(v, str) and "\x00" in v:
+                                        cnt = v.count("\x00")
+                                        key = f"{tbl}.{col_name}"
+                                        nul_bytes_stripped[key] = nul_bytes_stripped.get(key, 0) + cnt
+                                        cleaned.append(v.replace("\x00", ""))
+                                    else:
+                                        cleaned.append(v)
+                                nul_rows_sanitized += 1
+                                copy.write_row(tuple(cleaned))
+                            else:
+                                copy.write_row(row)
                             n_loaded += 1
                     copied_counts[tbl] = n_loaded
 
@@ -381,6 +419,7 @@ def migrate_sqlite_to_postgres(
         raw,
         schema=target_schema,
         owner_authorized=owner_authorized,
+        strip_nul_bytes=strip_nul_bytes,
     )
     if not verification["ok"]:
         raise RuntimeError(f"Post-migration reconciliation failed: {verification}")
@@ -391,6 +430,8 @@ def migrate_sqlite_to_postgres(
         "installed": installed,
         "copied_tables": len(copied_counts),
         "copied_rows": sum(copied_counts.values()),
+        "nul_rows_sanitized": nul_rows_sanitized,
+        "nul_bytes_stripped": nul_bytes_stripped,
         "identity_hwms": identity_hwms,
         "display_hwms": display_hwms,
         "verification": verification,
@@ -403,6 +444,7 @@ def verify_migration(
     *,
     schema: str = "public",
     owner_authorized: bool = False,
+    strip_nul_bytes: bool = False,
 ) -> dict[str, Any]:
     """Read-only table-by-table row count + canonical SHA-256 content reconciliation."""
     from psycopg import sql
@@ -424,6 +466,7 @@ def verify_migration(
 
         with raw.transaction():
             raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            raw.execute("SET LOCAL statement_timeout = 0")
             pg_col_types: dict[str, dict[str, str]] = {}
             for tbl, col, dtype in raw.execute(
                 """SELECT table_name, column_name, data_type
@@ -433,35 +476,37 @@ def verify_migration(
             ).fetchall():
                 pg_col_types.setdefault(str(tbl), {})[str(col)] = str(dtype)
 
-            for tbl in src_tables:
+            for idx, tbl in enumerate(src_tables):
                 qt = _quote_sqlite(tbl)
                 sq_cols = [r[1] for r in sq.execute(f"PRAGMA table_xinfo({qt})").fetchall()]
                 sel_sq = ", ".join(_quote_sqlite(c) for c in sq_cols)
-                sq_rows = sq.execute(f"SELECT {sel_sq} FROM {qt}").fetchall()
+                ctypes = [pg_col_types[tbl][c] for c in sq_cols]
 
-                pg_rows = raw.execute(
-                    sql.SQL("SELECT {} FROM {}.{}").format(
-                        sql.SQL(", ").join(sql.Identifier(c) for c in sq_cols),
-                        sql.Identifier(target_schema),
-                        sql.Identifier(tbl),
+                sq_cur = sq.execute(f"SELECT {sel_sq} FROM {qt}")
+                sq_count, sq_hash = _stream_table_digest(sq_cur, ctypes, strip_nul=strip_nul_bytes)
+
+                with raw.cursor(name=f"p3_verify_{idx}") as pg_cur:
+                    pg_cur.itersize = 1000
+                    pg_cur.execute(
+                        sql.SQL("SELECT {} FROM {}.{}").format(
+                            sql.SQL(", ").join(sql.Identifier(c) for c in sq_cols),
+                            sql.Identifier(target_schema),
+                            sql.Identifier(tbl),
+                        )
                     )
-                ).fetchall()
+                    pg_count, pg_hash = _stream_table_digest(pg_cur, ctypes)
 
-                if len(sq_rows) != len(pg_rows):
+                if sq_count != pg_count:
                     row_mismatches.append(
-                        {"table": tbl, "sqlite_rows": len(sq_rows), "pg_rows": len(pg_rows)}
+                        {"table": tbl, "sqlite_rows": sq_count, "pg_rows": pg_count}
                     )
                     continue
-
-                ctypes = [pg_col_types[tbl][c] for c in sq_cols]
-                sq_hash = _table_digest(sq_rows, ctypes)
-                pg_hash = _table_digest(pg_rows, ctypes)
                 if sq_hash != pg_hash:
                     digest_mismatches.append(
                         {"table": tbl, "sqlite_sha256": sq_hash, "pg_sha256": pg_hash}
                     )
                 checked_tables += 1
-                total_rows += len(sq_rows)
+                total_rows += sq_count
 
             unvalidated = int(
                 raw.execute(
@@ -521,12 +566,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--readonly-role", default="crm_readonly")
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--strip-nul-bytes", action="store_true")
     parser.add_argument("--i-have-owner-authorization", action="store_true")
     parser.add_argument("--report-json", help="Optional path to write JSON report")
     args = parser.parse_args(argv)
 
     if args.preflight_only:
-        report = preflight_sqlite(args.source, owner_authorized=args.i_have_owner_authorization)
+        report = preflight_sqlite(
+            args.source,
+            owner_authorized=args.i_have_owner_authorization,
+            allow_nul_bytes=args.strip_nul_bytes,
+        )
     else:
         os.environ["CRM_DB_ENGINE"] = "postgresql"
         from database_runtime_factory import close_pg_pools, open_pg_connection
@@ -539,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
                     conn,
                     schema=args.schema,
                     owner_authorized=args.i_have_owner_authorization,
+                    strip_nul_bytes=args.strip_nul_bytes,
                 )
             else:
                 report = migrate_sqlite_to_postgres(
@@ -549,6 +600,7 @@ def main(argv: list[str] | None = None) -> int:
                     app_role=args.app_role,
                     readonly_role=args.readonly_role,
                     owner_authorized=args.i_have_owner_authorization,
+                    strip_nul_bytes=args.strip_nul_bytes,
                 )
         finally:
             conn.close()

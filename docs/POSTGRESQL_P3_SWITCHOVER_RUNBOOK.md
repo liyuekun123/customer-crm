@@ -110,8 +110,11 @@ CRM_PG_USER=crm_migrator CRM_PG_PASSWORD='<migrator_pwd>' \
 python scripts/migrate_sqlite_to_postgres.py \
   --source "$CUTOVER_DIR/lanjing_final.db" \
   --schema lanjing_crm \
+  --strip-nul-bytes \
   --report-json "$CUTOVER_DIR/cutover_migration_report.json"
 ```
+> 说明：`--strip-nul-bytes` 仅剥离第三方抓取网页 HTML 中偶发的 PostgreSQL 禁止字节 `\x00`（如 P3-6 实测命中的 3 条抓取记录共 10 字节），保留全部前后有效正文并在报告 `nul_bytes_stripped` 精确审计，不丢失业务数据。
+
 **门禁（任一不满足立即中止切换，恢复原 SQLite 读写）**：
 - `report.ok == true`
 - `verification.checked_tables` 等于源库全部普通表数（154+）
@@ -126,6 +129,7 @@ CRM_PG_USER=crm_readonly CRM_PG_PASSWORD='<readonly_pwd>' \
 python scripts/migrate_sqlite_to_postgres.py \
   --source "$CUTOVER_DIR/lanjing_final.db" \
   --schema lanjing_crm \
+  --strip-nul-bytes \
   --verify-only \
   --report-json "$CUTOVER_DIR/readonly_verify_report.json"
 ```

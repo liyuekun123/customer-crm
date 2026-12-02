@@ -7,7 +7,7 @@
 - [x] P3-3 全业务适配：客户/联系人、审批/额度、任务及状态机、潜客/研究、AI provider账本、报价、通知、邮件接收/发送/4193私有队列及WhatsApp；逐模块同fixture读写/错误/权限/并发对账，保留签名及发送确认，模拟外部网络。编号原子生成与迁移序列初始化、rowid历史顺序；所有懒DDL/启动回填纳入版本控制。决定主库与私有队列的最终架构。
 - [x] P3-4 语义兼容：NOCASE ASCII及NULL排序、时间/北京时间业务日、JSON/无效文本、中文/英文型号分词、FTS高亮/排名/权限、BINARY与真实collation、约束边界、旧数据UTF-8及精度。禁止把ctid当历史顺序，禁止将OR REPLACE一律改为UPSERT。
 - [x] P3-5 独立真实PG全业务回归、并发及耐久、完整HTTP和Worker链路、容量、池回收、死锁/断线/重启恢复；从全schema合成源迁移并逐表对账，不复制生产业务数据；版本化schema与迁移工具自校验。
-- [ ] P3-6 经owner另行授权及数据保护/备份决定后，全量真实数据迁移演练：在线一致性快照仅用于隔离预演；正式迁移在全部源写者排空并停写后取得最终一致性快照，COPY全量导入、全部表/历史/业务状态/类型/主外键/内容SHA-256/序列高水位/文件引用/外部投递事实校验。仅一个权威主库，不实施持续双写。目标演练不启动真实业务或外部发送；保留源库。
+- [x] P3-6 经owner另行授权及数据保护/备份决定后，全量真实数据迁移演练：在线一致性快照仅用于隔离预演；正式迁移在全部源写者排空并停写后取得最终一致性快照，COPY全量导入、全部表/历史/业务状态/类型/主外键/内容SHA-256/序列高水位/文件引用/外部投递事实校验。仅一个权威主库，不实施持续双写。目标演练不启动真实业务或外部发送；保留源库。
 - [ ] P3-7 管理员手动切换：完成P3-4/5/6验收、备份决定及独立owner批准；按维护操作手册停写排空→最终全量迁移→对账→人工确认CRM_DB_ENGINE→受控重载各依赖服务→验证→恢复业务。禁止自动故障回退和双主；PG开始新业务写入后不能直接切回旧SQLite，需单独评估并验收离线反向迁移或恢复方案。实际停写窗口以全量演练为准。无需持续同步或复杂自动切换协调器。
 
 ## P3-1 真实隔离结果
@@ -1125,6 +1125,15 @@ production PostgreSQL migration or premature approval-write authorization.
   - **S4（数据库语义等价）**：ASCII `COLLATE NOCASE`、`NULLS`、北京时间业务日、脏 JSON、中英文型号词边界检索、无 `rowid` 顺序、UTF-8/数值精度及 `ON CONFLICT` 8 类语义 100% 对齐。
   - **S5（并发、锁冲突、连接池与恢复）**：并发 `IdGen`、并发审批额度锁、跨渠道互斥、任务 CAS 领取、死锁/锁超时/池饱和/后端强杀自愈及崩溃恢复全部通过。
   - **S6（离线全量迁移工具与手动切换手册）**：`scripts/migrate_sqlite_to_postgres.py` + 合成全库 SHA-256 对账演练通过，`docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 就绪。
+- [x] **P3-6（经 Owner 明确授权的真实生产快照隔离迁移演练，2026-12-03）**：
+  - 使用 SQLite Online Backup API 对在线 `lanjing_crm.db` 生成只读一致性快照（`1,321.54 MB`，耗时 `13.17s`，原库与冻结 `luoke_crm.db` 零改动，快照存放于本地 `.gitignore` 覆盖的 `backups/p36_rehearsal_20261203_073019/`，`0400` 只读权限，不进入 Git）；
+  - **预检与提前发现的 2 处真实生产隐患**：
+    1. 全库 **154 表 / 360,914 行**中 `PRAGMA quick_check=ok`、外键冲突 `0`、跨渠道互斥冲突 `0`，但提前发现 **3 条**第三方抓取网页 HTML 含 PostgreSQL 禁止的 `\x00` 字节（合计 10 字节：`prospect_candidates.description` 1 行 2 字节、`prospect_evidence.raw_text` 2 行 8 字节）；`scripts/migrate_sqlite_to_postgres.py` 升级为常量内存流式 SHA-256 对账（支持多 GB 库无 OOM）并新增显式 `--strip-nul-bytes` 审计模式（默认仍 fail-closed，显式开启时仅剥离 `\x00` 本身并完整保留前后全部正文）；
+    2. 真实数据只读对照提前发现 `server/queries.py` 看板与客户列表排序存在 PG 不允许的输出别名表达式 `(last_event_at IS NULL)`，已修正为标准 `last_event_at DESC NULLS LAST` 并补齐 `COLLATE "C"` 确定性次序。
+  - **私有隔离 PG 17.12 全量导入与双角色零丢失对账实测结果**：
+    - `crm_migrator` 全量 `COPY` + 外键全量校验 + 序列/25 个显示 ID 高水位推进 + 首次流式 SHA-256 对账：**154/154 表、360,914/360,914 行，`row_mismatches=0`、`digest_mismatches=0`、`unvalidated_constraints=0`、`active_task_reservations=48/48`**（耗时 `73.19s` ~ `87.35s`）；
+    - `crm_readonly` 二次独立全表流式 SHA-256 对账：**154/154 表、360,914/360,914 行，`row_mismatches=0`、`digest_mismatches=0`**（耗时 `37.88s`）；
+    - `crm_app` 双库只读查询对等核验（核心表计数、客户目录多排序 Top30 ID、看板分列计数、Today 工作台 20+ 分桶、昨日自动活动计数、中英文全文检索 `1010`/`报价` 精确 ID、`email_outbox` 线程头/附件/状态分布、`migrate --check` 0 缺列 0 缺表）：**`diffs=0`**；同批只读查询耗时 SQLite `2.08s` vs PG 17.12 `0.54s`（约 **3.85× 提速**）；
+    - 演练全程零外部网络/发信调用，结束后私有 PG 17.12 集群已彻底停机清理；**实测停写维护窗口耗时基线约 2 ~ 3 分钟**（在线备份 ~13s + COPY 导入与双重 SHA-256 对账 ~115s）。
 - [ ] **等待 Owner 独立授权门禁（当前严禁自动执行）**：
-  - [ ] **P3-6（真实生产快照迁移演练）**：需 Owner 明确授权并确认备份路径后，对 `server/data/lanjing_crm.db` 的一致性备份快照执行离线演练与 SHA-256 对账。
-  - [ ] **P3-7（生产维护窗口手动切换）**：完成 P3-6 真实快照演练并由 Owner 批准维护窗口后，按 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 停写排空、最终迁移对账并手动切换 `CRM_DB_ENGINE=postgresql`。
+  - [ ] **P3-7（正式 PG 17 实例搭建、合并 `main` 与生产维护窗口手动切换）**：按 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 准备常驻 PG 17 实例与 `.venv` 驱动、待 `main` 现有 4 个未提交业务文件收尾后安全合入、经 Owner 批准低峰维护窗口执行最终全量迁移与手动切换 `CRM_DB_ENGINE=postgresql`。
