@@ -25,6 +25,7 @@ SPEC = {"name":TOOL,
         "inputSchema":{"type":"object","properties":{"url":{"type":"string"}},
                        "required":["url"],"additionalProperties":False}}
 MAX_LINE = 65536
+MAX_HOOK_BYTES = 4 * 1024 * 1024
 
 
 def parse_scope(path):
@@ -252,8 +253,8 @@ def main():
     if mode=="gate":
         try:
             scope=parse_scope(scope_path)
-            raw=sys.stdin.buffer.read(MAX_LINE+1)
-            if len(raw)>MAX_LINE:
+            raw=sys.stdin.buffer.read(MAX_HOOK_BYTES+1)
+            if len(raw)>MAX_HOOK_BYTES:
                 raise ValueError("oversized_hook")
             decision=gate(json.loads(raw),scope,state_path)
         except Exception:

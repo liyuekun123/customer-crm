@@ -98,6 +98,19 @@ class PublicToolTests(unittest.TestCase):
         self.assertTrue(PublicMCP(SCOPE,ledger,reader=reader).dispatch("tools/call",request)["isError"])
         reader.read.assert_called_once_with(URL)
 
+    def test_gate_accepts_large_user_input_envelope_over_64kb(self):
+        import subprocess, sys
+        scope_path=self.root/"scope.json"
+        budget_path=self.root/"budget.txt"
+        scope_path.write_text(json.dumps(SCOPE),encoding="utf-8")
+        envelope={"hookEventName":"PreToolUse","lastUserInput":"x"*100_000,
+                  "toolCall":{"name":"search_web","args":{"query":"IANA Example Domains"}}}
+        script=Path(__file__).with_name("antigravity_public_tool.py").resolve()
+        proc=subprocess.run([sys.executable,"-B",str(script),"gate",str(scope_path),str(budget_path)],
+                            input=json.dumps(envelope).encode("utf-8"),capture_output=True,check=True)
+        self.assertEqual(json.loads(proc.stdout.decode("utf-8")),{"decision":"allow"})
+        self.assertEqual(len(budget_path.read_text(encoding="utf-8").splitlines()),1)
+
 
 if __name__=="__main__":
     unittest.main()
