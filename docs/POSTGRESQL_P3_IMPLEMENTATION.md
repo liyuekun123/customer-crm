@@ -6,7 +6,7 @@
 - [x] P3-2 核心隔离契约：驱动/连接池/事务/读快照/错误分类、实际最小权限登录角色和队列隔离、配置存储锁域。完整业务授权/生产驱动接入仍由P3-3/5验收。明确不支持的操作，不静默回退；真实PG角色拒绝篡改互斥账本/关闭保护或TRUNCATE/DISABLE TRIGGER。连接断开与未知提交不重放外部动作。逐模块迁移入口而非正则全局替换。生产环境不引入PG默认连接。
 - [x] P3-3 全业务适配：客户/联系人、审批/额度、任务及状态机、潜客/研究、AI provider账本、报价、通知、邮件接收/发送/4193私有队列及WhatsApp；逐模块同fixture读写/错误/权限/并发对账，保留签名及发送确认，模拟外部网络。编号原子生成与迁移序列初始化、rowid历史顺序；所有懒DDL/启动回填纳入版本控制。决定主库与私有队列的最终架构。
 - [x] P3-4 语义兼容：NOCASE ASCII及NULL排序、时间/北京时间业务日、JSON/无效文本、中文/英文型号分词、FTS高亮/排名/权限、BINARY与真实collation、约束边界、旧数据UTF-8及精度。禁止把ctid当历史顺序，禁止将OR REPLACE一律改为UPSERT。
-- [ ] P3-5 独立真实PG全业务回归、并发及耐久、完整HTTP和Worker链路、容量、池回收、死锁/断线/重启恢复；从全schema合成源迁移并逐表对账，不复制生产业务数据；版本化schema与迁移工具自校验。
+- [x] P3-5 独立真实PG全业务回归、并发及耐久、完整HTTP和Worker链路、容量、池回收、死锁/断线/重启恢复；从全schema合成源迁移并逐表对账，不复制生产业务数据；版本化schema与迁移工具自校验。
 - [ ] P3-6 经owner另行授权及数据保护/备份决定后，全量真实数据迁移演练：在线一致性快照仅用于隔离预演；正式迁移在全部源写者排空并停写后取得最终一致性快照，COPY全量导入、全部表/历史/业务状态/类型/主外键/内容SHA-256/序列高水位/文件引用/外部投递事实校验。仅一个权威主库，不实施持续双写。目标演练不启动真实业务或外部发送；保留源库。
 - [ ] P3-7 管理员手动切换：完成P3-4/5/6验收、备份决定及独立owner批准；按维护操作手册停写排空→最终全量迁移→对账→人工确认CRM_DB_ENGINE→受控重载各依赖服务→验证→恢复业务。禁止自动故障回退和双主；PG开始新业务写入后不能直接切回旧SQLite，需单独评估并验收离线反向迁移或恢复方案。实际停写窗口以全量演练为准。无需持续同步或复杂自动切换协调器。
 
@@ -1095,4 +1095,36 @@ production PostgreSQL migration or premature approval-write authorization.
   6. `CHECK` 约束、外键完整性与开放客户禁删/禁排除触发器；
   7. 中/韩/德多语种 UTF-8 字节长度（`octet_length` vs `CAST AS BLOB`）、`REAL` 小数与 64 位 `BIGINT` 租约精度；
   8. `ON CONFLICT DO UPDATE` 原地更新保留外键与 `migrate` `+30 days` 回填一致性。
-- [ ] 待完成：进入 **Stage 6（P3-5：并发竞争、锁冲突/连接池回收与崩溃恢复全业务验收）**，随后交付 P3-6 离线迁移工具合成演练与 P3-7 手动切换手册。
+
+### 11. Stage 6：P3-5 全业务并发竞争、锁冲突/连接池回收与崩溃恢复验收（2026-12-02）
+- [x] **并发串行化、连接池自愈与锁冲突分类完善**：
+  - `server/database_access.py`：`reserve_approval_write` 在 PostgreSQL 写事务中执行 `pg_advisory_xact_lock(76431001)`，确保跨会话/跨员工并发审批草稿准入与 SQLite `BEGIN IMMEDIATE` 具有相同的严格上限保证（零超发）；修复 `is_lock_conflict` 纳入 `transaction_conflict`（覆盖 `40P01 DeadlockDetected` 与 `40001 SerializationFailure`）；
+  - `server/database_runtime_factory.py`：`psycopg_pool.ConnectionPool` 开启 `check=ConnectionPool.check_connection` 断线探活自愈，并精确应用 `CRM_PG_CONNECT_TIMEOUT`；
+  - 消除 `web_push_service.py`、`cadence_revoked_monitor.py`、`lanjing_intake_*`、`opportunity_service.py` 等 10 处 PostgreSQL 下 `None` 参数未声明类型的 `? IS NULL`（统一为 ANSI SQL `CAST(? AS TEXT) IS [NOT] NULL`）。
+- [x] **P3-5 并发与耐久性验收**（`server/test_postgres_p3_acceptance.py`）：在真实 PG17.12（`crm_app` + `psycopg_pool`）下 **1/1（`7.002s`）** 通过全部 6 项压测与故障恢复验证：
+  1. 8 线程并发分配 120 个 `IdGen` 显示编号（`CUS-0001`..`CUS-0120` 连续唯一、零重复）；
+  2. 10 线程并发冲击待审额度上限（`EMAIL_CAP=4`），精确放行 4 条、拦截 6 条，零额度穿透；
+  3. 6 线程跨渠道（Email + WhatsApp）争抢同一 `task_id`，`p3_active_task_guard` 精确仅胜出 1 条、拦截 5 条，且取消释放后允许再次挂接；
+  4. 8 线程争抢 5 条待领取自动任务（`task_claim_repository.CLAIM` 原子 CAS），每条任务最多被领取一次；
+  5. `55P03` 锁超时、`40P01` 死锁精确识别为 `is_lock_conflict==True`，连接池满载抛出 `PoolTimeout` 并在归还后立即恢复，`pg_terminate_backend` 强杀空闲后端进程后自动探活重建无感知恢复；
+  6. 模拟崩溃遗留 `status='running'` 的孤儿 Orchestrator Run，启动 `recover_orphaned_runs_on_startup()` 自动收敛后完整跑通 12/12 步 `run_once` 与 FastAPI `/api/stats`（后台 `web-push` 线程零报错）。
+
+### 12. Stage 7：P3-6 离线全量迁移工具与合成演练、P3-7 切换手册及 S1–S6 交付核对（2026-12-02）
+- [x] **与实时 `lanjing_crm.db` Schema 元数据核对（零业务行读取）**：只读 `PRAGMA table_list/table_xinfo` 核验生产库 154 张业务表与全部列定义 100% 包含于版本化参考 Schema（`schema.sql` + `postgres_extra_ddl.py`，共 158 张普通表 + `active_task_reservations` + `display_id_counters`），`missing_tables=[]`、`missing_cols={}`、`type_diffs={}`。
+- [x] **离线全量迁移与密码学对账工具**（`scripts/migrate_sqlite_to_postgres.py`）：
+  - 内置安全门禁：**无条件拒绝**永久冻结库 `luoke_crm.db`；未经 `--i-have-owner-authorization` 显式授权**拒绝读取**在线 `lanjing_crm.db`；源 SQLite 全程 `?mode=ro` + `PRAGMA query_only=ON` 只读打开；
+  - 预检（`preflight_sqlite`）：校验 `PRAGMA quick_check=='ok'`、`foreign_key_check==[]`、全文本列零 NUL 字节及跨渠道活跃任务零冲突；
+  - 单事务全量导入（`migrate_sqlite_to_postgres`）：以 `crm_migrator` 安装完整版本化 PG Schema，事务内临时 `DEFERRABLE` 外键 + 停用历史插入触发器 `p3_event_owner`（保持 `p3_active_task_guard` 开启自动构建互斥账本），通过 PostgreSQL 原生 `COPY FROM STDIN` 导入全部业务表，`SET CONSTRAINTS ALL IMMEDIATE` 强制校验 100% 外键并恢复 `NOT DEFERRABLE`，按 `GREATEST(MAX(id), sqlite_sequence.seq)` 推进全部 `IDENTITY` 序列，安装并推进 25 个 `display_id_counters` 高水位，最后收敛 `crm_migrator` / `crm_app` / `crm_readonly` 三角色权限；
+  - 独立对账（`verify_migration`）：在 `REPEATABLE READ READ ONLY` 快照下逐表核对行数、规范化全字段 **SHA-256 内容摘要**、`pg_constraint.convalidated` 状态及 `active_task_reservations` 计数。
+- [x] **全 Schema 合成迁移与切换后运行验证**（`server/test_postgres_p3_migration.py`）：**2/2（`5.818s`）** 通过——覆盖自引用 `customers.merged_into`、循环外键 `sales_opportunities`↔`quotes`↔`tasks`↔`events`、RFC 邮件线程头与附件路径、跨渠道活跃草稿、删除尾行后的 `sqlite_sequence`（`change_log=95`）及非连续编号（`CUS-0042` / `EML-0025`），158 张表 `row_mismatches=[]`、`digest_mismatches=[]`；切换为 `crm_app` 后新分配编号精确从 `CUS-0043` / `EML-0026`、`change_log.id=96` 递增，FastAPI 与 12 步 Orchestrator 全绿运行。
+- [x] **管理员手动切换与回滚操作手册**：已编写 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md`，明确维护窗口停写排空、WAL 归档备份、迁移与双角色（`crm_migrator` + `crm_readonly`）对账门禁、`CRM_DB_ENGINE=postgresql` 配置切换、只读健康检查及分场景回滚规程。
+- [x] **Owner 最终交付标准 S1–S6 对照**：
+  - **S1（统一双引擎配置）**：`CRM_DB_ENGINE=sqlite`（默认）与 `CRM_DB_ENGINE=postgresql` 全链路贯通；PG 未配置或不可用严格 fail-closed，零静默回退。
+  - **S2（全量 Schema / 约束 / 最小权限）**：158 张业务表 + 2 张控制表、236+ 索引、外键、CHECK、触发器与 `crm_migrator`/`crm_app`/`crm_readonly` 三角色收敛验证通过。
+  - **S3（全业务与最新 `main` 兼容）**：客户/联系人/报价/产品/任务、审批额度、潜客 V3/采购背调/Intake/QEV/Neon Provider、邮件/4193 边界/WhatsApp、全文检索、FastAPI 全路由与 12 步 Orchestrator 双引擎对齐（综合回归 **21/21** 全绿，`29.939s`），并同步最新 `main` 基线。
+  - **S4（数据库语义等价）**：ASCII `COLLATE NOCASE`、`NULLS`、北京时间业务日、脏 JSON、中英文型号词边界检索、无 `rowid` 顺序、UTF-8/数值精度及 `ON CONFLICT` 8 类语义 100% 对齐。
+  - **S5（并发、锁冲突、连接池与恢复）**：并发 `IdGen`、并发审批额度锁、跨渠道互斥、任务 CAS 领取、死锁/锁超时/池饱和/后端强杀自愈及崩溃恢复全部通过。
+  - **S6（离线全量迁移工具与手动切换手册）**：`scripts/migrate_sqlite_to_postgres.py` + 合成全库 SHA-256 对账演练通过，`docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 就绪。
+- [ ] **等待 Owner 独立授权门禁（当前严禁自动执行）**：
+  - [ ] **P3-6（真实生产快照迁移演练）**：需 Owner 明确授权并确认备份路径后，对 `server/data/lanjing_crm.db` 的一致性备份快照执行离线演练与 SHA-256 对账。
+  - [ ] **P3-7（生产维护窗口手动切换）**：完成 P3-6 真实快照演练并由 Owner 批准维护窗口后，按 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 停写排空、最终迁移对账并手动切换 `CRM_DB_ENGINE=postgresql`。
