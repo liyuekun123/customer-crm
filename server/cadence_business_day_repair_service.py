@@ -125,9 +125,9 @@ def reconcile(conn, *, dry_run: bool = True, actor: str = "cadence_workday_repai
         timestamp = now_str()
         conn.execute(
             """UPDATE tasks SET due_date=?,
-               trigger_at=CASE WHEN substr(IFNULL(trigger_at,''),1,16)=?
+               trigger_at=CASE WHEN substr(COALESCE(trigger_at,''),1,16)=?
                     THEN ? ELSE trigger_at END,
-               next_worker_at=CASE WHEN substr(IFNULL(next_worker_at,''),1,16)=?
+               next_worker_at=CASE WHEN substr(COALESCE(next_worker_at,''),1,16)=?
                     THEN ? ELSE next_worker_at END,updated_at=?
                WHERE id=? AND status='open' AND due_date=?""",
             (expected,old,expected,old,expected,timestamp,task["id"],task["due_date"]))

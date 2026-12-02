@@ -112,7 +112,8 @@ def read(conn:sqlite3.Connection,tool:str,*,limit:int=100,offset:int=0,
         where=" WHERE COALESCE(merged_into,'')<>'' OR (norm_name IN (SELECT norm_name FROM customers WHERE norm_name<>'' GROUP BY norm_name HAVING COUNT(*)>1))"
     # Get schema via SQLite metadata to fail closed if an original table
     # changes, not silently omit whole tool or accidentally SELECT *.
-    fields={row[1] for row in conn.execute('PRAGMA table_info("'+table+'")')}
+    import database_access as DB_ACCESS
+    fields=DB_ACCESS.table_columns(conn,table)
     if not set(cols).issubset(fields):
         raise RuntimeError("Original tool read projection needs schema review: "+tool)
     table_sql='"'+table+'"'
@@ -120,8 +121,10 @@ def read(conn:sqlite3.Connection,tool:str,*,limit:int=100,offset:int=0,
           " e" if tool=="replies" else "")
     result["total"]=conn.execute("SELECT COUNT(*) FROM "+table_sql+alias+where,args).fetchone()[0]
     selected=", ".join('"'+field+'"' for field in cols)
+    pg_order="id" if "id" in fields else ("account_id" if "account_id" in fields else "1")
+    order_clause=DB_ACCESS.sql_for(conn,sqlite="rowid DESC",pg=pg_order+" DESC")
     query=("SELECT "+selected+" FROM "+table_sql+alias+where+
-            " ORDER BY rowid DESC LIMIT ? OFFSET ?")
+            " ORDER BY "+order_clause+" LIMIT ? OFFSET ?")
     rows=conn.execute(query,(*args,limit,offset)).fetchall()
     result["items"]=[dict(row) for row in rows]
     result["columns"]=list(cols)

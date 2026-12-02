@@ -224,7 +224,8 @@ WANTED = {
 
 
 def existing_cols(conn, table):
-    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_columns(conn, table)
 
 
 
@@ -274,11 +275,20 @@ EXPECTED_TABLES = (
 
 
 def missing_expected_tables(conn) -> list[str]:
-    rows = {
-        r["name"] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-    }
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        rows = {
+            r[0] for r in conn.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = ANY(current_schemas(false))"
+            )
+        }
+    else:
+        rows = {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
     return [name for name in EXPECTED_TABLES if name not in rows]
 
 

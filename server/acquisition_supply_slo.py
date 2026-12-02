@@ -200,8 +200,8 @@ def _verified_contact_set(conn, *, repository=None) -> set[str]:
                FROM prospect_contacts
                WHERE verification_status IN ('accepted','verified')
                  AND (
-                   IFNULL(email,'')<>'' OR IFNULL(phone,'')<>''
-                   OR IFNULL(whatsapp,'')<>'' OR IFNULL(linkedin,'')<>''
+                   COALESCE(email,'')<>'' OR COALESCE(phone,'')<>''
+                   OR COALESCE(whatsapp,'')<>'' OR COALESCE(linkedin,'')<>''
                    OR COALESCE(is_gateway,0)=1
                  )"""
         )
@@ -215,8 +215,8 @@ def _verified_contact_activity(conn) -> dict[str, str]:
            FROM prospect_contacts
            WHERE verification_status IN ('accepted','verified')
              AND (
-               IFNULL(email,'')<>'' OR IFNULL(phone,'')<>''
-               OR IFNULL(whatsapp,'')<>'' OR IFNULL(linkedin,'')<>''
+               COALESCE(email,'')<>'' OR COALESCE(phone,'')<>''
+               OR COALESCE(whatsapp,'')<>'' OR COALESCE(linkedin,'')<>''
                OR COALESCE(is_gateway,0)=1
              )"""
     ):

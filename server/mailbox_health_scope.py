@@ -147,7 +147,7 @@ class ScopedDraft:
         current=plan(conn,hub_health=health,**self.options)
         if current["eligible"].get(self.account)!=self.owner:
             raise ScopeRevoked("mailbox_scope_revoked")
-        row=conn.execute("SELECT owner_user_id FROM customers WHERE id=? AND excluded=0 AND IFNULL(merged_into,'')=''",(customer_id,)).fetchone()
+        row=conn.execute("SELECT owner_user_id FROM customers WHERE id=? AND excluded=0 AND COALESCE(merged_into,'')=''",(customer_id,)).fetchone()
         if not row or row[0]!=self.owner:
             raise ScopeRevoked("customer_scope_changed")
         try:

@@ -69,9 +69,9 @@ def candidates(database:Path,*,limit=MAX_BATCH):
         # Immediate sends use a separate immutable one-time ledger. Only
         # signed GET reconciliation is allowed here, including crash recovery.
         # Never POST an SMTP request or create a queue job from this poller.
+        import database_access as DB_ACCESS
         if (len(scheduled)>=n or
-            not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                AND name='personal_email_immediate_intents'""").fetchone()):
+            not DB_ACCESS.table_exists(conn, 'personal_email_immediate_intents')):
             return scheduled
         immediate=[dict(r,kind="immediate") for r in conn.execute("""
             SELECT h.email_id,h.sales_owner_user_id AS actor

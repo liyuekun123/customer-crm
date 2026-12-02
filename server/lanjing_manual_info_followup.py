@@ -15,6 +15,9 @@ from db import now_str
 
 def ensure_schema(conn):
     """Extend pre-existing requests in place; preserve their immutable origin."""
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn)=="postgresql":
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS lanjing_manual_info_followup_requests (
         email_id TEXT PRIMARY KEY REFERENCES email_outbox(id),
         customer_id TEXT NOT NULL REFERENCES customers(id),
@@ -23,8 +26,7 @@ def ensure_schema(conn):
         requested_at TEXT NOT NULL,
         deadline_date TEXT NOT NULL
     )""")
-    columns={r["name"] for r in conn.execute(
-        "PRAGMA table_info(lanjing_manual_info_followup_requests)")}
+    columns=DB_ACCESS.table_columns(conn,"lanjing_manual_info_followup_requests")
     additions={
         "mode":"TEXT NOT NULL DEFAULT 'pause'",
         "max_contacts":"INTEGER NOT NULL DEFAULT 1",
@@ -67,9 +69,8 @@ def paused_recipient(conn, customer_id: str, address: str | None) -> bool:
     addr=str(address or "").strip().lower()
     if not addr:
         return False
-    if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='lanjing_manual_info_followup_requests'").fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_requests"):
         return False
     return bool(conn.execute(
         """SELECT 1 FROM lanjing_manual_info_followup_requests
@@ -400,7 +401,7 @@ def _verified_new_recipient(conn, customer_id: str, original: str, *,
                 continue
         if conn.execute(
                 """SELECT 1 FROM events
-                   WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1""",
+                   WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1""",
                 (addr,)).fetchone():
             continue
         options.append((PRIORITY.priority(c),0 if named else 1,c))

@@ -406,9 +406,8 @@ def prepare_once(candidate_id):
 
 def pending(conn):
     """Unsent human category promotions without a prior outreach attempt."""
-    has_table=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='category_first_touch_attempts' AND type='table'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    has_table=DB_ACCESS.table_exists(conn,"category_first_touch_attempts")
     rows=[dict(r) for r in conn.execute(
         """SELECT p.id,p.company_name,p.crm_customer_id
            FROM prospect_candidates p

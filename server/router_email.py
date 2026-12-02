@@ -855,7 +855,7 @@ def _ensure_followup_thread_integrity(conn, row: dict) -> None:
         if to_addr:
             contact_row = conn.execute(
                 """SELECT * FROM contacts
-                   WHERE customer_id=? AND LOWER(TRIM(IFNULL(email,'')))=LOWER(TRIM(?))
+                   WHERE customer_id=? AND LOWER(TRIM(COALESCE(email,'')))=LOWER(TRIM(?))
                    ORDER BY is_primary DESC,id LIMIT 1""",
                 (row.get("customer_id"), to_addr),
             ).fetchone()
@@ -1213,9 +1213,8 @@ def list_email_approvals(sent_history_limit: int = 100,
         ]
         # Attach finite generic-review status to the already employee-scoped
         # approval rows. Never run a second unscoped approval query.
-        if items and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='lanjing_generic_draft_reviews'").fetchone():
+        import database_access as DB_ACCESS
+        if items and DB_ACCESS.table_exists(conn, "lanjing_generic_draft_reviews"):
             ids=[row["id"] for row in items]
             reviews={}
             for offset in range(0,len(ids),200):
@@ -1245,10 +1244,7 @@ def list_email_approvals(sent_history_limit: int = 100,
                 "LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED")=="1"
             and os.environ.get(
                 "LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED")=="1")
-        has_manual_research=bool(conn.execute(
-            """SELECT 1 FROM sqlite_master WHERE type='table'
-               AND name='lanjing_manual_info_followup_requests'"""
-        ).fetchone())
+        has_manual_research=DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_requests")
         parallel_research=[]
         if personal_overlay or has_manual_research:
             import multi_sales_original_views_m631 as PERSONAL_VIEWS
@@ -1491,11 +1487,11 @@ def get_email_draft_quality_preview(email_id: str, request: Request):
     event, or call an AI Provider. It uses a read-only SQLite connection.
     """
     import communication_v2_quality_preview as V2_QUALITY
+    import database_access as DB_ACCESS
     path=COMPANY_SCOPE.selected_db()
-    conn=sqlite3.connect("file:"+str(path)+"?mode=ro",uri=True,timeout=8)
-    conn.row_factory=sqlite3.Row
+    conn=DB_ACCESS.open_readonly(path,timeout=8,rows=True)
     try:
-        conn.execute("PRAGMA query_only=ON")
+        DB_ACCESS.sql_for(conn,sqlite="PRAGMA query_only=ON",pg="SELECT 1")
         row=_select_one(conn,email_id)
         _require_email_review_owner(row,request)
         saved=dict(row)

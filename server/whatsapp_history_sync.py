@@ -231,7 +231,7 @@ def _crm_customer_mentions(conn, text: str) -> list[str]:
     for row in conn.execute(
         """SELECT id,name FROM customers
            WHERE excluded=0 AND merged_into IS NULL
-             AND trim(ifnull(name,''))<>''
+             AND trim(COALESCE(name,''))<>''
            ORDER BY length(name) DESC,id"""
     ).fetchall():
         name = str(row["name"] or "").strip()

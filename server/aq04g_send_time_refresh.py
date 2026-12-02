@@ -65,7 +65,7 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
         """UPDATE email_outbox SET send_at_beijing=?,content_hash=?,ai_metadata_json=?,
                status='awaiting_approval',approval_status='awaiting_approval',
                approved_content_hash=NULL,approved_at=NULL,approved_by=NULL,updated_at=?
-           WHERE id=? AND status=? AND content_hash=? AND IFNULL(send_at_beijing,'')=?""",
+           WHERE id=? AND status=? AND content_hash=? AND COALESCE(send_at_beijing,'')=?""",
         (new_time,new_hash,json.dumps(meta,ensure_ascii=False),now_str(),
          email_id,row["status"],row["content_hash"],when or ""))
     if result.rowcount!=1:raise ValueError("邮件被并发修改，请刷新")

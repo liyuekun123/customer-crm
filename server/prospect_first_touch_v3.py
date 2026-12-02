@@ -182,8 +182,10 @@ def recheck_claim(conn,customer,contact,tid,*,channel="email",repository=None):
 
 def finish(conn,tid,*,state,reason=None):
     # Preserve original marker and source; a terminal claim cannot be replayed.
-    conn.execute("""UPDATE tasks SET processing_state=?,updated_at=?,
-        note=COALESCE(note,'') || CASE WHEN ? IS NULL THEN '' ELSE char(10)||'v3_first_touch_result='||? END
+    import database_access as DB_ACCESS
+    nl=DB_ACCESS.sql_for(conn,sqlite="char(10)",pg="chr(10)")
+    conn.execute(f"""UPDATE tasks SET processing_state=?,updated_at=?,
+        note=COALESCE(note,'') || CASE WHEN ? IS NULL THEN '' ELSE {nl}||'v3_first_touch_result='||? END
         WHERE id=? AND status='open' AND processing_state='prospect_draft_running'""",
         (state,now_str(),reason,reason,tid))
 
@@ -197,7 +199,7 @@ def promote_next_action(conn,cid,candidate,task_id,*,actor,category_mode,researc
         a=PROCUREMENT_STAGE.assessment(conn,cid,repository=repository)
         if a["scoped"] and not a["ready"]:return "research"
     if not routes(conn,cid,repository=repository):return "research"
-    if repository is not None and repository.index:
+    if repository is not None and getattr(repository,"index",False) and not getattr(conn,"_is_pg_compat",False):
         raise NotImplementedError("PostgreSQL first-touch preparation lifecycle not yet integrated")
     c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
     if not c or c["excluded"] or c["merged_into"] or communication(conn,cid) or outboxes(conn,cid) or tasks(conn,cid):return "research"
@@ -225,17 +227,19 @@ def retire_stale(conn,*,limit=20):
     Quarantine uncertain claims, retain source notes and audit.
     """
     cutoff=(dt.datetime.fromisoformat(now_str())-dt.timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+    import database_access as DB_ACCESS
+    nl=DB_ACCESS.sql_for(conn,sqlite="char(10)",pg="chr(10)")
     rows=[dict(x) for x in conn.execute("""SELECT * FROM tasks WHERE status='open'
-        AND note LIKE 'agent_source=prospect:%:initial' || char(10) || '%'
-        ORDER BY updated_at,id""")]
+        AND note LIKE ?
+        ORDER BY updated_at,id""",("agent_source=prospect:%:initial\n%",))]
     n=0
     for t in rows:
         if n>=limit:break
         cid=t["customer_id"]
         if inbound(conn,cid) and not outboxes(conn,cid):
             GATE.resolve_gate(conn,t["id"],reason="Verified inbound reply supersedes cold first touch",actor="daily_acquisition")
-            conn.execute("""UPDATE tasks SET status='closed',processing_state='done',is_send=0,claimed_by=NULL,claimed_at=NULL,lease_until=NULL,next_worker_at=NULL,
-                done_at=?,updated_at=?,note=note||char(10)||'v3_first_touch_result=reply_received'
+            conn.execute(f"""UPDATE tasks SET status='closed',processing_state='done',is_send=0,claimed_by=NULL,claimed_at=NULL,lease_until=NULL,next_worker_at=NULL,
+                done_at=?,updated_at=?,note=note||{nl}||'v3_first_touch_result=reply_received'
                 WHERE id=? AND status='open'""",(now_str(),now_str(),t["id"]));n+=1
         elif t["processing_state"]=="prospect_draft_running" and str(t["updated_at"] or "")<cutoff and not outboxes(conn,cid):
             finish(conn,t["id"],state="needs_human",reason="provider_result_uncertain_after_timeout");n+=1

@@ -3658,7 +3658,7 @@ def prepare_daily_acquisition_first_touch(
                 conn, customer_id, candidate_id, state, due, "email"
             )
             if task_created:
-                conn.execute("UPDATE tasks SET note=note||char(10)||'v3_legacy_official_route=1' WHERE id=?",(task_id,))
+                conn.execute("UPDATE tasks SET note=note||?\n WHERE id=?",("\nv3_legacy_official_route=1", task_id))
             conn.commit()
 
         out = prepare_existing_first_touch_draft(

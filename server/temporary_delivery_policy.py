@@ -15,7 +15,8 @@ def category(status,diagnostic=""):
     return "server_rejection"
 
 def available(conn):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='email_temporary_delivery_failures' AND type='table'").fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn, "email_temporary_delivery_failures")
 
 def cooldown(conn,address,now=None,*,repository=None):
     from approval_evidence_repository import EvidenceRepository
@@ -108,7 +109,13 @@ def record_effects(conn,outbox,item,recipient,when,*,bid):
                 contact=conn.execute("SELECT id FROM contacts WHERE customer_id=? AND lower(trim(email))=? ORDER BY id LIMIT 1",(cid,recipient)).fetchone()
                 if contact:
                     stamp=now_str()
-                    cur=conn.execute("""INSERT OR IGNORE INTO crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,next_worker_at,last_reason,created_at,updated_at)
-                      VALUES(?,?,?,?,?,?,'pending',?,'mailbox_full_alternative_contact',?,?)""",(cid,c["owner_user_id"],contact[0],recipient,when,RECOVERY_REASON,stamp,stamp,stamp))
-                    if cur.rowcount:R._event(conn,cur.lastrowid,None,"pending","mailbox_full_alternative_contact")
+                    import database_access as DB_ACCESS
+                    if DB_ACCESS.db_dialect(conn)=="postgresql":
+                        row=conn.execute("""INSERT INTO crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,next_worker_at,last_reason,created_at,updated_at)
+                          VALUES(?,?,?,?,?,?,'pending',?,'mailbox_full_alternative_contact',?,?) ON CONFLICT DO NOTHING RETURNING id""",(cid,c["owner_user_id"],contact[0],recipient,when,RECOVERY_REASON,stamp,stamp,stamp)).fetchone()
+                        if row:R._event(conn,int(row[0]),None,"pending","mailbox_full_alternative_contact")
+                    else:
+                        cur=conn.execute("""INSERT OR IGNORE INTO crm_contact_recovery_jobs(customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,verification_reason,state,next_worker_at,last_reason,created_at,updated_at)
+                          VALUES(?,?,?,?,?,?,'pending',?,'mailbox_full_alternative_contact',?,?)""",(cid,c["owner_user_id"],contact[0],recipient,when,RECOVERY_REASON,stamp,stamp,stamp))
+                        if cur.rowcount:R._event(conn,cur.lastrowid,None,"pending","mailbox_full_alternative_contact")
     return eid

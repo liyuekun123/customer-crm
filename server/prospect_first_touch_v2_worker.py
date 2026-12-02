@@ -37,7 +37,7 @@ def quarantine_stale(conn, *, older_than_minutes: int = 20) -> dict:
     rows=conn.execute(
         """SELECT id FROM tasks WHERE task_type='first_touch'
              AND processing_state='prospect_draft_running'
-             AND status='open' AND COALESCE(note,'') NOT LIKE 'agent_source=prospect:%:initial' || char(10) || '%' AND updated_at<? LIMIT 15""",(cutoff,)).fetchall()
+             AND status='open' AND COALESCE(note,'') NOT LIKE ? AND updated_at<? LIMIT 15""",("agent_source=prospect:%:initial\n%",cutoff)).fetchall()
     for row in rows:
         conn.execute(
             """UPDATE tasks SET processing_state='needs_human',

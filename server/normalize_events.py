@@ -93,13 +93,13 @@ def main():
     conn = get_conn()
     evs = conn.execute(
         "SELECT id, customer_id, direction, channel, event_type, subject, body, outcome, "
-        "IFNULL(intent,'') intent, IFNULL(batch,'') batch, IFNULL(bounce_reason,'') br, "
-        "IFNULL(bounce_addr,'') ba FROM events").fetchall()
+        "COALESCE(intent,'') intent, COALESCE(batch,'') batch, COALESCE(bounce_reason,'') br, "
+        "COALESCE(bounce_addr,'') ba FROM events").fetchall()
 
     dns = {}
     for r in conn.execute(
             "SELECT customer_id, email FROM contacts WHERE is_do_not_send=1 "
-            "AND IFNULL(email,'')<>'' ORDER BY customer_id"):
+            "AND COALESCE(email,'')<>'' ORDER BY customer_id"):
         dns.setdefault(r["customer_id"], r["email"])
 
     type_changes, intent_changes, bounce_changes = [], [], []
@@ -158,10 +158,10 @@ def main():
                      (addr or None, reason, eid))
     conn.commit()
 
-    bad = conn.execute("SELECT COUNT(*) FROM events WHERE IFNULL(event_type,'')<>'' "
+    bad = conn.execute("SELECT COUNT(*) FROM events WHERE COALESCE(event_type,'')<>'' "
                        "AND event_type NOT IN (%s)" % ",".join("?" * len(EVENT_TYPES)),
                        EVENT_TYPES).fetchone()[0]
-    bi = conn.execute("SELECT COUNT(*) FROM events WHERE direction='in' AND IFNULL(intent,'')=''").fetchone()[0]
+    bi = conn.execute("SELECT COUNT(*) FROM events WHERE direction='in' AND COALESCE(intent,'')=''").fetchone()[0]
     conn.close()
     print()
     print(f"已落库：类型不合规 {bad} 条 · inbound 无意图 {bi} 条")

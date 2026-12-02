@@ -287,10 +287,8 @@ def load(conn,customer_id,*,repository=None):
         if repository.conn is not conn:raise ValueError("Directory connection mismatch")
         relation=repository.directory_relation(customer_id)
     else:
-        exists=conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='unified_customer_relationships'").fetchone()
-        if not exists:return None
+        import database_access as DB_ACCESS
+        if not DB_ACCESS.table_exists(conn,"unified_customer_relationships"):return None
         relation=conn.execute(
             "SELECT * FROM unified_customer_relationships WHERE customer_id=?",
             (customer_id,)).fetchone()
@@ -319,7 +317,7 @@ def sync_batch(conn,*,limit=60,history_lookup=None,revision=None):
         FROM customers c LEFT JOIN lanjing_history_links l
         ON l.lanjing_customer_id=c.id
         LEFT JOIN unified_customer_relationships u ON u.customer_id=c.id
-        WHERE IFNULL(c.merged_into,'')=''
+        WHERE COALESCE(c.merged_into,'')=''
           AND (u.customer_id IS NULL OR u.snapshot_revision<>?
              OR c.updated_at>u.synced_at OR u.synced_at<?
              OR u.local_contact_count<>(

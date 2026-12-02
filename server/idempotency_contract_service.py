@@ -45,8 +45,42 @@ _REQUIRED_TRIGGERS = {
 }
 
 
+def _pg_index_aliases(table: str, expected_names: set[str] | frozenset[str]) -> dict[str, str]:
+    import hashlib
+    return {
+        "p3idx_" + hashlib.sha256(repr((table, n)).encode()).hexdigest()[:24]: n
+        for n in expected_names
+    }
+
+
 def _named_indexes(conn, table: str) -> dict[str, dict[str, Any]]:
+    import database_access as DB_ACCESS
     out = {}
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        aliases = _pg_index_aliases(table, _REQUIRED_NAMED_INDEXES.get(table, set()))
+        rows = conn.execute(
+            """SELECT idx.relname AS name,
+                      i.indisunique AS is_unique,
+                      ARRAY(
+                          SELECT pg_get_indexdef(i.indexrelid, k + 1, true)
+                          FROM generate_subscripts(i.indkey, 1) AS k
+                          ORDER BY k
+                      ) AS cols
+               FROM pg_index i
+               JOIN pg_class idx ON idx.oid = i.indexrelid
+               JOIN pg_class tbl ON tbl.oid = i.indrelid
+               JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+               WHERE tbl.relname = %s
+                 AND ns.nspname = ANY(current_schemas(false))""",
+            (table,),
+        ).fetchall()
+        for r in rows:
+            cols = [str(c).strip('"') for c in (r["cols"] or [])]
+            entry = {"name": r["name"], "unique": 1 if r["is_unique"] else 0, "columns": cols}
+            out[r["name"]] = entry
+            if r["name"] in aliases:
+                out[aliases[r["name"]]] = entry
+        return out
     for row in conn.execute(f"PRAGMA index_list({table})"):
         d = dict(row)
         d["columns"] = [
@@ -126,30 +160,55 @@ def snapshot(*, conn=None) -> dict[str, Any]:
                     "constraint": name,
                 })
 
-        triggers = {
-            r["name"]
-            for r in conn.execute(
-                """SELECT name FROM sqlite_master
-                   WHERE type='trigger'"""
-            )
-        }
-        missing_triggers = sorted(_REQUIRED_TRIGGERS - triggers)
+        import database_access as DB_ACCESS
+        if DB_ACCESS.db_dialect(conn) == "postgresql":
+            present = {
+                (r[0], r[1])
+                for r in conn.execute(
+                    """SELECT c.relname, t.tgname
+                       FROM pg_trigger t
+                       JOIN pg_class c ON c.oid = t.tgrelid
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE NOT t.tgisinternal
+                         AND n.nspname = ANY(current_schemas(false))"""
+                )
+            }
+            missing_triggers = []
+            if ("email_outbox", "p3_active_task_guard") not in present:
+                missing_triggers.append("email_outbox.p3_active_task_guard")
+            if ("whatsapp_outbox", "p3_active_task_guard") not in present:
+                missing_triggers.append("whatsapp_outbox.p3_active_task_guard")
+        else:
+            triggers = {
+                r["name"]
+                for r in conn.execute(
+                    """SELECT name FROM sqlite_master
+                       WHERE type='trigger'"""
+                )
+            }
+            missing_triggers = sorted(_REQUIRED_TRIGGERS - triggers)
         if missing_triggers:
             schema_gaps.append({
                 "code": "missing_cross_channel_trigger",
                 "triggers": missing_triggers,
             })
 
+        gc_id = DB_ACCESS.sql_for(conn, sqlite="GROUP_CONCAT(id)", pg="STRING_AGG(id::text, ',')")
+        invalid_ts_expr = DB_ACCESS.sql_for(
+            conn,
+            sqlite="datetime(send_at_beijing) IS NULL",
+            pg="NOT pg_input_is_valid(btrim(send_at_beijing), 'timestamp')",
+        )
         violations = {
-            "active_email_same_task": _rows(conn, """
-                SELECT task_id,COUNT(*) n,GROUP_CONCAT(id) ids
+            "active_email_same_task": _rows(conn, f"""
+                SELECT task_id,COUNT(*) n,{gc_id} ids
                 FROM email_outbox
                 WHERE task_id IS NOT NULL
                   AND status IN ('draft','awaiting_approval','approved','scheduled','sending')
                 GROUP BY task_id HAVING COUNT(*)>1
             """),
-            "active_whatsapp_same_task": _rows(conn, """
-                SELECT task_id,COUNT(*) n,GROUP_CONCAT(id) ids
+            "active_whatsapp_same_task": _rows(conn, f"""
+                SELECT task_id,COUNT(*) n,{gc_id} ids
                 FROM whatsapp_outbox
                 WHERE task_id IS NOT NULL
                   AND status IN ('draft','awaiting_approval','approved','scheduled',
@@ -165,22 +224,22 @@ def snapshot(*, conn=None) -> dict[str, Any]:
                   AND w.status IN ('draft','awaiting_approval','approved','scheduled',
                                    'sending','awaiting_confirmation')
             """),
-            "duplicate_email_mcp_msgid": _rows(conn, """
-                SELECT email_mcp_msgid,COUNT(*) n,GROUP_CONCAT(id) ids
+            "duplicate_email_mcp_msgid": _rows(conn, f"""
+                SELECT email_mcp_msgid,COUNT(*) n,{gc_id} ids
                 FROM email_outbox
-                WHERE trim(IFNULL(email_mcp_msgid,''))<>''
+                WHERE trim(COALESCE(email_mcp_msgid,''))<>''
                 GROUP BY email_mcp_msgid HAVING COUNT(*)>1
             """),
-            "duplicate_smtp_message_id": _rows(conn, """
-                SELECT smtp_message_id,COUNT(*) n,GROUP_CONCAT(id) ids
+            "duplicate_smtp_message_id": _rows(conn, f"""
+                SELECT smtp_message_id,COUNT(*) n,{gc_id} ids
                 FROM email_outbox
-                WHERE trim(IFNULL(smtp_message_id,''))<>''
+                WHERE trim(COALESCE(smtp_message_id,''))<>''
                 GROUP BY smtp_message_id HAVING COUNT(*)>1
             """),
-            "duplicate_bridge_task_id": _rows(conn, """
-                SELECT bridge_task_id,COUNT(*) n,GROUP_CONCAT(id) ids
+            "duplicate_bridge_task_id": _rows(conn, f"""
+                SELECT bridge_task_id,COUNT(*) n,{gc_id} ids
                 FROM whatsapp_outbox
-                WHERE trim(IFNULL(bridge_task_id,''))<>''
+                WHERE trim(COALESCE(bridge_task_id,''))<>''
                 GROUP BY bridge_task_id HAVING COUNT(*)>1
             """),
             "scheduled_email_missing_mcp_binding": _rows(conn, """
@@ -188,8 +247,8 @@ def snapshot(*, conn=None) -> dict[str, Any]:
                 FROM email_outbox
                 WHERE status='scheduled'
                   AND (
-                    trim(IFNULL(email_mcp_msgid,''))=''
-                    OR trim(IFNULL(scheduled_at,''))=''
+                    trim(COALESCE(email_mcp_msgid,''))=''
+                    OR trim(COALESCE(scheduled_at,''))=''
                   )
             """),
             "scheduled_whatsapp_missing_bridge_binding": _rows(conn, """
@@ -197,26 +256,26 @@ def snapshot(*, conn=None) -> dict[str, Any]:
                 FROM whatsapp_outbox
                 WHERE status='scheduled'
                   AND (
-                    trim(IFNULL(bridge_task_id,''))=''
-                    OR trim(IFNULL(scheduled_at,''))=''
+                    trim(COALESCE(bridge_task_id,''))=''
+                    OR trim(COALESCE(scheduled_at,''))=''
                   )
             """),
-            "scheduled_email_invalid_plan_time": _rows(conn, """
+            "scheduled_email_invalid_plan_time": _rows(conn, f"""
                 SELECT id,customer_id,task_id,send_at_beijing,scheduled_at
                 FROM email_outbox
                 WHERE status='scheduled'
                   AND (
-                    trim(IFNULL(send_at_beijing,''))=''
-                    OR datetime(send_at_beijing) IS NULL
+                    trim(COALESCE(send_at_beijing,''))=''
+                    OR {invalid_ts_expr}
                   )
             """),
-            "scheduled_whatsapp_invalid_plan_time": _rows(conn, """
+            "scheduled_whatsapp_invalid_plan_time": _rows(conn, f"""
                 SELECT id,customer_id,task_id,send_at_beijing,scheduled_at
                 FROM whatsapp_outbox
                 WHERE status='scheduled'
                   AND (
-                    trim(IFNULL(send_at_beijing,''))=''
-                    OR datetime(send_at_beijing) IS NULL
+                    trim(COALESCE(send_at_beijing,''))=''
+                    OR {invalid_ts_expr}
                   )
             """),
             "duplicate_notification_key": _rows(conn, """
@@ -245,17 +304,17 @@ def snapshot(*, conn=None) -> dict[str, Any]:
                 FROM email_reply_analysis
                 GROUP BY inbound_id HAVING COUNT(*)>1
             """),
-            "duplicate_prospect_source_ref": _rows(conn, """
-                SELECT source_ref,COUNT(*) n,GROUP_CONCAT(id) ids
+            "duplicate_prospect_source_ref": _rows(conn, f"""
+                SELECT source_ref,COUNT(*) n,{gc_id} ids
                 FROM customers
                 WHERE source_primary='Prospect Discovery'
-                  AND trim(IFNULL(source_ref,''))<>''
+                  AND trim(COALESCE(source_ref,''))<>''
                 GROUP BY source_ref HAVING COUNT(*)>1
             """),
-            "duplicate_wa_lookup_job_id": _rows(conn, """
-                SELECT wa_lookup_job_id,COUNT(*) n,GROUP_CONCAT(id) ids
+            "duplicate_wa_lookup_job_id": _rows(conn, f"""
+                SELECT wa_lookup_job_id,COUNT(*) n,{gc_id} ids
                 FROM prospect_contacts
-                WHERE trim(IFNULL(wa_lookup_job_id,''))<>''
+                WHERE trim(COALESCE(wa_lookup_job_id,''))<>''
                 GROUP BY wa_lookup_job_id HAVING COUNT(*)>1
             """),
             "promoted_candidate_missing_customer": _rows(conn, """

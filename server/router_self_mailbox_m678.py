@@ -34,8 +34,8 @@ def _identity(req):
     if SCOPE.active_company()!="LANJING" or role not in ("admin","sales") or not actor:
         raise HTTPException(403,"Employee identity unavailable")
     try:
-        with closing(SQLITE.read_only(SCOPE.selected_db().resolve(), timeout=5)) as db:
-            db.execute("PRAGMA query_only=ON")
+        import database_access as DB_ACCESS
+        with closing(DB_ACCESS.open_readonly(SCOPE.selected_db().resolve(), timeout=5)) as db:
             row=db.execute("SELECT role,status FROM crm_users WHERE id=?",(actor,)).fetchone()
     except sqlite3.Error:
         raise HTTPException(503,"Employee identity check unavailable") from None
@@ -103,8 +103,8 @@ def _smtp_owner_spec(actor):
     db=SCOPE.selected_db()
     root=Path(__file__).resolve().parents[1]/"runtime"
     try:
-        with closing(SQLITE.read_only(db.resolve(), timeout=5)) as con:
-            con.execute("PRAGMA query_only=ON")
+        import database_access as DB_ACCESS
+        with closing(DB_ACCESS.open_readonly(db.resolve(), timeout=5)) as con:
             rows=con.execute(
                 """SELECT a.id FROM channel_accounts a
                    JOIN user_channel_bindings b ON b.account_id=a.id
@@ -271,9 +271,8 @@ def workspace_inbox(req:Request,limit:int=20):
     requested=max(1,min(int(limit),50))
     try:
         import multi_sales_inbound_review as REVIEWS
-        with closing(SQLITE.read_only(SCOPE.selected_db().resolve(), timeout=5)) as con:
-            con.row_factory=sqlite3.Row
-            con.execute('PRAGMA query_only=ON')
+        import database_access as DB_ACCESS
+        with closing(DB_ACCESS.open_readonly(SCOPE.selected_db().resolve(), timeout=5, rows=True)) as con:
             items=[]
             for row in con.execute('''SELECT stream,folder,uidvalidity,uid,reason,
                               evidence_json,created_at FROM email_account_inbound_review

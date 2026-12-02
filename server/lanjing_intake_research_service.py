@@ -108,7 +108,7 @@ def _original_card_country_hint(conn, customer_id,*,repository=None):
     """
     rows=repository.card_rows(customer_id,30) if repository else conn.execute("""SELECT c.id,c.email,c.source,c.notes
          FROM contacts c
-         WHERE c.customer_id=? AND trim(ifnull(c.email,''))<>''
+         WHERE c.customer_id=? AND trim(COALESCE(c.email,''))<>''
          ORDER BY c.id LIMIT 30""",(customer_id,)).fetchall()
     hints={}
     for row in rows:
@@ -146,7 +146,7 @@ def _original_card_business_domain(conn, customer_id,*,repository=None):
     qualifies, never an agent suggestion or public/free email provider.
     """
     rows=repository.card_rows(customer_id,35) if repository else conn.execute("""SELECT id,email,source,notes FROM contacts
-        WHERE customer_id=? AND trim(ifnull(email,''))<>'' ORDER BY id LIMIT 35""",
+        WHERE customer_id=? AND trim(COALESCE(email,''))<>'' ORDER BY id LIMIT 35""",
         (customer_id,)).fetchall()
     hosts=set()
     for row in rows:
@@ -614,15 +614,15 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     updated=repository.save_domain(customer,domain,geo_country,geo_tz,now_str()) if repository else conn.execute(
         """UPDATE customers SET domain=?,
                   country=CASE WHEN ? IS NOT NULL
-                      AND trim(ifnull(country,''))='' THEN ? ELSE country END,
+                      AND trim(COALESCE(country,''))='' THEN ? ELSE country END,
                   tz=CASE WHEN ? IS NOT NULL
-                      AND trim(ifnull(tz,''))='' THEN ? ELSE tz END,
+                      AND trim(COALESCE(tz,''))='' THEN ? ELSE tz END,
                   updated_at=?
            WHERE id=? AND (domain IS NULL OR trim(domain)='')
              AND source_primary='Customer Intake'
              AND COALESCE(merged_into,'')=''
-             AND trim(ifnull(country,''))=?
-             AND trim(ifnull(tz,''))=?
+             AND trim(COALESCE(country,''))=?
+             AND trim(COALESCE(tz,''))=?
              AND (
                  (excluded=1 AND status='待背调'
                   AND exclude_reason=?)
@@ -1400,10 +1400,10 @@ def requeue_card_country_hint_once(conn, *, limit=5,repository=None):
          JOIN customers c ON c.id=j.customer_id
          WHERE j.status='needs_human' AND j.last_error='country_missing'
            AND j.attempts<?
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1461,11 +1461,11 @@ def requeue_unresearched_country_once(conn, *, limit=5,repository=None):
          JOIN crm_customer_intake i ON i.id=j.intake_id
          WHERE j.status='needs_human' AND j.last_error='country_missing'
            AND j.attempts < ? AND i.status='created_hold'
-           AND length(trim(ifnull(c.name,'')))>=5
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND length(trim(COALESCE(c.name,'')))>=5
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1520,10 +1520,10 @@ def requeue_card_direct_site_once(conn, *, limit=3,repository=None):
          JOIN customers c ON c.id=j.customer_id
          WHERE j.status='needs_human' AND j.attempts>=?
            AND j.last_error='official_company_domain_unverified'
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1590,10 +1590,10 @@ def requeue_card_fakeip_doh_once(conn, *, limit=2,repository=None):
            ON c.id=j.customer_id
          WHERE j.status='needs_human' AND j.attempts>=?
            AND j.last_error='official_company_domain_unverified'
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -3110,8 +3110,8 @@ def _select_due(conn,cutoff,*,repository=None):
                      AND e.status IN ('draft','awaiting_approval')
                      AND e.approved_at IS NULL
                      AND e.sent_at IS NULL
-                     AND (trim(ifnull(c.country,''))=''
-                          OR trim(ifnull(c.tz,''))='')
+                     AND (trim(COALESCE(c.country,''))=''
+                          OR trim(COALESCE(c.tz,''))='')
                ) THEN 0
                WHEN j.status='pending' THEN 1
                WHEN j.last_error='shared_business_recovery_v1' THEN 2

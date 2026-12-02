@@ -595,7 +595,7 @@ def verify_customer_emails(cust: str, payload: VerifyIn = VerifyIn()):
     try:
         _need(conn, "customers", cust)
         rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM contacts WHERE customer_id=? AND IFNULL(email,'')<>''"
+            "SELECT * FROM contacts WHERE customer_id=? AND COALESCE(email,'')<>''"
             " ORDER BY is_primary DESC, is_fallback DESC, id", (cust,))]
         out = [_do_verify(conn, c, payload.check_mx, payload.reason) for c in rows]
         conn.commit()
@@ -611,9 +611,9 @@ def bulk_verify(limit: int = 20, only_unverified: bool = True, check_mx: bool = 
     """批量核验待核验邮箱（默认只跑还没核验过的，避免重复打 DNS）。"""
     conn = get_conn()
     try:
-        where = ["IFNULL(email,'')<>''", "IFNULL(is_do_not_send,0)=0"]
+        where = ["COALESCE(email,'')<>''", "COALESCE(is_do_not_send,0)=0"]
         if only_unverified:
-            where.append("IFNULL(verify_result,'')=''")
+            where.append("COALESCE(verify_result,'')=''")
         rows = [dict(r) for r in conn.execute(
             f"SELECT * FROM contacts WHERE {' AND '.join(where)} "
             "ORDER BY (verify_result IS NOT NULL), id LIMIT ?", (limit,))]
@@ -1078,6 +1078,12 @@ class MergeIn(BaseModel):
 
 
 def _ensure_table(conn, ddl: str) -> None:
+    import re
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        m = re.search(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_]+)", ddl, re.I)
+        if m and DB_ACCESS.table_exists(conn, m.group(1)):
+            return
     conn.execute(ddl)
 
 
@@ -1109,7 +1115,7 @@ def merge_customers(payload: MergeIn):
 
         # 联系人：邮箱相同的不重复搬，只保证 keep 侧主/回退不空
         keep_emails = {str(r["email"]).lower() for r in conn.execute(
-            "SELECT email FROM contacts WHERE customer_id=? AND IFNULL(email,'')<>''",
+            "SELECT email FROM contacts WHERE customer_id=? AND COALESCE(email,'')<>''",
             (keep["id"],))}
         for c in conn.execute("SELECT * FROM contacts WHERE customer_id=?", (drop["id"],)):
             c = dict(c)
@@ -1165,7 +1171,7 @@ def merge_customers(payload: MergeIn):
                 (keep["id"],)).fetchone()
             if not has:
                 cand = conn.execute(
-                    f"SELECT id FROM contacts WHERE customer_id=? AND IFNULL(email,'')<>'' "
+                    f"SELECT id FROM contacts WHERE customer_id=? AND COALESCE(email,'')<>'' "
                     f"AND is_do_not_send=0 ORDER BY id LIMIT 1", (keep["id"],)).fetchone()
                 if cand:
                     conn.execute(f"UPDATE contacts SET {flag}=1 WHERE id=?", (cand["id"],))
@@ -1174,9 +1180,9 @@ def merge_customers(payload: MergeIn):
         conn.execute(
             """UPDATE customers SET
                  first_touch_at = (SELECT MIN(x) FROM (SELECT first_touch_at x FROM customers WHERE id=?
-                                    UNION ALL SELECT first_touch_at FROM customers WHERE id=?) WHERE x IS NOT NULL),
+                                    UNION ALL SELECT first_touch_at FROM customers WHERE id=?) AS s1 WHERE x IS NOT NULL),
                  last_touch_at  = (SELECT MAX(x) FROM (SELECT last_touch_at x FROM customers WHERE id=?
-                                    UNION ALL SELECT last_touch_at FROM customers WHERE id=?) WHERE x IS NOT NULL),
+                                    UNION ALL SELECT last_touch_at FROM customers WHERE id=?) AS s2 WHERE x IS NOT NULL),
                  updated_at=? WHERE id=?""",
             (keep["id"], drop["id"], keep["id"], drop["id"], now_str(), keep["id"]))
 
@@ -1193,8 +1199,11 @@ def merge_customers(payload: MergeIn):
         _ensure_table(conn, """CREATE TABLE IF NOT EXISTS dup_dismissed (
             a TEXT NOT NULL, b TEXT NOT NULL, dismissed_at TEXT,
             PRIMARY KEY (a, b))""")
-        conn.execute("INSERT OR REPLACE INTO dup_dismissed (a,b,dismissed_at) VALUES (?,?,?)",
-                     (drop["id"], keep["id"], now_str()))
+        conn.execute(
+            "INSERT INTO dup_dismissed (a,b,dismissed_at) VALUES (?,?,?) "
+            "ON CONFLICT(a,b) DO UPDATE SET dismissed_at=excluded.dismissed_at",
+            (drop["id"], keep["id"], now_str()),
+        )
         S.reindex(conn, only_missing=False)
         conn.commit()
         return {"ok": True, "keep": keep["id"], "drop": drop["id"], "moved": moved}
@@ -1215,8 +1224,11 @@ def dismiss_duplicate(payload: DismissIn):
             a TEXT NOT NULL, b TEXT NOT NULL, dismissed_at TEXT,
             PRIMARY KEY (a, b))""")
         for pair in ((payload.a, payload.b), (payload.b, payload.a)):
-            conn.execute("INSERT OR REPLACE INTO dup_dismissed (a,b,dismissed_at) VALUES (?,?,?)",
-                         (pair[0], pair[1], now_str()))
+            conn.execute(
+                "INSERT INTO dup_dismissed (a,b,dismissed_at) VALUES (?,?,?) "
+                "ON CONFLICT(a,b) DO UPDATE SET dismissed_at=excluded.dismissed_at",
+                (pair[0], pair[1], now_str()),
+            )
         conn.commit()
         return {"ok": True}
     finally:
@@ -1228,9 +1240,8 @@ def list_dismissed():
     """Read-only inspection; GET must not create tables or commit writes."""
     conn = get_conn()
     try:
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dup_dismissed'"
-        ).fetchone()
+        import database_access as DB_ACCESS
+        exists = DB_ACCESS.table_exists(conn, "dup_dismissed")
         if not exists:
             return {"total": 0, "items": []}
         rows = [dict(r) for r in conn.execute(

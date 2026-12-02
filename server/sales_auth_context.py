@@ -152,11 +152,12 @@ def lookup_user(db_path: str, *, user_id: str | None = None,
     """Read-only, never mutates the CRM business database."""
     if bool(user_id) == bool(username):
         raise ValueError("Exactly one user identifier required")
+    from database_engine_config import selected_engine
+    import database_access as DB_ACCESS
     p = Path(db_path).expanduser().resolve()
-    if not p.is_file():
+    if selected_engine() != "postgresql" and not p.is_file():
         return None
-    with closing(SQLITE.read_only(p, timeout=8)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(DB_ACCESS.open_readonly(p, timeout=8, rows=True)) as conn:
         if user_id:
             row = conn.execute(
                 "SELECT id,username,display_name,role,status,session_version FROM crm_users WHERE id=?",
@@ -178,11 +179,13 @@ def lookup_alex_login_alias(db_path: str, login: str) -> dict | None:
     """
     if login.strip().casefold() not in {"alex", "alex@lanjingchemical.com"}:
         return None
+    from database_engine_config import selected_engine
+    import database_access as DB_ACCESS
     p = Path(db_path).expanduser().resolve()
-    if not p.is_file():
+    if selected_engine() != "postgresql" and not p.is_file():
         return None
     try:
-        with closing(SQLITE.read_only(p, timeout=8)) as conn:
+        with closing(DB_ACCESS.open_readonly(p, timeout=8)) as conn:
             rows = conn.execute(
                 """SELECT DISTINCT b.user_id FROM user_channel_bindings b
                    JOIN channel_accounts a ON a.id=b.account_id
@@ -221,9 +224,9 @@ def scoped_sales_login(db_path: str, person: dict) -> bool:
             username.count("@")!=1 or username.startswith("@")):
         return False
     try:
+        import database_access as DB_ACCESS
         db=Path(db_path).expanduser().resolve()
-        with closing(SQLITE.read_only(db, timeout=8)) as conn:
-            conn.execute("PRAGMA query_only=ON")
+        with closing(DB_ACCESS.open_readonly(db, timeout=8)) as conn:
             owners=conn.execute("""
                 SELECT b.user_id FROM channel_accounts a
                 JOIN user_channel_bindings b ON b.account_id=a.id

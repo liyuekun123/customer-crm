@@ -272,10 +272,10 @@ def adopt_domain(conn,customer,result,*,repository=None):
     checked=assess(conn,customer,result.get("sources",[]),repository=repository)
     domain=checked.get("domain_candidate")
     if customer.get("domain") or not domain or not checked.get("categories"):return False
-    if (repository.shared_collision(customer["id"],domain) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND (lower(trim(domain))=? OR (IFNULL(norm_name,'')<>'' AND norm_name=(SELECT norm_name FROM customers WHERE id=?))) LIMIT 1",(customer["id"],domain,customer["id"])).fetchone()):return False
-    changed=repository.adopt_shared_domain(customer,domain,now_str()) if repository else conn.execute("""UPDATE customers SET domain=?,updated_at=? WHERE id=? AND trim(IFNULL(domain,''))=''
+    if (repository.shared_collision(customer["id"],domain) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND COALESCE(merged_into,'')='' AND (lower(trim(domain))=? OR (COALESCE(norm_name,'')<>'' AND norm_name=(SELECT norm_name FROM customers WHERE id=?))) LIMIT 1",(customer["id"],domain,customer["id"])).fetchone()):return False
+    changed=repository.adopt_shared_domain(customer,domain,now_str()) if repository else conn.execute("""UPDATE customers SET domain=?,updated_at=? WHERE id=? AND trim(COALESCE(domain,''))=''
         AND country=? AND name=? AND source_primary='Customer Intake' AND excluded=1 AND status='待背调'
-        AND exclude_reason=? AND IFNULL(merged_into,'')=''""",(domain,now_str(),customer["id"],customer["country"],customer["name"],I.HOLD)).rowcount
+        AND exclude_reason=? AND COALESCE(merged_into,'')=''""",(domain,now_str(),customer["id"],customer["country"],customer["name"],I.HOLD)).rowcount
     if changed:SV.log_change(conn,"customers",customer["id"],"domain",None,domain,reason="two independent fetched company profiles corroborate exact domain; not first-party verification",actor=ACTOR,evidence={"sources":[x["source_url"] for x in checked["sources"]],"domain_evidence_kind":"independent_original_profiles"},write_row=repository.audit_row if repository else None)
     return bool(changed)
 
@@ -305,12 +305,12 @@ def queue_intake(conn,*,limit=3,now=None,repository=None):
         FROM crm_intake_research_jobs r JOIN customers c ON c.id=r.customer_id
         JOIN crm_intake_trial_jobs j ON j.customer_id=c.id
         WHERE c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
-          AND c.exclude_reason=? AND IFNULL(c.merged_into,'')='' AND j.outbox_id IS NULL
-          AND j.stage='category_evidence_waiting' AND trim(IFNULL(c.country,''))<>''
+          AND c.exclude_reason=? AND COALESCE(c.merged_into,'')='' AND j.outbox_id IS NULL
+          AND j.stage='category_evidence_waiting' AND trim(COALESCE(c.country,''))<>''
           AND r.status IN ('needs_human','auto_deferred','evidence_exhausted')
           AND NOT EXISTS(SELECT 1 FROM change_log l WHERE l.entity='crm_intake_research_jobs'
               AND l.entity_id=r.id AND l.field='shared_business_recovery_queued' AND l.actor=?)
-        ORDER BY CASE WHEN lower(IFNULL(r.last_error,'')) LIKE '%ssl%' OR lower(IFNULL(r.last_error,'')) LIKE '%tls%' OR lower(IFNULL(r.last_error,'')) LIKE '%certificate%' THEN 0 ELSE 1 END,r.updated_at,r.id LIMIT ?""",(I.HOLD,ACTOR,limit*8)).fetchall()
+        ORDER BY CASE WHEN lower(COALESCE(r.last_error,'')) LIKE '%ssl%' OR lower(COALESCE(r.last_error,'')) LIKE '%tls%' OR lower(COALESCE(r.last_error,'')) LIKE '%certificate%' THEN 0 ELSE 1 END,r.updated_at,r.id LIMIT ?""",(I.HOLD,ACTOR,limit*8)).fetchall()
     queued=[]
     from lanjing_intake_dependency_recovery import _soft_customer
     for r in rows:

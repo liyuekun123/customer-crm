@@ -317,12 +317,21 @@ def check_once() -> dict[str, Any]:
                 "approval_cap":(budget.get("caps") or {}).get("total")}
     try:
         recent = _recent_runs(conn)
+        import database_access as DB_ACCESS
         due_non_send = int(
             conn.execute(
-                """SELECT COUNT(*) FROM tasks
+                DB_ACCESS.sql_for(
+                    conn,
+                    sqlite="""SELECT COUNT(*) FROM tasks
                    WHERE status='open' AND is_send=0
                      AND due_date IS NOT NULL
-                     AND due_date<=datetime('now','localtime')"""
+                     AND due_date<=datetime('now','localtime')""",
+                    pg="""SELECT COUNT(*) FROM tasks
+                   WHERE status='open' AND is_send=0
+                     AND due_date IS NOT NULL
+                     AND btrim(due_date)<>''
+                     AND CAST(due_date AS timestamp)<=now() AT TIME ZONE 'Asia/Shanghai'""",
+                )
             ).fetchone()[0]
         )
         state = assess(

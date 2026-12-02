@@ -210,7 +210,7 @@ class DualEnginePostgresIntegrationTests(unittest.TestCase):
                             conn.execute("UPDATE display_id_counters SET n=0 WHERE entity='customers'")
                         conn.rollback()
                         counts = verify_installed_schema(conn, schema="crm_test")
-                        self.assertEqual(counts["ordinary_tables"], 155)
+                        self.assertEqual(counts["ordinary_tables"], 159)
                         self.assertEqual(counts["triggers"], 5)
                         # display_id_counters is hidden from direct crm_app access.
                         self.assertEqual(counts["display_entities"], 0)
@@ -235,7 +235,7 @@ class DualEnginePostgresIntegrationTests(unittest.TestCase):
                     try:
                         import psycopg
                         ro_counts = verify_installed_schema(ro_conn, schema="crm_test")
-                        self.assertEqual(ro_counts["ordinary_tables"], 156)
+                        self.assertEqual(ro_counts["ordinary_tables"], 160)
                         self.assertEqual(ro_counts["display_entities"], 25)
                         row = ro_conn.execute("SELECT count(*) FROM customers").fetchone()
                         self.assertEqual(row[0], 1)

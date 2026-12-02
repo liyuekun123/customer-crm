@@ -731,7 +731,7 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
         if prior_task:
             dep=QDEP.active(prior_task)
             payload={**dep,"state":"draft_created","reason":"verified_alternative_draft","contact_id":person["id"],"email":QEV.normalize(person["email"])}
-            conn.execute("UPDATE tasks SET processing_state='awaiting_email_approval',kind='waiting',is_send=0,requires_approval=1,next_worker_at=NULL,note=note||char(10)||?,updated_at=? WHERE id=? AND status='open'",(QDEP.PREFIX+json.dumps(payload,ensure_ascii=False,sort_keys=True),nowstr(),task_id))
+            conn.execute("UPDATE tasks SET processing_state='awaiting_email_approval',kind='waiting',is_send=0,requires_approval=1,next_worker_at=NULL,note=note||?,updated_at=? WHERE id=? AND status='open'",("\n"+QDEP.PREFIX+json.dumps(payload,ensure_ascii=False,sort_keys=True),nowstr(),task_id))
         if purpose:
             PURPOSE.finish(conn,old,new_id,person)
         _transition(conn,current,"awaiting_approval",

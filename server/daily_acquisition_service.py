@@ -362,7 +362,7 @@ def _business_pressure(conn, *, now_value: str | None = None) -> dict[str, int]:
            WHERE status='open'
              AND (
                task_type IN ('reply_review','reply_prepare_quote','reply_prepare_material')
-               OR (IFNULL(task_type,'')='' AND IFNULL(note,'') LIKE '【客户新回复待处理】%')
+               OR (COALESCE(task_type,'')='' AND COALESCE(note,'') LIKE '【客户新回复待处理】%')
              )""",
     )
     # A due Opportunity Task is business pressure only while no healthy outbound
@@ -373,18 +373,18 @@ def _business_pressure(conn, *, now_value: str | None = None) -> dict[str, int]:
         conn,
         """SELECT COUNT(*) FROM tasks t
            WHERE t.status='open' AND t.opportunity_id IS NOT NULL
-             AND IFNULL(t.due_date,'')<>'' AND t.due_date<=?
+             AND COALESCE(t.due_date,'')<>'' AND t.due_date<=?
              AND NOT EXISTS (
                SELECT 1 FROM email_outbox e
                 WHERE e.task_id=t.id
                   AND e.status IN ('awaiting_approval','approved','scheduled','sending')
-                  AND IFNULL(e.needs_attention,0)=0
+                  AND COALESCE(e.needs_attention,0)=0
              )
              AND NOT EXISTS (
                SELECT 1 FROM whatsapp_outbox w
                 WHERE w.task_id=t.id
                   AND w.status IN ('awaiting_approval','approved','scheduled','sending','awaiting_confirmation')
-                  AND IFNULL(w.needs_attention,0)=0
+                  AND COALESCE(w.needs_attention,0)=0
              )""",
         (now_value,),
     )
@@ -450,11 +450,32 @@ def _system_health(runtime: dict[str, Any] | None) -> dict[str, Any]:
 
 def _research_yield_health(conn, day: str, productive: int) -> dict[str, Any]:
     """Detect repeated no-value research, independent of provider exit status."""
+    import database_access as DB_ACCESS
     start, end = _day_bounds(day)
-    attempted = _count(conn, """SELECT COUNT(DISTINCT json_extract(j.value,'$.item.source_ref'))
-        FROM agent_work_runs aw, json_each(aw.result_json,'$.results') j
-        WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
-          AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''""", (start, end))
+    attempted = _count(
+        conn,
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT COUNT(DISTINCT json_extract(j.value,'$.item.source_ref'))
+                FROM agent_work_runs aw, json_each(aw.result_json,'$.results') j
+                WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
+                  AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''""",
+            pg="""SELECT COUNT(DISTINCT j.value->'item'->>'source_ref')
+                FROM agent_work_runs aw, LATERAL jsonb_array_elements(
+                  CASE WHEN pg_input_is_valid(aw.result_json,'jsonb') AND jsonb_typeof(aw.result_json::jsonb)='object'
+                       THEN CASE jsonb_typeof(aw.result_json::jsonb->'results')
+                              WHEN 'array' THEN aw.result_json::jsonb->'results'
+                              WHEN 'object' THEN (SELECT COALESCE(jsonb_agg(value ORDER BY key COLLATE "C"),'[]'::jsonb) FROM jsonb_each(aw.result_json::jsonb->'results'))
+                              ELSE CASE WHEN (aw.result_json::jsonb->'results') IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(aw.result_json::jsonb->'results') END
+                            END
+                       ELSE '[]'::jsonb
+                  END
+                ) AS j(value)
+                WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
+                  AND COALESCE(j.value->'item'->>'source_ref','')<>''""",
+        ),
+        (start, end),
+    )
     alert = attempted >= 3 and productive == 0
     return {"attempted": attempted, "productive": productive,
             "yield_ratio": round(productive / attempted, 3) if attempted else None,

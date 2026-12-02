@@ -58,10 +58,11 @@ def _insert_event_once(
 ) -> bool:
     event_id = _event_id(business_date, event_type, key)
     cur = conn.execute(
-        """INSERT OR IGNORE INTO acquisition_supply_events(
+        """INSERT INTO acquisition_supply_events(
            id,business_date,event_type,state_before,state_after,lane,source_id,
            reason,payload_json,created_at
-           ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+           ) VALUES(?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO NOTHING""",
         (
             event_id,
             business_date,

@@ -132,11 +132,12 @@ def create(conn,uid,cid,payload:ManualEventIn,*,actor=None):
     source_hash=hashlib.sha256(
         ("manual-note-v704:"+unique).encode("utf-8")).hexdigest()
     eid=IdGen(conn,"events","EVT").next()
-    inserted=conn.execute("""INSERT OR IGNORE INTO events(
+    inserted=conn.execute("""INSERT INTO events(
         id,customer_id,contact_id,channel,direction,event_type,
         occurred_at_bj,occurred_at_local,subject,body,summary,attachments,
         related_products,outcome,batch,intent,source,source_hash,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT DO NOTHING""",
         (eid,cid,payload.contact_id,channel,payload.direction,event_type,
          payload.occurred_at_bj,payload.occurred_at_local,subject,
          payload.body,note,

@@ -73,7 +73,8 @@ def duplicates(conn,uid,min_score:float=0.72):
     VIEWS._verified(conn,uid)
     if not 0.5<=min_score<=1.0:raise ValueError("Invalid duplicate threshold")
     items=Q.dup_candidates(conn,min_score=min_score)
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dup_dismissed'").fetchone():
+    import database_access as DB_ACCESS
+    if DB_ACCESS.table_exists(conn,"dup_dismissed"):
         dismissed={tuple(row) for row in conn.execute("SELECT a,b FROM dup_dismissed")}
         dismissed|={(b,a) for a,b in dismissed}
         items=[r for r in items if (r["a"]["id"],r["b"]["id"]) not in dismissed]
@@ -281,7 +282,13 @@ def ai_reply_status(conn,uid):
             WHERE """+pred+" AND c.owner_user_id=? AND a.status=?",
             (*args,uid,status)).fetchone()[0]
     inbound_pred,inbound_args=PRIVATE.email_row(conn,uid,"i","email_inbound")
-    pending=[dict(r) for r in conn.execute("""SELECT i.id inbound_id,i.customer_id,
+    import database_access as DB_ACCESS
+    retry_cond=DB_ACCESS.sql_for(
+        conn,
+        sqlite="datetime(a.next_retry_at)<=datetime('now','localtime')",
+        pg="(btrim(a.next_retry_at)<>'' AND CAST(a.next_retry_at AS timestamp)<=now() AT TIME ZONE 'Asia/Shanghai')",
+    )
+    pending=[dict(r) for r in conn.execute(f"""SELECT i.id inbound_id,i.customer_id,
        i.from_name,i.from_addr,i.subject,i.body_text,i.received_at_bj,
        c.name AS customer_name,
        COALESCE(a.status,'pending') AS analysis_status
@@ -289,14 +296,14 @@ def ai_reply_status(conn,uid):
        LEFT JOIN email_reply_analysis a ON a.inbound_id=i.id
        WHERE i.kind='reply' AND i.match_status='applied'
          AND i.ai_ignored_at IS NULL AND c.owner_user_id=?
-         AND """+inbound_pred+"""
+         AND """+inbound_pred+f"""
          AND NOT EXISTS(SELECT 1 FROM email_inquiry_intake q
              WHERE q.inbound_id=i.id AND q.state NOT IN
                ('ready','needs_review','not_inquiry'))
          AND (a.id IS NULL OR
              (a.status='failed' AND COALESCE(a.failure_count,0)<?
               AND (a.next_retry_at IS NULL OR
-                   datetime(a.next_retry_at)<=datetime('now','localtime'))))
+                   {retry_cond})))
        ORDER BY COALESCE(i.received_at_bj,i.created_at) DESC,i.id DESC LIMIT 40""",
        (uid,*inbound_args,getattr(AI_SYNC,"_MAX_FAILED_ATTEMPTS",3)))]
     worker=AI_SYNC.worker_status()

@@ -204,7 +204,7 @@ def _existing_channel_matches(conn, *, email: str | None,
     rows = [dict(r) for r in conn.execute(
         """SELECT c.*,cu.name customer_name
            FROM contacts c JOIN customers cu ON cu.id=c.customer_id
-           WHERE IFNULL(cu.merged_into,'')=''"""
+           WHERE COALESCE(cu.merged_into,'')=''"""
     ).fetchall()]
     return [
         row for row in rows
@@ -553,7 +553,7 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                 skipped.append({"reason": "no_usable_channel", "source_url": source_url})
                 continue
             existing_name=repository.named_contact(customer["id"],name,role) if repository else conn.execute(
-                "SELECT id FROM contacts WHERE customer_id=? AND lower(trim(name))=lower(?) AND lower(trim(IFNULL(role,'')))=lower(?) ORDER BY id LIMIT 1",
+                "SELECT id FROM contacts WHERE customer_id=? AND lower(trim(name))=lower(?) AND lower(trim(COALESCE(role,'')))=lower(?) ORDER BY id LIMIT 1",
                 (customer["id"],name,role)).fetchone()
             if existing_name:
                 existing.append({"contact_id":existing_name["id"],"email":None,"phone":None,"whatsapp":None})
@@ -760,7 +760,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
     if repository is not None and research_fn is None and not request_only:raise PermissionError("Isolated research requires explicit fixture")
     customer_row = repository.customer(customer_id) if repository else conn.execute(
         """SELECT * FROM customers
-           WHERE id=? AND IFNULL(merged_into,'')=''""",
+           WHERE id=? AND COALESCE(merged_into,'')=''""",
         (customer_id,),
     ).fetchone()
     if not customer_row:

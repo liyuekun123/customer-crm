@@ -34,11 +34,9 @@ def _actor(request):
 def _connection():
     if COMPANY_SCOPE.active_company()!="LANJING":
         raise HTTPException(423,"only LANJING customer workspace is supported")
+    import database_access as DB_ACCESS
     path=COMPANY_SCOPE.selected_db().resolve()
-    conn=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=8)
-    conn.row_factory=sqlite3.Row
-    conn.execute("PRAGMA query_only=ON")
-    return conn
+    return DB_ACCESS.open_readonly(path,timeout=8,rows=True)
 
 def _context(request,customer_id,*,stage="first_touch",
              contact_id=None,channel="email",as_of=None):

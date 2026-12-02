@@ -504,7 +504,7 @@ def _source_task_send(conn, wait_task: dict, opportunity_id: str) -> dict | None
 def _reply_after(conn, customer_id: str, sent_at: str) -> dict | None:
     row = conn.execute(
         """SELECT * FROM events WHERE customer_id=? AND direction='in' AND event_type='客户回复'
-           AND IFNULL(occurred_at_bj,'')>? ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
+           AND COALESCE(occurred_at_bj,'')>? ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
         (customer_id, sent_at),
     ).fetchone()
     return dict(row) if row else None
@@ -624,7 +624,7 @@ def execute_nurture_review(conn, task: dict, *, worker_id: str) -> dict:
     created = str(task.get("created_at") or "")
     reply = conn.execute(
         """SELECT id,occurred_at_bj FROM events WHERE customer_id=? AND direction='in'
-           AND event_type='客户回复' AND IFNULL(occurred_at_bj,'')>?
+           AND event_type='客户回复' AND COALESCE(occurred_at_bj,'')>?
            ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
         (opp["customer_id"], created),
     ).fetchone()

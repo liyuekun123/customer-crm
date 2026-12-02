@@ -129,7 +129,7 @@ def candidates(conn):
            JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
            WHERE c.source_primary='shared_knowledge_luoke'
              AND c.excluded=0 AND c.status='待开发'
-             AND IFNULL(c.merged_into,'')='' ORDER BY c.id"""
+             AND COALESCE(c.merged_into,'')='' ORDER BY c.id"""
     ):
         cust=dict(row)
         cid=cust["id"]
@@ -886,9 +886,9 @@ def recover_replacement_contacts(conn=None, *, limit=1, current=None, research_f
                 else:
                     def alternatives():
                         return [dict(r) for r in conn.execute(
-                            "SELECT * FROM contacts WHERE customer_id=? AND trim(IFNULL(email,''))<>'' "
-                            "AND IFNULL(verify_result,'') NOT IN ('退信','封禁','无MX','语法非法') "
-                            "AND (IFNULL(is_do_not_send,0)=0 OR (verify_result='待核验' AND verify_note=?)) "
+                            "SELECT * FROM contacts WHERE customer_id=? AND trim(COALESCE(email,''))<>'' "
+                            "AND COALESCE(verify_result,'') NOT IN ('退信','封禁','无MX','语法非法') "
+                            "AND (COALESCE(is_do_not_send,0)=0 OR (verify_result='待核验' AND verify_note=?)) "
                             "ORDER BY CASE role_class WHEN '采购' THEN 0 WHEN 'R&D' THEN 1 ELSE 2 END,id",
                             (customer["id"],RESEARCH.PENDING_VERIFY_NOTE))
                             if str(r["source"] or "").startswith(RESEARCH.SOURCE_PREFIX+":")

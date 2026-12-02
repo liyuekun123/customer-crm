@@ -41,7 +41,8 @@ _AUTO_ACTORS = {
 
 
 def _columns(conn, table: str) -> set[str]:
-    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})")}
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_columns(conn, table)
 
 
 def _provider_audit(conn, table: str, window_start: str | None = None) -> dict[str, Any]:
@@ -65,10 +66,10 @@ def _provider_audit(conn, table: str, window_start: str | None = None) -> dict[s
         f"""SELECT COUNT(*) FROM {table}
             WHERE (ai_provider IS NOT NULL OR ai_prompt_version IS NOT NULL)
               AND (
-                trim(IFNULL(ai_provider,''))=''
-                OR trim(IFNULL(ai_model,''))=''
-                OR trim(IFNULL(ai_prompt_version,''))=''
-                OR trim(IFNULL(content_hash,''))=''
+                trim(COALESCE(ai_provider,''))=''
+                OR trim(COALESCE(ai_model,''))=''
+                OR trim(COALESCE(ai_prompt_version,''))=''
+                OR trim(COALESCE(content_hash,''))=''
               )"""
     ).fetchone()[0])
     recent_incomplete = None
@@ -77,10 +78,10 @@ def _provider_audit(conn, table: str, window_start: str | None = None) -> dict[s
         recent_incomplete = int(conn.execute(
             f"""SELECT COUNT(*) FROM {table}
                 WHERE (ai_provider IS NOT NULL OR ai_prompt_version IS NOT NULL)
-                  AND (trim(IFNULL(ai_provider,''))=''
-                    OR trim(IFNULL(ai_model,''))=''
-                    OR trim(IFNULL(ai_prompt_version,''))=''
-                    OR trim(IFNULL(content_hash,''))='')
+                  AND (trim(COALESCE(ai_provider,''))=''
+                    OR trim(COALESCE(ai_model,''))=''
+                    OR trim(COALESCE(ai_prompt_version,''))=''
+                    OR trim(COALESCE(content_hash,''))='')
                   AND created_at>=?""",
             (window_start,),
         ).fetchone()[0])
@@ -121,14 +122,14 @@ def snapshot(*, recent_limit: int = 500, conn=None,
                  WHERE actor IN ('agent','task_worker','lifecycle_worker',
                                  'gate_recovery','system')
                  ORDER BY id DESC LIMIT ?
-               ) WHERE trim(IFNULL(reason,''))=''""",
+               ) WHERE trim(COALESCE(reason,''))=''""",
             (cap,),
         ).fetchone()[0])
         missing_actor = int(conn.execute(
             """SELECT COUNT(*) FROM (
                  SELECT actor FROM change_log
                  ORDER BY id DESC LIMIT ?
-               ) WHERE trim(IFNULL(actor,''))=''""",
+               ) WHERE trim(COALESCE(actor,''))=''""",
             (cap,),
         ).fetchone()[0])
 
@@ -141,7 +142,7 @@ def snapshot(*, recent_limit: int = 500, conn=None,
             """SELECT COUNT(*) FROM change_log cl
                JOIN tasks t ON t.id=cl.entity_id
                WHERE cl.actor='task_worker' AND cl.entity='tasks'
-                 AND trim(IFNULL(t.last_run_id,''))<>''"""
+                 AND trim(COALESCE(t.last_run_id,''))<>''"""
         ).fetchone()[0])
 
         provider = {

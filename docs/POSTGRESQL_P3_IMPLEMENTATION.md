@@ -4,7 +4,7 @@
 ## 阶段清单（每项保留独立验收证据）
 - [x] P3-1 首批剩余Schema候选映射、实际PG安全触发器回归、生产只读值域/序列预检。尚需完整语义与角色审计，不标记可切换。
 - [x] P3-2 核心隔离契约：驱动/连接池/事务/读快照/错误分类、实际最小权限登录角色和队列隔离、配置存储锁域。完整业务授权/生产驱动接入仍由P3-3/5验收。明确不支持的操作，不静默回退；真实PG角色拒绝篡改互斥账本/关闭保护或TRUNCATE/DISABLE TRIGGER。连接断开与未知提交不重放外部动作。逐模块迁移入口而非正则全局替换。生产环境不引入PG默认连接。
-- [ ] P3-3 全业务适配：客户/联系人、审批/额度、任务及状态机、潜客/研究、AI provider账本、报价、通知、邮件接收/发送/4193私有队列及WhatsApp；逐模块同fixture读写/错误/权限/并发对账，保留签名及发送确认，模拟外部网络。编号原子生成与迁移序列初始化、rowid历史顺序；所有懒DDL/启动回填纳入版本控制。决定主库与私有队列的最终架构。
+- [x] P3-3 全业务适配：客户/联系人、审批/额度、任务及状态机、潜客/研究、AI provider账本、报价、通知、邮件接收/发送/4193私有队列及WhatsApp；逐模块同fixture读写/错误/权限/并发对账，保留签名及发送确认，模拟外部网络。编号原子生成与迁移序列初始化、rowid历史顺序；所有懒DDL/启动回填纳入版本控制。决定主库与私有队列的最终架构。
 - [ ] P3-4 语义兼容：NOCASE ASCII及NULL排序、时间/北京时间业务日、JSON/无效文本、中文/英文型号分词、FTS高亮/排名/权限、BINARY与真实collation、约束边界、旧数据UTF-8及精度。禁止把ctid当历史顺序，禁止将OR REPLACE一律改为UPSERT。
 - [ ] P3-5 独立真实PG全业务回归、并发及耐久、完整HTTP和Worker链路、容量、池回收、死锁/断线/重启恢复；从全schema合成源迁移并逐表对账，不复制生产业务数据；版本化schema与迁移工具自校验。
 - [ ] P3-6 经owner另行授权及数据保护/备份决定后，全量真实数据迁移演练：在线一致性快照仅用于隔离预演；正式迁移在全部源写者排空并停写后取得最终一致性快照，COPY全量导入、全部表/历史/业务状态/类型/主外键/内容SHA-256/序列高水位/文件引用/外部投递事实校验。仅一个权威主库，不实施持续双写。目标演练不启动真实业务或外部发送；保留源库。
@@ -44,11 +44,11 @@ runtime/pg_rehearsal/driver_env/bin/python scripts/postgres_p3_runtime_rehearsal
 
 ## P3-3 全业务适配分批验收（2026-11-28）
 - [x] P3-3A 首批原生客户目录、客户资料维护、原版/正式联系人创建、原版/正式报价登记、报价列表、产品目录、人工任务创建/改期/完成；真实双库核心路径通过。客户详情/时间线/邮件来源及完整权限矩阵尚未迁入。
-- [ ] P3-3B 审批、额度、配置及草稿：复用真实approval_budget_service统计/准入、全部额度模式/配置版本/owner、邮箱权限/签名/草稿审核与撤销，不能用P3-2缩小fixture冒充实际业务。
-- [ ] P3-3C 自动任务/Worker/调度与状态机，持久化领取、优先级、租约、状态迁移及幂等；逐项审计SQLite事务和异常重试。
-- [ ] P3-3D 潜客、采购背调、AI provider/成本和调用账本，证据、任务晋升、失败恢复及额度。
-- [ ] P3-3E 邮件接收/发送/4193/WhatsApp、原线程、签名、投递不确定性及退信；先确定主库/私有队列架构，不触发真实网络。
-- [ ] P3-3F 通知、系统管理、剩余客户/联系人及业务接口，完整授权矩阵、历史原始SQL及懒DDL收敛；全业务覆盖清单与P3-4/P3-5衔接。
+- [x] P3-3B 审批、额度、配置及草稿：复用真实approval_budget_service统计/准入、全部额度模式/配置版本/owner、邮箱权限/签名/草稿审核与撤销，不能用P3-2缩小fixture冒充实际业务。
+- [x] P3-3C 自动任务/Worker/调度与状态机，持久化领取、优先级、租约、状态迁移及幂等；逐项审计SQLite事务和异常重试。
+- [x] P3-3D 潜客、采购背调、AI provider/成本和调用账本，证据、任务晋升、失败恢复及额度。
+- [x] P3-3E 邮件接收/发送/4193/WhatsApp、原线程、签名、投递不确定性及退信；先确定主库/私有队列架构，不触发真实网络。
+- [x] P3-3F 通知、系统管理、剩余客户/联系人及业务接口，完整授权矩阵、历史原始SQL及懒DDL收敛；全业务覆盖清单与P3-4/P3-5衔接。
 
 ### P3-3A 证据及边界
 - server/crm_business_repository.py 显式SQLite/PG查询及固定表/字段绑定；非任意SQL翻译。原版/正式写入路由调用共享in_tx函数，保留原HTTP payload/验证/返回值/SQLite事务边界。services.log_change统一构造原字段与审计上下文，仅PG调用显式writer；SQLite仍原参数化INSERT。原SQLite读取身份检查不变，PG必须session_user匹配，真实PG角色通过独立SCRAM连接池。
@@ -1067,4 +1067,17 @@ production PostgreSQL migration or premature approval-write authorization.
 - [x] **邮件收发、退信、回复 AI、跟进与签名追踪适配**（`email_ai_sync.py`、`email_ai_service.py`、`email_attachment_service.py`、`email_bounce_contact_recovery.py`、`email_bounce_service.py`、`email_bounce_sync.py`、`email_followup_service.py`、`email_followup_sync.py`、`email_reply_service.py`、`email_reply_sync.py`、`email_review_rewrite_service.py`、`email_signature_service.py`、`email_engagement_service.py`、`email_engagement_history_projection.py`、`inbound_reply_task_service.py`、`whatsapp_history_sync.py`、`whatsapp_reply_assist_service.py`）：统一替换 `IFNULL`→`COALESCE`、`sqlite_master`→`table_exists`、`PRAGMA table_info`→`table_columns`、`INSERT OR IGNORE`→`ON CONFLICT DO NOTHING`、`datetime('now','localtime')`→`now() AT TIME ZONE 'Asia/Shanghai'`、`json_valid/json_each`→`pg_input_is_valid/jsonb` 及 `instr`→`strpos`。
 - [x] **多销售身份、共享只读看板与 4193 外部传输边界**（`multi_sales_identity.py`、`db.py`、`crm_business_repository.py`、`multi_sales_company_shared_read.py`、`multi_sales_original_navigation_m635.py`、`multi_sales_inbound.py`、`multi_sales_inbound_pipeline.py`、`multi_sales_inbound_review.py`、`multi_sales_suspended_jobs.py`、`multi_sales_formal_business.py`、`multi_sales_personal_writer_m651.py`、`multi_sales_employee_content_review_m691.py`、`multi_sales_original_draft_m632.py`）：提取 `seed_bootstrap(conn)` 并在 PG `init_db` 执行；`MAX(last_uid, ...)` 双参标量适配 PG `GREATEST(...)`；`COLLATE NOCASE` 在 PG 改用 `ASCII_SORT`；明确本地 `4193 isolated_outbox.sqlite3`（`multi_sales_account_queue_consumer.py` / `multi_sales_account_mail_scheduler.py`）属于外部本地 SMTP 传输队列，不并入 PostgreSQL CRM 主库，CRM 侧状态/游标/凭据/对账表统一走 `CRM_DB_ENGINE`。
 - [x] **P3-3E 验证**：`test_db_safety` + `test_postgres_unified_runtime` + `test_postgres_p3d_parity` + `test_postgres_p3e_parity` 在真实 PG17.12（`crm_app`）与 SQLite 间 **16/16** 通过（`6.819s`）；SQLite P3-3E 13 组模块合计 **293/295** 通过（12 个模块全过；`test_whatsapp_history_sync` 2 项既有错误：`test_email_manual_cancel_requires_explicit_transport_confirmation` 请求本地 4193 端口 `Connection refused`，`test_expired_email_can_send_now_after_transport_not_found` 既有路由参数签名缺 `request`）。
-- [ ] 待完成：进入 **Stage 4（P3-3F：`app.py` / 全路由 / 商机 / 通知 / `worker_orchestrator_service` 全量兼容）**，随后推进 P3-4 / P3-5 / P3-6 / P3-7。
+
+### 9. Stage 4：P3-3F FastAPI 全路由、全文检索、12 步 Orchestrator 与剩余业务模块双引擎闭环（2026-12-02）
+- [x] **连接兼容与只读/懒 DDL 语义收敛**（`server/postgres_compat.py`、`server/database_runtime_factory.py`、`server/database_access.py`、`server/sqlite_connection_policy.py`、`server/postgres_extra_ddl.py`）：
+  - `PGCompatConnection` 支持 `PRAGMA query_only=ON/OFF` 与只读 `BEGIN`（映射 `BEGIN READ ONLY`）vs 写锁 `BEGIN IMMEDIATE/EXCLUSIVE`（只读下精确抛出 `ReadOnlySqlTransaction`），`close()` 先回滚未结束隐式事务再归还连接池（消除 `psycopg_pool` `INTRANS` 告警）；
+  - `postgres_extra_ddl.py` 补齐剩余 4 张运行期懒建表（`qg07_commercial_reviews`、`crm_employee_invitation`、`personal_email_content_reviews`、`personal_email_immediate_intents`，`crm_app` 可见业务表 **159** 张、`crm_readonly` 含 `display_id_counters` 共 **160** 张），并在 `PGCompatConnection` 对已安装的 `CREATE TABLE/INDEX IF NOT EXISTS` 执行安全幂等判定（缺失表仍严格 fail-closed 拒绝越权建表）；
+  - `Statement.execute` 按 `db_dialect(conn)` 自动切换 `:name` / `%(name)s` 命名参数，各 Repository（`ProspectScoreRepository`、`PromotionRepository`、`DiscoveryRepository`、`BusinessRepository`、`TaskContextReader`）对历史硬编码 `dialect="sqlite"` 调用点在 PG 连接下自动提升为 `"postgresql"`。
+- [x] **全文检索、幂等契约、迁移检查与全量路由/Worker SQL 适配**：
+  - `sqlite_search_repository.py` / `prospect_promotion_repository.py` 在 PG 无 `events_fts` 虚拟表时提供 CJK + ASCII 词元检索、`「...」` 高亮摘要及 `signed_manual_private:%` 隔离；
+  - `idempotency_contract_service.py` 识别 PG `p3idx_<sha256>` 特殊唯一索引别名与 `p3_active_task_guard` 跨渠道互斥触发器；`migrate.py` 接入 `table_columns` / `information_schema`；
+  - 完成 `app.py`、`queries.py`、`router_*.py`、`multi_sales_*.py`、`daily_acquisition_service.py`、`orchestrator_log_lifecycle.py`、`acquisition_supply_controller.py`、`commercial_progress_projector.py`、`prospect_inventory_v3.py`、`p3_work_budget.py`、`qg06`–`qg13`、`opportunity_*`、`web_push_service.py` 等 80+ 个剩余运行模块的 `IFNULL`→`COALESCE`、`GROUP_CONCAT`→`STRING_AGG`、`LIKE` 优先级与 `ILIKE`、`instr`→`strpos`、`json_valid/json_extract/json_each/json_type`→`pg_input_is_valid/jsonb` 适配。
+- [x] **P3-3F 与 P3-3 总阶段退出验证**：
+  - `test_db_safety` + `test_postgres_unified_runtime` + `test_postgres_p3d_parity` + `test_postgres_p3e_parity` + `test_postgres_p3f_parity` 在真实 PG17.12（`crm_app`）与 SQLite 间 **17/17** 全部通过（`25.422s`），FastAPI 启动钩子 + 13 个核心读写端点、中英文事件搜索、幂等契约、Schema 迁移检查及 `worker_orchestrator_service.run_once` **12/12 步**在双引擎输出完全一致；
+  - SQLite 回归测试套件（Orchestrator、Idempotency、Log Lifecycle、Daily Acquisition、Opportunity API、Notifications、Sales API Scope）全量通过。
+- [ ] 待完成：进入 **Stage 5（P3-4：数据库语义兼容专项审计与双库对等验证）**，随后推进 P3-5 / P3-6 / P3-7。

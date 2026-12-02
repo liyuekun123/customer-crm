@@ -484,11 +484,17 @@ def _quote_sample_action(conn, opp: dict) -> dict[str, Any]:
                 "reason": "样品仍在物流或准备阶段；不得假定已经寄出或送达",
                 "evidence_key": key}
     # The authoritative source is a real sent outbox, not a loose quote row.
+    import database_access as DB_ACCESS
+    today_bj = DB_ACCESS.sql_for(
+        conn,
+        sqlite="date('now','localtime')",
+        pg="to_char(now() AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')",
+    )
     confirmed = conn.execute(
-        """SELECT q.event_id,MAX(e.sent_at) sent_at,
+        f"""SELECT q.event_id,MAX(e.sent_at) sent_at,
                   SUM(CASE WHEN TRIM(COALESCE(q.valid_until,''))='' THEN 1 ELSE 0 END) missing_validity,
                    SUM(CASE WHEN TRIM(COALESCE(q.valid_until,''))<>''
-                             AND SUBSTR(q.valid_until,1,10)<date('now','localtime')
+                             AND SUBSTR(q.valid_until,1,10)<{today_bj}
                             THEN 1 ELSE 0 END) expired_validity
            FROM quotes q JOIN email_outbox e
              ON e.crm_event_id=q.event_id AND e.customer_id=q.customer_id
@@ -497,7 +503,7 @@ def _quote_sample_action(conn, opp: dict) -> dict[str, Any]:
             AND COALESCE(e.delivery_status,'smtp_accepted_all')='smtp_accepted_all'
             AND e.last_bounce_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM email_bounces b WHERE b.outbox_id=e.id)
-           WHERE q.opportunity_id=? AND IFNULL(q.event_id,'')<>''
+           WHERE q.opportunity_id=? AND COALESCE(q.event_id,'')<>''
            GROUP BY q.event_id ORDER BY sent_at DESC,q.event_id DESC LIMIT 1""",
         (oid,),
     ).fetchone()

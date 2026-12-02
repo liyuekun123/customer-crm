@@ -71,7 +71,7 @@ def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int,repository=N
     from provider_audit_repository import ProviderAuditRepository
     repo=repository or ProviderAuditRepository(conn)
     if repo.conn is not conn:raise ValueError("Prospect budget repository connection mismatch")
-    if repo.index:
+    if repo.index and not getattr(conn,"_is_pg_compat",False):
         from approval_repository import PostgresApprovalRepository
         store=PostgresApprovalRepository(conn)
         with store.snapshot():

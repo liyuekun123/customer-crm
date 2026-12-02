@@ -42,6 +42,10 @@ _SCHEMA="""CREATE TABLE IF NOT EXISTS crm_employee_invitation (
 )"""
 
 def _connect():
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        import db as CRM_DB
+        return CRM_DB.get_conn()
     db=sqlite3.connect(PASSWORD._db(),timeout=20)
     db.execute("PRAGMA foreign_keys=ON")
     return db
@@ -121,7 +125,9 @@ async def issue_invite(req:Request):
         if ONBOARD.keychain_password_present(person["username"],
                                              service=PASSWORD.EMPLOYEE_SERVICE):
             raise HTTPException(409,"该员工已经存在登录凭据，不能重新首次激活")
-        db.execute(_SCHEMA)
+        import database_access as DB_ACCESS
+        if not DB_ACCESS.table_exists(db,"crm_employee_invitation"):
+            db.execute(_SCHEMA)
         now=int(time.time())
         db.execute("""UPDATE crm_employee_invitation SET revoked_at=?
                       WHERE subject_user_id=? AND used_at IS NULL
@@ -189,8 +195,8 @@ async def activate(request:Request):
         db.execute("BEGIN IMMEDIATE")
         # The table is created by an authenticated admin invitation request,
         # not by anonymous users.
-        table_exists=db.execute("""SELECT 1 FROM sqlite_master
-                         WHERE type='table' AND name='crm_employee_invitation'""").fetchone()
+        import database_access as DB_ACCESS
+        table_exists=DB_ACCESS.table_exists(db,"crm_employee_invitation")
         if not table_exists:raise ValueError("no invitation")
         invitation=db.execute("""SELECT id,subject_user_id,created_by_user_id,expires_at
               FROM crm_employee_invitation

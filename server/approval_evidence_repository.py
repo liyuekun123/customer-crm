@@ -211,14 +211,14 @@ TEMPORARY=Statement("SELECT status_code,occurred_at,outbox_id FROM email_tempora
 REPLY_AFTER=Statement("SELECT 1 FROM email_inbound WHERE lower(trim(from_addr))=:addr AND kind='reply' AND match_status='applied' AND received_at_bj>:at LIMIT 1",
  "SELECT 1 FROM email_inbound WHERE lower(trim(from_addr))=%(addr)s AND kind='reply' AND match_status='applied' AND received_at_bj>%(at)s LIMIT 1",("addr","at"))
 SENT=Statement("""SELECT id,sent_at,delivery_status FROM email_outbox WHERE lower(trim(to_addr))=:addr AND status='sent'
- AND sent_at IS NOT NULL AND trim(IFNULL(smtp_message_id,''))<>''
+ AND sent_at IS NOT NULL AND trim(COALESCE(smtp_message_id,''))<>''
  AND (delivery_status='provider_delivered_correlated' OR (smtp_status='sent' AND delivery_status='smtp_accepted_all')) AND last_bounce_at IS NULL ORDER BY sent_at DESC LIMIT 1""",
  """SELECT id,sent_at,delivery_status FROM email_outbox WHERE lower(trim(to_addr))=%(addr)s AND status='sent'
  AND sent_at IS NOT NULL AND trim(COALESCE(smtp_message_id,''))<>''
  AND (delivery_status='provider_delivered_correlated' OR (smtp_status='sent' AND delivery_status='smtp_accepted_all')) AND last_bounce_at IS NULL ORDER BY sent_at DESC LIMIT 1""",("addr",))
 SENT_CUST=Statement(SENT.sqlite.replace(" ORDER BY"," AND customer_id=:cid ORDER BY"),SENT.postgres_candidate.replace(" ORDER BY"," AND customer_id=%(cid)s ORDER BY"),("addr","cid"))
 REPLY=Statement("""SELECT id,received_at_bj FROM email_inbound WHERE lower(trim(from_addr))=:addr AND kind='reply' AND match_status='applied'
- AND received_at_bj IS NOT NULL AND trim(IFNULL(message_id,''))<>'' AND ai_ignored_at IS NULL ORDER BY received_at_bj DESC LIMIT 1""",
+ AND received_at_bj IS NOT NULL AND trim(COALESCE(message_id,''))<>'' AND ai_ignored_at IS NULL ORDER BY received_at_bj DESC LIMIT 1""",
  """SELECT id,received_at_bj FROM email_inbound WHERE lower(trim(from_addr))=%(addr)s AND kind='reply' AND match_status='applied'
  AND received_at_bj IS NOT NULL AND trim(COALESCE(message_id,''))<>'' AND ai_ignored_at IS NULL ORDER BY received_at_bj DESC LIMIT 1""",("addr",))
 REPLY_CUST=Statement(REPLY.sqlite.replace(" ORDER BY"," AND customer_id=:cid ORDER BY"),REPLY.postgres_candidate.replace(" ORDER BY"," AND customer_id=%(cid)s ORDER BY"),("addr","cid"))
@@ -301,7 +301,7 @@ PURPOSE_TASK=Statement("SELECT task_type,customer_id,note FROM tasks WHERE id=:t
  "SELECT task_type,customer_id,note FROM tasks WHERE id=%(tid)s",("tid",))
 CONFIRMED_SENDS=Statement("""SELECT id,sent_at,smtp_message_id FROM email_outbox
  WHERE customer_id=:cid AND status IN ('sent','sent_archive_failed')
- AND IFNULL(sent_at,'')<>'' AND TRIM(IFNULL(smtp_message_id,''))<>''
+ AND COALESCE(sent_at,'')<>'' AND TRIM(COALESCE(smtp_message_id,''))<>''
  ORDER BY sent_at,id""",
  """SELECT id,sent_at,smtp_message_id FROM email_outbox
  WHERE customer_id=%(cid)s AND status IN ('sent','sent_archive_failed')
@@ -346,7 +346,7 @@ ANY_TRACKING_TOKEN=Statement("SELECT 1 FROM email_engagement_tokens WHERE email_
  "SELECT 1 FROM email_engagement_tokens WHERE email_id=%(eid)s",("eid",))
 LINKED_CONTACT=Statement("SELECT * FROM contacts WHERE id=:contact","SELECT * FROM contacts WHERE id=%(contact)s",("contact",))
 
-ATTACHMENT_EVENTS=Statement("SELECT attachments FROM events WHERE IFNULL(attachments,'')<>''",
+ATTACHMENT_EVENTS=Statement("SELECT attachments FROM events WHERE COALESCE(attachments,'')<>''",
  "SELECT attachments FROM events WHERE COALESCE(attachments,'')<>''",())
 
 ACTIVE_TRACKING_MANIFEST=Statement(

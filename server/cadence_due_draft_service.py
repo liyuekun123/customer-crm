@@ -104,7 +104,7 @@ def retract_premature(conn, *, as_of=None, dry_run=True, actor="cadence_due_only
         conn.execute(
             """UPDATE tasks SET processing_state=?,worker_state='pending',
                    next_worker_at=CASE
-                       WHEN IFNULL(next_worker_at,'')='' OR next_worker_at < due_date
+                       WHEN COALESCE(next_worker_at,'')='' OR next_worker_at < due_date
                        THEN due_date ELSE next_worker_at END,
                    updated_at=?
                WHERE id=? AND status='open'""",

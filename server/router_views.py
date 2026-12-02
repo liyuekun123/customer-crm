@@ -233,11 +233,17 @@ def get_quotes(product: str = "", customer: str = "", limit: int = 300):
             WHERE {' AND '.join(where)}
             ORDER BY e.occurred_at_bj DESC, q.id DESC LIMIT ?""", args + [limit])]
         # 顺带给出按牌号聚合的概览，便于比价
-        agg = [dict(r) for r in conn.execute("""
+        import database_access as DB_ACCESS
+        cur_expr = DB_ACCESS.sql_for(
+            conn,
+            sqlite="GROUP_CONCAT(DISTINCT currency)",
+            pg="STRING_AGG(DISTINCT currency, ',')",
+        )
+        agg = [dict(r) for r in conn.execute(f"""
             SELECT product_code, COUNT(*) n, COUNT(DISTINCT customer_id) n_cust,
                    MIN(price) min_price, MAX(price) max_price,
-                   GROUP_CONCAT(DISTINCT currency) currencies
-            FROM quotes WHERE IFNULL(product_code,'')<>''
+                   {cur_expr} currencies
+            FROM quotes WHERE COALESCE(product_code,'')<>''
             GROUP BY product_code ORDER BY n DESC LIMIT 60""")]
         return {"total": len(rows), "items": rows, "by_product": agg}
     finally:
@@ -259,8 +265,10 @@ def get_products(q: str = "", category: str = "", limit: int = 600):
     try:
         where, args = ["1=1"], []
         if q:
-            where.append("(code LIKE ? OR name LIKE ? OR IFNULL(cas,'') LIKE ? "
-                         "OR IFNULL(applications,'') LIKE ? OR IFNULL(aliases,'') LIKE ?)")
+            import database_access as DB_ACCESS
+            op = DB_ACCESS.sql_for(conn, sqlite="LIKE", pg="ILIKE")
+            where.append(f"(code {op} ? OR name {op} ? OR COALESCE(cas,'') {op} ? "
+                         f"OR COALESCE(applications,'') {op} ? OR COALESCE(aliases,'') {op} ?)")
             args += [f"%{q}%"] * 5
         if category:
             where.append("category=?")
@@ -269,7 +277,7 @@ def get_products(q: str = "", category: str = "", limit: int = 600):
             f"SELECT * FROM products WHERE {' AND '.join(where)} ORDER BY category, code LIMIT ?",
             args + [limit])]
         cats = [dict(r) for r in conn.execute(
-            "SELECT IFNULL(category,'未分类') category, COUNT(*) n FROM products "
+            "SELECT COALESCE(category,'未分类') category, COUNT(*) n FROM products "
             "GROUP BY category ORDER BY n DESC")]
         return {"total": len(rows), "items": rows, "categories": cats}
     finally:
@@ -292,11 +300,11 @@ def check_products(codes: str = ""):
             row = conn.execute(
                 """SELECT code, name, category, cas, aliases FROM products
                    WHERE UPPER(code)=?
-                      OR UPPER(IFNULL(aliases,'')) LIKE ?
+                      OR UPPER(COALESCE(aliases,'')) LIKE ?
                       OR UPPER(code) LIKE ?
-                      OR UPPER(IFNULL(aliases,'')) LIKE ?
+                      OR UPPER(COALESCE(aliases,'')) LIKE ?
                    ORDER BY (UPPER(code)=?) DESC,
-                            (UPPER(IFNULL(aliases,'')) LIKE ?) DESC LIMIT 1""",
+                            (UPPER(COALESCE(aliases,'')) LIKE ?) DESC LIMIT 1""",
                 (u, f"%{u}%", f"%{u}%", f"%{u}%", u, f"%{u}%")).fetchone()
             if row:
                 d = dict(row)

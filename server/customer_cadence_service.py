@@ -109,7 +109,7 @@ def _reliable_reply_after(conn, customer_id: str, anchor: str | None) -> bool:
            WHERE customer_id=?
              AND direction IN ('in','inbound')
              AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply')
-             AND IFNULL(occurred_at_bj,'')>?
+             AND COALESCE(occurred_at_bj,'')>?
            LIMIT 1""",
         (customer_id, anchor),
     ).fetchone()
@@ -158,7 +158,7 @@ def close_quiet_close_tasks(
         raise ValueError("trigger_type must be reply or opportunity")
     rows = conn.execute(
         """SELECT * FROM tasks
-           WHERE customer_id=? AND status='open' AND kind='waiting' AND IFNULL(is_send,0)=0
+           WHERE customer_id=? AND status='open' AND kind='waiting' AND COALESCE(is_send,0)=0
            ORDER BY id""",
         (customer_id,),
     ).fetchall()
@@ -236,7 +236,7 @@ def _outbound_history(conn, customer_id: str) -> dict[str, Any] | None:
     for r in conn.execute(
         """SELECT id,sent_at,smtp_message_id,crm_event_id FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND IFNULL(sent_at,'')<>''
+             AND COALESCE(sent_at,'')<>''
            ORDER BY sent_at,id""",
         (customer_id,),
     ).fetchall():
@@ -250,7 +250,7 @@ def _outbound_history(conn, customer_id: str) -> dict[str, Any] | None:
     for r in conn.execute(
         """SELECT id,COALESCE(executed_at,updated_at) at,sent_event_id FROM whatsapp_outbox
            WHERE customer_id=? AND status='sent'
-             AND IFNULL(COALESCE(executed_at,updated_at),'')<>''
+             AND COALESCE(COALESCE(executed_at,updated_at),'')<>''
            ORDER BY at,id""",
         (customer_id,),
     ).fetchall():
@@ -269,7 +269,7 @@ def _outbound_history(conn, customer_id: str) -> dict[str, Any] | None:
            FROM events
            WHERE customer_id=? AND direction IN ('out','outbound')
              AND channel IN ('email','whatsapp')
-             AND IFNULL(occurred_at_bj,'')<>''
+             AND COALESCE(occurred_at_bj,'')<>''
            ORDER BY occurred_at_bj,id""",
         (customer_id,),
     ).fetchall()
@@ -470,7 +470,7 @@ def repair_sent_legacy_statuses(conn, *, actor: str = "cadence_worker") -> list[
     repaired: list[dict[str, Any]] = []
     rows = conn.execute(
         """SELECT * FROM customers
-           WHERE status='待审批' AND excluded=0 AND IFNULL(merged_into,'')=''"""
+           WHERE status='待审批' AND excluded=0 AND COALESCE(merged_into,'')=''"""
     ).fetchall()
     for raw in rows:
         customer = dict(raw)
@@ -522,12 +522,12 @@ def _commercial_research_hold(conn, customer_id: str) -> dict | None:
         since=transition["changed_at"] if transition else "9999-01-01 00:00:00"
         verified=conn.execute(
             """SELECT id FROM contacts WHERE customer_id=?
-               AND IFNULL(verified_at,'')>?
-               AND IFNULL(is_do_not_send,0)=0
-               AND IFNULL(email,'')<>''
-               AND (LOWER(IFNULL(role,'')) LIKE '%purchas%'
-                 OR LOWER(IFNULL(role,'')) LIKE '%procur%'
-                 OR IFNULL(role_class,'') IN ('采购','采购负责人','purchasing','procurement'))
+               AND COALESCE(verified_at,'')>?
+               AND COALESCE(is_do_not_send,0)=0
+               AND COALESCE(email,'')<>''
+               AND (LOWER(COALESCE(role,'')) LIKE '%purchas%'
+                 OR LOWER(COALESCE(role,'')) LIKE '%procur%'
+                 OR COALESCE(role_class,'') IN ('采购','采购负责人','purchasing','procurement'))
                LIMIT 1""",(customer_id,since)).fetchone()
         if verified:return None
         return {"task_id":row["id"],"last_sent_id":latest["id"],
@@ -551,7 +551,7 @@ def plan_customer(conn, customer_id: str, *, as_of: datetime.datetime | None = N
     last_email=conn.execute(
         """SELECT to_addr FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND IFNULL(sent_at,'')<>''
+             AND COALESCE(sent_at,'')<>''
            ORDER BY sent_at DESC,id DESC LIMIT 1""",
         (customer_id,)).fetchone()
     if last_email and INFO_HANDOFF.paused_recipient(
@@ -696,7 +696,7 @@ def reconcile_quiet_close_invalidations(conn, *, actor: str = "cadence_worker") 
     """Repair already-materialized quiet-close Tasks after replies/opportunities exist."""
     rows = conn.execute(
         """SELECT * FROM tasks
-           WHERE status='open' AND kind='waiting' AND IFNULL(is_send,0)=0
+           WHERE status='open' AND kind='waiting' AND COALESCE(is_send,0)=0
            ORDER BY customer_id,id"""
     ).fetchall()
     closed: list[str] = []
@@ -739,7 +739,7 @@ def reconcile_quiet_close_invalidations(conn, *, actor: str = "cadence_worker") 
             """SELECT id,occurred_at_bj FROM events
                WHERE customer_id=? AND direction IN ('in','inbound')
                  AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply')
-                 AND IFNULL(occurred_at_bj,'')>?
+                 AND COALESCE(occurred_at_bj,'')>?
                ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
             (customer_id, anchor),
         ).fetchone()
@@ -777,7 +777,7 @@ def reconcile_all(
     ids = [
         str(r["id"]) for r in conn.execute(
             """SELECT id FROM customers
-               WHERE excluded=0 AND IFNULL(merged_into,'')=''
+               WHERE excluded=0 AND COALESCE(merged_into,'')=''
                  AND status IN ('已发邮件','已发WhatsApp','已双渠道发送')
                ORDER BY id LIMIT ?""",
             (max(1, min(int(limit or 1000), 5000)),),

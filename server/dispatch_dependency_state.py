@@ -83,7 +83,8 @@ def qev_snapshot(conn,customer,contact):
     reason=verdict.get("reason") or "qev_uncertain"
     audit=None
     retryable=False
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_api_audit'").fetchone():
+    import database_access as DB_ACCESS
+    if DB_ACCESS.table_exists(conn, "crm_qev_api_audit"):
         policy=Q.attempt_policy(conn,addr,row)
         audit=policy['has_attempt'];retryable=policy['retryable']
     if state["status"]=="historical_reachable":reason="historical_reachability_requires_review"

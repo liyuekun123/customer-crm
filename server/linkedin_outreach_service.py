@@ -143,8 +143,8 @@ def _defer(conn, task: dict, reason: str, *, worker_id: str, run_id: str) -> dic
         """UPDATE tasks SET note=?,next_worker_at=?,processing_state='idle',
                   claimed_by=NULL,claimed_at=NULL,lease_until=NULL,last_run_id=?,
                   last_worker_at=?,updated_at=?
-             WHERE id=? AND status=? AND action=? AND IFNULL(note,'')=?
-               AND IFNULL(updated_at,'')=?""",
+             WHERE id=? AND status=? AND action=? AND COALESCE(note,'')=?
+               AND COALESCE(updated_at,'')=?""",
         (
             new_note, retry_at, run_id, current_s, current_s, task["id"],
             str(task.get("status") or ""), str(task.get("action") or ""),
@@ -200,8 +200,8 @@ def _reroute_noncurrent_target(
         """UPDATE tasks SET status='done',done_at=?,processing_state='done',note=?,
                   claimed_by=NULL,claimed_at=NULL,lease_until=NULL,last_run_id=?,
                   last_worker_at=?,updated_at=?
-             WHERE id=? AND status=? AND action=? AND IFNULL(note,'')=?
-               AND IFNULL(updated_at,'')=?""",
+             WHERE id=? AND status=? AND action=? AND COALESCE(note,'')=?
+               AND COALESCE(updated_at,'')=?""",
         (
             current_s, (old_note + "\n" + audit).strip(), run_id, current_s, current_s,
             task["id"], str(task.get("status") or ""), str(task.get("action") or ""),
@@ -425,8 +425,8 @@ def prepare_task(conn, task_id: str, *, worker_id: str, run_id: str) -> dict:
         """UPDATE tasks SET note=?,processing_state='needs_human',next_worker_at=NULL,
                   claimed_by=NULL,claimed_at=NULL,lease_until=NULL,last_run_id=?,
                   last_worker_at=?,updated_at=?
-             WHERE id=? AND status=? AND action=? AND IFNULL(note,'')=?
-               AND IFNULL(updated_at,'')=?""",
+             WHERE id=? AND status=? AND action=? AND COALESCE(note,'')=?
+               AND COALESCE(updated_at,'')=?""",
         (
             new_note, run_id, now, now, task["id"],
             str(task.get("status") or ""), str(task.get("action") or ""),

@@ -130,7 +130,7 @@ def _latest_reliable_reply(conn, customer_id: str, *, repository=None) -> dict[s
              AND event_type IN (
                '客户回复','reply','inbound_reply','email_reply','whatsapp_reply'
              )
-             AND IFNULL(occurred_at_bj,'')<>''
+             AND COALESCE(occurred_at_bj,'')<>''
            ORDER BY occurred_at_bj DESC,id DESC
            LIMIT 1""",
         (customer_id,),
@@ -144,7 +144,7 @@ def _latest_pause_anchor(conn, customer_id: str, *, repository=None) -> dict[str
            FROM change_log
            WHERE entity='customers' AND entity_id=?
              AND field='status' AND new_value='暂停'
-             AND IFNULL(changed_at,'')<>''
+             AND COALESCE(changed_at,'')<>''
            ORDER BY changed_at DESC,id DESC
            LIMIT 1""",
         (customer_id,),
@@ -286,7 +286,7 @@ def classify_customer(conn, customer_id: str, *, repository=None) -> dict[str, A
         conn,
         """SELECT 1 FROM events
            WHERE customer_id=? AND direction IN ('out','outbound')
-             AND IFNULL(occurred_at_bj,'')<>'' LIMIT 1""",
+             AND COALESCE(occurred_at_bj,'')<>'' LIMIT 1""",
         (customer_id,), repository=repository,
     ) or _exists(
         conn,

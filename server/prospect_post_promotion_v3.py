@@ -71,7 +71,7 @@ def plan(conn,t,*,repository=None):
 def candidates(conn):
     return [dict(x) for x in conn.execute("""SELECT t.* FROM tasks t JOIN customers c ON c.id=t.customer_id
         WHERE t.status='open' AND c.source_primary='Prospect Discovery'
-        AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+        AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
         AND t.task_type='prospect_business_research_v2'
         AND t.processing_state IN ('research_due','research_retry_due')
         AND (t.lease_until IS NULL OR t.lease_until='' OR t.lease_until<=?)
@@ -186,7 +186,7 @@ def run_due(conn,*,limit=1,fetch=None):
     rows=[dict(x) for x in conn.execute("""SELECT t.*,p.id candidate_id,p.website,p.domain
         FROM tasks t JOIN customers c ON c.id=t.customer_id JOIN prospect_candidates p ON p.id=c.source_ref AND p.crm_customer_id=c.id
         WHERE t.task_type=? AND t.status='open' AND t.processing_state=? AND c.excluded=0
-        AND IFNULL(c.merged_into,'')='' AND p.discovery_status='promoted_to_crm'
+        AND COALESCE(c.merged_into,'')='' AND p.discovery_status='promoted_to_crm'
         AND (t.next_worker_at IS NULL OR t.next_worker_at<=?)
         ORDER BY t.next_worker_at,t.created_at,t.id""",(TYPE,DUE,now_str()))]
     # Interrupted fetches are uncertain, never immediately repeated.

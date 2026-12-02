@@ -29,11 +29,27 @@ def _json(data,status=200):
 def _database():
     if SCOPE.active_company()!="LANJING":
         raise HTTPException(403,"Wrong company workspace")
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        return Path("postgresql")
     p=Path(SCOPE.selected_db()).resolve()
     expected=(Path(__file__).resolve().parent/"data/lanjing_crm.db").resolve()
     if p!=expected and os.environ.get("CRM_TEST_MODE")!="1":
         raise HTTPException(503,"Formal CRM database mismatch")
     return p
+
+
+def _open_ro(database, *, timeout=8):
+    import database_access as DB_ACCESS
+    return DB_ACCESS.open_readonly(database, timeout=timeout)
+
+
+def _open_rw(database, *, timeout=20):
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        import db as CRM_DB
+        return CRM_DB.get_conn()
+    return SQLITE.open_connection(database,mode="rw",timeout=timeout,foreign_keys=True)
 
 def _session(request):
     try:
@@ -93,8 +109,7 @@ def _consume(request,actor):
         raise HTTPException(403,"Action token expired") from None
 
 def _list(db):
-    with closing(SQLITE.read_only(db, timeout=8)) as conn:
-        conn.execute("PRAGMA query_only=ON")
+    with closing(_open_ro(db, timeout=8)) as conn:
         rows=conn.execute("""
             WITH ranked_email AS (
                 SELECT b.user_id, a.id AS account_id, a.address_normalized,
@@ -153,8 +168,7 @@ def ownership_search(request:Request,q:str=""):
     if len(term)<2 or len(term)>100:
         raise HTTPException(422,"请输入至少两个字符的客户名称或编号")
     import multi_sales_identity as ID
-    with closing(SQLITE.read_only(_database(), timeout=10)) as conn:
-        conn.execute("PRAGMA query_only=ON")
+    with closing(_open_ro(_database(), timeout=10)) as conn:
         escaped=term.replace("%","\\%").replace("_","\\_")
         rows=conn.execute("""SELECT c.id,c.name,c.owner_user_id,u.display_name
             FROM customers c LEFT JOIN crm_users u ON u.id=c.owner_user_id
@@ -180,7 +194,7 @@ async def transfer_customer_owner(request:Request):
         "customer_id","to_user_id","expected_owner_user_id","reason"))
     _consume(request,admin["id"])
     import multi_sales_identity as ID
-    with closing(SQLITE.open_connection(_database(),mode="rw",timeout=20,foreign_keys=True)) as conn:
+    with closing(_open_rw(_database(), timeout=20)) as conn:
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             SQLITE.begin_write(conn)
@@ -219,7 +233,7 @@ async def create_employee(request:Request):
     if not email.endswith("@lanjingchemical.com") or email.count("@")!=1:
         raise HTTPException(422,"员工登录邮箱必须使用 @lanjingchemical.com")
     # Email is the sole login ID. Never share the administrator's identity.
-    conn=SQLITE.open_connection(_database(),mode="rw",timeout=15,foreign_keys=True)
+    conn=_open_rw(_database(), timeout=15)
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         SQLITE.begin_write(conn)
@@ -240,7 +254,7 @@ async def suspend_employee(request:Request):
     person=_admin(request);_origin(request)
     data=await _payload(request,("user_id","confirmation"))
     _consume(request,person["id"])
-    conn=SQLITE.open_connection(_database(),mode="rw",timeout=15,foreign_keys=True)
+    conn=_open_rw(_database(), timeout=15)
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         SQLITE.begin_write(conn)
@@ -274,7 +288,7 @@ async def resume_employee(request:Request):
             raise ONBOARD.OnboardingError("Suspended employee mailbox not unique")
         return rows[0]
     try:
-        with closing(SQLITE.read_only(database,timeout=15)) as preflight:
+        with closing(_open_ro(database,timeout=15)) as preflight:
             before=snapshot(preflight)
         if not before:raise ONBOARD.OnboardingError("Suspended employee not found")
         username=before[0]
@@ -286,7 +300,7 @@ async def resume_employee(request:Request):
             raise ONBOARD.OnboardingError("Employee CRM login credential not configured")
     except ONBOARD.OnboardingError as exc:
         raise HTTPException(409,str(exc)) from None
-    conn=SQLITE.open_connection(database,mode="rw",timeout=15,foreign_keys=True)
+    conn=_open_rw(database, timeout=15)
     try:
         SQLITE.begin_write(conn)
         # Recheck both actor and exact target state after the external probe.

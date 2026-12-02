@@ -29,23 +29,44 @@ def inspect(db:Path,actor:str,account_id:str)->dict:
             conn.execute("PRAGMA query_only=ON")
             # Authenticate the exact current active owner on every check.
             owner=HUB._mailbox(conn,actor,account_id)
-            cols={str(r["name"]):r for r in conn.execute(
-                "PRAGMA table_info(channel_accounts)")}
-            if "enabled" not in cols:
-                raise EnableHistoryError("Formal enabled schema unavailable")
-            default=str(cols["enabled"]["dflt_value"] or "").strip(" ()'")
-            if default not in ("0","1"):
-                raise EnableHistoryError("Mailbox enable default not recognized")
-            tables={r["name"] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            if "change_log" not in tables:
-                raise EnableHistoryError("No audit history schema")
-            required={"entity","entity_id","field","old_value",
-                      "new_value","changed_at"}
-            fields={r["name"] for r in conn.execute(
-                "PRAGMA table_info(change_log)")}
-            if not required.issubset(fields):
-                raise EnableHistoryError("Incomplete change audit schema")
+            import database_access as DB_ACCESS
+            if DB_ACCESS.db_dialect(conn) == "postgresql":
+                fields_ca = DB_ACCESS.table_columns(conn, "channel_accounts")
+                if "enabled" not in fields_ca:
+                    raise EnableHistoryError("Formal enabled schema unavailable")
+                drow = conn.execute(
+                    """SELECT column_default FROM information_schema.columns
+                       WHERE table_schema=current_schema() AND table_name='channel_accounts'
+                         AND column_name='enabled'"""
+                ).fetchone()
+                default = str((drow[0] if drow else "") or "").split("::")[0].strip(" ()'")
+                if default not in ("0","1"):
+                    raise EnableHistoryError("Mailbox enable default not recognized")
+                if not DB_ACCESS.table_exists(conn, "change_log"):
+                    raise EnableHistoryError("No audit history schema")
+                required={"entity","entity_id","field","old_value",
+                          "new_value","changed_at"}
+                fields=DB_ACCESS.table_columns(conn, "change_log")
+                if not required.issubset(fields):
+                    raise EnableHistoryError("Incomplete change audit schema")
+            else:
+                cols={str(r["name"]):r for r in conn.execute(
+                    "PRAGMA table_info(channel_accounts)")}
+                if "enabled" not in cols:
+                    raise EnableHistoryError("Formal enabled schema unavailable")
+                default=str(cols["enabled"]["dflt_value"] or "").strip(" ()'")
+                if default not in ("0","1"):
+                    raise EnableHistoryError("Mailbox enable default not recognized")
+                tables={r["name"] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if "change_log" not in tables:
+                    raise EnableHistoryError("No audit history schema")
+                required={"entity","entity_id","field","old_value",
+                          "new_value","changed_at"}
+                fields={r["name"] for r in conn.execute(
+                    "PRAGMA table_info(change_log)")}
+                if not required.issubset(fields):
+                    raise EnableHistoryError("Incomplete change audit schema")
             audit=conn.execute(
                 """SELECT old_value,new_value,changed_at FROM change_log
                    WHERE entity='channel_accounts' AND entity_id=?

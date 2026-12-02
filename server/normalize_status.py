@@ -89,7 +89,7 @@ def main():
     apply = "--apply" in sys.argv
     conn = get_conn()
     rows = conn.execute("""
-        SELECT c.id, c.name, IFNULL(c.status,'') status, c.priority, c.score,
+        SELECT c.id, c.name, COALESCE(c.status,'') status, c.priority, c.score,
                (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id AND e.direction='in') n_in,
                (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id AND e.direction='out'
                   AND e.channel='email') n_out_email,
@@ -150,7 +150,7 @@ def main():
     n_raw = conn.execute(
         "SELECT COUNT(*) FROM customers WHERE status_raw IS NOT NULL").fetchone()[0]
     bad = conn.execute(
-        "SELECT COUNT(*) FROM customers WHERE IFNULL(status,'') NOT IN (%s)"
+        "SELECT COUNT(*) FROM customers WHERE COALESCE(status,'') NOT IN (%s)"
         % ",".join("?" * len(STATUSES)), list(STATUSES)).fetchone()[0]
     conn.close()
     print()

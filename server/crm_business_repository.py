@@ -20,7 +20,9 @@ ASCII_SORT="translate(c.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrs
 
 class BusinessRepository:
     def __init__(self,conn,*,dialect=None):
-        if dialect is None:dialect=DB_ACCESS.db_dialect(conn)
+        actual=DB_ACCESS.db_dialect(conn)
+        if dialect is None or (dialect=="sqlite" and actual=="postgresql"):
+            dialect=actual
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")
         self.conn=conn
         self.dialect=dialect

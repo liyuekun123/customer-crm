@@ -182,7 +182,7 @@ def reconcile(conn, *, dry_run=True, actor="cadence_policy_owner_v1"):
             cur=conn.execute(
                 """UPDATE tasks SET status='cancelled',processing_state=?,
                    worker_state='cancelled',next_worker_at=NULL,updated_at=?,
-                   note=IFNULL(note,'')||?
+                   note=COALESCE(note,'')||?
                    WHERE id=? AND status='open'""",
                 (state,now_str(),
                  "\n【统一节奏归属】关闭重复的未执行系统任务；保留历史。权威归属："

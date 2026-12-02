@@ -3119,7 +3119,7 @@ def task_work_overview(
             """SELECT COUNT(DISTINCT entity_id)
                FROM change_log
                WHERE actor='task_worker' AND entity='tasks'
-                 AND substr(IFNULL(changed_at,''),1,10)=?""",
+                 AND substr(COALESCE(changed_at,''),1,10)=?""",
             (today,),
         ).fetchone()[0]
         auto_paused = conn.execute(
@@ -3127,7 +3127,7 @@ def task_work_overview(
                FROM change_log
                WHERE actor='task_worker' AND entity='customers'
                  AND field='status' AND new_value='暂停'
-                 AND substr(IFNULL(changed_at,''),1,10)=?""",
+                 AND substr(COALESCE(changed_at,''),1,10)=?""",
             (today,),
         ).fetchone()[0]
 
@@ -3835,7 +3835,7 @@ def _prior_transport_candidates(conn, task: dict) -> list[tuple[str, dict]]:
     wants_wa = bool(re.search(r"whatsapp|\bwa\b", text, re.I))
     email_rows = [dict(r) for r in conn.execute(
         """SELECT * FROM email_outbox
-           WHERE customer_id=? AND IFNULL(created_at,'')<=?
+           WHERE customer_id=? AND COALESCE(created_at,'')<=?
              AND status IN ('sent','sent_archive_failed','failed','sending','scheduled')
            ORDER BY COALESCE(sent_at,send_at_beijing,updated_at,created_at) DESC,id DESC
            LIMIT 3""",
@@ -3843,7 +3843,7 @@ def _prior_transport_candidates(conn, task: dict) -> list[tuple[str, dict]]:
     ).fetchall()]
     wa_rows = [dict(r) for r in conn.execute(
         """SELECT * FROM whatsapp_outbox
-           WHERE customer_id=? AND IFNULL(created_at,'')<=?
+           WHERE customer_id=? AND COALESCE(created_at,'')<=?
              AND status IN ('sent','failed','sending','scheduled','awaiting_confirmation')
            ORDER BY COALESCE(executed_at,send_at_beijing,updated_at,created_at) DESC,id DESC
            LIMIT 3""",

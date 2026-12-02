@@ -106,8 +106,9 @@ def inspect(conn,*,daily=None,runtime=None,current=None):
                 issue(root,title,"当前有可执行库存但截至检查点当日该阶段产出为零。沿用现有晋级/首封选择器与审批规则。",{"executable":n,"deficit":deficit},recovery="existing_daily_acquisition")
     # Uncertain first-touch claims: do not re-run a lost Provider response.
     stale=conn.execute("""SELECT COUNT(*) FROM tasks WHERE status='open'
-        AND note LIKE 'agent_source=prospect:%:initial' || char(10) || '%'
-        AND processing_state='prospect_draft_running' AND updated_at<?""",(fmt(now-dt.timedelta(minutes=20)),)).fetchone()[0]
+        AND note LIKE ?
+        AND processing_state='prospect_draft_running' AND updated_at<?""",
+        ("agent_source=prospect:%:initial\n%", fmt(now-dt.timedelta(minutes=20)))).fetchone()[0]
     if stale:
         issue("uncertain_first_touch_claim","首封任务生成结果不确定","首封生成占用已超过20分钟，既有 V3-08 恢复流程只允许隔离，不自动重放。",{"stale_claims":stale},human=True,recovery="v3_first_touch_retire_stale")
     # Three consecutive prior target-bearing calendar days, no actual

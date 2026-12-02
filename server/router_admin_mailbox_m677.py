@@ -41,10 +41,10 @@ def _admin(request):
     actor=getattr(request.state,"crm_user_id",None)
     if not actor:
         raise HTTPException(401,"Verified administrator required")
+    import database_access as DB_ACCESS
     db=SCOPE.selected_db()
     try:
-        with closing(SQLITE.read_only(db.resolve(), timeout=5)) as conn:
-            conn.execute("PRAGMA query_only=ON")
+        with closing(DB_ACCESS.open_readonly(db.resolve(), timeout=5)) as conn:
             row=conn.execute("SELECT role,status FROM crm_users WHERE id=?",
                              (actor,)).fetchone()
     except sqlite3.Error:

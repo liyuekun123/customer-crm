@@ -75,9 +75,10 @@ def seed(conn,*,limit=100,customer_ids=None,repository=None):
     import lanjing_qev_contact_recovery as R
     import services as S
     if repository is not None and repository.conn is not conn:raise ValueError("Purpose seed connection mismatch")
+    import database_access as DB_ACCESS
     if repository is None:
         R.ensure_schema(conn)
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_email_handoff_intents'").fetchone():return 0
+        if not DB_ACCESS.table_exists(conn,"personal_email_handoff_intents"):return 0
     rows=repository.seed_rows() if repository else conn.execute("""SELECT * FROM email_outbox WHERE status='awaiting_approval'
         AND ai_metadata_json LIKE '%restored_personal_cancelled_schedule%'
         ORDER BY created_at,id""").fetchall()
@@ -103,12 +104,23 @@ def seed(conn,*,limit=100,customer_ids=None,repository=None):
                 AND content_hash=? AND review_held_at IS NULL""",(stamp,stamp,m["id"],m["content_hash"])).rowcount
             if n!=1:continue
             S.log_change(conn,"email_outbox",m["id"],"review_held_at",None,stamp,reason=POLICY.MESSAGE,actor=ACTOR,write_row=repository.seed_audit if repository else None)
-        cur=repository.insert_job(m,addr,stamp,REASON) if repository else conn.execute("""INSERT INTO crm_contact_recovery_jobs
-            (customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,
-             verification_reason,state,last_reason,next_worker_at,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,'pending',?,?,?,?)""",
-            (m["customer_id"],m["sales_owner_user_id"],m["contact_id"],addr,stamp,REASON,REASON,stamp,stamp,stamp))
-        R._event(conn,cur if repository else cur.lastrowid,None,"pending",REASON+":"+m["id"],repository=repository.qev_repo if repository else None)
+        if repository:
+            cur=repository.insert_job(m,addr,stamp,REASON)
+            job_id=cur
+        elif DB_ACCESS.db_dialect(conn)=="postgresql":
+            job_id=int(conn.execute("""INSERT INTO crm_contact_recovery_jobs
+                (customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,
+                 verification_reason,state,last_reason,next_worker_at,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,'pending',?,?,?,?) RETURNING id""",
+                (m["customer_id"],m["sales_owner_user_id"],m["contact_id"],addr,stamp,REASON,REASON,stamp,stamp,stamp)).fetchone()[0])
+        else:
+            cur=conn.execute("""INSERT INTO crm_contact_recovery_jobs
+                (customer_id,owner_user_id,failed_contact_id,failed_email,verification_at,
+                 verification_reason,state,last_reason,next_worker_at,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,'pending',?,?,?,?)""",
+                (m["customer_id"],m["sales_owner_user_id"],m["contact_id"],addr,stamp,REASON,REASON,stamp,stamp,stamp))
+            job_id=cur.lastrowid
+        R._event(conn,job_id,None,"pending",REASON+":"+m["id"],repository=repository.qev_repo if repository else None)
         before=dict(repository.seed_task(m["task_id"]) if repository else conn.execute("SELECT * FROM tasks WHERE id=?",(m["task_id"],)).fetchone())
         changes={"processing_state":"needs_contact_replacement","kind":"waiting","next_worker_at":None,
                  "note":(before.get("note") or "")+"\n【收件人用途恢复】"+m["id"]+"；旧排程已撤回，重新研究并核验新联系人；仍须人工审批。",

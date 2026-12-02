@@ -224,18 +224,56 @@ class PGCompatCursor:
         return iter(self._cur)
 
 
+class _SyntheticRowCursor:
+    """Minimal single-resultset cursor for translated SQLite PRAGMA metadata checks."""
+
+    def __init__(self, rows: list[tuple] | None = None, description=None, rowcount: int = 0):
+        self._rows = list(rows or [])
+        self._idx = 0
+        self.description = description
+        self.rowcount = rowcount
+        self.lastrowid = None
+
+    def fetchone(self):
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    def fetchall(self):
+        rest = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return rest
+
+    def fetchmany(self, size: int | None = None):
+        if size is None:
+            size = 1
+        out = self._rows[self._idx : self._idx + size]
+        self._idx += len(out)
+        return out
+
+    def close(self):
+        pass
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
 class PGCompatConnection:
     """Wrapped psycopg3 connection with sqlite3-compatible ergonomics and dialected metadata."""
 
     dialect = "postgresql"
+    _is_pg_compat = True
 
-    def __init__(self, pg_conn, *, schema: str = "public", pool=None):
+    def __init__(self, pg_conn, *, schema: str = "public", pool=None, read_only: bool = False):
         self._pg_conn = pg_conn
         self._schema = schema
         self._pool = pool
         self._closed = False
         self._tx_depth = 0
         self._dirty_writes = False
+        self._query_only = bool(read_only)
         self.row_factory = None
         pg_conn.row_factory = pg_compat_row_factory
 
@@ -290,12 +328,81 @@ class PGCompatConnection:
     def execute(self, sql: str, params=None) -> PGCompatCursor:
         self._require_open()
         head = _leading_sql_upper(sql)
-        if head.startswith("BEGIN IMMEDIATE") or head.startswith("BEGIN EXCLUSIVE") or head == "BEGIN":
+        if head.startswith("PRAGMA "):
+            pragma = sql.strip().rstrip(";").strip()[7:].strip()
+            low = pragma.lower().replace(" ", "")
+            if low in ("query_only=on", "query_only=1", "query_only=true"):
+                self._query_only = True
+                if self.in_transaction and not self._dirty_writes:
+                    self._pg_conn.execute("SET TRANSACTION READ ONLY")
+                return _SyntheticRowCursor()
+            if low in ("query_only=off", "query_only=0", "query_only=false"):
+                self._query_only = False
+                return _SyntheticRowCursor()
+            if low == "query_only":
+                return _SyntheticRowCursor([(1 if self._query_only else 0,)])
+            if (low.startswith("foreign_keys")
+                    or low.startswith("busy_timeout")
+                    or low.startswith("synchronous")
+                    or low.startswith("cache_size")
+                    or low.startswith("journal_mode")):
+                return _SyntheticRowCursor()
+            raise ValueError(f"Unsupported SQLite PRAGMA on PostgreSQL connection: {sql}")
+        if head.startswith("BEGIN IMMEDIATE") or head.startswith("BEGIN EXCLUSIVE"):
+            if self._query_only:
+                import psycopg
+                raise psycopg.errors.ReadOnlySqlTransaction("attempt to write a readonly database")
             if self._tx_depth == 0 and not self._dirty_writes and self.in_transaction:
                 self._pg_conn.commit()
-            cur = self._pg_conn.execute("BEGIN")
+            if not self.in_transaction:
+                cur = self._pg_conn.execute("BEGIN")
+            else:
+                cur = None
             self._dirty_writes = True
-            return PGCompatCursor(cur)
+            return PGCompatCursor(cur) if cur is not None else _SyntheticRowCursor()
+        if head in ("BEGIN", "BEGIN DEFERRED", "BEGIN TRANSACTION"):
+            if self._query_only:
+                if not self.in_transaction:
+                    cur = self._pg_conn.execute("BEGIN READ ONLY")
+                    return PGCompatCursor(cur)
+                return _SyntheticRowCursor()
+            if self._tx_depth == 0 and not self._dirty_writes and self.in_transaction:
+                self._pg_conn.commit()
+            if not self.in_transaction:
+                cur = self._pg_conn.execute("BEGIN")
+            else:
+                cur = None
+            self._dirty_writes = True
+            return PGCompatCursor(cur) if cur is not None else _SyntheticRowCursor()
+        if head.startswith("CREATE ") and not self._query_only:
+            import re as _re
+            m_tbl = _re.match(r"^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)\b", sql, _re.I)
+            if m_tbl:
+                tname = m_tbl.group(1).lower()
+                exists = self._pg_conn.execute(
+                    "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = %s",
+                    (tname,),
+                ).fetchone()
+                if exists:
+                    return _SyntheticRowCursor()
+            m_idx = _re.match(
+                r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)\s+ON\s+([a-zA-Z0-9_]+)\b",
+                sql,
+                _re.I,
+            )
+            if m_idx:
+                import hashlib as _hashlib
+                iname = m_idx.group(1).lower()
+                tname = m_idx.group(2).lower()
+                alias = "p3idx_" + _hashlib.sha256(repr((tname, iname)).encode()).hexdigest()[:24]
+                exists = self._pg_conn.execute(
+                    "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname IN (%s, %s)",
+                    (iname, alias),
+                ).fetchone()
+                if exists:
+                    return _SyntheticRowCursor()
+        if self._query_only and not self.in_transaction:
+            self._pg_conn.execute("BEGIN READ ONLY")
         adapted, bound = self._prepare_sql_and_params(sql, params)
         self._track_statement(head)
         cur = self._pg_conn.execute(adapted, bound) if bound is not None else self._pg_conn.execute(adapted)
@@ -367,11 +474,12 @@ class PGCompatConnection:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         try:
             if not self._pg_conn.closed and self.in_transaction:
                 self._pg_conn.rollback()
         finally:
+            self._closed = True
+            self._query_only = False
             self._dirty_writes = False
             self._tx_depth = 0
             if self._pool is not None:

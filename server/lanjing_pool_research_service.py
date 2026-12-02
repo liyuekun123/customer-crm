@@ -71,6 +71,11 @@ def _now() -> dt.datetime:
 def _guard(conn) -> None:
     if SCOPE.active_company() != "LANJING":
         raise RuntimeError("Lanjing pool research is not permitted in Luoke")
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        from postgres_config import postgres_config
+        postgres_config(require=True)
+        return
     database = conn.execute("PRAGMA database_list").fetchone()[2]
     if not database or database != str(SCOPE.LANJING_DB.resolve()):
         raise RuntimeError("Lanjing pool research requires the isolated production database")
@@ -136,7 +141,7 @@ def _historical_research_allowed(legacy_customer_id: str, *, conn=None) -> bool:
         customer=conn.execute(
             """SELECT c.id,c.excluded FROM customers c
                JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
-               WHERE l.legacy_customer_id=? AND IFNULL(c.merged_into,'')='' """,
+               WHERE l.legacy_customer_id=? AND COALESCE(c.merged_into,'')='' """,
             (legacy_customer_id,),
         ).fetchone()
         owner_released=bool(customer and not customer["excluded"]
@@ -314,8 +319,8 @@ def plan(conn, *, current: dt.datetime | None = None, cap: int = PLAN_LIMIT) -> 
         """SELECT c.id,c.name,c.domain,c.country,c.customer_type,l.legacy_customer_id
            FROM customers c JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
            WHERE c.source_primary='shared_knowledge_luoke' AND c.status IN ('待开发','待人工审核')
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
-             AND IFNULL(c.domain,'')<>''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
+             AND COALESCE(c.domain,'')<>''
              AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open')
              AND NOT EXISTS (SELECT 1 FROM email_outbox e WHERE e.customer_id=c.id)
              AND NOT EXISTS (SELECT 1 FROM whatsapp_outbox w WHERE w.customer_id=c.id)
@@ -397,11 +402,11 @@ def reprioritize_open_plan(conn, *, current: dt.datetime | None = None,
         """SELECT c.id,c.name,c.domain,c.country,c.customer_type,l.legacy_customer_id
            FROM customers c JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
            WHERE c.source_primary='shared_knowledge_luoke' AND c.status IN ('待开发','待人工审核')
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
-             AND TRIM(IFNULL(c.domain,''))<>''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
+             AND TRIM(COALESCE(c.domain,''))<>''
              AND NOT EXISTS (
                  SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open'
-                   AND IFNULL(t.task_type,'')<>'lanjing_pool_research')
+                   AND COALESCE(t.task_type,'')<>'lanjing_pool_research')
              AND NOT EXISTS (SELECT 1 FROM email_outbox e WHERE e.customer_id=c.id)
              AND NOT EXISTS (SELECT 1 FROM whatsapp_outbox w WHERE w.customer_id=c.id)
            ORDER BY c.id"""
@@ -471,9 +476,9 @@ def _has_email_candidate(conn, customer_id: str) -> bool:
     # A phone-only result is not completion of the email-development lane.
     return bool(conn.execute(
         """SELECT 1 FROM contacts WHERE customer_id=?
-           AND trim(IFNULL(email,''))<>''
-           AND IFNULL(verify_result,'') NOT IN ('退信','封禁','无MX','语法非法')
-           AND (IFNULL(is_do_not_send,0)=0 OR
+           AND trim(COALESCE(email,''))<>''
+           AND COALESCE(verify_result,'') NOT IN ('退信','封禁','无MX','语法非法')
+           AND (COALESCE(is_do_not_send,0)=0 OR
                 (verify_result='待核验' AND verify_note=? AND source LIKE 'Agent官网研究:%'))
            LIMIT 1""", (customer_id, CONTACT_RESEARCH.PENDING_VERIFY_NOTE),
     ).fetchone())
@@ -496,7 +501,7 @@ def reconcile_existing_contact_candidates(conn, *, current: dt.datetime | None =
            WHERE t.task_type='lanjing_pool_research' AND t.status='open'
              AND t.processing_state IN ('pool_reserved','pool_retry','pool_evidence_review')
              AND c.excluded=0 AND c.status IN ('待开发','待人工审核')
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY t.due_date,t.id LIMIT ?""", (max(0,min(int(limit),100)),)
     ).fetchall()
     changed=[]
@@ -507,8 +512,8 @@ def reconcile_existing_contact_candidates(conn, *, current: dt.datetime | None =
             continue
         contacts=conn.execute(
             """SELECT id,email,source,verify_result,is_do_not_send,verify_note
-               FROM contacts WHERE customer_id=? AND trim(IFNULL(email,''))<>''
-                 AND IFNULL(verify_result,'') NOT IN ('退信','封禁','无MX','语法非法')
+               FROM contacts WHERE customer_id=? AND trim(COALESCE(email,''))<>''
+                 AND COALESCE(verify_result,'') NOT IN ('退信','封禁','无MX','语法非法')
                ORDER BY id""",(row["customer_id"],)
         ).fetchall()
         candidate=None
@@ -538,7 +543,7 @@ def reconcile_existing_contact_candidates(conn, *, current: dt.datetime | None =
                  processing_state='completed',done_at=?,last_worker_at=?,
                  next_worker_at=NULL,updated_at=?,
                  action='已有同域联系人邮箱，转入独立核验与首封审核流程',
-                 note=IFNULL(note,'')||? WHERE id=? AND status='open'""",
+                 note=COALESCE(note,'')||? WHERE id=? AND status='open'""",
             (stamp,stamp,stamp,"\n官网背调结果："+summary+
              "\n【自动续接】沿用原联系人来源，不声明官网已核实，也不自动批准或发送。",row["id"])
         ).rowcount
@@ -591,7 +596,7 @@ def recover_unfinished_research(conn, *, current: dt.datetime | None = None,
            JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
            WHERE t.task_type='lanjing_pool_research' AND t.status='done'
              AND t.processing_state='completed'
-             AND c.status='待开发' AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.status='待开发' AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(SELECT 1 FROM tasks n WHERE n.customer_id=c.id AND n.status='open')
              AND NOT EXISTS(SELECT 1 FROM email_outbox e WHERE e.customer_id=c.id)
              AND NOT EXISTS(SELECT 1 FROM whatsapp_outbox w WHERE w.customer_id=c.id)

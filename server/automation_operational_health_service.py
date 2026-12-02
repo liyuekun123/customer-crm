@@ -45,11 +45,11 @@ def _rows(conn, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
 
 def _approval_binding_invalid(alias: str) -> str:
     return f"""(
-        lower(trim(IFNULL({alias}.approval_status,''))) <> 'approved'
-        OR trim(IFNULL({alias}.approved_at,'')) = ''
-        OR trim(IFNULL({alias}.approved_by,'')) = ''
-        OR trim(IFNULL({alias}.content_hash,'')) = ''
-        OR trim(IFNULL({alias}.approved_content_hash,'')) = ''
+        lower(trim(COALESCE({alias}.approval_status,''))) <> 'approved'
+        OR trim(COALESCE({alias}.approved_at,'')) = ''
+        OR trim(COALESCE({alias}.approved_by,'')) = ''
+        OR trim(COALESCE({alias}.content_hash,'')) = ''
+        OR trim(COALESCE({alias}.approved_content_hash,'')) = ''
         OR {alias}.approved_content_hash <> {alias}.content_hash
     )"""
 
@@ -61,7 +61,7 @@ def _automatic_approval_rows(conn, table: str, cutoff: str) -> list[dict[str, An
         f"""SELECT id,customer_id,task_id,approved_at,approved_by,status,approval_status
             FROM {table}
             WHERE approved_at>=?
-              AND lower(trim(IFNULL(approved_by,''))) IN ({placeholders})
+              AND lower(trim(COALESCE(approved_by,''))) IN ({placeholders})
             ORDER BY approved_at DESC,id DESC
             LIMIT 20""",
         (cutoff, *_AUTO_APPROVERS),
@@ -203,7 +203,7 @@ def snapshot(
                        w.sent_event_id,w.approval_status,w.approved_at,w.approved_by,
                        w.content_hash,w.approved_content_hash
                 FROM whatsapp_outbox w
-                WHERE (w.sent_event_id IS NOT NULL OR lower(trim(IFNULL(w.status,'')))='sent')
+                WHERE (w.sent_event_id IS NOT NULL OR lower(trim(COALESCE(w.status,'')))='sent')
                   AND COALESCE(w.executed_at,w.updated_at)>=?
                   AND {_approval_binding_invalid("w")}
                 ORDER BY COALESCE(w.executed_at,w.updated_at) DESC,w.id DESC

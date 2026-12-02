@@ -210,8 +210,8 @@ QUERIES.update({
     'contact_insert':('INSERT INTO contacts\n           (id,customer_id,name,role,role_class,level,email,email_type,phone,whatsapp,\n            email_status,is_primary,is_fallback,is_do_not_send,source,notes)\n           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', 'INSERT INTO contacts\n           (id,customer_id,name,role,role_class,level,email,email_type,phone,whatsapp,\n            email_status,is_primary,is_fallback,is_do_not_send,source,notes)\n           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)'),
     'event_recipient':('SELECT email,whatsapp,phone FROM contacts WHERE id=?', 'SELECT email,whatsapp,phone FROM contacts WHERE id=%s'),
     'event_insert':('INSERT OR IGNORE INTO events\n           (id,customer_id,contact_id,channel,direction,event_type,occurred_at_bj,\n            occurred_at_local,tz,subject,body,summary,attachments,related_products,\n            outcome,message_id,source,source_hash,created_at)\n           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', 'INSERT INTO events\n           (id,customer_id,contact_id,channel,direction,event_type,occurred_at_bj,\n            occurred_at_local,tz,subject,body,summary,attachments,related_products,\n            outcome,message_id,source,source_hash,created_at)\n           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING'),
-    'task_with_opp':("SELECT id FROM tasks\n               WHERE customer_id=? AND action=? AND IFNULL(due_date,'')=IFNULL(?,'')\n                 AND opportunity_id=?", "SELECT id FROM tasks\n               WHERE customer_id=%s AND action=%s AND COALESCE(due_date,'')=COALESCE(%s,'')\n                 AND opportunity_id=%s"),
-    'task_without_opp':("SELECT id FROM tasks\n               WHERE customer_id=? AND action=? AND IFNULL(due_date,'')=IFNULL(?,'')\n                 AND opportunity_id IS NULL", "SELECT id FROM tasks\n               WHERE customer_id=%s AND action=%s AND COALESCE(due_date,'')=COALESCE(%s,'')\n                 AND opportunity_id IS NULL"),
+    'task_with_opp':("SELECT id FROM tasks\n               WHERE customer_id=? AND action=? AND COALESCE(due_date,'')=COALESCE(?,'')\n                 AND opportunity_id=?", "SELECT id FROM tasks\n               WHERE customer_id=%s AND action=%s AND COALESCE(due_date,'')=COALESCE(%s,'')\n                 AND opportunity_id=%s"),
+    'task_without_opp':("SELECT id FROM tasks\n               WHERE customer_id=? AND action=? AND COALESCE(due_date,'')=COALESCE(?,'')\n                 AND opportunity_id IS NULL", "SELECT id FROM tasks\n               WHERE customer_id=%s AND action=%s AND COALESCE(due_date,'')=COALESCE(%s,'')\n                 AND opportunity_id IS NULL"),
     'task_insert':("INSERT INTO tasks\n           (id,customer_id,event_id,opportunity_id,action,due_date,status,created_at)\n           VALUES (?,?,?,?,?,?,'open',?)", "INSERT INTO tasks\n           (id,customer_id,event_id,opportunity_id,action,due_date,status,created_at)\n           VALUES (%s,%s,%s,%s,%s,%s,'open',%s)"),
 })
 
@@ -246,7 +246,7 @@ QUERIES.update({
     'post_inbound':("SELECT 1 FROM email_inbound WHERE customer_id=?\n        AND kind='reply' AND match_status IN ('matched','applied') LIMIT 1", "SELECT 1 FROM email_inbound WHERE customer_id=%s\n        AND kind='reply' AND match_status IN ('matched','applied') LIMIT 1"),
     'post_inbound_events':("SELECT 1 FROM events WHERE customer_id=? AND direction IN ('in','inbound')\n        AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply') LIMIT 1", "SELECT 1 FROM events WHERE customer_id=%s AND direction IN ('in','inbound')\n        AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply') LIMIT 1"),
     'post_communication':("SELECT 1 FROM events WHERE customer_id=?\n        AND direction IN ('out','outbound','in','inbound') AND channel IN ('email','whatsapp','linkedin','phone')\n        AND COALESCE(event_type,'')<>'准备' LIMIT 1", "SELECT 1 FROM events WHERE customer_id=%s\n        AND direction IN ('out','outbound','in','inbound') AND channel IN ('email','whatsapp','linkedin','phone')\n        AND COALESCE(event_type,'')<>'准备' LIMIT 1"),
-    'post_existing_tasks':("SELECT * FROM tasks WHERE customer_id=?\n        AND (COALESCE(task_type,inferred_task_type)='first_touch'\n          OR note LIKE 'agent_source=prospect:%:initial' || char(10) || '%')\n        ORDER BY id", 'SELECT * FROM tasks WHERE customer_id=%s\n        AND (COALESCE(task_type,inferred_task_type)=\'first_touch\'\n          OR note LIKE \'agent_source=prospect:%%:initial\' || chr(10) || \'%%\')\n        ORDER BY id COLLATE "C"'),
+    'post_existing_tasks':("SELECT * FROM tasks WHERE customer_id=?\n        AND (COALESCE(task_type,inferred_task_type)='first_touch'\n          OR note LIKE 'agent_source=prospect:%:initial' || char(10) || '%')\n        ORDER BY id", 'SELECT * FROM tasks WHERE customer_id=%s\n        AND (COALESCE(task_type,inferred_task_type)=\'first_touch\'\n          OR note LIKE (\'agent_source=prospect:%%:initial\' || chr(10) || \'%%\'))\n        ORDER BY id COLLATE "C"'),
     'post_routes':("SELECT * FROM contacts WHERE customer_id=?\n        AND COALESCE(TRIM(email),'')<>''", "SELECT * FROM contacts WHERE customer_id=%s\n        AND COALESCE(TRIM(email),'')<>''"),
     'shared_source_table':("SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_source_registry'", "SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass('discovery_source_registry') AND relkind='r'"),
     'shared_source_rows':('SELECT id,source_type,source_name,entry_url,country,provider_type\n        FROM discovery_source_registry WHERE is_enabled=1 AND is_public=1 AND source_only=1\n        ORDER BY priority,id', 'SELECT id,source_type,source_name,entry_url,country,provider_type\n        FROM discovery_source_registry WHERE is_enabled=1 AND is_public=1 AND source_only=1\n        ORDER BY priority NULLS FIRST,id COLLATE "C"'),
@@ -302,7 +302,10 @@ QUERIES.update({
 class PromotionRepository(ProspectScoreRepository):
     def __init__(self,conn,*,dialect=None,id_allocator=None):
         from database_access import db_dialect
-        super().__init__(conn,dialect=dialect or db_dialect(conn))
+        actual=db_dialect(conn)
+        if dialect is None or (dialect=="sqlite" and actual=="postgresql"):
+            dialect=actual
+        super().__init__(conn,dialect=dialect)
         self.id_allocator=id_allocator
 
     def idgen(self,table,prefix):
@@ -360,6 +363,9 @@ class PromotionRepository(ProspectScoreRepository):
             return index_events(self.conn,event_ids,transform)
         ids=[x for x in event_ids if x]
         if not ids:return 0
+        import database_access as DB_ACCESS
+        if not DB_ACCESS.table_exists(self.conn,"events_fts"):
+            return len(ids)
         self.conn.execute("DELETE FROM events_fts WHERE event_id=ANY(%s)",(ids,))
         rows=self.conn.execute("""SELECT e.id,e.customer_id,c.name,e.subject,e.body,e.outcome,e.related_products
             FROM events e JOIN customers c ON c.id=e.customer_id WHERE e.id=ANY(%s)""",(ids,)).fetchall()

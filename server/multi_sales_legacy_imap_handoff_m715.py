@@ -72,10 +72,17 @@ def _snapshot(conn:sqlite3.Connection,now=None):
     ).fetchone()[0]
     if other_owners!=1:
         raise HandoffRefused("More than one active Alex mailbox owner")
+    import database_access as DB_ACCESS
     active=conn.execute(
-        """SELECT count(*) FROM email_account_sync_leases
-           WHERE lease_token IS NOT NULL
-             AND lease_expires_at>strftime('%s','now')""",
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT count(*) FROM email_account_sync_leases
+               WHERE lease_token IS NOT NULL
+                 AND lease_expires_at>strftime('%s','now')""",
+            pg="""SELECT count(*) FROM email_account_sync_leases
+               WHERE lease_token IS NOT NULL
+                 AND lease_expires_at>CAST(EXTRACT(EPOCH FROM NOW()) AS BIGINT)""",
+        )
     ).fetchone()[0]
     if active:
         raise HandoffRefused("Personal inbound worker lease still active")

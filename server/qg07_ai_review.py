@@ -36,9 +36,8 @@ DDL="""CREATE TABLE IF NOT EXISTS qg07_ai_reviews(
 
 
 def _table(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qg07_ai_reviews'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"qg07_ai_reviews")
 
 
 def _recent(conn,cid,hash_):
@@ -280,9 +279,19 @@ def run_once(*,limit=PER_CYCLE_CAP,provider=None):
                 results.append({"id":cid,"status":state,"decision":action,"confidence":confidence})
             except AIP.ProviderQuotaError:
                 conn.rollback()
-                conn.execute("""UPDATE qg07_ai_reviews SET status='provider_quota_wait',
+                import database_access as DB_ACCESS
+                conn.execute(
+                    DB_ACCESS.sql_for(
+                        conn,
+                        sqlite="""UPDATE qg07_ai_reviews SET status='provider_quota_wait',
                     attempts=MAX(0,attempts-1),provider_error=NULL,finished_at=NULL,updated_at=?
-                    WHERE candidate_id=? AND review_hash=? AND status='running'""",(now_str(),cid,check["review_hash"]))
+                    WHERE candidate_id=? AND review_hash=? AND status='running'""",
+                        pg="""UPDATE qg07_ai_reviews SET status='provider_quota_wait',
+                    attempts=GREATEST(0,attempts-1),provider_error=NULL,finished_at=NULL,updated_at=%s
+                    WHERE candidate_id=%s AND review_hash=%s AND status='running'""",
+                    ),
+                    (now_str(),cid,check["review_hash"]),
+                )
                 conn.commit()
                 return {"ok":True,"action":"provider_quota_wait","processed":len(results),"results":results,"no_outbound":True}
             except Exception as exc:

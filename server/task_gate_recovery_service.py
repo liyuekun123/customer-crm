@@ -86,11 +86,11 @@ def _strict_email_contact(conn, customer_id: str) -> dict | None:
         dict(r) for r in conn.execute(
             """SELECT * FROM contacts
                WHERE customer_id=?
-                 AND TRIM(IFNULL(email,''))<>''
+                 AND TRIM(COALESCE(email,''))<>''
                  AND verify_result='通过'
                  AND email_mx=1
-                 AND IFNULL(is_do_not_send,0)=0
-                 AND lower(IFNULL(email_status,''))<>'bounce'
+                 AND COALESCE(is_do_not_send,0)=0
+                 AND lower(COALESCE(email_status,''))<>'bounce'
                ORDER BY is_primary DESC,is_fallback DESC,
                         CASE role_class WHEN '采购' THEN 0 WHEN 'R&D' THEN 1
                                         WHEN '老板' THEN 2 ELSE 3 END,
@@ -112,7 +112,7 @@ def _verify_pending_official_emails(conn, customer_id: str, *, limit: int = 4) -
         dict(r) for r in conn.execute(
             """SELECT * FROM contacts
                WHERE customer_id=?
-                 AND TRIM(IFNULL(email,''))<>''
+                 AND TRIM(COALESCE(email,''))<>''
                  AND source LIKE 'Agent官网研究:%'
                  AND (
                    verify_result IS NULL OR verify_result='' OR verify_result='待核验'

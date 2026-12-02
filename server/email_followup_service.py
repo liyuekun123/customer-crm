@@ -182,7 +182,7 @@ def _pick_contact(conn, customer_id: str, *, preserve_sent_thread=False) -> tupl
     if preserve_sent_thread:
         previous = conn.execute("""SELECT contact_id,to_addr FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND trim(ifnull(smtp_message_id,''))<>''
+             AND trim(COALESCE(smtp_message_id,''))<>''
            ORDER BY sent_at DESC,id DESC LIMIT 1""",(customer_id,)).fetchone()
         if previous:
             import sales_recipient_policy as SALES_ROUTE
@@ -1048,10 +1048,10 @@ def _block_reason(conn, task: dict[str, Any], customer: dict[str, Any],
     if _is_no_reply_followup_task(task):
         sent_to = conn.execute("""SELECT contact_id,to_addr FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND trim(ifnull(smtp_message_id,''))<>''
+             AND trim(COALESCE(smtp_message_id,''))<>''
            ORDER BY sent_at DESC,id DESC LIMIT 1""",(task["customer_id"],)).fetchone()
         if sent_to:
-            sql += " AND (contact_id=? OR lower(trim(ifnull(to_addr,'')))=?)"
+            sql += " AND (contact_id=? OR lower(trim(COALESCE(to_addr,'')))=?)"
             args.extend([sent_to['contact_id'],str(sent_to['to_addr'] or '').strip().lower()])
     if ignore_outbox_id:
         sql += " AND id<>?"

@@ -34,11 +34,11 @@ def main():
     conn = get_conn()
     rows = conn.execute("""
       SELECT t.id, t.customer_id, t.action, t.due_date, t.kind,
-             c.excluded, IFNULL(c.merged_into,'') merged_into, c.name customer_name,
+             c.excluded, COALESCE(c.merged_into,'') merged_into, c.name customer_name,
              (SELECT COUNT(*) FROM events e
                 WHERE e.customer_id=t.customer_id AND e.direction='out'
-                  AND IFNULL(e.occurred_at_bj,'')<>''
-                  AND IFNULL(t.due_date,'')<>'' AND e.occurred_at_bj > t.due_date) later_out
+                  AND COALESCE(e.occurred_at_bj,'')<>''
+                  AND COALESCE(t.due_date,'')<>'' AND e.occurred_at_bj > t.due_date) later_out
       FROM tasks t JOIN customers c ON c.id=t.customer_id
       WHERE t.status='open'
     """).fetchall()

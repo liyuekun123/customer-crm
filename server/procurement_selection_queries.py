@@ -5,7 +5,7 @@ URGENT_POSTGRES = 'SELECT c.* FROM crm_contact_recovery_jobs j\n               J
 
 AUTOMATIC_SQLITE = """SELECT c.* FROM customers c
            LEFT JOIN crm_procurement_research r ON r.customer_id=c.id
-           WHERE IFNULL(c.merged_into,'')=''
+           WHERE COALESCE(c.merged_into,'')=''
              AND COALESCE(r.status,'')<>'result_review'
              {business_gate}
              AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')

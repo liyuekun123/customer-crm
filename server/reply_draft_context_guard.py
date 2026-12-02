@@ -179,7 +179,7 @@ def reconcile_all_stale_reply_contexts(conn) -> dict[str, Any]:
             """SELECT id,occurred_at_bj FROM events
                WHERE customer_id=? AND direction='in'
                  AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-                 AND IFNULL(occurred_at_bj,'')<>''
+                 AND COALESCE(occurred_at_bj,'')<>''
                ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
             (customer_id,),
         ).fetchone()
@@ -219,7 +219,7 @@ def invalidate_for_new_reply(conn, customer_id: str, *, new_event_id: str,
            JOIN events e ON e.id=a.event_id
            LEFT JOIN email_outbox o ON o.id=a.reply_outbox_id
            WHERE a.customer_id=? AND a.event_id<>? AND a.status IN ('analyzed','needs_review')
-             AND IFNULL(e.occurred_at_bj,'')<>'' AND e.occurred_at_bj<?""",
+             AND COALESCE(e.occurred_at_bj,'')<>'' AND e.occurred_at_bj<?""",
         (customer_id, new_event_id, new_reply_at_bj),
     ).fetchall()
     for raw in email_rows:
@@ -244,7 +244,7 @@ def invalidate_for_new_reply(conn, customer_id: str, *, new_event_id: str,
            JOIN events e ON e.id=a.event_id
            LEFT JOIN whatsapp_outbox o ON o.id=a.reply_outbox_id
            WHERE a.customer_id=? AND a.event_id<>? AND a.status IN ('analyzed','needs_review')
-             AND IFNULL(e.occurred_at_bj,'')<>'' AND e.occurred_at_bj<?""",
+             AND COALESCE(e.occurred_at_bj,'')<>'' AND e.occurred_at_bj<?""",
         (customer_id, new_event_id, new_reply_at_bj),
     ).fetchall()
     for raw in wa_rows:

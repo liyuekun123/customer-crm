@@ -77,6 +77,11 @@ def begin_write(conn):
     SQLite's per-connection busy handler already bounds lock acquisition.
     No callback, automatic replay, COMMIT retry, or SMTP retry is provided.
     """
+    if getattr(conn, "_is_pg_compat", False):
+        if getattr(conn, "_dirty_writes", False) or getattr(conn, "_tx_depth", 0) > 0:
+            raise RuntimeError("Nested write transaction not allowed")
+        conn.execute("BEGIN IMMEDIATE")
+        return
     if conn.in_transaction:
         raise RuntimeError("Nested write transaction not allowed")
     conn.execute("BEGIN IMMEDIATE")
@@ -84,8 +89,15 @@ def begin_write(conn):
 
 def require_no_transaction(conn):
     """Fail closed before invoking a network-capable step on this connection."""
+    if getattr(conn, "_is_pg_compat", False):
+        if getattr(conn, "_dirty_writes", False) or getattr(conn, "_tx_depth", 0) > 0:
+            raise RuntimeError("External work forbidden inside open write transaction")
+        if conn.in_transaction:
+            conn.commit()
+        return
     if conn.in_transaction:
         raise RuntimeError("External work forbidden inside open SQLite transaction")
+
 
 @contextmanager
 def read_snapshot(conn):
@@ -95,6 +107,10 @@ def read_snapshot(conn):
     exists (notably an atomic write admission). Otherwise own a deferred
     read transaction and release it even on exceptions.
     """
+    if getattr(conn, "_is_pg_compat", False):
+        with conn.read_snapshot():
+            yield
+        return
     owned=not conn.in_transaction
     if owned:
         conn.execute("BEGIN")

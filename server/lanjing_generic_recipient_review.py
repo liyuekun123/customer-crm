@@ -108,9 +108,8 @@ def ensure_schema(conn) -> None:
 def _research_count(conn, customer_id: str) -> int:
     # The canonical procurement research worker increments this count before
     # every real attempt, not when the dashboard scans the approval queue.
-    if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='crm_procurement_research'").fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn, "crm_procurement_research"):
         return 0
     row = conn.execute(
         "SELECT attempt_count FROM crm_procurement_research WHERE customer_id=?",
@@ -123,9 +122,8 @@ def _procurement_state(conn, customer_id: str, *, repository=None) -> tuple[int,
     if repository is not None:
         r=repository.procurement._lookup("procurement_row",customer_id).fetchone()
         return (max(0,int(r["attempt_count"] or 0)),str(r["status"] or "")) if r else (0,"")
-    if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='crm_procurement_research'").fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn, "crm_procurement_research"):
         return 0,""
     r=conn.execute(
         "SELECT attempt_count,status FROM crm_procurement_research "
@@ -570,9 +568,8 @@ def reconcile_pending(conn, *, today: date | None = None,
         # investigate a NEW recipient. This is not the automatic timeboxed
         # pre-first-touch hold. Never release, retarget or cancel its old
         # unapproved D7/D15 draft on a generic-review deadline.
-        if conn.execute(
-                """SELECT 1 FROM sqlite_master WHERE type='table'
-                   AND name='lanjing_manual_info_followup_requests'""").fetchone():
+        import database_access as DB_ACCESS
+        if DB_ACCESS.table_exists(conn, "lanjing_manual_info_followup_requests"):
             if conn.execute(
                     """SELECT 1 FROM lanjing_manual_info_followup_requests
                        WHERE email_id=? AND mode IN ('pause','parallel')""",

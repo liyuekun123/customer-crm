@@ -74,7 +74,7 @@ def _create_pg_pool(cfg: dict):
     )
 
 
-def open_pg_connection(*, schema: str | None = None):
+def open_pg_connection(*, schema: str | None = None, read_only: bool = False):
     """Obtain a pooled PGCompatConnection from CRM_PG_* / CRM_PG_DSN settings."""
     from postgres_compat import PGCompatConnection
     from postgres_config import postgres_config
@@ -90,7 +90,7 @@ def open_pg_connection(*, schema: str | None = None):
             pool = entry[0]
     raw_conn = pool.getconn(timeout=max(5.0, float(cfg["connect_timeout"])))
     try:
-        return PGCompatConnection(raw_conn, schema=cfg["schema"], pool=pool)
+        return PGCompatConnection(raw_conn, schema=cfg["schema"], pool=pool, read_only=read_only)
     except BaseException:
         pool.putconn(raw_conn)
         raise

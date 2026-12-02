@@ -36,7 +36,7 @@ QUERIES={
         """SELECT * FROM events
            WHERE customer_id=? AND direction IN ('in','inbound')
              AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-             AND IFNULL(occurred_at_bj,'')<>''
+             AND COALESCE(occurred_at_bj,'')<>''
            ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
         """SELECT * FROM events
            WHERE customer_id=%s AND direction IN ('in','inbound')
@@ -106,7 +106,7 @@ QUERIES={
     ),
     "bounce_addresses": (
         """SELECT DISTINCT bounce_addr FROM events
-               WHERE customer_id=? AND TRIM(IFNULL(bounce_addr,''))<>''""",
+               WHERE customer_id=? AND TRIM(COALESCE(bounce_addr,''))<>''""",
         """SELECT DISTINCT bounce_addr FROM events
                WHERE customer_id=%s AND TRIM(COALESCE(bounce_addr,''))<>''""",
     ),
@@ -242,7 +242,7 @@ QUERIES={
         """SELECT MAX(changed_at) AS changed_at
                FROM change_log
                WHERE entity='tasks' AND entity_id=?
-                 AND lower(IFNULL(actor,'')) IN ('web','user','human')
+                 AND lower(COALESCE(actor,'')) IN ('web','user','human')
                  AND (
                    field IN (
                      'action','note','due_date','priority','kind','is_send',
@@ -251,7 +251,7 @@ QUERIES={
                    )
                    OR (
                      field='status'
-                     AND lower(trim(IFNULL(new_value,'')))='open'
+                     AND lower(trim(COALESCE(new_value,'')))='open'
                    )
                  )""",
         """SELECT MAX(changed_at) AS changed_at
@@ -272,8 +272,8 @@ QUERIES={
     ),
     "user_changes": (
         """SELECT * FROM change_log
-               WHERE IFNULL(changed_at,'')>?
-                 AND lower(IFNULL(actor,'')) IN ('web','user','human')
+               WHERE COALESCE(changed_at,'')>?
+                 AND lower(COALESCE(actor,'')) IN ('web','user','human')
                ORDER BY changed_at DESC,id DESC LIMIT 200""",
         """SELECT * FROM change_log
                WHERE COALESCE(changed_at,'')>%s
@@ -283,7 +283,11 @@ QUERIES={
 }
 
 class TaskContextReader:
-    def __init__(self,conn,*,dialect):
+    def __init__(self,conn,*,dialect=None):
+        from database_access import db_dialect
+        actual=db_dialect(conn)
+        if dialect is None or (dialect=="sqlite" and actual=="postgresql"):
+            dialect=actual
         if dialect not in ("sqlite","postgresql"):
             raise ValueError("Unknown context dialect")
         self.conn=conn
@@ -308,7 +312,7 @@ class TaskContextReader:
             if not ids:raise ValueError("Empty candidate list")
             if self.dialect=="sqlite":
                 sql="""SELECT * FROM prospect_evidence WHERE candidate_id IN ("""+",".join("?" for _ in ids)+""")
-                    AND IFNULL(created_at,'')>=? ORDER BY created_at DESC,id DESC"""
+                    AND COALESCE(created_at,'')>=? ORDER BY created_at DESC,id DESC"""
                 args=(*ids,stamp)
             else:
                 sql="""SELECT * FROM prospect_evidence WHERE candidate_id=ANY(%s)

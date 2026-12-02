@@ -93,10 +93,10 @@ def choose(conn,*,now,limit=2,history_signals=None,owner_user_id=None,
            WHERE t.task_type IN ("""+marks+""")
              AND t.status='open'
              AND t.processing_state IN ('research_due','research_retry')
-             AND IFNULL(t.worker_state,'')<>'needs_human'
-             AND IFNULL(t.claimed_by,'')=''
+             AND COALESCE(t.worker_state,'')<>'needs_human'
+             AND COALESCE(t.claimed_by,'')=''
              AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              """+owner_filter+"""
              AND t.due_date<=?
            ORDER BY t.due_date,t.id LIMIT ?""",

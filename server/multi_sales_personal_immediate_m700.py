@@ -244,7 +244,9 @@ def send_once(db,actor,email_id,expected_hash,*,transport=None,
     """One durable claim; all later visits are signed GET only."""
     _gate()
     def claim(conn):
-        conn.execute(SCHEMA)
+        import database_access as DB_ACCESS
+        if not DB_ACCESS.table_exists(conn,"personal_email_immediate_intents"):
+            conn.execute(SCHEMA)
         old=conn.execute("""SELECT * FROM personal_email_immediate_intents
              WHERE email_id=?""",(email_id,)).fetchone()
         if old:

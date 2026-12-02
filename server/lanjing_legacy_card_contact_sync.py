@@ -26,7 +26,7 @@ def sync(conn,*,limit=250,knowledge=None):
         ids={r["legacy_customer_id"]:dict(r) for r in conn.execute(
             """SELECT c.id,c.name,c.domain,c.country,l.legacy_customer_id
                FROM customers c JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
-               WHERE c.excluded=0 AND IFNULL(c.merged_into,'')=''""")}
+               WHERE c.excluded=0 AND COALESCE(c.merged_into,'')=''""")}
         prior={ (r["customer_id"],str(r["email"] or "").lower()) for r in
             conn.execute("SELECT customer_id,email FROM contacts") }
         queue=k.execute(

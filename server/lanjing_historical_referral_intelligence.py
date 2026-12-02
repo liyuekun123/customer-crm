@@ -250,7 +250,7 @@ def stage_reply_correspondents(conn, customer: dict, history: dict,
         if conn.execute(
             """SELECT 1 FROM contacts c JOIN customers x ON x.id=c.customer_id
                WHERE lower(c.email)=? AND c.customer_id<>?
-                 AND IFNULL(x.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(x.merged_into,'')='' LIMIT 1""",
             (addr,customer["id"]),
         ).fetchone():
             continue
@@ -578,7 +578,7 @@ def stage_explicit_referral_candidates(conn,customer:dict,history:dict,*,limit=4
         conflict=conn.execute(
             """SELECT 1 FROM contacts t JOIN customers c ON c.id=t.customer_id
                WHERE lower(trim(t.email))=? AND t.customer_id<>?
-                 AND IFNULL(c.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(c.merged_into,'')='' LIMIT 1""",
             (email,customer["id"])).fetchone()
         if conflict:continue
         flagged=bool(info.get("historically_restricted"))

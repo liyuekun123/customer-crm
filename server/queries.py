@@ -52,9 +52,9 @@ COUNT_SQL = """
   (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id) n_events,
   (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id AND e.direction='in') n_inbound,
   (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id AND e.direction='in'
-     AND IFNULL(e.intent,'') NOT IN ('自动回复','休假中','无关推销')) n_inbound_real,
+     AND COALESCE(e.intent,'') NOT IN ('自动回复','休假中','无关推销')) n_inbound_real,
   (SELECT COUNT(*) FROM contacts k WHERE k.customer_id=c.id) n_contacts,
-  (SELECT COUNT(*) FROM contacts k WHERE k.customer_id=c.id AND IFNULL(k.email,'')<>''
+  (SELECT COUNT(*) FROM contacts k WHERE k.customer_id=c.id AND COALESCE(k.email,'')<>''
      AND k.is_do_not_send=0) n_sendable,
   (SELECT MAX(e.occurred_at_bj) FROM events e WHERE e.customer_id=c.id) last_event_at,
   (SELECT t.due_date FROM tasks t WHERE t.customer_id=c.id AND t.status='open'
@@ -91,14 +91,16 @@ def fetch_customers(conn, q: str = "", country: str = "", priority: str = "",
         where.append("c.excluded=0")
     elif excluded == "1":
         where.append("c.excluded=1")
-    where.append("IFNULL(c.merged_into,'')=''")      # 已合并的源客户不再单独出现
+    where.append("COALESCE(c.merged_into,'')=''")      # 已合并的源客户不再单独出现
     if q:
-        where.append("(c.id LIKE ? OR c.name LIKE ? OR IFNULL(c.aliases,'') LIKE ? "
-                     "OR IFNULL(c.norm_name,'') LIKE ? OR IFNULL(c.domain,'') LIKE ? "
-                     "OR IFNULL(c.country,'') LIKE ?)")
+        import database_access as DB_ACCESS
+        op = DB_ACCESS.sql_for(conn, sqlite="LIKE", pg="ILIKE")
+        where.append(f"(c.id {op} ? OR c.name {op} ? OR COALESCE(c.aliases,'') {op} ? "
+                     f"OR COALESCE(c.norm_name,'') {op} ? OR COALESCE(c.domain,'') {op} ? "
+                     f"OR COALESCE(c.country,'') {op} ?)")
         args += [f"%{q}%"] * 6
     if country:
-        where.append("IFNULL(c.country,'未标注')=?")
+        where.append("COALESCE(c.country,'未标注')=?")
         args.append(country)
     if priority:
         where.append("c.priority=?")
@@ -117,7 +119,7 @@ def fetch_customers(conn, q: str = "", country: str = "", priority: str = "",
         "priority": "ORDER BY (c.priority IS NULL), c.priority, (c.score IS NULL), c.score DESC, c.name",
         "recent": "ORDER BY (last_event_at IS NULL), last_event_at DESC, c.name",
         "name": "ORDER BY c.name",
-        "country": "ORDER BY IFNULL(c.country,'zz'), c.name",
+        "country": "ORDER BY COALESCE(c.country,'zz'), c.name",
     }.get(order, "ORDER BY (c.priority IS NULL), c.priority, c.name")
 
     sql = f"SELECT c.*, {COUNT_SQL}, {PRIMARY_SQL} FROM customers c {clause} {order_sql} LIMIT ? OFFSET ?"
@@ -183,7 +185,7 @@ def board_commercial_progress(conn, *, excluded: str = "0", limit: int = 120) ->
     Opportunity stages count, so generic replies/autoreplies never inflate it.
     """
     customer_where = "c.excluded=0" if excluded == "0" else "1=1"
-    customer_where += " AND IFNULL(c.merged_into,'')=''"
+    customer_where += " AND COALESCE(c.merged_into,'')=''"
     limit = max(1, min(int(limit or 120), 300))
 
     quoted_total = conn.execute(
@@ -191,15 +193,21 @@ def board_commercial_progress(conn, *, excluded: str = "0", limit: int = 120) ->
             FROM customers c JOIN quotes q ON q.customer_id=c.id
             WHERE {customer_where}"""
     ).fetchone()[0]
+    import database_access as DB_ACCESS
+    qp_expr = DB_ACCESS.sql_for(
+        conn,
+        sqlite="GROUP_CONCAT(DISTINCT COALESCE(NULLIF(q.product_code,''),NULLIF(q.product_name,'')))",
+        pg="STRING_AGG(DISTINCT COALESCE(NULLIF(q.product_code,''),NULLIF(q.product_name,'')), ',')",
+    )
     quoted_rows = [dict(r) for r in conn.execute(
         f"""SELECT c.id,c.name,c.country,c.priority,
                    COUNT(q.id) quote_count,
                    MAX(q.created_at) latest_quote_at,
-                   GROUP_CONCAT(DISTINCT COALESCE(NULLIF(q.product_code,''),NULLIF(q.product_name,''))) quoted_products,
+                   {qp_expr} quoted_products,
                    (SELECT so.stage FROM sales_opportunities so
                     WHERE so.customer_id=c.id
                       AND so.stage IN ({','.join('?' for _ in _POSITIVE_COMMERCIAL_STAGES)})
-                    ORDER BY IFNULL(so.updated_at,so.created_at) DESC,so.id DESC LIMIT 1) opportunity_stage
+                    ORDER BY COALESCE(so.updated_at,so.created_at) DESC,so.id DESC LIMIT 1) opportunity_stage
             FROM customers c JOIN quotes q ON q.customer_id=c.id
             WHERE {customer_where}
             GROUP BY c.id,c.name,c.country,c.priority
@@ -320,9 +328,9 @@ def board_commercial_progress(conn, *, excluded: str = "0", limit: int = 120) ->
 # ---------------------------------------------------------------- 看板 (UP-02)
 def board(conn, excluded: str = "0", limit_per_col: int = 60) -> dict:
     where = "c.excluded=0" if excluded == "0" else "1=1"
-    base = f"FROM customers c WHERE {where} AND IFNULL(c.merged_into,'')=''"
+    base = f"FROM customers c WHERE {where} AND COALESCE(c.merged_into,'')=''"
     counts = {r["status"]: r["n"] for r in conn.execute(
-        f"SELECT IFNULL(status,'') status, COUNT(*) n {base} GROUP BY status")}
+        f"SELECT COALESCE(status,'') status, COUNT(*) n {base} GROUP BY status")}
     cols = []
     for st in STATUSES:
         rows = [enrich(dict(r)) for r in conn.execute(
@@ -385,7 +393,7 @@ def _alex_event_scope(alias="e"):
         AND i.mailbox_account_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM user_channel_bindings b
         WHERE b.user_id='usr_alex' AND b.active=1 AND b.permission='owner' AND b.account_id=i.mailbox_account_id))
       AND NOT EXISTS(SELECT 1 FROM email_outbox o WHERE o.crm_event_id={alias}.id
-        AND NOT COALESCE({_alex_mail_scope("o")},0))
+        AND NOT COALESCE({_alex_mail_scope("o")},0=1))
       AND (COALESCE({alias}.source,'') NOT LIKE 'signed_manual_private:%'
            OR {alias}.source LIKE 'signed_manual_private:usr_alex:%'))"""
 
@@ -395,8 +403,8 @@ def _alex_task_scope(conn,alias="t"):
     return assigned+f""" AND ({alias}.outbound_account_id IS NULL OR EXISTS(
         SELECT 1 FROM user_channel_bindings b WHERE b.user_id='usr_alex' AND b.active=1
         AND b.permission='owner' AND b.account_id={alias}.outbound_account_id))
-      AND NOT EXISTS(SELECT 1 FROM email_outbox e WHERE e.task_id={alias}.id AND NOT COALESCE({_alex_mail_scope("e")},0))
-      AND NOT EXISTS(SELECT 1 FROM whatsapp_outbox w WHERE w.task_id={alias}.id AND NOT COALESCE({_alex_mail_scope("w","whatsapp")},0))
+      AND NOT EXISTS(SELECT 1 FROM email_outbox e WHERE e.task_id={alias}.id AND NOT COALESCE({_alex_mail_scope("e")},0=1))
+      AND NOT EXISTS(SELECT 1 FROM whatsapp_outbox w WHERE w.task_id={alias}.id AND NOT COALESCE({_alex_mail_scope("w","whatsapp")},0=1))
       AND NOT EXISTS(SELECT 1 FROM events ev WHERE ev.id IN
         ({alias}.event_id,{alias}.source_event_id,{alias}.sent_event_id)
         AND NOT {_alex_event_scope("ev")})"""
@@ -416,16 +424,16 @@ def retained_research_backlog(conn, *,as_of=None):
             FROM tasks t JOIN customers c ON c.id=t.customer_id
             WHERE t.status='open' AND t.task_type IN ({types})
               AND t.processing_state IN ('research_due','research_retry')
-              AND IFNULL(t.worker_state,'')<>'needs_human'
-              AND IFNULL(c.merged_into,'')='' AND c.excluded=0
+              AND COALESCE(t.worker_state,'')<>'needs_human'
+              AND COALESCE(c.merged_into,'')='' AND c.excluded=0
               AND {scope}
             ORDER BY t.due_date,t.id""",RETAINED_RESEARCH_TYPES)]
     paused=conn.execute(f"""SELECT COUNT(*),COALESCE(SUM(CASE WHEN t.due_date<=? THEN 1 ELSE 0 END),0)
         FROM tasks t JOIN customers c ON c.id=t.customer_id
         WHERE t.status='open' AND t.task_type IN ({types})
           AND t.processing_state='research_paused_no_new_evidence'
-          AND IFNULL(t.worker_state,'')<>'needs_human'
-          AND IFNULL(c.merged_into,'')='' AND c.excluded=0 AND {scope}""",
+          AND COALESCE(t.worker_state,'')<>'needs_human'
+          AND COALESCE(c.merged_into,'')='' AND c.excluded=0 AND {scope}""",
         (stamp,*RETAINED_RESEARCH_TYPES)).fetchone()
     due=sum(1 for r in rows if (r.get("due_date") or "")<=stamp)
     used=conn.execute(f"""SELECT COUNT(*) FROM tasks t JOIN customers c ON c.id=t.customer_id
@@ -454,10 +462,10 @@ def retained_research_backlog(conn, *,as_of=None):
         (stamp[:10],)).fetchone()[0]
     drafts_today=conn.execute(
         f"""SELECT COUNT(*) FROM email_outbox e WHERE substr(e.created_at,1,10)=?
-             AND e.status='awaiting_approval' AND e.review_held_at IS NULL AND {_alex_mail_scope("e") if _alex_workbench_strict(conn) else "1"}""",(stamp[:10],)).fetchone()[0]
+             AND e.status='awaiting_approval' AND e.review_held_at IS NULL AND {_alex_mail_scope("e") if _alex_workbench_strict(conn) else "1=1"}""",(stamp[:10],)).fetchone()[0]
     sent_today=conn.execute(
         f"""SELECT COUNT(*) FROM email_outbox e WHERE substr(e.sent_at,1,10)=?
-             AND e.status='sent' AND {_alex_mail_scope("e") if _alex_workbench_strict(conn) else "1"}""",(stamp[:10],)).fetchone()[0]
+             AND e.status='sent' AND {_alex_mail_scope("e") if _alex_workbench_strict(conn) else "1=1"}""",(stamp[:10],)).fetchone()[0]
     return {
         "total":len(rows),"due_now":due,"paused_evidence_watch":paused[0],"periodic_recheck_due":paused[1],
         "waiting_retry":sum(r["processing_state"]=="research_retry" for r in rows),
@@ -484,22 +492,22 @@ def workbench(conn, today: Optional[str] = None,
              t.claimed_by, t.claimed_at, t.lease_until, t.updated_at task_updated_at,
              c.name customer_name, c.country, c.priority customer_priority,
              c.status customer_status, c.excluded,
-             CASE WHEN IFNULL(t.note,'') LIKE '【系统高风险异常待处理】%' THEN 1 ELSE 0 END is_p1_attention,
+             CASE WHEN COALESCE(t.note,'') LIKE '【系统高风险异常待处理】%' THEN 1 ELSE 0 END is_p1_attention,
              (SELECT pv.conclusion FROM p1_verifications pv WHERE pv.task_id=t.id ORDER BY pv.checked_at DESC,pv.id DESC LIMIT 1) p1_latest_conclusion,
              (SELECT pv.checked_at FROM p1_verifications pv WHERE pv.task_id=t.id ORDER BY pv.checked_at DESC,pv.id DESC LIMIT 1) p1_latest_checked_at,
              (SELECT pv.checked_by FROM p1_verifications pv WHERE pv.task_id=t.id ORDER BY pv.checked_at DESC,pv.id DESC LIMIT 1) p1_latest_checked_by,
              (SELECT k.email FROM contacts k WHERE k.customer_id=c.id AND k.is_primary=1 LIMIT 1) primary_email,
              (SELECT k.email FROM contacts k WHERE k.customer_id=c.id AND k.is_fallback=1 LIMIT 1) fallback_email
       FROM tasks t JOIN customers c ON c.id=t.customer_id
-      WHERE t.status='open' AND IFNULL(c.merged_into,'')=''
-        AND IFNULL(t.task_type,'')<>'lanjing_pool_research'
+      WHERE t.status='open' AND COALESCE(c.merged_into,'')=''
+        AND COALESCE(t.task_type,'')<>'lanjing_pool_research'
         AND NOT (t.task_type IN
               ('lanjing_existing_contact_replacement',
                'lanjing_existing_country_research',
                'lanjing_existing_entity_check',
                'lanjing_existing_product_application_research')
             AND t.processing_state IN ('research_due','research_retry','contact_verify_cooldown','research_paused_no_new_evidence')
-            AND IFNULL(t.worker_state,'')<>'needs_human')
+            AND COALESCE(t.worker_state,'')<>'needs_human')
         AND {_alex_customer_scope(conn)} AND {_alex_task_scope(conn)}
         AND NOT EXISTS (
           SELECT 1 FROM email_outbox eo
@@ -548,7 +556,7 @@ def workbench(conn, today: Optional[str] = None,
                ORDER BY e.created_at DESC,e.id DESC LIMIT 1
            )""", 1)
     plan_due = """CASE WHEN plan_mail.status IN ('scheduled','sending','failed','delivery_unconfirmed','sent','sent_archive_failed')
-                       AND IFNULL(plan_mail.send_at_beijing,'')<>''
+                       AND COALESCE(plan_mail.send_at_beijing,'')<>''
                   THEN plan_mail.send_at_beijing ELSE t.due_date END"""
     planned_base = planned_base.replace(
         "SELECT plan_mail.status email_outbox_status,",
@@ -581,21 +589,21 @@ def workbench(conn, today: Optional[str] = None,
     # the database; only hide them from time-sensitive workbench buckets.
     real_schedule = "AND substr(t.due_date, 12, 5)<>'00:00' "
     reply_marker = "【客户新回复待处理】%"
-    normal_action = "AND IFNULL(t.note,'') NOT LIKE ? "
+    normal_action = "AND COALESCE(t.note,'') NOT LIKE ? "
     # Technical freezes belong to diagnostics/notifications, not to the
     # customer's business plan. Otherwise Today makes a watchdog stop look like
     # an unhandled customer action even though Worker cannot claim the task.
-    business_state = "AND IFNULL(t.processing_state,'')<>'loop_frozen' "
+    business_state = "AND COALESCE(t.processing_state,'')<>'loop_frozen' "
     # V2 prospect investigation is a Worker lifecycle, including
     # research_review/needs_human. Its original due_date is a research
     # trigger, NOT a customer-facing commercial action deadline. Keep the
     # raw task open and its audit history in the research queue; never count
     # it again in “真实推进·逾期/今日/即将到期/未排期”.
-    commercial_action = ("AND IFNULL(t.task_type,'') NOT IN ('prospect_business_research_v2','prospect_post_promotion_v3') "
-        "AND IFNULL(t.processing_state,'') NOT IN ('awaiting_email_approval','awaiting_followup_approval','awaiting_sent_followup_review','awaiting_scheduled_send') ")
+    commercial_action = ("AND COALESCE(t.task_type,'') NOT IN ('prospect_business_research_v2','prospect_post_promotion_v3') "
+        "AND COALESCE(t.processing_state,'') NOT IN ('awaiting_email_approval','awaiting_followup_approval','awaiting_sent_followup_review','awaiting_scheduled_send') ")
 
     reply_pending = bucket(
-        "AND t.kind='action' AND IFNULL(t.note,'') LIKE ? ORDER BY t.created_at DESC,t.id DESC LIMIT 300",
+        "AND t.kind='action' AND COALESCE(t.note,'') LIKE ? ORDER BY t.created_at DESC,t.id DESC LIMIT 300",
         (reply_marker,),
     )
     # Main workbench buckets contain only concrete executable actions.  A
@@ -603,7 +611,7 @@ def workbench(conn, today: Optional[str] = None,
     # must first verify reply/bounce/new value and then convert the outcome into
     # a real action (or waiting/closed).  Never surface raw follow_up rows as
     # “真实推进”.
-    overdue = bucket("AND t.kind='action' AND IFNULL(t.due_date,'')<>'' "
+    overdue = bucket("AND t.kind='action' AND COALESCE(t.due_date,'')<>'' "
                      + normal_action + commercial_action + real_schedule + "AND t.due_date < ? "
                      "ORDER BY t.due_date LIMIT 300", (reply_marker, today + " 00:00"))
     due_today = bucket("AND t.kind='action' " + normal_action + commercial_action + real_schedule
@@ -614,7 +622,7 @@ def workbench(conn, today: Optional[str] = None,
                   "ORDER BY t.due_date LIMIT 300",
                   (reply_marker, today + " 23:59", (datetime.date.fromisoformat(today)
                                       + datetime.timedelta(days=7)).isoformat()))
-    undated = bucket("AND t.kind='action' AND IFNULL(t.due_date,'')='' "
+    undated = bucket("AND t.kind='action' AND COALESCE(t.due_date,'')='' "
                      + normal_action + commercial_action + "ORDER BY t.id LIMIT 300", (reply_marker,))
 
     # Scheduled email milestones have separate read-only counts. Pending
@@ -623,7 +631,7 @@ def workbench(conn, today: Optional[str] = None,
         "AND t.kind IN ('action','follow_up','waiting') " + normal_action + business_state + real_schedule
         + "AND NOT (plan_mail.review_held_at IS NOT NULL AND plan_mail.status IN ('draft','awaiting_approval')) "
         + "AND COALESCE(plan_mail.status,'') NOT IN ('draft','awaiting_approval','approved','cancelled','sent','sent_archive_failed') "
-        + "AND NOT (plan_mail.id IS NULL AND IFNULL(t.processing_state,'') IN ('awaiting_email_approval','awaiting_followup_approval','awaiting_sent_followup_review')) "
+        + "AND NOT (plan_mail.id IS NULL AND COALESCE(t.processing_state,'') IN ('awaiting_email_approval','awaiting_followup_approval','awaiting_sent_followup_review')) "
         + f"AND {plan_due} >= ? AND {plan_due} < ? "
           f"ORDER BY {plan_due},t.id LIMIT 500",
         (reply_marker, today + " 00:00", today + " 23:59"),
@@ -632,7 +640,7 @@ def workbench(conn, today: Optional[str] = None,
         "AND t.kind IN ('action','follow_up','waiting') " + normal_action + business_state + real_schedule
         + "AND NOT (plan_mail.review_held_at IS NOT NULL AND plan_mail.status IN ('draft','awaiting_approval')) "
         + "AND COALESCE(plan_mail.status,'') NOT IN ('draft','awaiting_approval','approved','cancelled','sent','sent_archive_failed') "
-        + "AND NOT (plan_mail.id IS NULL AND IFNULL(t.processing_state,'') IN ('awaiting_email_approval','awaiting_followup_approval','awaiting_sent_followup_review')) "
+        + "AND NOT (plan_mail.id IS NULL AND COALESCE(t.processing_state,'') IN ('awaiting_email_approval','awaiting_followup_approval','awaiting_sent_followup_review')) "
         + f"AND {plan_due} > ? AND {plan_due} < ? "
           f"ORDER BY {plan_due},t.id LIMIT 500",
         (
@@ -678,17 +686,17 @@ def workbench(conn, today: Optional[str] = None,
     # 这是一个聚合视图，不从 overdue/due_today/soon 等原分桶移除，
     # 这样既方便集中处理领英，也不会丢失原本的时效提醒。
     linkedin = bucket(
-        "AND IFNULL(t.note,'') LIKE '%【LinkedIn AI准备】%' "
-        "AND (IFNULL(t.note,'') LIKE '%AI文案来源=Provider%' OR IFNULL(t.note,'') LIKE '%AI文案来源=Agent%') "
+        "AND COALESCE(t.note,'') LIKE '%【LinkedIn AI准备】%' "
+        "AND (COALESCE(t.note,'') LIKE '%AI文案来源=Provider%' OR COALESCE(t.note,'') LIKE '%AI文案来源=Agent%') "
         "AND ((t.kind IN ('action','follow_up') AND ("
-        "          lower(IFNULL(t.action,'')) LIKE '%linkedin%' "
-        "       OR IFNULL(t.action,'') LIKE '%领英%' "
-        "       OR lower(IFNULL(t.note,'')) LIKE '%linkedin.com%' "
-        "       OR IFNULL(t.note,'') LIKE '%领英%')) "
+        "          lower(COALESCE(t.action,'')) LIKE '%linkedin%' "
+        "       OR COALESCE(t.action,'') LIKE '%领英%' "
+        "       OR lower(COALESCE(t.note,'')) LIKE '%linkedin.com%' "
+        "       OR COALESCE(t.note,'') LIKE '%领英%')) "
         "     OR (t.kind='waiting' AND ("
-        "          lower(IFNULL(t.action,'')) LIKE '通过linkedin联系%' "
-        "       OR IFNULL(t.action,'') LIKE '通过领英联系%'))) "
-        "ORDER BY CASE WHEN IFNULL(t.due_date,'')='' THEN 1 ELSE 0 END, t.due_date, "
+        "          lower(COALESCE(t.action,'')) LIKE '通过linkedin联系%' "
+        "       OR COALESCE(t.action,'') LIKE '通过领英联系%'))) "
+        "ORDER BY CASE WHEN COALESCE(t.due_date,'')='' THEN 1 ELSE 0 END, t.due_date, "
         "CASE c.priority WHEN 'A' THEN 0 WHEN 'A-' THEN 1 WHEN 'B+' THEN 2 WHEN 'B' THEN 3 WHEN 'C' THEN 4 ELSE 5 END, t.id LIMIT 300"
     )
     for row in linkedin:
@@ -697,7 +705,7 @@ def workbench(conn, today: Optional[str] = None,
         row['linkedin_url'] = m.group(0).rstrip('.,);]') if m else None
     # Unscheduled work that can be researched now.  Paused/excluded customers
     # stay out of this actionable panel even if an old open task remains.
-    ready = bucket("AND t.kind='action' AND IFNULL(t.due_date,'')='' "
+    ready = bucket("AND t.kind='action' AND COALESCE(t.due_date,'')='' "
                    + normal_action + commercial_action +
                    "AND c.excluded=0 AND c.status NOT IN ('暂停','不再开发','无效联系人') "
                    "ORDER BY CASE c.priority WHEN 'A' THEN 0 WHEN 'A-' THEN 1 "
@@ -711,7 +719,7 @@ def workbench(conn, today: Optional[str] = None,
         f"""SELECT c.id customer_id,c.name customer_name,c.country,c.priority customer_priority,
                   c.status customer_status,c.excluded
            FROM customers c
-           WHERE c.excluded=0 AND IFNULL(c.merged_into,'')=''
+           WHERE c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND {_alex_customer_scope(conn)}
              AND c.status IN ('待背调','背调中')
              AND NOT EXISTS (
@@ -749,7 +757,7 @@ def workbench(conn, today: Optional[str] = None,
     info = bucket("AND t.kind='info' ORDER BY t.id LIMIT 300")
     # 等待依赖：当前动作已完成，但仍在等客户回复、供应商资料或其他外部输入。
     # 保持 task.status=open 以保留任务生命周期，但绝不进入可执行待办桶。
-    waiting = bucket("AND t.kind='waiting' ORDER BY CASE WHEN IFNULL(t.due_date,'')='' THEN 1 ELSE 0 END, t.due_date, t.id LIMIT 300")
+    waiting = bucket("AND t.kind='waiting' ORDER BY CASE WHEN COALESCE(t.due_date,'')='' THEN 1 ELSE 0 END, t.due_date, t.id LIMIT 300")
 
     # 该跟进：在等回复且已到节奏节点；已有审批/排程或明确未来任务时不重复生成自动待办
     # The compact API strips derived customer counters anyway. Avoid the
@@ -758,7 +766,7 @@ def workbench(conn, today: Optional[str] = None,
     follow = []
     for r in conn.execute(
         f"SELECT {customer_projection} FROM customers c "
-        "WHERE c.excluded=0 AND IFNULL(c.merged_into,'')='' "
+        "WHERE c.excluded=0 AND COALESCE(c.merged_into,'')='' "
         f"AND {_alex_customer_scope(conn)} "
         "AND c.status IN ('已发邮件','已发WhatsApp','已双渠道发送') "
         "AND NOT EXISTS (SELECT 1 FROM email_outbox eo WHERE eo.customer_id=c.id AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending')) "
@@ -920,6 +928,17 @@ def agent_daily_activity(conn, date: Optional[str] = None, limit: int = 30) -> d
         (day+" 00:00:00",next_day+" 00:00:00"),
     ).fetchone()["n"]
 
+    import database_access as DB_ACCESS
+    fields_expr = DB_ACCESS.sql_for(
+        conn,
+        sqlite="GROUP_CONCAT(DISTINCT field)",
+        pg="STRING_AGG(DISTINCT field, ',')",
+    )
+    trans_expr = DB_ACCESS.sql_for(
+        conn,
+        sqlite="GROUP_CONCAT(COALESCE(field,'') || char(31) || COALESCE(old_value,'') || char(31) || COALESCE(new_value,''), char(30))",
+        pg="STRING_AGG(COALESCE(field,'') || chr(31) || COALESCE(old_value,'') || chr(31) || COALESCE(new_value,''), chr(30))",
+    )
     grouped = [
         dict(r) for r in conn.execute(
             f"""SELECT worker_run_id,entity,entity_id,
@@ -927,13 +946,10 @@ def agent_daily_activity(conn, date: Optional[str] = None, limit: int = 30) -> d
                       COALESCE(NULLIF(trim(reason),''),'') reason,
                       MIN(changed_at) first_at,MAX(changed_at) last_at,
                       COUNT(*) field_changes,
-                      GROUP_CONCAT(DISTINCT field) fields,
-                      GROUP_CONCAT(
-                        COALESCE(field,'') || char(31) || COALESCE(old_value,'') ||
-                        char(31) || COALESCE(new_value,''), char(30)
-                      ) transitions
+                      {fields_expr} fields,
+                      {trans_expr} transitions
                FROM change_log
-               WHERE trim(IFNULL(worker_run_id,''))<>''
+               WHERE trim(COALESCE(worker_run_id,''))<>''
                  AND changed_at>=? AND changed_at<?
                  AND NOT ({phantom_sql})
                  AND NOT ({nonproductive_retry_sql})
@@ -1161,7 +1177,7 @@ def agent_daily_activity(conn, date: Optional[str] = None, limit: int = 30) -> d
 
     total_field_changes = conn.execute(
         """SELECT COUNT(*) n FROM change_log
-           WHERE trim(IFNULL(worker_run_id,''))<>''
+           WHERE trim(COALESCE(worker_run_id,''))<>''
              AND changed_at>=? AND changed_at<?""",
         (day + " 00:00:00", next_day + " 00:00:00"),
     ).fetchone()["n"]
@@ -1175,7 +1191,7 @@ def agent_daily_activity(conn, date: Optional[str] = None, limit: int = 30) -> d
     semantic_field_changes = sum(int(x.get("field_changes") or 0) for x in semantic_items)
     audit_run_count = conn.execute(
         """SELECT COUNT(DISTINCT worker_run_id) n FROM change_log
-           WHERE trim(IFNULL(worker_run_id,''))<>''
+           WHERE trim(COALESCE(worker_run_id,''))<>''
              AND changed_at>=? AND changed_at<?""",
         (day + " 00:00:00", next_day + " 00:00:00"),
     ).fetchone()["n"]
@@ -1265,7 +1281,7 @@ def _best_wa_contact(conn, cid: str) -> Optional[dict]:
     row = conn.execute(
         """SELECT id, name, level, phone, whatsapp, email, is_primary, is_fallback
            FROM contacts WHERE customer_id=?
-           ORDER BY (IFNULL(whatsapp,'')<>'') DESC, (IFNULL(phone,'')<>'') DESC,
+           ORDER BY (COALESCE(whatsapp,'')<>'') DESC, (COALESCE(phone,'')<>'') DESC,
                     is_primary DESC, is_fallback DESC,
                     (level IS NULL), level, id LIMIT 1""", (cid,)).fetchone()
     return dict(row) if row else None
@@ -1298,7 +1314,7 @@ def wa_due(conn, in_hours: bool = True, wa_window: bool = True,
     cands = []
     for r in conn.execute(
         f"SELECT {customer_projection} FROM customers c "
-        "WHERE c.excluded=0 AND IFNULL(c.merged_into,'')='' "
+        "WHERE c.excluded=0 AND COALESCE(c.merged_into,'')='' "
         f"AND {_alex_customer_scope(conn)} "
         "AND c.status IN ('已发邮件','已发WhatsApp','已双渠道发送')"
     ):
@@ -1377,7 +1393,7 @@ def gaps(conn, field: str = "", limit: int = 300) -> dict:
     out = []
     for f, label in GAP_FIELDS:
         n = conn.execute(
-            f"SELECT COUNT(*) FROM customers WHERE excluded=0 AND IFNULL({f},'')=''"
+            f"SELECT COUNT(*) FROM customers WHERE excluded=0 AND COALESCE({f},'')=''"
         ).fetchone()[0]
         out.append({"field": f, "label": label, "missing": n,
                     "selected": f == field})
@@ -1388,7 +1404,7 @@ def gaps(conn, field: str = "", limit: int = 300) -> dict:
                    c.status, c.source_primary,
                    (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id) n_events
             FROM customers c
-            WHERE c.excluded=0 AND IFNULL(c.{field},'')=''
+            WHERE c.excluded=0 AND COALESCE(c.{field},'')=''
             ORDER BY (c.priority IS NULL), c.priority, c.name LIMIT ?""", (limit,))]
     return {"field": field, "fields": out, "items": rows}
 
@@ -1407,7 +1423,7 @@ def dup_candidates(conn, min_score: float = 0.72) -> List[dict]:
     """找疑似同一主体。评分基于规范名包含关系 + 词集合重合。"""
     rows = conn.execute(
         "SELECT id, name, norm_name, domain, country, priority, excluded, merged_into "
-        "FROM customers WHERE IFNULL(merged_into,'')=''").fetchall()
+        "FROM customers WHERE COALESCE(merged_into,'')=''").fetchall()
     items = [dict(r) for r in rows]
     for it in items:
         it["_core"] = re.sub(GENERIC, " ", (it["name"] or "").lower())
@@ -1446,7 +1462,7 @@ def dup_candidates(conn, min_score: float = 0.72) -> List[dict]:
 # ---------------------------------------------------------------- 资料台账 (UP-10)
 def dossier(conn, product: str = "", file_type: str = "", customer_id: str = "") -> dict:
     """按牌号 / 文件类型检索「给谁发过什么文件」。"""
-    where, args = ["IFNULL(e.attachments,'') NOT IN ('','[]')"], []
+    where, args = ["COALESCE(e.attachments,'') NOT IN ('','[]')"], []
     if customer_id:
         where.append("e.customer_id=?")
         args.append(customer_id)

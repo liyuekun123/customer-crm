@@ -127,9 +127,8 @@ def report(conn,*,as_of=None):
                    >=MIN_SEARCH_RESULTS)
     verified_source={"checked":0,"company_profile_matched":0,"confirmed_purchase":0,
                      "unavailable_or_mismatched":0}
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='qg10_source_checks' AND type='table'"
-    ).fetchone():
+    import database_access as DB_ACCESS
+    if DB_ACCESS.table_exists(conn,"qg10_source_checks"):
         stats=conn.execute(
             """SELECT COUNT(*) AS n,
                COALESCE(SUM(CASE WHEN status='company_page_matched' THEN 1 ELSE 0 END),0) AS matching

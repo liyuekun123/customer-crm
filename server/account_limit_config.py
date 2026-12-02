@@ -17,8 +17,16 @@ MODES=("company","per_account")
 PROCUREMENT_OWNER=contextvars.ContextVar("procurement_budget_owner",default=None)
 
 def path(conn):
+    explicit=os.environ.get("CRM_ACCOUNT_LIMITS_FILE")
+    if explicit:
+        return Path(explicit).expanduser().resolve()
     file=DB_ACCESS.main_database_path(conn)
-    return file.parent/"crm_account_limits.json" if file else None
+    if file:
+        return file.parent/"crm_account_limits.json"
+    if DB_ACCESS.db_dialect(conn)=="postgresql" and os.environ.get("CRM_TEST_MODE")!="1":
+        import db as CRM_DB
+        return Path(CRM_DB.DB_PATH).resolve().parent/"crm_account_limits.json"
+    return None
 
 def defaults():
     return {"email":max(1,int(os.getenv("CRM_EMAIL_PENDING_APPROVAL_CAP","10"))),

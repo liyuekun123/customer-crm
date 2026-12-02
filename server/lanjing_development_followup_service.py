@@ -335,7 +335,7 @@ def _stopped(conn,customer_id):
         return True
     return bool(conn.execute(
         """SELECT 1 FROM events WHERE customer_id=?
-           AND (IFNULL(bounce_addr,'')<>'' OR event_type LIKE '%退信%')
+           AND (COALESCE(bounce_addr,'')<>'' OR event_type LIKE '%退信%')
            LIMIT 1""",(customer_id,)
     ).fetchone())
 
@@ -352,7 +352,8 @@ def reconcile_pristine_new_thread_cadence_drafts(conn, *, limit=24):
     report={"ok":True,"revoked":[],"skipped":0,"sent":False,"approved":False}
     # Older isolated cadence test fixtures intentionally model only the
     # pre-4193 minimal outbox; no recovery should run without native fields.
-    columns={r[1] for r in conn.execute("PRAGMA table_info(email_outbox)")}
+    import database_access as DB_ACCESS
+    columns=DB_ACCESS.table_columns(conn,"email_outbox")
     needed={"approval_status","in_reply_to","ai_metadata_json",
             "scheduled_at","email_mcp_msgid","smtp_message_id",
             "mailbox_account_id","sales_owner_user_id","content_hash"}

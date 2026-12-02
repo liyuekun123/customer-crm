@@ -232,10 +232,9 @@ def customer_pending_research_contacts(conn, customer_id):
     candidate=conn.execute(
         "SELECT id FROM prospect_candidates WHERE id=? AND crm_customer_id=?",
         (pid,customer_id)).fetchone()
+    import database_access as DB_ACCESS
     archive=None
-    if conn.execute(
-        """SELECT 1 FROM sqlite_master WHERE type='table'
-           AND name='crm_prospect_research_snapshots'""").fetchone():
+    if DB_ACCESS.table_exists(conn,"crm_prospect_research_snapshots"):
         archive=conn.execute(
             """SELECT snapshot_json FROM crm_prospect_research_snapshots
                WHERE customer_id=? AND candidate_id=?""",

@@ -86,6 +86,7 @@ def restore_auto_cancelled_approved_task(conn, row):
 
 def reconcile(conn,*,apply=False,limit=45):
     stamp=now_str()
+    cutoff=(datetime.fromisoformat(stamp)-timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
     outcomes=[]
     rows=conn.execute("""SELECT t.id,t.customer_id,t.action,t.updated_at,
                                 t.processing_state,
@@ -94,8 +95,8 @@ def reconcile(conn,*,apply=False,limit=45):
         WHERE t.task_type='first_touch' AND t.status='open'
           AND t.processing_state IN
           ('awaiting_email_approval','approved_waiting_manual_dispatch')
-          AND t.created_at<=datetime(?,'-15 minutes')
-        ORDER BY t.id LIMIT ?""",(stamp,max(0,min(limit,250)))).fetchall()
+          AND t.created_at<=?
+        ORDER BY t.id LIMIT ?""",(cutoff,max(0,min(limit,250)))).fetchall()
     for r in rows:
         t=dict(r);tid=t["id"];cid=t["customer_id"]
         linked=_active(conn,cid,tid)
@@ -207,7 +208,7 @@ def reconcile(conn,*,apply=False,limit=45):
         WHERE t.task_type='first_touch' AND t.status='open'
           AND t.processing_state='needs_human'
           AND t.action='核对历史明确转介的采购联系人和旧联系限制'
-          AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+          AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
         ORDER BY t.id LIMIT ?""",(max(0,min(limit,80)),)).fetchall()
     for r in old:
         t=dict(r)

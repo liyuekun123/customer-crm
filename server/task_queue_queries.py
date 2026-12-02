@@ -6,12 +6,12 @@ OPEN_TASKS_SQLITE="""SELECT t.*,c.name AS customer_name,c.status AS customer_sta
            FROM tasks t
            JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open'
-             AND IFNULL(t.task_type,'')<>'lanjing_pool_research'
-             AND IFNULL(t.task_type,'')<>'prospect_post_promotion_v3'
-             AND IFNULL(t.task_type,'')<>'lanjing_development_activate'
-             AND IFNULL(t.task_type,'')<>'lanjing_development_followup'
+             AND COALESCE(t.task_type,'')<>'lanjing_pool_research'
+             AND COALESCE(t.task_type,'')<>'prospect_post_promotion_v3'
+             AND COALESCE(t.task_type,'')<>'lanjing_development_activate'
+             AND COALESCE(t.task_type,'')<>'lanjing_development_followup'
              AND NOT (t.task_type='first_touch'
-                 AND IFNULL(t.note,'') LIKE '洛可历史有效回复/转介优先开发%'
+                 AND COALESCE(t.note,'') LIKE '洛可历史有效回复/转介优先开发%'
                  AND EXISTS (
                  SELECT 1 FROM email_outbox eo WHERE eo.task_id=t.id
                    AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending')

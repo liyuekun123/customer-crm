@@ -234,6 +234,6 @@ def reconcile_legacy_contact_review(conn,limit=20,*,repository=None):
             waiting+=1;continue
         if not _record(conn,t,{'contact_id':ct['id'],'email':Q.normalize(ct['email']),'owner':c['owner_user_id']},'resumed','legacy_contact_review_canonical_route_ready',repository=repository):continue
         if repository:repository.close_human(h[0],'Current procurement route restored original '+t['id'])
-        else:conn.execute("UPDATE tasks SET status='closed',processing_state='done',done_at=?,updated_at=?,note=note||char(10)||? WHERE id=? AND status='open'",(now_str(),now_str(),'Current procurement route restored original '+t['id'],h[0]['id']))
+        else:conn.execute("UPDATE tasks SET status='closed',processing_state='done',done_at=?,updated_at=?,note=note||? WHERE id=? AND status='open'",(now_str(),now_str(),'\nCurrent procurement route restored original '+t['id'],h[0]['id']))
         restored+=1
     return {'restored':restored,'waiting':waiting}

@@ -14,8 +14,9 @@ def _ensure(conn):
  created_at TEXT NOT NULL)''')
 
 def list_prospects(*,dbfile=None):
+ import database_access as DB_ACCESS
  with _open(dbfile=dbfile) as c:
-  if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lanjing_prospects'").fetchone():
+  if not DB_ACCESS.table_exists(c, 'lanjing_prospects'):
    return {'ok':True,'company':'LANJING','count':0,'prospects':[]}
   rows=[dict(r) for r in c.execute('SELECT * FROM lanjing_prospects ORDER BY id DESC LIMIT 100')]
   return {'ok':True,'company':'LANJING','count':len(rows),'prospects':rows}

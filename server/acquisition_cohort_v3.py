@@ -26,12 +26,23 @@ def report(conn, *, start, end, as_of, horizons=(7,30,60)):
     origins = Counter()
     triggers = Counter()
     run_actors = defaultdict(set)
-    for rid, actor in conn.execute("""
+    import database_access as DB_ACCESS
+    for rid, actor in conn.execute(DB_ACCESS.sql_for(
+        conn,
+        sqlite="""
         SELECT json_extract(s.result_json,'$.discovery_run_id'),o.requested_by
         FROM worker_orchestrator_steps s JOIN worker_orchestrator_runs o ON o.id=s.run_id
         WHERE s.step_name='daily_acquisition' AND json_valid(s.result_json)
         AND json_extract(s.result_json,'$.discovery_run_id') IS NOT NULL
-        """):
+        """,
+        pg="""
+        SELECT s.result_json::jsonb->>'discovery_run_id',o.requested_by
+        FROM worker_orchestrator_steps s JOIN worker_orchestrator_runs o ON o.id=s.run_id
+        WHERE s.step_name='daily_acquisition' AND pg_input_is_valid(s.result_json,'jsonb')
+        AND jsonb_typeof(s.result_json::jsonb)='object'
+        AND (s.result_json::jsonb->>'discovery_run_id') IS NOT NULL
+        """,
+    )):
         run_actors[rid].add(actor or "unknown")
     gaps = Counter()
     items = []

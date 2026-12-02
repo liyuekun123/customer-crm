@@ -13,6 +13,12 @@ import sqlite3
 
 import sqlite_connection_policy as SQLITE
 
+try:
+    import psycopg as _psycopg
+    DBError: type[Exception] = _psycopg.Error
+except ImportError:
+    DBError = sqlite3.Error
+
 
 @dataclass(frozen=True)
 class Statement:
@@ -28,7 +34,7 @@ class Statement:
         raise ValueError("Unsupported dialect")
 
     def execute(self,conn,**values):
-        sql,args=self.bind(values)
+        sql,args=self.bind(values,dialect=db_dialect(conn))
         return conn.execute(sql,args)
 
 
@@ -258,12 +264,21 @@ def pending_approval_groups(conn,channel):
 
 # SQLite-specific ordering and validation are named contracts, not generic
 # lower()/cast(date) substitutes. PG's locale/null ordering and invalid date
-# handling need fixture parity before a replacement can be enabled.
+# handling match SQLite's ASCII/date contracts below.
+_ASCII_NAME_PG = "translate(c.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\" NULLS FIRST"
+_ASCII_COUNTRY_PG = "translate(c.country, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\" NULLS FIRST"
+
 CUSTOMER_ORDERS={
     "priority":"c.priority ASC,c.name COLLATE NOCASE",
     "recent":"c.updated_at DESC,c.name COLLATE NOCASE",
     "name":"c.name COLLATE NOCASE",
     "country":"c.country COLLATE NOCASE,c.name COLLATE NOCASE",
+}
+CUSTOMER_ORDERS_PG={
+    "priority":f"c.priority ASC NULLS FIRST,{_ASCII_NAME_PG}",
+    "recent":f"c.updated_at DESC NULLS LAST,{_ASCII_NAME_PG}",
+    "name":_ASCII_NAME_PG,
+    "country":f"{_ASCII_COUNTRY_PG},{_ASCII_NAME_PG}",
 }
 VALID_TASK_DUE_DATE_SQL="t.due_date IS NOT NULL AND date(t.due_date) IS NOT NULL"
 LATEST_APPROVAL_ANALYSIS_SQL="""(SELECT a.risk_flags_json FROM email_reply_analysis a
@@ -275,3 +290,54 @@ LATEST_APPROVAL_ANALYSIS_SQL="""(SELECT a.risk_flags_json FROM email_reply_analy
          (SELECT f.risk_flags_json FROM email_followup_generation f
            WHERE f.outbox_id=e.id ORDER BY f.rowid DESC LIMIT 1)
            AS followup_risk_flags_json"""
+LATEST_APPROVAL_ANALYSIS_PG_SQL="""(SELECT a.risk_flags_json FROM email_reply_analysis a
+           WHERE a.reply_outbox_id=e.id ORDER BY COALESCE(a.updated_at,a.created_at) DESC NULLS LAST,a.id DESC LIMIT 1)
+           AS ai_risk_flags_json,
+         (SELECT a.status FROM email_reply_analysis a
+           WHERE a.reply_outbox_id=e.id ORDER BY COALESCE(a.updated_at,a.created_at) DESC NULLS LAST,a.id DESC LIMIT 1)
+           AS ai_analysis_status,
+         (SELECT f.risk_flags_json FROM email_followup_generation f
+           WHERE f.outbox_id=e.id ORDER BY COALESCE(f.updated_at,f.created_at) DESC NULLS LAST,f.id DESC LIMIT 1)
+           AS followup_risk_flags_json"""
+
+
+def customer_order_sql(conn, order: str) -> str:
+    if db_dialect(conn) == "postgresql":
+        return CUSTOMER_ORDERS_PG[order]
+    return CUSTOMER_ORDERS[order]
+
+
+def valid_task_due_date_sql(conn, alias: str = "t") -> str:
+    a = identifier(alias)
+    if db_dialect(conn) == "postgresql":
+        return (
+            f"{a}.due_date IS NOT NULL "
+            f"AND (pg_input_is_valid(btrim({a}.due_date), 'timestamp') "
+            f"OR pg_input_is_valid(btrim({a}.due_date), 'date'))"
+        )
+    return f"{a}.due_date IS NOT NULL AND date({a}.due_date) IS NOT NULL"
+
+
+def latest_approval_analysis_sql(conn) -> str:
+    if db_dialect(conn) == "postgresql":
+        return LATEST_APPROVAL_ANALYSIS_PG_SQL
+    return LATEST_APPROVAL_ANALYSIS_SQL
+
+
+def open_readonly(sqlite_path=None, *, timeout: float = 6, rows: bool = False):
+    from database_engine_config import selected_engine
+    if selected_engine() == "postgresql":
+        from database_runtime_factory import open_pg_connection
+        return open_pg_connection(read_only=True)
+    if sqlite_path is None:
+        from company_runtime_scope import selected_db
+        sqlite_path = selected_db()
+    return SQLITE.read_only(sqlite_path, timeout=timeout, rows=rows)
+
+
+def is_readonly(conn) -> bool:
+    if db_dialect(conn) == "postgresql":
+        return bool(getattr(conn, "_query_only", False)) or (
+            conn.execute("SHOW transaction_read_only").fetchone()[0] == "on"
+        )
+    return bool(conn.execute("PRAGMA query_only").fetchone()[0])

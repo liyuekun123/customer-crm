@@ -168,7 +168,7 @@ def _has_real_reply_after(conn, customer_id: str, anchor: Optional[str]) -> Opti
     row = conn.execute(
         """SELECT id FROM events
            WHERE customer_id=? AND direction='in' AND event_type='客户回复'
-             AND IFNULL(occurred_at_bj,'')>?
+             AND COALESCE(occurred_at_bj,'')>?
            ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
         (customer_id, anchor),
     ).fetchone()

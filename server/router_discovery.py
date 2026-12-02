@@ -941,7 +941,8 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
                    summary_only: int = 0, ids: str = ""):
     conn = get_conn()
     try:
-        read_only = bool(conn.execute("PRAGMA query_only").fetchone()[0])
+        import database_access as DB_ACCESS
+        read_only = DB_ACCESS.is_readonly(conn)
         where, args = ["1=1"], []
         selected_ids = [x.strip() for x in str(ids or "").split(",") if x.strip()][:200]
         if selected_ids:

@@ -310,10 +310,18 @@ def init_db(conn: sqlite3.Connection | None = None, *, _force_sqlite_reference: 
         disc_map: dict[str, str | None] = {}
         work_map: dict[str, str | None] = {}
         for row in conn.execute(
-            """SELECT result_json FROM worker_orchestrator_steps
-               WHERE step_name='daily_acquisition'
-                 AND (instr(result_json,'discovery_run_id')>0 OR instr(result_json,'run_id')>0)
-               ORDER BY id DESC"""
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""SELECT result_json FROM worker_orchestrator_steps
+                   WHERE step_name='daily_acquisition'
+                     AND (instr(result_json,'discovery_run_id')>0 OR instr(result_json,'run_id')>0)
+                   ORDER BY id DESC""",
+                pg="""SELECT result_json FROM worker_orchestrator_steps
+                   WHERE step_name='daily_acquisition'
+                     AND (pg_catalog.strpos(COALESCE(result_json,''),'discovery_run_id')>0
+                          OR pg_catalog.strpos(COALESCE(result_json,''),'run_id')>0)
+                   ORDER BY id DESC""",
+            )
         ):
             try:
                 payload = _json.loads(row[0] or "{}")

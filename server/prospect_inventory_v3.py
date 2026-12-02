@@ -261,10 +261,10 @@ def first_touch_candidates(conn):
            FROM tasks t JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open' AND t.is_send=1
              AND COALESCE(t.task_type,t.inferred_task_type)='first_touch'
-             AND t.note LIKE 'agent_source=prospect:%:initial' || char(10) || '%'
+             AND t.note LIKE ?
              AND c.source_primary='Prospect Discovery'
              AND COALESCE(c.excluded,0)=0 AND c.merged_into IS NULL
-           ORDER BY t.due_date,t.created_at,t.id"""):
+           ORDER BY t.due_date,t.created_at,t.id""",("agent_source=prospect:%:initial\n%",)):
         cid=row["customer_id"]
         if cid not in seen and FT.state(conn,cid,task_id=row["id"])["eligible"]:
             tasks.append(row["id"]);seen.add(cid)

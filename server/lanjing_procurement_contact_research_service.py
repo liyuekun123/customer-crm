@@ -1327,7 +1327,7 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
     from provider_audit_repository import ProviderAuditRepository
     repo=repository or ProviderAuditRepository(conn)
     if repo.conn is not conn:raise ValueError("Provider budget repository connection mismatch")
-    if repo.index:
+    if repo.index and not getattr(conn,"_is_pg_compat",False):
         from approval_repository import PostgresApprovalRepository
         store=PostgresApprovalRepository(conn)
         with store.snapshot():
@@ -1864,7 +1864,7 @@ def verify_pending_departments(conn, *, check_fn=None, limit=2):
              AND ct.email IS NOT NULL
              AND ct.is_do_not_send=0
              AND ct.verify_note IN ('external_agent_unverified_needs_research', 'public_cross_domain_or_identity_unverified_needs_research')
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY ct.id LIMIT 30""",(SOURCE_PREFIX+"%",)).fetchall()
     checked=0;verified=0
     for raw in rows:
@@ -1885,7 +1885,7 @@ def verify_pending_departments(conn, *, check_fn=None, limit=2):
             continue
         # Never retry a known bounced address via the department lane.
         if conn.execute(
-            "SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? "
+            "SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? "
             "LIMIT 1",(email,)).fetchone():continue
         checked+=1
         try:
@@ -1978,7 +1978,7 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
             continue
         if conn.execute(
                 """SELECT 1 FROM events WHERE
-                   lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1""",
+                   lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1""",
                 (email,)).fetchone():
             continue
         checked+=1

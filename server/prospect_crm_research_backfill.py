@@ -29,9 +29,8 @@ def eligible_rows(conn):
 
 
 def archive_available(conn):
-    return bool(conn.execute(
-        """SELECT 1 FROM sqlite_master WHERE type='table'
-           AND name='crm_prospect_research_snapshots'""").fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn, "crm_prospect_research_snapshots")
 
 
 def repair(conn, *, apply=False):

@@ -154,7 +154,8 @@ def preview_body(conn,body):
 
 
 def _schema_present(conn):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='aq04c_review_proposals' AND type='table'").fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn, "aq04c_review_proposals")
 
 
 def _stage(conn,cid,fit):

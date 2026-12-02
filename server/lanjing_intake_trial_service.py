@@ -320,7 +320,7 @@ def normalize_original_contacts(conn,cid,*,normalized_ids=None,repository=None):
         if not row:
             if not lead['source'].startswith(ORIGINAL_MATERIAL_PREFIX):continue
             if not P.cold_referral_eligible(lead):continue
-            if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
+            if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
             contact_id=repository.allocate_original_contact() if repository else IdGen(conn,"contacts","CON").next()
             if repository:repository.insert_original_contact(contact_id,cid,lead,CARD_PENDING_NOTE)
             else:conn.execute("INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,verify_note,is_do_not_send,notes) VALUES(?,?,?,?,?,?,'待核验',?,0,?)",
@@ -334,7 +334,7 @@ def normalize_original_contacts(conn,cid,*,normalized_ids=None,repository=None):
         if str(c.get('source') or '') not in ('',lead['source'],'External Agent API:unverified','External Agent API:third_party','External Agent API:official'):continue
         if c.get('verify_result') not in (None,'','待核验','通过'):continue
         if c.get('is_do_not_send') or _contact_has_operator_restriction(conn,c,card_claim=True,repository=repository):continue
-        if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
+        if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
         if c.get('verify_result')=='通过' and c.get('email_mx')==1 and c.get('verified_at'):
             if c.get('source')==lead['source']:continue
             changed=repository.update_original_contact(c,cid,lead["source"],CARD_PENDING_NOTE,verified=True) if repository else conn.execute("UPDATE contacts SET source=? WHERE id=? AND customer_id=? AND is_do_not_send=0 AND COALESCE(source,'')=?",(lead['source'],c['id'],cid,c.get('source') or '')).rowcount
@@ -1334,7 +1334,7 @@ def _candidate(conn,customer,*,repository=None):
         if str(c.get("email_status") or "").lower() in ("bounce","退信","封禁"):
             continue
         if (repository.bounced(c["email"]) if repository else conn.execute(
-            "SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? "
+            "SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? "
             "LIMIT 1",(str(c["email"]).lower().strip(),)
         ).fetchone()):
             continue

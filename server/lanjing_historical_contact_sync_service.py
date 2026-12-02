@@ -91,7 +91,7 @@ def _candidates(conn,*,archive=None):
     customers={r["legacy_customer_id"]:dict(r) for r in conn.execute(
         """SELECT c.*,l.legacy_customer_id FROM customers c
            JOIN lanjing_history_links l ON l.lanjing_customer_id=c.id
-           WHERE c.excluded=0 AND IFNULL(c.merged_into,'')=''""")}
+           WHERE c.excluded=0 AND COALESCE(c.merged_into,'')=''""")}
     seen={}
     for row in archive.execute(
         """SELECT id,customer_id,from_addr,from_name,body_text,subject,
@@ -259,9 +259,10 @@ def synchronize(conn,*,limit=30,archive=None,knowledge=None,verify_fn=None):
         if decision!="eligible":
             review.append({"customer_id":item["customer_id"],"email":item["email"],"reason":decision})
             conn.execute(
-                """INSERT OR IGNORE INTO lanjing_legacy_contact_sync_audit
+                """INSERT INTO lanjing_legacy_contact_sync_audit
                    (source_ref,customer_id,email,outcome,contact_id,confidence,details,processed_at)
-                   VALUES(?,?,?,?,NULL,'needs_entity_or_permission_review',?,?)""",
+                   VALUES(?,?,?,?,NULL,'needs_entity_or_permission_review',?,?)
+                   ON CONFLICT DO NOTHING""",
                 (item["source_ref"],item["customer_id"],item["email"],
                  decision,"No automatic contact creation or sending",now_str()))
             continue
@@ -316,7 +317,7 @@ def synchronize(conn,*,limit=30,archive=None,knowledge=None,verify_fn=None):
            JOIN customers a ON a.id=c.customer_id
            WHERE c.source LIKE ? AND c.verify_result='待核验'
              AND c.is_do_not_send=1 AND c.verify_note=?
-             AND a.excluded=0 AND IFNULL(a.merged_into,'')=''
+             AND a.excluded=0 AND COALESCE(a.merged_into,'')=''
            ORDER BY c.id LIMIT 8""",(SOURCE_PREFIX+"%",TEMP_HOLD)).fetchall():
         contact=dict(row)
         if contact["id"] in promoted:continue
