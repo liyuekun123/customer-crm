@@ -46,41 +46,156 @@ def _source_from_evidence(row: dict) -> tuple[str,str,str] | None:
     return None
 
 
-def candidate_sources(conn,candidate_id:str) -> dict:
-    rows=[dict(r) for r in conn.execute("SELECT * FROM prospect_evidence WHERE candidate_id=? ORDER BY created_at,id",(candidate_id,))]
-    touches=[]
+def _chunked(seq, size: int = 400):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _parse_qualified_threshold(raw_settings) -> int:
+    try:
+        snap = json.loads(raw_settings or "{}")
+        value = int(((snap.get("core") or {}).get("qualified_threshold")) or 60)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        value = 60
+    return max(40, min(value, 90))
+
+
+def candidate_sources(
+    conn,
+    candidate_id: str,
+    *,
+    preloaded_rows: list[dict] | None = None,
+    preloaded_candidate: dict | None = None,
+) -> dict:
+    rows = (
+        preloaded_rows
+        if preloaded_rows is not None
+        else [dict(r) for r in conn.execute("SELECT * FROM prospect_evidence WHERE candidate_id=? ORDER BY created_at,id", (candidate_id,))]
+    )
+    touches = []
     for row in rows:
-        if row.get("evidence_type") in {"importyeti_trade","manual_trade_public"}:
+        if row.get("evidence_type") in {"importyeti_trade", "manual_trade_public"}:
             import prospect_multisource_v3 as MS
-            candidate=conn.execute("SELECT * FROM prospect_candidates WHERE id=?",(candidate_id,)).fetchone()
-            if not candidate or not MS.validated_trade(conn,dict(candidate),row)["purchase_evidence_eligible"]:continue
-        src=_source_from_evidence(row)
-        if src and row.get("provenance") in {"prospect-multisource-v3","discovery_run_enrichment"}:src=(src[0],src[1],"assisted")
+            candidate = preloaded_candidate
+            if candidate is None:
+                c_row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (candidate_id,)).fetchone()
+                candidate = dict(c_row) if c_row else None
+            if not candidate or not MS.validated_trade(conn, dict(candidate), row)["purchase_evidence_eligible"]:
+                continue
+        src = _source_from_evidence(row)
+        if src and row.get("provenance") in {"prospect-multisource-v3", "discovery_run_enrichment"}:
+            src = (src[0], src[1], "assisted")
         if src and src[0] not in [x["source_key"] for x in touches]:
-            touches.append({"source_key":src[0],"source_label":src[1],"source_role":src[2]})
-    acquisitions=[x for x in touches if x["source_role"]=="acquisition"]
-    primary=acquisitions[0] if acquisitions else ({"source_key":"unknown","source_label":"Unknown/Legacy","source_role":"acquisition"})
-    return {"primary":primary,"assisted":touches or [primary]}
+            touches.append({"source_key": src[0], "source_label": src[1], "source_role": src[2]})
+    acquisitions = [x for x in touches if x["source_role"] == "acquisition"]
+    primary = acquisitions[0] if acquisitions else ({"source_key": "unknown", "source_label": "Unknown/Legacy", "source_role": "acquisition"})
+    return {"primary": primary, "assisted": touches or [primary]}
 
 
-def _candidate_outcomes(conn,c:dict)->dict:
-    cid=c.get("crm_customer_id")
+def _batch_evidence_by_candidate(conn, candidate_ids: list[str], *, load_all: bool = False) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    if load_all:
+        for r in conn.execute("SELECT * FROM prospect_evidence ORDER BY created_at,id"):
+            d = dict(r)
+            grouped[str(d.get("candidate_id") or "")].append(d)
+        return grouped
+    for chunk in _chunked(candidate_ids):
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(f"SELECT * FROM prospect_evidence WHERE candidate_id IN ({ph}) ORDER BY created_at,id", chunk):
+            d = dict(r)
+            grouped[str(d.get("candidate_id") or "")].append(d)
+    return grouped
+
+
+def _batch_candidate_outcomes(conn, customer_ids: list[str]) -> dict[str, dict]:
+    unique_cids = list(dict.fromkeys(str(cid) for cid in customer_ids if cid))
+    if not unique_cids:
+        return {}
+    contacted_cids: set[str] = set()
+    replied_cids: set[str] = set()
+    quoted_cids: set[str] = set()
+    won_cids: set[str] = set()
+    for chunk in _chunked(unique_cids):
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(f"SELECT DISTINCT customer_id FROM email_outbox WHERE status IN ('sent','sent_archive_failed') AND customer_id IN ({ph})", chunk):
+            contacted_cids.add(str(r["customer_id"]))
+        for r in conn.execute(f"SELECT DISTINCT customer_id FROM whatsapp_outbox WHERE status='sent' AND customer_id IN ({ph})", chunk):
+            contacted_cids.add(str(r["customer_id"]))
+        for r in conn.execute(f"SELECT DISTINCT customer_id FROM email_inbound WHERE kind='reply' AND match_status='applied' AND customer_id IN ({ph})", chunk):
+            replied_cids.add(str(r["customer_id"]))
+        for r in conn.execute(f"SELECT DISTINCT customer_id FROM quotes WHERE customer_id IN ({ph})", chunk):
+            quoted_cids.add(str(r["customer_id"]))
+        for r in conn.execute(f"SELECT id,status FROM customers WHERE id IN ({ph})", chunk):
+            if str(r["status"] or "").strip().lower() in WON_STATUSES:
+                won_cids.add(str(r["id"]))
+    remaining_contact = [cid for cid in unique_cids if cid not in contacted_cids]
+    for chunk in _chunked(remaining_contact):
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT DISTINCT customer_id FROM events WHERE direction='out' AND COALESCE(event_type,'') NOT IN ('准备','状态变更','退信','自动回复') AND customer_id IN ({ph})",
+            chunk,
+        ):
+            contacted_cids.add(str(r["customer_id"]))
+    remaining_reply = [cid for cid in unique_cids if cid not in replied_cids]
+    for chunk in _chunked(remaining_reply):
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT customer_id,intent FROM events WHERE direction='in' AND event_type IN ('客户回复','询价') AND customer_id IN ({ph})",
+            chunk,
+        ):
+            if str(r["intent"] or "") not in VALID_REPLY_EXCLUDED_INTENTS:
+                replied_cids.add(str(r["customer_id"]))
+    return {
+        cid: {
+            "contacted": cid in contacted_cids,
+            "replied": cid in replied_cids,
+            "quoted": cid in quoted_cids,
+            "won": cid in won_cids,
+        }
+        for cid in unique_cids
+    }
+
+
+def _batch_run_thresholds(conn, run_ids: list[str]) -> dict[str, int]:
+    unique_runs = list(dict.fromkeys(str(rid or "").strip() for rid in run_ids if str(rid or "").strip()))
+    thresholds: dict[str, int] = {}
+    for chunk in _chunked(unique_runs):
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(f"SELECT id,settings_snapshot_json FROM discovery_runs WHERE id IN ({ph})", chunk):
+            thresholds[str(r["id"])] = _parse_qualified_threshold(r["settings_snapshot_json"])
+    return thresholds
+
+
+def _batch_v2_scores(conn, candidate_ids: list[str]) -> dict[str, tuple[int, int]]:
+    unique_ids = list(dict.fromkeys(str(cid) for cid in candidate_ids if cid))
+    scores: dict[str, tuple[int, int]] = {}
+    for chunk in _chunked(unique_ids):
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(f"SELECT candidate_id,total_score,product_score FROM prospect_scores WHERE candidate_id IN ({ph})", chunk):
+            scores[str(r["candidate_id"])] = (int(r["total_score"] or 0), int(r["product_score"] or 0))
+    return scores
+
+
+def _candidate_outcomes(conn, c: dict, *, preloaded_outcomes: dict[str, dict] | None = None) -> dict:
+    cid = c.get("crm_customer_id")
     if not cid:
-        return {"contacted":False,"replied":False,"quoted":False,"won":False}
-    contacted=bool(conn.execute("SELECT 1 FROM email_outbox WHERE customer_id=? AND status IN ('sent','sent_archive_failed') LIMIT 1",(cid,)).fetchone())
-    contacted=contacted or bool(conn.execute("SELECT 1 FROM whatsapp_outbox WHERE customer_id=? AND status='sent' LIMIT 1",(cid,)).fetchone())
+        return {"contacted": False, "replied": False, "quoted": False, "won": False}
+    if preloaded_outcomes is not None:
+        return dict(preloaded_outcomes.get(str(cid)) or {"contacted": False, "replied": False, "quoted": False, "won": False})
+    contacted = bool(conn.execute("SELECT 1 FROM email_outbox WHERE customer_id=? AND status IN ('sent','sent_archive_failed') LIMIT 1", (cid,)).fetchone())
+    contacted = contacted or bool(conn.execute("SELECT 1 FROM whatsapp_outbox WHERE customer_id=? AND status='sent' LIMIT 1", (cid,)).fetchone())
     if not contacted:
-        contacted=bool(conn.execute("""SELECT 1 FROM events WHERE customer_id=? AND direction='out'
-          AND COALESCE(event_type,'') NOT IN ('准备','状态变更','退信','自动回复') LIMIT 1""",(cid,)).fetchone())
-    replied=bool(conn.execute("SELECT 1 FROM email_inbound WHERE customer_id=? AND kind='reply' AND match_status='applied' LIMIT 1",(cid,)).fetchone())
+        contacted = bool(conn.execute("""SELECT 1 FROM events WHERE customer_id=? AND direction='out'
+          AND COALESCE(event_type,'') NOT IN ('准备','状态变更','退信','自动回复') LIMIT 1""", (cid,)).fetchone())
+    replied = bool(conn.execute("SELECT 1 FROM email_inbound WHERE customer_id=? AND kind='reply' AND match_status='applied' LIMIT 1", (cid,)).fetchone())
     if not replied:
-        rows=conn.execute("""SELECT intent,event_type FROM events WHERE customer_id=? AND direction='in'
-          AND event_type IN ('客户回复','询价')""",(cid,)).fetchall()
-        replied=any(str(r["intent"] or "") not in VALID_REPLY_EXCLUDED_INTENTS for r in rows)
-    quoted=bool(conn.execute("SELECT 1 FROM quotes WHERE customer_id=? LIMIT 1",(cid,)).fetchone())
-    customer=conn.execute("SELECT status FROM customers WHERE id=?",(cid,)).fetchone()
-    won=bool(customer and str(customer["status"] or "").strip().lower() in WON_STATUSES)
-    return {"contacted":contacted,"replied":replied,"quoted":quoted,"won":won}
+        rows = conn.execute("""SELECT intent,event_type FROM events WHERE customer_id=? AND direction='in'
+          AND event_type IN ('客户回复','询价')""", (cid,)).fetchall()
+        replied = any(str(r["intent"] or "") not in VALID_REPLY_EXCLUDED_INTENTS for r in rows)
+    quoted = bool(conn.execute("SELECT 1 FROM quotes WHERE customer_id=? LIMIT 1", (cid,)).fetchone())
+    customer = conn.execute("SELECT status FROM customers WHERE id=?", (cid,)).fetchone()
+    won = bool(customer and str(customer["status"] or "").strip().lower() in WON_STATUSES)
+    return {"contacted": contacted, "replied": replied, "quoted": quoted, "won": won}
 
 
 def _blank(key,label,role="acquisition"):
@@ -88,7 +203,12 @@ def _blank(key,label,role="acquisition"):
       "discovered":0,"qualified":0,"promoted":0,"contacted":0,"replied":0,"quoted":0,"won":0}
 
 
-def _candidate_qualified_threshold(conn, c: dict) -> int:
+def _candidate_qualified_threshold(
+    conn,
+    c: dict,
+    *,
+    run_thresholds: dict[str, int] | None = None,
+) -> int:
     """Use the threshold snapshotted by the candidate's own Discovery Run.
 
     Legacy candidates without a run keep the historical default of 60.  This
@@ -98,26 +218,28 @@ def _candidate_qualified_threshold(conn, c: dict) -> int:
     run_id = str(c.get("discovery_run_id") or "").strip()
     if not run_id:
         return 60
+    if run_thresholds is not None:
+        return run_thresholds.get(run_id, 60)
     row = conn.execute(
         "SELECT settings_snapshot_json FROM discovery_runs WHERE id=?", (run_id,)
     ).fetchone()
     if not row:
         return 60
-    try:
-        snap = json.loads(row["settings_snapshot_json"] or "{}")
-        value = int(((snap.get("core") or {}).get("qualified_threshold")) or 60)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        value = 60
-    return max(40, min(value, 90))
+    return _parse_qualified_threshold(row["settings_snapshot_json"])
 
 
-def _is_qualified_candidate(conn, c: dict) -> bool:
+def _is_qualified_candidate(
+    conn,
+    c: dict,
+    *,
+    run_thresholds: dict[str, int] | None = None,
+) -> bool:
     """Count only Run-qualified candidates that remain valid buyer prospects.
 
     Rejected/on-hold records, supplier peers and confirmed country mismatches are
     preserved for audit/source analysis but must not satisfy the decision gate.
     """
-    if int(c.get("total_score") or 0) < _candidate_qualified_threshold(conn, c):
+    if int(c.get("total_score") or 0) < _candidate_qualified_threshold(conn, c, run_thresholds=run_thresholds):
         return False
     if str(c.get("discovery_status") or "") in {"rejected", "on_hold"}:
         return False
@@ -128,7 +250,12 @@ def _is_qualified_candidate(conn, c: dict) -> bool:
     return True
 
 
-def _is_v2_reviewed_qualified(conn, c: dict) -> bool:
+def _is_v2_reviewed_qualified(
+    conn,
+    c: dict,
+    *,
+    preloaded_scores: dict[str, tuple[int, int]] | None = None,
+) -> bool:
     """Informational V2 validation metric; never replaces Discovery qualification."""
     if str(c.get("discovery_status") or "") in {"rejected", "on_hold"}:
         return False
@@ -136,6 +263,13 @@ def _is_v2_reviewed_qualified(conn, c: dict) -> bool:
         return False
     if str(c.get("country_validation_status") or "") == "mismatch":
         return False
+    if preloaded_scores is not None:
+        score = preloaded_scores.get(str(c.get("id") or ""))
+        return bool(
+            score
+            and score[0] >= V2_REVIEWED_QUALIFIED_THRESHOLD
+            and score[1] > 0
+        )
     row = conn.execute(
         "SELECT total_score,product_score FROM prospect_scores WHERE candidate_id=?",
         (c.get("id"),),
@@ -214,15 +348,33 @@ def calculate(conn,*,country="",product_code="",source="",provider="",date_from=
     if product_code:
         where.append("EXISTS(SELECT 1 FROM prospect_product_matches pm WHERE pm.candidate_id=c.id AND pm.product_code=?)"); args.append(product_code)
     candidates=[dict(r) for r in conn.execute("SELECT c.* FROM prospect_candidates c WHERE "+" AND ".join(where),args)]
+    is_unfiltered = (len(where) == 1)
+    evidence_by_cand = _batch_evidence_by_candidate(conn, [str(c["id"]) for c in candidates], load_all=is_unfiltered)
+    run_thresholds = _batch_run_thresholds(conn, [str(c.get("discovery_run_id") or "") for c in candidates])
+    outcomes_by_cid = _batch_candidate_outcomes(conn, [str(c.get("crm_customer_id") or "") for c in candidates if c.get("crm_customer_id")])
+    v2_score_cand_ids = [
+        str(c["id"]) for c in candidates
+        if str(c.get("discovery_status") or "") not in {"rejected", "on_hold"}
+        and str(c.get("buyer_fit") or "") in {"target_buyer", "distributor_buyer", "mixed_peer_buyer"}
+        and str(c.get("country_validation_status") or "") != "mismatch"
+    ]
+    v2_scores_by_cand = _batch_v2_scores(conn, v2_score_cand_ids)
     primary_rows={}; assisted_rows={}; unique={"discovered":0,"qualified":0,"promoted":0,"contacted":0,"replied":0,"quoted":0,"won":0}
     v2_reviewed_qualified=0
     for c in candidates:
-        attrs=candidate_sources(conn,c["id"]); keys=[x["source_key"] for x in attrs["assisted"]]
+        cid_key = str(c["id"])
+        attrs=candidate_sources(
+            conn,
+            c["id"],
+            preloaded_rows=evidence_by_cand.get(cid_key, []),
+            preloaded_candidate=c,
+        )
+        keys=[x["source_key"] for x in attrs["assisted"]]
         if source and source not in keys and attrs["primary"]["source_label"]!=source: continue
         if provider and provider not in keys: continue
-        outcome=_candidate_outcomes(conn,c)
-        qualified=_is_qualified_candidate(conn,c)
-        if _is_v2_reviewed_qualified(conn,c): v2_reviewed_qualified+=1
+        outcome=_candidate_outcomes(conn,c,preloaded_outcomes=outcomes_by_cid)
+        qualified=_is_qualified_candidate(conn,c,run_thresholds=run_thresholds)
+        if _is_v2_reviewed_qualified(conn,c,preloaded_scores=v2_scores_by_cand): v2_reviewed_qualified+=1
         _add(unique,c,outcome,qualified)
         p=attrs["primary"]; pr=primary_rows.setdefault(p["source_key"],_blank(p["source_key"],p["source_label"],p["source_role"])); _add(pr,c,outcome,qualified)
         for a in attrs["assisted"]:

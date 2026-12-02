@@ -151,7 +151,7 @@ def _system_activity_metrics(conn, day: str, policy: dict[str, Any]) -> dict[str
     researched = _count(
         conn,
         """SELECT COUNT(*) FROM prospect_candidates
-           WHERE IFNULL(last_contact_research_at,'')>=?
+           WHERE last_contact_research_at>=?
              AND last_contact_research_at<?
              AND COALESCE(contact_research_status,'not_started')<>'not_started'""",
         (start, end),
@@ -159,7 +159,7 @@ def _system_activity_metrics(conn, day: str, policy: dict[str, Any]) -> dict[str
     qualified = _count(
         conn,
         """SELECT COUNT(*) FROM prospect_candidates
-           WHERE IFNULL(updated_at,'')>=? AND updated_at<?
+           WHERE updated_at>=? AND updated_at<?
              AND discovery_status IN ('qualified','promoted_to_crm')
              AND COALESCE(total_score,0)>=?""",
         (start, end, qualified_threshold),

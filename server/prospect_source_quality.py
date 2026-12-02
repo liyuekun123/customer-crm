@@ -300,7 +300,7 @@ def build_dashboard(conn, *, source_health_model=None) -> dict:
             """SELECT id,country_scope,product_scope,started_at,completed_at,status,progress_json
                FROM discovery_runs
                WHERE json_valid(progress_json)
-                 AND EXISTS (SELECT 1 FROM json_each(progress_json,'$.source_pilot_stats'))
+                 AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL
                ORDER BY COALESCE(completed_at,started_at),id"""
         )
     ]

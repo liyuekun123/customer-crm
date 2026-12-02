@@ -90,4 +90,27 @@ class SourceRoiTests(unittest.TestCase):
    self.cand('P'+str(i),score=70 if i<30 else 50,status='promoted_to_crm' if crm else 'qualified' if i<30 else 'discovered',crm=crm);self.ev('E'+str(i),'P'+str(i),'web_search_result',json.dumps({'provider':'bing_html'}))
   self.conn.commit();r=R.calculate(self.conn);self.assertEqual(r['status'],'insufficient_data');self.assertFalse(r['threshold']['real_replies']['met']);self.assertLessEqual(r['totals']['rates']['promotion_rate'],1.0);self.assertEqual(r['totals']['denominators']['promotion'],'discovered')
   self.conn.execute("INSERT INTO email_outbox(id,customer_id,status,approval_status,created_at,updated_at) VALUES('O','C0','sent','approved',?,?)",(self.now,self.now));self.conn.execute("INSERT INTO email_inbound(id,imap_folder,imap_uidvalidity,imap_uid,kind,match_status,customer_id,created_at,updated_at) VALUES('I','INBOX','1','1','reply','applied','C0',?,?)",(self.now,self.now));self.conn.commit();r=R.calculate(self.conn);self.assertEqual(r['status'],'sufficient_data');self.assertTrue(r['decision_ready']);self.assertEqual(r['primary_attribution'][0]['maturity']['stage'],'mature_roi');self.assertEqual(r['roi_maturity']['mature_source_count'],1);self.assertFalse(r['roi_maturity']['allocation_enabled'])
+
+ def test_batch_preloading_events_fallback_won_and_chunking(self):
+  self.customer('CWON', status='已成交')
+  self.customer('CEVT', status='跟进中')
+  self.cand('PWON', score=70, status='promoted_to_crm', crm='CWON')
+  self.cand('PEVT', score=70, status='promoted_to_crm', crm='CEVT')
+  self.ev('EWON', 'PWON', 'web_search_result', json.dumps({'provider': 'bing_html'}))
+  self.ev('EEVT', 'PEVT', 'web_search_result', json.dumps({'provider': 'bing_html'}))
+  self.conn.execute("INSERT INTO events(id,customer_id,channel,event_type,direction,body,intent,created_at) VALUES('EV1','CEVT','email','跟进邮件','out','sent manually','',?)", (self.now,))
+  self.conn.execute("INSERT INTO events(id,customer_id,channel,event_type,direction,body,intent,created_at) VALUES('EV2','CEVT','email','客户回复','in','interested','意向询问',?)", (self.now,))
+  self.conn.execute("INSERT INTO events(id,customer_id,channel,event_type,direction,body,intent,created_at) VALUES('EV3','CWON','email','客户回复','in','ooo','自动回复',?)", (self.now,))
+  for i in range(450):
+   cid = f'CB-{i}'
+   self.cand(cid, score=65 if i % 2 == 0 else 50, status='qualified' if i % 2 == 0 else 'discovered')
+   self.ev(f'EB-{i}', cid, 'web_search_result', json.dumps({'provider': 'duckduckgo_html'}))
+  self.conn.commit()
+  r = R.calculate(self.conn)
+  self.assertEqual(r['totals']['discovered'], 452)
+  self.assertEqual(r['totals']['won'], 1)
+  self.assertEqual(r['totals']['contacted'], 1)
+  self.assertEqual(r['totals']['replied'], 1)
+  r_india = R.calculate(self.conn, country='India')
+  self.assertEqual(r_india['totals']['discovered'], 452)
 if __name__=='__main__': unittest.main()

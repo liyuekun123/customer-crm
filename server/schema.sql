@@ -1728,3 +1728,30 @@ CREATE TABLE IF NOT EXISTS crm_procurement_research (
 );
 CREATE INDEX IF NOT EXISTS idx_crm_procurement_research_due
 ON crm_procurement_research(status,next_due_at);
+
+-- Performance indexes for hot orchestrator, discovery, and funnel queries.
+CREATE INDEX IF NOT EXISTS idx_wos_step_status_time
+ON worker_orchestrator_steps(step_name,status,COALESCE(finished_at,updated_at),id);
+CREATE INDEX IF NOT EXISTS idx_wos_step_started
+ON worker_orchestrator_steps(step_name,status,started_at,id);
+CREATE INDEX IF NOT EXISTS idx_wos_step_finished
+ON worker_orchestrator_steps(step_name,status,finished_at,id);
+CREATE INDEX IF NOT EXISTS idx_wos_daily_acq_inv
+ON worker_orchestrator_steps(id)
+WHERE step_name='daily_acquisition' AND instr(result_json,'inventory_fingerprint')>0;
+
+CREATE INDEX IF NOT EXISTS idx_discovery_runs_pilot_stats
+ON discovery_runs(status,COALESCE(completed_at,started_at),id)
+WHERE json_valid(progress_json) AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_prospect_candidates_created_at
+ON prospect_candidates(created_at);
+CREATE INDEX IF NOT EXISTS idx_prospect_candidates_last_contact_res
+ON prospect_candidates(last_contact_research_at);
+CREATE INDEX IF NOT EXISTS idx_prospect_candidates_updated_status
+ON prospect_candidates(updated_at,discovery_status,total_score);
+
+CREATE INDEX IF NOT EXISTS idx_customers_source_primary
+ON customers(source_primary,created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_work_runs_actor_status_started
+ON agent_work_runs(actor,status,started_at);
