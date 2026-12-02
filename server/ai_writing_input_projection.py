@@ -252,6 +252,119 @@ def _clean_strategy(value):
     )}
 
 
+def _active_product_codes(out:dict[str,Any],catalog:list[dict[str,Any]])->set[str]:
+    codes:set[str]=set()
+    for key in ("seller_offer_candidates","requested_products","quoted_products",
+                "focus_products","historical_focused_products"):
+        val=out.get(key)
+        if not isinstance(val,list):continue
+        for item in val:
+            if isinstance(item,dict) and item.get("code"):
+                codes.add(str(item["code"]).strip())
+            elif isinstance(item,str) and item.strip():
+                codes.add(item.strip())
+    blobs=[]
+    for key in ("latest_outbound","inbound","historical_communication",
+                "buyer_verified_facts","buyer_interest_signals","buyer_hypotheses",
+                "previous_analysis","followup_memory","current_request","current_inquiry"):
+        if out.get(key):
+            blobs.append(json.dumps(out[key],ensure_ascii=False,default=str).upper())
+    haystack="\n".join(blobs)
+    if haystack:
+        for item in catalog:
+            code=str(item.get("code") or "").strip()
+            if code and code.upper() in haystack:
+                codes.add(code)
+    return codes
+
+
+def _compact_merge_catalogue(out:dict[str,Any],*,lane:str)->None:
+    catalog=out.get("seller_catalogue")
+    if not isinstance(catalog,list) or len(catalog)<=12:
+        return
+    active=_active_product_codes(out,catalog)
+    has_candidates=bool(out.get("seller_offer_candidates"))
+    keep_apps=(lane=="first_touch" and not has_candidates)
+    slim=[]
+    for item in catalog:
+        if not isinstance(item,dict) or not item.get("code"):
+            continue
+        code=str(item["code"]).strip()
+        if code in active:
+            slim.append(item)
+            continue
+        entry:dict[str,Any]={"code":code}
+        for k in ("category","cas"):
+            if item.get(k):entry[k]=item[k]
+        if item.get("name") and item["name"]!=code:
+            entry["name"]=item["name"]
+        if keep_apps and item.get("applications"):
+            apps=item["applications"]
+            if isinstance(apps,list):
+                apps="; ".join(str(x).strip() for x in apps[:4] if str(x).strip())
+            elif isinstance(apps,str) and len(apps)>80:
+                apps=apps[:80].rsplit(";",1)[0].strip()
+            if apps:entry["applications"]=apps
+        slim.append(entry)
+    out["seller_catalogue"]=slim
+
+
+def _dedup_correspondence_overlap(out:dict[str,Any])->None:
+    hc=out.get("historical_communication")
+    if not isinstance(hc,dict):
+        return
+    sent_rows=[x for x in (hc.get("sent_email") or []) if isinstance(x,dict)]
+    in_rows=[x for x in (hc.get("inbound_email") or []) if isinstance(x,dict)]
+    if not sent_rows and not in_rows:
+        return
+    known_bodies=set()
+    for row in sent_rows+in_rows:
+        norm=_normalized(row.get("body_text") or row.get("body") or "")
+        if len(norm)>=20:
+            known_bodies.add(norm)
+    rh=out.get("recent_history")
+    if isinstance(rh,list) and rh:
+        kept=[]
+        for ev in rh:
+            if not isinstance(ev,dict):continue
+            ch=str(ev.get("channel") or "email").lower()
+            norm=_normalized(ev.get("body") or ev.get("summary") or "")
+            if ch=="email" and (not norm or norm in known_bodies):
+                continue
+            kept.append(ev)
+        if kept:
+            out["recent_history"]=kept
+        else:
+            out.pop("recent_history",None)
+    fm=out.get("followup_memory")
+    if isinstance(fm,dict) and sent_rows:
+        fm_copy=dict(fm)
+        fo=fm_copy.get("first_outbound")
+        if isinstance(fo,dict):
+            norm_fo=_normalized(fo.get("body") or "")
+            if norm_fo and norm_fo in known_bodies:
+                fo_copy=dict(fo)
+                fo_copy.pop("body",None)
+                fo_copy["body_in_historical_communication"]=True
+                fm_copy["first_outbound"]=fo_copy
+        pa=fm_copy.get("previous_attempts")
+        if isinstance(pa,dict) and isinstance(pa.get("items"),list):
+            items=[]
+            for item in pa["items"]:
+                if not isinstance(item,dict):
+                    items.append(item)
+                    continue
+                excerpt=_normalized(item.get("body_excerpt") or "")
+                if excerpt and any(excerpt in b for b in known_bodies):
+                    it=dict(item)
+                    it.pop("body_excerpt",None)
+                    items.append(it)
+                else:
+                    items.append(item)
+            fm_copy["previous_attempts"]={**pa,"items":items}
+        out["followup_memory"]=fm_copy
+
+
 def merge_legacy(model_payload,legacy,*,lane):
     """Minimal compatibility bridge for existing Provider, any CRM lane.
 
@@ -317,4 +430,6 @@ def merge_legacy(model_payload,legacy,*,lane):
             out["unverified_recipient_hint"]["verified"]=False
     out["commercial_context_hash"]=model_payload["commercial_context_hash"]
     out["model_input_lane"]=lane
+    _dedup_correspondence_overlap(out)
+    _compact_merge_catalogue(out,lane=lane)
     return out
