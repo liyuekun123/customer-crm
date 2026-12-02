@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
-from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail
+from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr
 from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope
 
 @dataclass(frozen=True)
@@ -165,14 +165,14 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
                 "cwd":td,"enabledTools":[TOOL],"tools":{TOOL:{"eager":True,"background":"off"}},"timeoutSeconds":20}}}))
         (d/"hooks.json").write_text(json.dumps({"a06-gate":{"PreToolUse":[{"matcher":"*","hooks":[{
             "type":"command","command":shlex.join([sys.executable,"-B",str(script),"gate",str(scope_path),str(budget)]),"timeout":5}]}]}}))
-        settings={"permissions":{"deny":[x for x in DENY if x!="mcp(*)"] if scope["max_reads"] else list(DENY),
-            "allow":["mcp("+SERVER+"/"+TOOL+")"] if scope["max_reads"] else []}}
+        settings=session_settings(deny=[x for x in DENY if x!="mcp(*)"] if scope["max_reads"] else DENY,
+            allow=["mcp("+SERVER+"/"+TOOL+")"] if scope["max_reads"] else [])
         cmd=[str(exe),"--input-format","stream-json","--output-format","stream-json","--model",model,
              "--sandbox","--disable-slash-commands","--settings",json.dumps(settings),"--print-timeout",f"{timeout_seconds}s"]
-        with tempfile.TemporaryFile() as output:
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             try:
                 proc=subprocess.Popen(cmd,cwd=td,env=env,stdin=subprocess.PIPE,stdout=output,
-                    stderr=subprocess.DEVNULL,start_new_session=True)
+                    stderr=errors,start_new_session=True)
             except OSError:raise AgentError("research_start_failed",started=False) from None
             try:proc.communicate(payload,timeout=timeout_seconds+5)
             except (subprocess.TimeoutExpired,OSError):
@@ -180,6 +180,8 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
                 except ProcessLookupError:pass
                 proc.wait()
                 raise fail("research_process_incomplete") from None
+            failure=inspect_stderr(errors,proc.returncode)
+            if failure:raise fail(failure)
             output.seek(0,os.SEEK_END)
             if output.tell()>MAX_BYTES:raise fail("research_output_oversize")
             output.seek(0);stdout=output.read().decode("utf-8",errors="strict")

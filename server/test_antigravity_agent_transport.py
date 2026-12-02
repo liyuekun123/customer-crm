@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from antigravity_agent_transport import AgentError, MODELS, TASKS, parse_completed, run_assignment
+from antigravity_agent_transport import AgentError, MODELS, TASKS, parse_completed, run_assignment, structured_failure
 
 SCHEMA = {"type":"object","properties":{"answer":{"type":"string"}},
           "required":["answer"],"additionalProperties":False}
@@ -29,6 +29,14 @@ def envelope(**overrides):
 
 
 class TransportTests(unittest.TestCase):
+    def test_structured_failure_does_not_trust_model_text_or_timeout(self):
+        line='AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","message":"fixture"}'
+        self.assertEqual(structured_failure(line,3),"agent_upstream_resource_exhausted")
+        for text,code in ((line,0),(line,1),(line+"\n"+line,3),
+                          ("quota exhausted",3),('AGY_ERROR: {"status":"DEADLINE_EXCEEDED"}',3),
+                          ('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","status":"OK"}',3)):
+            self.assertIsNone(structured_failure(text,code))
+
     def test_success(self):
         result = parse_completed(envelope(), 0, SCHEMA, MODEL)
         self.assertEqual(result.result, {"answer":"fixture"})
@@ -96,7 +104,9 @@ assert a[a.index('--model')+1]=='gemini-4-neon-high'
 assert 'synthetic-marker' not in ' '.join(a)
 assert 'GOOGLE_API_KEY' not in os.environ and 'CRM_DB' not in os.environ
 assert pathlib.Path.cwd().name.startswith('lanjing-neon-agent-')
-d=json.loads(a[a.index('--settings')+1])['permissions']['deny']
+settings=json.loads(a[a.index('--settings')+1])
+assert settings['useG1Credits'] is False
+d=settings['permissions']['deny']
 assert all(x in d for x in ['command(*)','mcp(*)','read_file(*)','read_url(*)'])
 msg=json.loads(sys.stdin.read())
 assert msg['event']=='user' and 'synthetic-marker' in msg['message']['content']

@@ -129,6 +129,31 @@ class NativeAdmissionTests(unittest.TestCase):
                 with self.assertRaises(A.ProviderResultUncertain):self.run_task(other)
             run.assert_called_once()
 
+    def test_upstream_resource_refusal_waits_without_replaying_or_switching(self):
+        from antigravity_agent_transport import AgentError
+        with patch.object(T,"run_assignment",side_effect=AgentError("agent_upstream_resource_exhausted",started=True)) as run:
+            with self.assertRaises(A.ProviderResultUncertain):self.run_task()
+            with self.assertRaises(A.ProviderResultUncertain):self.run_task()
+            run.assert_called_once()
+        state=G.circuit_state(self.quota)
+        self.assertTrue(state["paused"])
+
+    def test_session_preview_is_receipt_bound_and_non_destructive(self):
+        import antigravity_session_maintenance as S
+        from dataclasses import replace
+        from pathlib import Path
+        cid="12345678-1234-1234-1234-123456789abc"
+        with patch.object(T,"run_assignment",return_value=replace(self.reply,conversation_id=cid)):
+            _,meta=self.run_task()
+        with patch.object(S,"_run",return_value=(0,"Would delete 1 conversation "+cid)) as cli:
+            out=S.preview(self.settings,meta["receipt_id"],executable=Path("/usr/bin/true"))
+            self.assertTrue(out["matched_exactly_one"])
+            self.assertTrue(out["dry_run_only"])
+            cli.assert_called_once_with(Path("/usr/bin/true"),["--dry-run",cid])
+            with self.assertRaises(A.ProviderResultUncertain):
+                S.preview(self.settings,"0"*20,executable=Path("/usr/bin/true"))
+            cli.assert_called_once()
+
     def test_started_timeout_and_bad_schema_never_replayed(self):
         with patch.object(T,"run_assignment",side_effect=T.AgentError("agent_timeout",started=True)) as run:
             for _ in range(2):

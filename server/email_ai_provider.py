@@ -1469,6 +1469,9 @@ def _test_antigravity_connectivity_admitted():
             "Synthetic connectivity acceptance only. No tools or file access. Set answer to MODEL_OK.",
             schema,executable=exe,model=model,timeout_seconds=55)
     except (transport.AgentError,OSError,ValueError) as exc:
+        if getattr(exc,"code",None)=="agent_upstream_resource_exhausted":
+            EFFICIENCY.trip(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE),
+                "quota exhausted: upstream resource refusal",reason="antigravity_upstream_resource_exhausted")
         return {"ok":False,"kind":"native_agent_error","model":model,
                 "message":getattr(exc,"code","agent_test_failed"),
                 "elapsed_seconds":round(time.monotonic()-started,2)}

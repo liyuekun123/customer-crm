@@ -16,6 +16,7 @@ from provider_profiles import TASK_GROUPS
 TASKS = frozenset(t for group in TASK_GROUPS.values() for t in group["tasks"])
 MODELS = frozenset("gemini-4-neon-" + e for e in ("low", "medium", "high", "xhigh"))
 MAX_BYTES = 8 * 1024 * 1024
+MAX_ERROR_BYTES = 65536
 USAGE = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")
 # A04 deliberately seals tools. A06 must prove research permissions and SSRF
 # protection separately before routing real customer tasks.
@@ -42,6 +43,44 @@ class AgentResult:
 
 def fail(code):
     return AgentError(code, started=True)
+
+
+def session_settings(*,deny=DENY,allow=()):
+    """Per-invocation subscription-only settings, never alter user settings."""
+    return {"useG1Credits":False,"permissions":{"deny":list(deny),"allow":list(allow)}}
+
+
+def structured_failure(stderr,exit_code):
+    """Classify only the CLI's structured nonzero failure, never model text.
+
+    RESOURCE_EXHAUSTED may be capacity or rate limit, not necessarily an
+    exhausted subscription. The request remains uncertain; no replay.
+    """
+    if exit_code!=3 or not isinstance(stderr,str) or len(stderr.encode("utf-8"))>MAX_ERROR_BYTES:
+        return None
+    rows=[line[len("AGY_ERROR:"):].strip() for line in stderr.splitlines() if line.startswith("AGY_ERROR:")]
+    if len(rows)!=1:return None
+    try:
+        row=strict_json(rows[0])
+    except (ProtocolError,ValueError,TypeError,RecursionError):
+        return None
+    if not isinstance(row,dict):return None
+    status=row.get("status")
+    if status=="RESOURCE_EXHAUSTED":
+        return "agent_upstream_resource_exhausted"
+    if status=="UNAUTHENTICATED":
+        return "agent_authentication_required"
+    if status=="PERMISSION_DENIED":
+        return "agent_permission_denied"
+    return None
+
+
+def inspect_stderr(stream,exit_code):
+    stream.seek(0,os.SEEK_END)
+    if stream.tell()>MAX_ERROR_BYTES:return None
+    stream.seek(0)
+    try:return structured_failure(stream.read().decode("utf-8",errors="strict"),exit_code)
+    except UnicodeError:return None
 
 
 def parse_completed(stdout, exit_code, schema, model):
@@ -150,12 +189,12 @@ def run_assignment(task, assignment, schema, *, executable,
         args = [str(exe), "--input-format", "stream-json", "--output-format", "stream-json",
                 "--model", model, "--json-schema", str(schema_path),
                 "--sandbox", "--disable-slash-commands", "--settings",
-                json.dumps({"permissions": {"deny": list(DENY)}}),
+                json.dumps(session_settings()),
                 "--print-timeout", f"{timeout_seconds}s"]
-        with tempfile.TemporaryFile() as output:
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             try:
                 proc = subprocess.Popen(args, cwd=td, env=env, stdin=subprocess.PIPE,
-                    stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
+                    stdout=output, stderr=errors, start_new_session=True)
             except OSError:
                 raise AgentError("agent_start_failed", started=False) from None
             try:
@@ -168,6 +207,8 @@ def run_assignment(task, assignment, schema, *, executable,
                 proc.wait()
                 raise fail("agent_process_timeout" if isinstance(exc, subprocess.TimeoutExpired)
                            else "agent_process_io") from None
+            failure=inspect_stderr(errors,proc.returncode)
+            if failure:raise fail(failure)
             output.seek(0, os.SEEK_END)
             if output.tell() > MAX_BYTES:
                 raise fail("agent_output_too_large")

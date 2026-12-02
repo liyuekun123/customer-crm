@@ -510,3 +510,54 @@ history source hash present. The new conversation's exact UUID matched
 one conversation in official CLI cleanup dry-run; no conversation deleted.
 The native production activation gate is still closed pending
 session-retention/isolation acceptance and reliable quota refusal handling.
+
+## Final acceptance: error handling, credit guard and session isolation
+
+Official references:
+https://antigravity.google/docs/settings
+https://antigravity.google/docs/changelog
+https://antigravity.google/docs/permissions
+https://antigravity.google/docs/subagents?tab=cli
+
+Both native transports pass useG1Credits=false as a per-invocation
+setting, not a change to the owner's global settings. Private bounded
+stderr handling recognizes a single structured nonzero AGY_ERROR with
+canonical status; raw stderr is not logged or returned. RESOURCE_EXHAUSTED
+places only Neon in a conservative resource wait, not a claim that Ultra
+subscription credits are exhausted. The started request remains uncertain,
+not automatically retried or switched. Generic timeouts, arbitrary prose
+and malformed or contradictory error envelopes do not trip the quota
+guard. Synthetic tests cover the structured error format; an actual
+upstream exhaustion response has NOT been observed.
+
+Live synthetic MCP canary: the normal workspace pre-tool gate intercepted
+one unauthorized tool attempt (ACTIVE -> ERROR); the canary did not write
+its own harmless marker. A separate deliberately failing hook fixture,
+with the explicit CLI deny rule mcp(fixture_canary/*), also blocked the
+canary (ACTIVE -> ERROR), with no marker. This proves two specific
+denial paths, NOT that all inherited global MCP tools are isolated.
+
+Official custom primary Agent allowlist trial using search_web and the
+workspace reader FAILED on installed agy: exit 3/ERROR, 60 exposed tools,
+the workspace reader was not present, no tool execution or original read.
+Do not treat the documented custom agent tool list as a proven primary
+Agent allowlist in this installed version. The production gate remains
+closed until inherited MCP/delegation and hook-failure isolation are
+independently verified using a supported restriction. No permissions
+bypassed, no global configuration modified, no customer data used.
+
+Receipt-bound session preview now verifies a completed native receipt,
+checksum, model and exact UUID, and calls only official clean --dry-run
+with that exact ID under the native execution lock. No arbitrary session
+ID or global age-based deletion is accepted. Retention/deletion remains
+an explicit operator policy, no automatic deletion has been enabled.
+Live synthetic relevance judgment passed in 13.971912s with credits
+disabled in the invocation, and its own completed receipt matched one
+conversation in the CLI cleanup preview. No session was deleted.
+
+329 backend and 4 frontend tests passed. No production configuration,
+customer records, database structure, PostgreSQL migration, or service
+restart. Remaining release decision: actual global tool isolation,
+bounded additional-host discovery, observed native quota error contract,
+retention policy and remaining live business acceptance. Keep manual-only
+selection; do not bypass the release gate or silently downgrade research.
