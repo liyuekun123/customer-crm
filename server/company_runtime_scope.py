@@ -41,6 +41,14 @@ def selected_db() -> Path:
 
 def assert_scoped_runtime() -> None:
     """Fail startup before accepting requests on a mismatched company/database."""
+    from database_engine_config import selected_engine
+    engine = selected_engine()
+    if engine == "postgresql":
+        from postgres_config import postgres_config
+        postgres_config(require=True)
+        if active_company() == "LANJING" and not _ARCHIVE_LOCK.is_file():
+            raise RuntimeError("Luoke immutable archive marker missing - refuse new-company startup")
+        return
     from database_engine_config import require_legacy_sqlite
     require_legacy_sqlite()
     active = active_company()
@@ -63,11 +71,36 @@ def cutover_safe_mode() -> bool:
 
 def outbound_transport_ready() -> bool:
     """Necessary, not sufficient: the transport itself verifies sender identity."""
+    from database_engine_config import selected_engine
+    try:
+        engine = selected_engine()
+    except RuntimeError:
+        return False
+    if active_company() != "LANJING" or cutover_safe_mode():
+        return False
+    if engine == "postgresql":
+        try:
+            from postgres_config import postgres_config
+            if postgres_config(require=False) is None:
+                return False
+            from database_access import read_snapshot
+            from database_runtime_factory import open_pg_connection
+            conn = open_pg_connection()
+            try:
+                with read_snapshot(conn):
+                    item = conn.execute(
+                        "SELECT sender_email,email_authenticated,outbound_enabled "
+                        "FROM lanjing_company_configuration WHERE company_id='LANJING'"
+                    ).fetchone()
+                return bool(item and item[0] == "alex@lanjingchemical.com"
+                            and item[1] == 1 and item[2] == 1)
+            finally:
+                conn.close()
+        except Exception:
+            return False
     from database_engine_config import require_legacy_sqlite
     try:require_legacy_sqlite()
     except RuntimeError:return False
-    if active_company() != "LANJING" or cutover_safe_mode():
-        return False
     try:
         conn = SQLITE.read_only(LANJING_DB, timeout=5)
         try:
@@ -84,9 +117,22 @@ def outbound_transport_ready() -> bool:
 
 def whatsapp_transport_ready() -> bool:
     """WhatsApp commissioning is independent of Email authentication."""
-    from database_engine_config import require_legacy_sqlite
-    try:require_legacy_sqlite()
-    except RuntimeError:return False
+    from database_engine_config import selected_engine
+    try:
+        engine = selected_engine()
+    except RuntimeError:
+        return False
+    if engine == "postgresql":
+        try:
+            from postgres_config import postgres_config
+            if postgres_config(require=False) is None:
+                return False
+        except Exception:
+            return False
+    else:
+        from database_engine_config import require_legacy_sqlite
+        try:require_legacy_sqlite()
+        except RuntimeError:return False
     from urllib.parse import urlparse
     endpoint = urlparse(str(os.environ.get("WA_SCHEDULER_URL") or ""))
     return bool(

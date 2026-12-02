@@ -58,11 +58,20 @@ def _policy_revision():
 
 
 def _prior_replacement(conn, old_id):
+    from database_access import sql_for
     try:
         row=conn.execute(
-            """SELECT id,status FROM email_outbox
-               WHERE json_extract(ai_metadata_json,'$.review_rewrite.source_email_id')=?
-               ORDER BY created_at DESC,id DESC LIMIT 1""",(old_id,)).fetchone()
+            sql_for(
+                conn,
+                sqlite="""SELECT id,status FROM email_outbox
+                   WHERE json_extract(ai_metadata_json,'$.review_rewrite.source_email_id')=?
+                   ORDER BY created_at DESC,id DESC LIMIT 1""",
+                pg="""SELECT id,status FROM email_outbox
+                   WHERE CASE WHEN pg_input_is_valid(ai_metadata_json,'jsonb')
+                         THEN ai_metadata_json::jsonb->'review_rewrite'->>'source_email_id'
+                         END=%s
+                   ORDER BY created_at DESC,id DESC LIMIT 1""",
+            ),(old_id,)).fetchone()
         return _dict(row)
     except Exception:
         return None

@@ -109,9 +109,11 @@ def init_db(conn: sqlite3.Connection | None = None, *, _force_sqlite_reference: 
                     raise RuntimeError(
                         f"PostgreSQL schema {schema!r} is not initialized"
                     )
+            import multi_sales_identity as MULTI_SALES
             from prospect_discovery_seed import seed_mvp_products, sync_catalog_products
             from prospect_discovery_settings import seed_defaults
             with DB_ACCESS.begin_write(conn):
+                MULTI_SALES.seed_bootstrap(conn)
                 seed_mvp_products(conn, now_str())
                 sync_catalog_products(conn, now_str())
                 seed_defaults(conn, now_str())

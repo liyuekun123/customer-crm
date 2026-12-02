@@ -141,6 +141,12 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
             account_scope_args = (MULTI_ID.ALEX_ID,)
         conn = get_conn()
         try:
+            from database_access import sql_for
+            due_expr = sql_for(
+                conn,
+                sqlite="datetime(a.next_retry_at)<=datetime('now','localtime')",
+                pg="CAST(a.next_retry_at AS timestamp)<=now() AT TIME ZONE 'Asia/Shanghai'",
+            )
             rows = [
                 dict(r) for r in conn.execute(
                     f"""SELECT i.id
@@ -159,7 +165,7 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
                              AND COALESCE(a.failure_count,0) < ?
                              AND (
                                a.next_retry_at IS NULL
-                               OR datetime(a.next_retry_at)<=datetime('now','localtime')
+                               OR {due_expr}
                              )
                            )
                          )
@@ -173,7 +179,7 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
                                OR (newer.channel='web_form' AND newer.event_type='询价')
                              )
                              AND newer.id<>i.event_id
-                             AND IFNULL(newer.occurred_at_bj,'')>
+                             AND COALESCE(newer.occurred_at_bj,'')>
                                  COALESCE(i.received_at_bj,i.created_at,'')
                          )
                        {account_scope_sql}
@@ -399,9 +405,20 @@ def status(*, recent_limit: int = 40) -> dict[str, Any]:
                 "SELECT status,COUNT(*) n FROM email_reply_analysis GROUP BY status"
             )
         }
+        from database_access import sql_for
+        due_expr = sql_for(
+            conn,
+            sqlite="datetime(a.next_retry_at)<=datetime('now','localtime')",
+            pg="CAST(a.next_retry_at AS timestamp)<=now() AT TIME ZONE 'Asia/Shanghai'",
+        )
+        deferred_expr = sql_for(
+            conn,
+            sqlite="datetime(next_retry_at)>datetime('now','localtime')",
+            pg="CAST(next_retry_at AS timestamp)>now() AT TIME ZONE 'Asia/Shanghai'",
+        )
         pending = [
             dict(r) for r in conn.execute(
-                """SELECT i.id inbound_id,i.received_at_bj,i.from_name,i.from_addr,i.subject,i.body_text,
+                f"""SELECT i.id inbound_id,i.received_at_bj,i.from_name,i.from_addr,i.subject,i.body_text,
                           i.customer_id,c.name customer_name
                    FROM email_inbound i
                    JOIN customers c ON c.id=i.customer_id
@@ -417,7 +434,7 @@ def status(*, recent_limit: int = 40) -> dict[str, Any]:
                          AND COALESCE(a.failure_count,0) < ?
                          AND (
                            a.next_retry_at IS NULL
-                           OR datetime(a.next_retry_at)<=datetime('now','localtime')
+                           OR {due_expr}
                          )
                        )
                      )
@@ -431,7 +448,7 @@ def status(*, recent_limit: int = 40) -> dict[str, Any]:
                            OR (newer.channel='web_form' AND newer.event_type='询价')
                          )
                          AND newer.id<>i.event_id
-                         AND IFNULL(newer.occurred_at_bj,'')>
+                         AND COALESCE(newer.occurred_at_bj,'')>
                              COALESCE(i.received_at_bj,i.created_at,'')
                      )
                    ORDER BY COALESCE(i.received_at_bj,i.created_at) DESC,i.id DESC
@@ -483,11 +500,11 @@ def status(*, recent_limit: int = 40) -> dict[str, Any]:
             "opportunity_handoff": AIS.OHS.status(),
             "pending": pending, "recent": recent,
             "retry_deferred": conn.execute(
-                """SELECT COUNT(*) FROM email_reply_analysis
+                f"""SELECT COUNT(*) FROM email_reply_analysis
                    WHERE status='failed'
                      AND COALESCE(failure_count,0) < ?
                      AND next_retry_at IS NOT NULL
-                     AND datetime(next_retry_at)>datetime('now','localtime')""",
+                     AND {deferred_expr}""",
                 (_MAX_FAILED_ATTEMPTS,),
             ).fetchone()[0],
             "retry_exhausted": conn.execute(

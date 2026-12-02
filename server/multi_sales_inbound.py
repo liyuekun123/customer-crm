@@ -152,19 +152,32 @@ def mark_processed(conn: sqlite3.Connection, *, account_id: str,
     if int(uid) < previous:
         raise InboundIdentityError("Cannot rewind mailbox cursor")
     cur = conn.execute(
-        """INSERT OR IGNORE INTO email_account_message_receipts(
+        """INSERT INTO email_account_message_receipts(
            account_id,stream,folder,uidvalidity,uid,event_id)
-           VALUES(?,?,?,?,?,?)""",(*key,generation,int(uid),event_id),
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(account_id,stream,folder,uidvalidity,uid) DO NOTHING""",
+        (*key,generation,int(uid),event_id),
     )
     from db import now_str
+    import database_access as DB_ACCESS
     conn.execute(
-        """INSERT INTO email_account_sync_cursors(
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""INSERT INTO email_account_sync_cursors(
            account_id,stream,folder,uidvalidity,last_uid,last_sync_at,updated_at)
            VALUES(?,?,?,?,?,?,?)
            ON CONFLICT(account_id,stream,folder) DO UPDATE SET
              uidvalidity=excluded.uidvalidity,
              last_uid=MAX(email_account_sync_cursors.last_uid,excluded.last_uid),
              last_sync_at=excluded.last_sync_at,updated_at=excluded.updated_at""",
+            pg="""INSERT INTO email_account_sync_cursors(
+           account_id,stream,folder,uidvalidity,last_uid,last_sync_at,updated_at)
+           VALUES(?,?,?,?,?,?,?)
+           ON CONFLICT(account_id,stream,folder) DO UPDATE SET
+             uidvalidity=excluded.uidvalidity,
+             last_uid=GREATEST(email_account_sync_cursors.last_uid,excluded.last_uid),
+             last_sync_at=excluded.last_sync_at,updated_at=excluded.updated_at""",
+        ),
         (*key,generation,int(uid),now_str(),now_str()),
     )
     return bool(cur.rowcount)

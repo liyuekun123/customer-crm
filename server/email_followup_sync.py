@@ -36,43 +36,76 @@ def _decode_rows(rows):
 
 def due_candidates(conn, limit: int = 100, *,
                    owner_user_id: str | None = None) -> list[dict[str, Any]]:
+    from database_access import sql_for
     now = now_str()
-    scope = """ AND c.owner_user_id=?
-               AND (t.assigned_user_id IS NULL OR t.assigned_user_id=?)""" if owner_user_id else ""
+    scope = sql_for(
+        conn,
+        sqlite=" AND c.owner_user_id=? AND (t.assigned_user_id IS NULL OR t.assigned_user_id=?)",
+        pg=" AND c.owner_user_id=%s AND (t.assigned_user_id IS NULL OR t.assigned_user_id=%s)",
+    ) if owner_user_id else ""
     args = ((owner_user_id,owner_user_id) if owner_user_id else ())
     import dispatch_dependency_state as DEP
     cap=max(1,min(int(limit),300))
+    sql = sql_for(
+        conn,
+        sqlite="""SELECT t.id task_id,t.customer_id,t.action,t.due_date,t.kind,t.priority,t.note,t.is_send,
+                  c.name customer_name,c.country,c.status customer_status,
+                  g.status generation_status,g.block_reason,g.outbox_id
+           FROM tasks t
+           JOIN customers c ON c.id=t.customer_id
+           LEFT JOIN email_followup_generation g ON g.task_id=t.id
+           WHERE t.status='open' AND t.is_send=1
+             AND t.kind IN ('action','follow_up')
+             AND length(COALESCE(t.due_date,''))>=16
+             AND (substr(t.due_date,12,5)<>'00:00'
+               OR (t.task_type='no_reply_followup'
+                 AND t.trigger_type='no_reply_at'
+                 AND substr(COALESCE(t.trigger_at,''),1,16)=substr(t.due_date,1,16)
+                 AND instr(COALESCE(t.note,''),
+                      '【系统节奏任务 customer-cadence-v2】')>0))
+             AND t.due_date<=?
+             AND COALESCE(t.processing_state,'idle') NOT IN ('needs_human','loop_frozen','claimed','awaiting_approval')
+             AND (t.next_worker_at IS NULL OR t.next_worker_at='' OR t.next_worker_at<=?)
+             AND NOT EXISTS(SELECT 1 FROM email_outbox eo WHERE eo.task_id=t.id AND eo.customer_id=t.customer_id
+                AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending','failed','missed')
+                AND eo.approval_status IN ('awaiting_approval','approved'))
+             AND COALESCE(g.status,'')<>'needs_review'
+             AND NOT (COALESCE(g.status,'')='failed'
+               AND CASE WHEN json_valid(g.provider_payload_json)
+                   THEN json_extract(g.provider_payload_json,'$._followup_copy_repair') IS NOT NULL
+                   ELSE 0 END)
+           """+scope+""" ORDER BY t.due_date,t.id LIMIT ?""",
+        pg="""SELECT t.id task_id,t.customer_id,t.action,t.due_date,t.kind,t.priority,t.note,t.is_send,
+                  c.name customer_name,c.country,c.status customer_status,
+                  g.status generation_status,g.block_reason,g.outbox_id
+           FROM tasks t
+           JOIN customers c ON c.id=t.customer_id
+           LEFT JOIN email_followup_generation g ON g.task_id=t.id
+           WHERE t.status='open' AND t.is_send=1
+             AND t.kind IN ('action','follow_up')
+             AND length(COALESCE(t.due_date,''))>=16
+             AND (substr(t.due_date,12,5)<>'00:00'
+               OR (t.task_type='no_reply_followup'
+                 AND t.trigger_type='no_reply_at'
+                 AND substr(COALESCE(t.trigger_at,''),1,16)=substr(t.due_date,1,16)
+                 AND pg_catalog.strpos(COALESCE(t.note,''),
+                      '【系统节奏任务 customer-cadence-v2】')>0))
+             AND t.due_date<=%s
+             AND COALESCE(t.processing_state,'idle') NOT IN ('needs_human','loop_frozen','claimed','awaiting_approval')
+             AND (t.next_worker_at IS NULL OR t.next_worker_at='' OR t.next_worker_at<=%s)
+             AND NOT EXISTS(SELECT 1 FROM email_outbox eo WHERE eo.task_id=t.id AND eo.customer_id=t.customer_id
+                AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending','failed','missed')
+                AND eo.approval_status IN ('awaiting_approval','approved'))
+             AND COALESCE(g.status,'')<>'needs_review'
+             AND NOT (COALESCE(g.status,'')='failed'
+               AND CASE WHEN pg_input_is_valid(g.provider_payload_json,'jsonb')
+                   THEN (g.provider_payload_json::jsonb->'_followup_copy_repair') IS NOT NULL
+                        AND jsonb_typeof(g.provider_payload_json::jsonb->'_followup_copy_repair')<>'null'
+                   ELSE false END)
+           """+scope+""" ORDER BY t.due_date,t.id LIMIT %s""",
+    )
     candidates=[
-        dict(r) for r in conn.execute(
-            """SELECT t.id task_id,t.customer_id,t.action,t.due_date,t.kind,t.priority,t.note,t.is_send,
-                      c.name customer_name,c.country,c.status customer_status,
-                      g.status generation_status,g.block_reason,g.outbox_id
-               FROM tasks t
-               JOIN customers c ON c.id=t.customer_id
-               LEFT JOIN email_followup_generation g ON g.task_id=t.id
-               WHERE t.status='open' AND t.is_send=1
-                 AND t.kind IN ('action','follow_up')
-                 AND length(IFNULL(t.due_date,''))>=16
-                 AND (substr(t.due_date,12,5)<>'00:00'
-                   OR (t.task_type='no_reply_followup'
-                     AND t.trigger_type='no_reply_at'
-                     AND substr(IFNULL(t.trigger_at,''),1,16)=substr(t.due_date,1,16)
-                     AND instr(IFNULL(t.note,''),
-                          '【系统节奏任务 customer-cadence-v2】')>0))
-                 AND t.due_date<=?
-                 AND COALESCE(t.processing_state,'idle') NOT IN ('needs_human','loop_frozen','claimed','awaiting_approval')
-                 AND (t.next_worker_at IS NULL OR t.next_worker_at='' OR t.next_worker_at<=?)
-                 AND NOT EXISTS(SELECT 1 FROM email_outbox eo WHERE eo.task_id=t.id AND eo.customer_id=t.customer_id
-                    AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending','failed','missed')
-                    AND eo.approval_status IN ('awaiting_approval','approved'))
-                 AND COALESCE(g.status,'')<>'needs_review'
-                 AND NOT (COALESCE(g.status,'')='failed'
-                   AND CASE WHEN json_valid(g.provider_payload_json)
-                       THEN json_extract(g.provider_payload_json,'$._followup_copy_repair') IS NOT NULL
-                       ELSE 0 END)
-               """+scope+""" ORDER BY t.due_date,t.id LIMIT ?""",
-            (now,now,*args,300),
-        )
+        dict(r) for r in conn.execute(sql,(now,now,*args,300))
     ]
     return [x for x in candidates if not DEP.followup_wait(conn,x)][:cap]
 

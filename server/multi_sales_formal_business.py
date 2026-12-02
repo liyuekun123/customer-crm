@@ -126,8 +126,8 @@ def issue_agent_token(database:Path,uid:str,payload:INTAKE.TokenInput):
             raise HTTPException(422,"Token 名称或权限不合法")
         if not 1<=payload.valid_days<=365:
             raise HTTPException(422,"Token 有效期不合法")
-        table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_integration_tokens'").fetchone()
-        if not table:
+        from database_access import table_exists
+        if not table_exists(conn,"crm_integration_tokens"):
             raise HTTPException(503,"客户接入 Token 表尚未初始化")
         raw="ljint_"+secrets.token_urlsafe(36)
         tid="tok_"+secrets.token_hex(10)

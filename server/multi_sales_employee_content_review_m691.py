@@ -46,8 +46,8 @@ class ContentReviewIn(BaseModel):
 
 
 def _stored(conn,email_id):
-    if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-        AND name='personal_email_content_reviews'""").fetchone():
+    from database_access import table_exists
+    if not table_exists(conn,"personal_email_content_reviews"):
         return None
     row=conn.execute(
         "SELECT * FROM personal_email_content_reviews WHERE email_id=?",

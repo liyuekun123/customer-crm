@@ -144,7 +144,7 @@ def _may_stop_customer_for_invalid_contact(conn, rec: dict) -> bool:
         ("SELECT 1 FROM tasks WHERE customer_id=? AND status='open' LIMIT 1",
          (rec["customer_id"],)),
         ("""SELECT 1 FROM events WHERE customer_id=? AND direction='in'
-            AND IFNULL(bounce_addr,'')='' LIMIT 1""",(rec["customer_id"],)),
+            AND COALESCE(bounce_addr,'')='' LIMIT 1""",(rec["customer_id"],)),
         ("""SELECT 1 FROM contacts WHERE customer_id=?
             AND verify_result='通过' AND is_do_not_send=0
             AND email IS NOT NULL AND email<>'' LIMIT 1""",(rec["customer_id"],)),
@@ -661,12 +661,21 @@ def seed(conn) -> dict:
         # capacity or routing errors. No automatic resend is authorized.
         state = ("delivery_diagnosis_required" if failure_class in NON_ADDRESS_FAILURES
                  else "exhausted" if total >= MAX_ATTEMPTS else "queued")
+        from database_access import sql_for
         when = now_str()
         conn.execute(
-            """INSERT OR IGNORE INTO email_bounce_contact_recovery
-               (id,bounce_id,customer_id,old_outbox_id,old_email,state,
-                attempts,max_attempts,next_attempt_at,evidence_json,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO email_bounce_contact_recovery
+                   (id,bounce_id,customer_id,old_outbox_id,old_email,state,
+                    attempts,max_attempts,next_attempt_at,evidence_json,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                pg="""INSERT INTO email_bounce_contact_recovery
+                   (id,bounce_id,customer_id,old_outbox_id,old_email,state,
+                    attempts,max_attempts,next_attempt_at,evidence_json,created_at,updated_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT DO NOTHING""",
+            ),
             ("BCR-" + b["id"][4:], b["id"], b["customer_id"], b["outbox_id"],
              str(b["recipient"] or "").lower(), state, 0, MAX_ATTEMPTS,
              when if state == "queued" else None,
@@ -740,7 +749,7 @@ def _eligible_customer(conn, record: dict) -> tuple[dict | None, str | None]:
         return None, "original_not_confirmed_sent"
     if conn.execute(
         """SELECT 1 FROM email_outbox WHERE customer_id=? AND id<>?
-           AND IFNULL(created_at,'')>=IFNULL(?,'')
+           AND COALESCE(created_at,'')>=COALESCE(?,'')
            AND status IN ('sent','sent_archive_failed','scheduled','sending',
                           'approved','awaiting_approval','draft') LIMIT 1""",
         (record["customer_id"], record["old_outbox_id"], original["created_at"]),
@@ -749,7 +758,7 @@ def _eligible_customer(conn, record: dict) -> tuple[dict | None, str | None]:
     # Never send another cold development email after an actual human reply.
     if conn.execute(
         """SELECT 1 FROM events WHERE customer_id=? AND direction='in'
-           AND channel='email' AND IFNULL(bounce_addr,'')='' LIMIT 1""",
+           AND channel='email' AND COALESCE(bounce_addr,'')='' LIMIT 1""",
         (record["customer_id"],),
     ).fetchone():
         return None, "customer_already_replied"
@@ -1158,7 +1167,7 @@ def summary(conn, limit: int = 30) -> dict:
                WHERE k.customer_id=? AND k.verify_result='通过'
                  AND k.is_do_not_send=0 AND k.email IS NOT NULL
                  AND lower(k.email)<>lower(?)
-                 AND IFNULL(k.email_status,'')<>'bounce'
+                 AND COALESCE(k.email_status,'')<>'bounce'
                  AND NOT EXISTS(SELECT 1 FROM email_bounces b
                    WHERE b.customer_id=k.customer_id
                      AND lower(b.recipient)=lower(k.email))""",

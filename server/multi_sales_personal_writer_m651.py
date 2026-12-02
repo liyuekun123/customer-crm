@@ -35,9 +35,8 @@ def _intent(conn,email_id):
 
 
 def _immediate_intent(conn,email_id):
-    table=conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-          AND name='personal_email_immediate_intents'""").fetchone()
-    return bool(table and conn.execute(
+    from database_access import table_exists
+    return bool(table_exists(conn,"personal_email_immediate_intents") and conn.execute(
         "SELECT 1 FROM personal_email_immediate_intents WHERE email_id=?",
         (email_id,)).fetchone())
 

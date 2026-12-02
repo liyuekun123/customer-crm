@@ -222,10 +222,18 @@ def _resolve_sync_error() -> None:
 
 
 def _ensure_state(conn) -> dict[str, Any]:
+    from database_access import sql_for
     conn.execute(
-        """INSERT OR IGNORE INTO email_sync_state
-           (scope,folder,uidvalidity,last_uid,last_sync_at,last_error,updated_at)
-           VALUES (?,?,NULL,0,NULL,NULL,?)""",
+        sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO email_sync_state
+               (scope,folder,uidvalidity,last_uid,last_sync_at,last_error,updated_at)
+               VALUES (?,?,NULL,0,NULL,NULL,?)""",
+            pg="""INSERT INTO email_sync_state
+               (scope,folder,uidvalidity,last_uid,last_sync_at,last_error,updated_at)
+               VALUES (%s,%s,NULL,0,NULL,NULL,%s)
+               ON CONFLICT (scope) DO NOTHING""",
+        ),
         (_SCOPE, _FOLDER, now_str()),
     )
     return dict(conn.execute(

@@ -3,6 +3,7 @@
 SQLite is the only production entry. PG callers must explicitly supply a
 repository on an authenticated rehearsal transaction. No generic translation.
 """
+import database_access as DB_ACCESS
 from fastapi import HTTPException
 from db import IdGen, now_str
 import services as AUDIT
@@ -18,7 +19,8 @@ ASCII_SORT="translate(c.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrs
 
 
 class BusinessRepository:
-    def __init__(self,conn,*,dialect="sqlite"):
+    def __init__(self,conn,*,dialect=None):
+        if dialect is None:dialect=DB_ACCESS.db_dialect(conn)
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")
         self.conn=conn
         self.dialect=dialect
@@ -31,7 +33,7 @@ class BusinessRepository:
         return self.conn.execute(sqlite_sql if self.dialect=="sqlite" else pg_sql,args)
 
     def actor(self,uid,*,write=False):
-        if self.dialect=="postgresql":
+        if self.dialect=="postgresql" and not getattr(self.conn,"_is_pg_compat",False):
             if self.conn.execute("SELECT session_user::text").fetchone()[0]!=uid:
                 raise HTTPException(403,"Employee identity does not match authenticated database login")
         row=self._query("SELECT id,username,display_name,role,status FROM crm_users WHERE id=?",

@@ -19,7 +19,8 @@ class AssignmentError(RuntimeError):
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    from database_access import table_columns
+    return table_columns(conn, table)
 
 
 def _add_fields(conn: sqlite3.Connection, table: str, fields: tuple[tuple[str, str], ...]) -> None:
@@ -31,8 +32,77 @@ def _add_fields(conn: sqlite3.Connection, table: str, fields: tuple[tuple[str, s
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {field} {ddl}")
 
 
+def seed_bootstrap(conn) -> None:
+    """Idempotent Alex baseline user/channel/preference seed (SQLite and PG)."""
+    from database_access import sql_for
+    conn.execute(
+        sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO crm_users(id,username,display_name,role,status)
+                    VALUES(?, 'alexli', 'Alex Li', 'admin', 'active')""",
+            pg="""INSERT INTO crm_users(id,username,display_name,role,status)
+                    VALUES(%s, 'alexli', 'Alex Li', 'admin', 'active')
+                    ON CONFLICT (id) DO NOTHING""",
+        ),
+        (ALEX_ID,),
+    )
+    conn.execute(
+        sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO channel_accounts(
+        id,company_id,channel,address_normalized,display_name,verification_status,enabled)
+        VALUES(?, 'LANJING','email','alex@lanjingchemical.com','Alex Li','legacy_unverified',0)""",
+            pg="""INSERT INTO channel_accounts(
+        id,company_id,channel,address_normalized,display_name,verification_status,enabled)
+        VALUES(%s, 'LANJING','email','alex@lanjingchemical.com','Alex Li','legacy_unverified',0)
+        ON CONFLICT (id) DO NOTHING""",
+        ),
+        (ALEX_EMAIL_ACCOUNT_ID,),
+    )
+    conn.execute(
+        sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO channel_accounts(
+        id,company_id,channel,address_normalized,display_name,verification_status,enabled)
+        VALUES(?, 'LANJING','whatsapp','+8613153268158','Alex Li','legacy_user_asserted',0)""",
+            pg="""INSERT INTO channel_accounts(
+        id,company_id,channel,address_normalized,display_name,verification_status,enabled)
+        VALUES(%s, 'LANJING','whatsapp','+8613153268158','Alex Li','legacy_user_asserted',0)
+        ON CONFLICT (id) DO NOTHING""",
+        ),
+        (ALEX_WA_ACCOUNT_ID,),
+    )
+    for account_id in (ALEX_EMAIL_ACCOUNT_ID, ALEX_WA_ACCOUNT_ID):
+        conn.execute(
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO user_channel_bindings(user_id,account_id,permission,is_default)
+                        VALUES(?,?,'owner',1)""",
+                pg="""INSERT INTO user_channel_bindings(user_id,account_id,permission,is_default)
+                        VALUES(%s,%s,'owner',1)
+                        ON CONFLICT DO NOTHING""",
+            ),
+            (ALEX_ID, account_id),
+        )
+    conn.execute(
+        sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO crm_user_preferences(
+        user_id,default_email_account_id,default_wa_account_id) VALUES(?,?,?)""",
+            pg="""INSERT INTO crm_user_preferences(
+        user_id,default_email_account_id,default_wa_account_id) VALUES(%s,%s,%s)
+        ON CONFLICT (user_id) DO NOTHING""",
+        ),
+        (ALEX_ID, ALEX_EMAIL_ACCOUNT_ID, ALEX_WA_ACCOUNT_ID),
+    )
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Only additive DDL and non-secret Alex bootstrap; safe to rerun."""
+    from database_access import db_dialect
+    if db_dialect(conn) == "postgresql":
+        seed_bootstrap(conn)
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS crm_users(
         id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
         display_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','sales')),
@@ -301,27 +371,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
                     ON web_push_subscriptions(user_id,enabled)""")
     _add_fields(conn, "email_inbound", (("mailbox_account_id", "TEXT REFERENCES channel_accounts(id)"),))
     _add_fields(conn, "whatsapp_inbound", (("wa_account_id", "TEXT REFERENCES channel_accounts(id)"),))
-    conn.execute("""INSERT OR IGNORE INTO crm_users(id,username,display_name,role,status)
-                    VALUES(?, 'alexli', 'Alex Li', 'admin', 'active')""", (ALEX_ID,))
-    conn.execute("""INSERT OR IGNORE INTO channel_accounts(
-        id,company_id,channel,address_normalized,display_name,verification_status,enabled)
-        VALUES(?, 'LANJING','email','alex@lanjingchemical.com','Alex Li','legacy_unverified',0)""",
-        (ALEX_EMAIL_ACCOUNT_ID,))
-    conn.execute("""INSERT OR IGNORE INTO channel_accounts(
-        id,company_id,channel,address_normalized,display_name,verification_status,enabled)
-        VALUES(?, 'LANJING','whatsapp','+8613153268158','Alex Li','legacy_user_asserted',0)""",
-        (ALEX_WA_ACCOUNT_ID,))
-    for account_id in (ALEX_EMAIL_ACCOUNT_ID, ALEX_WA_ACCOUNT_ID):
-        conn.execute("""INSERT OR IGNORE INTO user_channel_bindings(user_id,account_id,permission,is_default)
-                        VALUES(?,?,'owner',1)""", (ALEX_ID, account_id))
-    conn.execute("""INSERT OR IGNORE INTO crm_user_preferences(
-        user_id,default_email_account_id,default_wa_account_id) VALUES(?,?,?)""",
-        (ALEX_ID, ALEX_EMAIL_ACCOUNT_ID, ALEX_WA_ACCOUNT_ID))
+    seed_bootstrap(conn)
 
 
 def _active_user(conn: sqlite3.Connection, user_id: str, *, repository=None) -> None:
     from prospect_promotion_repository import PromotionRepository
-    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    repo=repository or PromotionRepository(conn)
     row = repo._lookup('owner_status',*(user_id,)).fetchone()
     if row is None or row[0] != "active":
         raise AssignmentError("Sales user is missing or suspended")
@@ -469,10 +524,22 @@ def backfill_legacy_alex(conn: sqlite3.Connection) -> dict:
         conn.execute("UPDATE whatsapp_outbox SET sales_owner_user_id=? WHERE sales_owner_user_id IS NULL",(ALEX_ID,))
         conn.execute("UPDATE whatsapp_outbox SET wa_account_id=? WHERE wa_account_id IS NULL",
                      (ALEX_WA_ACCOUNT_ID,))
-        conn.execute("""INSERT OR IGNORE INTO activity_attribution(
-            event_id,sales_owner_user_id,channel_account_id,attribution_method,execution_actor)
-            SELECT id,?,CASE WHEN channel='whatsapp' THEN ? ELSE NULL END,
-            'legacy_default','legacy_event' FROM events""",(ALEX_ID,ALEX_WA_ACCOUNT_ID))
+        from database_access import sql_for
+        conn.execute(
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO activity_attribution(
+                    event_id,sales_owner_user_id,channel_account_id,attribution_method,execution_actor)
+                    SELECT id,?,CASE WHEN channel='whatsapp' THEN ? ELSE NULL END,
+                    'legacy_default','legacy_event' FROM events""",
+                pg="""INSERT INTO activity_attribution(
+                    event_id,sales_owner_user_id,channel_account_id,attribution_method,execution_actor)
+                    SELECT id,%s,CASE WHEN channel='whatsapp' THEN %s ELSE NULL END,
+                    'legacy_default','legacy_event' FROM events
+                    ON CONFLICT (event_id) DO NOTHING""",
+            ),
+            (ALEX_ID,ALEX_WA_ACCOUNT_ID),
+        )
         n_events=conn.execute("SELECT COUNT(*) FROM activity_attribution").fetchone()[0]
         conn.execute("""INSERT INTO crm_identity_migrations(migration_id,customer_count,event_count)
                         VALUES(?,?,?)""",(LEGACY_BACKFILL_ID,count,n_events))

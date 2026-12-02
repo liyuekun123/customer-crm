@@ -251,7 +251,7 @@ def _recent_history(
     rows = conn.execute(
         f"""SELECT e.id,e.channel,e.direction,e.event_type,e.occurred_at_bj,e.subject,
                    e.summary,e.body,e.related_products,e.outcome
-            FROM events e WHERE e.customer_id=? AND e.id<>IFNULL(?, '')
+            FROM events e WHERE e.customer_id=? AND e.id<>COALESCE(?, '')
             {scope}
             ORDER BY e.occurred_at_bj DESC,e.id DESC""",
         params,
@@ -294,7 +294,7 @@ def _thread_context(conn, inbound: dict[str, Any]) -> dict[str, Any]:
         rows = conn.execute(
             f"""SELECT e.id,e.direction,e.event_type,e.occurred_at_bj,e.subject,
                        e.summary,e.body,e.related_products,e.outcome,e.message_id
-                FROM events e WHERE e.customer_id=? AND e.id<>IFNULL(?, '')
+                FROM events e WHERE e.customer_id=? AND e.id<>COALESCE(?, '')
                   AND lower(e.subject) LIKE ?{scope}
                 ORDER BY e.occurred_at_bj ASC,e.id ASC""",
             params,
@@ -627,7 +627,7 @@ def build_context(conn, inbound_id: str) -> tuple[dict[str, Any], dict[str, Any]
                    JOIN tasks t ON t.id=i.task_id
                    WHERE e.customer_id=? AND e.direction='in' AND e.id<>?
                      AND (e.event_type='客户回复' OR (e.channel='web_form' AND e.event_type='询价'))
-                     AND t.opportunity_id=? AND IFNULL(e.occurred_at_bj,'')>?
+                     AND t.opportunity_id=? AND COALESCE(e.occurred_at_bj,'')>?
                    ORDER BY e.occurred_at_bj ASC,e.id ASC LIMIT 1""",
                 (inbound["customer_id"], inbound["event_id"], opportunity_id, reply_at),
             ).fetchone()
@@ -636,7 +636,7 @@ def build_context(conn, inbound_id: str) -> tuple[dict[str, Any], dict[str, Any]
                 """SELECT id,occurred_at_bj FROM events
                    WHERE customer_id=? AND direction='in' AND id<>?
                      AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-                     AND IFNULL(occurred_at_bj,'')>? ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
+                     AND COALESCE(occurred_at_bj,'')>? ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
                 (inbound["customer_id"], inbound["event_id"], reply_at),
             ).fetchone()
         if newer:
@@ -971,13 +971,13 @@ def _normalize(conn, inbound: dict[str, Any], context: dict[str, Any],
     else:
         blocked = conn.execute(
             """SELECT 1 FROM contacts
-               WHERE lower(IFNULL(email,''))=?
+               WHERE lower(COALESCE(email,''))=?
                  AND (is_do_not_send=1 OR verify_result IN ('退信','无MX','语法非法','封禁'))
                LIMIT 1""",
             (sender,),
         ).fetchone()
         bounced = conn.execute(
-            "SELECT 1 FROM events WHERE lower(IFNULL(bounce_addr,''))=? LIMIT 1",
+            "SELECT 1 FROM events WHERE lower(COALESCE(bounce_addr,''))=? LIMIT 1",
             (sender,),
         ).fetchone()
         if blocked or bounced:

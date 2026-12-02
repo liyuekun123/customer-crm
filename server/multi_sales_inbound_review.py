@@ -169,7 +169,7 @@ def candidates(conn:sqlite3.Connection, *, actor_user_id:str,
         """SELECT DISTINCT c.id,c.name,c.owner_user_id FROM customers c
            JOIN contacts ct ON ct.customer_id=c.id
            WHERE c.owner_user_id=? AND c.excluded=0 AND c.merged_into IS NULL
-             AND lower(trim(IFNULL(ct.email,'')))=?
+             AND lower(trim(COALESCE(ct.email,'')))=?
            ORDER BY c.name LIMIT 12""",
         (actor_user_id,sender),
     )]
@@ -226,7 +226,7 @@ def decide(conn:sqlite3.Connection, *,actor_user_id:str,account_id:str,
         sender=_email(evidence.get("from_addr"))
         if not sender or not conn.execute(
             """SELECT 1 FROM contacts WHERE customer_id=?
-               AND lower(trim(IFNULL(email,'')))=? LIMIT 1""",
+               AND lower(trim(COALESCE(email,'')))=? LIMIT 1""",
             (linked,sender),
         ).fetchone():
             raise ReviewDecisionError("Sender email has no exact known customer contact match")

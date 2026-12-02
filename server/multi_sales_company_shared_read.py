@@ -7,7 +7,8 @@ match. Legacy unbound mail belongs only to the original Alex account.
 """
 from __future__ import annotations
 import sqlite3
-from crm_business_repository import BusinessRepository
+from crm_business_repository import ASCII_SORT, BusinessRepository
+import database_access as DB_ACCESS
 import email_engagement_service as ENG
 import multi_sales_pilot_workspace as OLD
 import multi_sales_private_channels as PRIVATE
@@ -110,7 +111,11 @@ def collection(conn:sqlite3.Connection,uid:str,module:str,*,limit:int=100,
         statement+=" WHERE "+condition
     else:args=[]
     items=[dict(x) for x in conn.execute(
-        statement+" ORDER BY "+sorting+" LIMIT ? OFFSET ?",(*args,limit,offset))]
+        statement+" ORDER BY "+DB_ACCESS.sql_for(
+            conn,
+            sqlite=sorting,
+            pg=sorting.replace("c.name COLLATE NOCASE", ASCII_SORT),
+        )+" LIMIT ? OFFSET ?",(*args,limit,offset))]
     total=conn.execute("SELECT COUNT(*) FROM ("+statement+")",args).fetchone()[0]
     return {"ok":True,"module":module,
             "scope":"employee_private_mail" if module in {"events","outbox"} else "company_shared",
@@ -122,7 +127,7 @@ def directory(conn:sqlite3.Connection,uid:str,*,limit:int=100,
               offset:int=0,external_actor=None)->dict:
     verified_user(conn,uid,external_actor)
     limit=max(1,min(int(limit),100));offset=max(0,min(int(offset),100000))
-    items,total=BusinessRepository(conn).directory(limit,offset)
+    items,total=BusinessRepository(conn,dialect=DB_ACCESS.db_dialect(conn)).directory(limit,offset)
     return {"ok":True,"scope":"company_directory",
             "total":total,"items":items,"limit":limit,"offset":offset,
             "read_only":True}

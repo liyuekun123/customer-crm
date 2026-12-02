@@ -6,10 +6,8 @@ Only read per-email rollups if the matching employee owns the manifest.
 
 
 def sql_parts(conn):
-    ready = all(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (name,),
-    ).fetchone() for name in (
+    from database_access import table_exists
+    ready = all(table_exists(conn, name) for name in (
         "email_engagement_manifests", "email_engagement_rollups"))
     if not ready:
         return ("""

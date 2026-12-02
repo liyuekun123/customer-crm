@@ -146,7 +146,7 @@ def _candidate_files(conn=None,*,repository=None) -> list[dict[str, Any]]:
         paths.extend(sorted(x.resolve() for x in BRANDED_DIR.iterdir() if x.is_file()))
     if conn is not None:
         try:
-            for row in (repository.attachment_events() if repository is not None else conn.execute("SELECT attachments FROM events WHERE IFNULL(attachments,'')<>''")):
+            for row in (repository.attachment_events() if repository is not None else conn.execute("SELECT attachments FROM events WHERE COALESCE(attachments,'')<>''")):
                 for raw in _loads(row[0]):
                     hit = _resolve(raw)
                     if hit:

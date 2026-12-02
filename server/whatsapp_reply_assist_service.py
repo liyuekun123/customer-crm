@@ -77,7 +77,7 @@ def build_context(conn, event_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         newer = conn.execute(
             """SELECT id,occurred_at_bj FROM events
                WHERE customer_id=? AND direction='in' AND event_type='客户回复' AND id<>?
-                 AND IFNULL(occurred_at_bj,'')>? ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
+                 AND COALESCE(occurred_at_bj,'')>? ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
             (event["customer_id"], event["id"], reply_at),
         ).fetchone()
         if newer:

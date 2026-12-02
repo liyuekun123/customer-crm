@@ -117,18 +117,16 @@ def _token_hash(token: str) -> str:
 
 
 def schema_ready(conn: sqlite3.Connection) -> bool:
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='email_engagement_manifests'"
-    ).fetchone())
+    from database_access import table_exists
+    return table_exists(conn, "email_engagement_manifests")
 
 
 def switches_ready(conn: sqlite3.Connection) -> bool:
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-        "('email_engagement_global_switch','email_engagement_customer_switches')"
-    ).fetchall()
-    return len(rows) == 2
+    from database_access import table_exists
+    return (
+        table_exists(conn, "email_engagement_global_switch")
+        and table_exists(conn, "email_engagement_customer_switches")
+    )
 
 
 def tracking_switches(conn: sqlite3.Connection, customer_id: str | None = None) -> dict:
@@ -239,6 +237,9 @@ def owner_test_permission_allowed(conn: sqlite3.Connection, actor: str,
         owner=row[2]) and actor == row[2])
 
 def _is_formal_fixture(conn: sqlite3.Connection) -> bool:
+    from database_access import db_dialect
+    if db_dialect(conn) == "postgresql":
+        return False
     return any(
         (str(row[2] or "").replace("\\", "/").endswith("/server/data/lanjing_crm.db")
          or str(row[2] or "").endswith("lanjing_crm.db"))

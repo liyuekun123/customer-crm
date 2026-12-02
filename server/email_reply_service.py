@@ -94,7 +94,7 @@ def _contacts_by_sender(conn, sender: str) -> list[dict[str, Any]]:
             """SELECT ct.*, c.merged_into, c.excluded
                FROM contacts ct
                JOIN customers c ON c.id=ct.customer_id
-               WHERE lower(IFNULL(ct.email,''))=?""",
+               WHERE lower(COALESCE(ct.email,''))=?""",
             (sender,),
         )
     ]
@@ -108,7 +108,7 @@ def _thread_candidates(conn, message_id: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in conn.execute(
         """SELECT * FROM email_outbox
-           WHERE IFNULL(smtp_message_id,'')<>''
+           WHERE COALESCE(smtp_message_id,'')<>''
              AND status IN ('sent','sent_archive_failed')
            ORDER BY sent_at DESC, id DESC"""
     ):
@@ -126,7 +126,7 @@ def _thread_candidates(conn, message_id: str) -> list[dict[str, Any]]:
         """SELECT id,customer_id,contact_id,message_id
            FROM events
            WHERE channel='email' AND direction='out'
-             AND IFNULL(message_id,'')<>''"""
+             AND COALESCE(message_id,'')<>''"""
     ):
         row = dict(r)
         if _mid(row.get("message_id")) == needle:

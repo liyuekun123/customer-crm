@@ -28,6 +28,9 @@ _TOKEN_RE = re.compile(r"(https?://[^\s]+|www\.[^\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0
 
 
 def _ensure_table(conn) -> None:
+    from database_access import db_dialect
+    if db_dialect(conn) == "postgresql":
+        return
     conn.execute(
         """CREATE TABLE IF NOT EXISTS email_signature_settings(
                company_id TEXT PRIMARY KEY,
@@ -91,11 +94,19 @@ def render_signature_html(signature_text: str, show_logo: bool = True,
 
 
 def seed_defaults(conn) -> None:
+    from database_access import sql_for
     _ensure_table(conn)
     conn.execute(
-        """INSERT OR IGNORE INTO email_signature_settings(
-               company_id,signature_text,signature_html,show_logo,version,updated_at,updated_by
-           ) VALUES(?,?,?,?,1,?,?)""",
+        sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO email_signature_settings(
+                   company_id,signature_text,signature_html,show_logo,version,updated_at,updated_by
+               ) VALUES(?,?,?,?,1,?,?)""",
+            pg="""INSERT INTO email_signature_settings(
+                   company_id,signature_text,signature_html,show_logo,version,updated_at,updated_by
+               ) VALUES(%s,%s,%s,%s,1,%s,%s)
+               ON CONFLICT (company_id) DO NOTHING""",
+        ),
         (
             COMPANY_ID,
             DEFAULT_SIGNATURE_TEXT,
