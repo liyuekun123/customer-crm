@@ -110,3 +110,52 @@ Python environment: A05/A04 transport, protocol, profiles, priority
 failover, writing policy and usage policy. This is sealed-contract
 acceptance only; autonomous research, routing, durable receipts and
 production eligibility remain outstanding.
+
+## A06 public research and evidence — partial acceptance 2026-12-02
+
+Live isolated agy 1.5.21 test with public non-customer IANA documentation:
+- Native search_web ACTIVE -> DONE observed, one search; final success,
+  23.922407s. The model located the official Example Domains URL but
+  explicitly reported read_url_content unavailable. Search is discovery,
+  never independently verified original evidence.
+- A separate single-URL probe declared read_url_content at initialization,
+  but no page-read tool event occurred; model again reported unavailable.
+  Final success/exit 0 does not establish a completed original read.
+- A workspace-local .agents/hooks.json PreToolUse deny canary intercepted
+  search_web before execution. Actual hook invocation and tool ERROR
+  (denied by pre-tool hook) were observed. No global settings changed.
+- Existing global MCP configuration is present; Python environment does
+  not have the MCP package. Do not enable unrestricted MCP or change global
+  servers. Workspace-scoped safe reader integration and isolation remain
+  required. A06 does not authorize sending CRM data to untested tools.
+- Exact synthetic conversation ID clean --dry-run matched a 576 KiB
+  persisted conversation, without deleting anything. Temporary workspace
+  removal alone does not imply conversation deletion. Retention policy
+  and safe cleanup remain production gates.
+
+Implemented server/antigravity_research_evidence.py: native search stream
+activity validator with session/model/terminal status/exit-code checks,
+bound ACTIVE-to-DONE/ERROR events, retrospective budget accounting,
+and a separate task-scoped public original reader with exact host scope,
+bounded reads, cached originals, content SHA-256, literal quote matching.
+Model citations and completed search are never treated as original reads.
+Reuse agent_web_tools.PublicHTTPS and the existing provider_profiles
+verified public DNS resolver (all-Fake-IP-only authenticated DoH fallback;
+private or mixed DNS answers denied; real public IP pinned to TLS).
+No changes to existing shared networking or production routes.
+
+Live independent HTTPS test initially rejected nonpublic_dns. After
+reusing the existing verified resolver it successfully fetched the IANA
+page (body SHA-256 3b8669627aee51b99102e51348e1d9c0b17fe949a481f3272b8f350b2a075c5f).
+Literal original quote verified, unsupported quote rejected, cached repeat
+verified. This is a successful standalone CRM public-reader test, NOT
+evidence of an end-to-end Neon tool call.
+
+108 isolated tests passed including 7 A06 tests plus existing public
+web, transport, task contract, profile, priority, writing and usage tests.
+Still required: workspace-local allowlisted read tool invoked by Neon in
+the same full Agent assignment, enforce budget before calls (not just
+retrospective audit), prove global MCP/browser/subagent isolation and
+retention controls, integrate the existing native research prompt/evidence
+contract, and then A07-A11. A06 remains in progress. A07 manual switching
+requirement unchanged. No production data, settings, or service restart.
