@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from antigravity_agent_transport import AgentError, MODELS, TASKS, parse_completed, run_assignment, structured_failure
+from antigravity_agent_transport import AgentError, MODELS, TASKS, parse_completed, run_assignment, structured_failure, verify_init
 
 SCHEMA = {"type":"object","properties":{"answer":{"type":"string"}},
           "required":["answer"],"additionalProperties":False}
@@ -41,10 +41,13 @@ class TransportTests(unittest.TestCase):
         result = parse_completed(envelope(), 0, SCHEMA, MODEL)
         self.assertEqual(result.result, {"answer":"fixture"})
         self.assertEqual(result.usage["total_tokens"], 110)
+        local=parse_completed(envelope(structured_output=None,json_schema=None),0,SCHEMA,MODEL)
+        self.assertEqual(local.result,result.result)
 
     def test_fail_closed(self):
         for value in ("", "not json", envelope(status="RUNNING"), envelope(status="ERROR"),
-                      envelope(num_turns=2), envelope(structured_output=None),
+                      envelope(num_turns=2), envelope(structured_output=None,response='{"answer":"fixture"}{"answer":"fixture"}'),
+                      envelope(structured_output=None,response='{"answer":42}'),
                       envelope(json_schema={}), envelope(response='{"answer":"other"}'),
                       envelope(structured_output={"answer":42}), envelope(usage={}),
                       envelope(duration_seconds=-1), envelope(conversation_id=""),
@@ -106,17 +109,47 @@ assert 'GOOGLE_API_KEY' not in os.environ and 'CRM_DB' not in os.environ
 assert pathlib.Path.cwd().name.startswith('lanjing-neon-agent-')
 settings=json.loads(a[a.index('--settings')+1])
 assert settings['useG1Credits'] is False
+assert '--json-schema' not in a
+assert pathlib.Path('.agents/hooks.json').is_file()
 d=settings['permissions']['deny']
 assert all(x in d for x in ['command(*)','mcp(*)','read_file(*)','read_url(*)'])
+events=[json.loads(line) for line in %r.splitlines()]
+events[0]['init']['cwd']=os.getcwd()
+events[0]['init']['tools']=%r
+print(json.dumps(events[0]),flush=True)
 msg=json.loads(sys.stdin.read())
 assert msg['event']=='user' and 'synthetic-marker' in msg['message']['content']
-print(%r)
-""" % envelope()
+assert 'Return exactly one JSON object' in msg['message']['content']
+for event in events[1:]:print(json.dumps(event),flush=True)
+""" % (envelope(structured_output=None,json_schema=None),["finish","search_web","new_builtin_fixture"])
             binary.write_text("#!"+sys.executable+"\n"+body)
             binary.chmod(0o700)
-            with patch.dict(os.environ, {"GOOGLE_API_KEY":"fixture","CRM_DB":"fixture"}):
+            with patch.dict(os.environ, {"GOOGLE_API_KEY":"fixture","CRM_DB":"fixture"}),patch("antigravity_agent_transport.verify_inventory"):
                 result=run_assignment(TASK,"synthetic-marker",SCHEMA,executable=binary,timeout_seconds=10)
             self.assertEqual(result.result["answer"],"fixture")
+
+    def test_init_rejects_unknown_tool_before_payload(self):
+        with tempfile.TemporaryDirectory() as td:
+            event=json.loads(envelope().splitlines()[0])
+            event["init"].update(cwd=td,tools=["finish","search_web","new_builtin_fixture"])
+            verify_init(event,td,MODEL)
+            event["init"]["tools"].append("mcp_unapproved_fixture")
+            with self.assertRaises(AgentError) as err:verify_init(event,td,MODEL)
+            self.assertFalse(err.exception.started)
+            marker=Path(td)/"received"
+            binary=Path(td)/"fake-agy"
+            body="""import json,os,pathlib,sys
+e=%r
+e['init']['cwd']=os.getcwd()
+print(json.dumps(e),flush=True)
+if sys.stdin.buffer.read():pathlib.Path(%r).write_text('received')
+""" % (event,str(marker))
+            binary.write_text("#!"+sys.executable+"\n"+body);binary.chmod(0o700)
+            with patch("antigravity_agent_transport.verify_inventory"):
+                with self.assertRaises(AgentError) as err:
+                    run_assignment(TASK,"must-not-be-sent",SCHEMA,executable=binary,timeout_seconds=10)
+            self.assertFalse(err.exception.started)
+            self.assertFalse(marker.exists())
 
     def test_task_catalog(self):
         self.assertIn("research_prospect_business_v2",TASKS)

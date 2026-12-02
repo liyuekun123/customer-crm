@@ -72,6 +72,7 @@ class NativeRouteTests(unittest.TestCase):
         self.assertEqual(scope["max_reads"],1)
         self.assertEqual(scope["max_searches"],2)
         self.assertTrue(valid_search({"query":"example.org procurement products"},scope))
+        self.assertTrue(valid_search({"query":"Synthetic Fixture purchasing manager LinkedIn"},scope))
         self.assertFalse(valid_search({"query":"example.org secret quote"},scope))
         self.assertFalse(valid_url({"url":"https://other.example/page"},scope))
         self.assertTrue(valid_url({"url":"https://www.example.org/about"},scope))

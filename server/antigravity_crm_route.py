@@ -22,9 +22,9 @@ from antigravity_public_tool import validate_scope
 # Public business research vocabulary, not buyer-use assertions.
 PUBLIC_WORDS = (
     "official company about business products applications polymer additives plastics",
-    "purchasing procurement sourcing technical production management team contact",
+    "purchasing procurement sourcing technical production management team contact buyer purchasing manager director head department",
     "masterbatch compound rubber manufacturer distributor industry directory association",
-    "exhibition trade catalogue materials supplier polyethylene polypropylene",
+    "exhibition exhibitor trade catalogue materials supplier polyethylene polypropylene LinkedIn profile association members plant factory engineering",
 )
 OPTIONAL_CONTEXT_ONLY=frozenset({"analyze_customer_reply_v1","generate_customer_followup_v1",
     "generate_whatsapp_reply_assist_v1","generate_opportunity_whatsapp_v1"})
@@ -92,7 +92,7 @@ def build_scope(task,context):
         if task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
         raise A.ProviderQuotaError("Neon 研究预算已用完；未调用")
     scope={"allowed_hosts":[host,"www."+host],
-        "search_queries":queries,"dynamic_queries":True,
+        "search_queries":queries,"dynamic_queries":True,"public_identity_names":public_names,
         "max_searches":min(12,search),"max_reads":min(12,reads,remain)}
     if task=="research_prospect_business_v2":
         # Only the existing verified secondary-evidence projection may

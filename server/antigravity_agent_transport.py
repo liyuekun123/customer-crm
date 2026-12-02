@@ -7,8 +7,11 @@ import math
 import os
 from pathlib import Path
 import signal
+import shlex
 import subprocess
+import sys
 import tempfile
+import time
 
 from agent_provider_adapter import ProtocolError, strict_json, validate_value
 from provider_profiles import TASK_GROUPS
@@ -47,7 +50,95 @@ def fail(code):
 
 def session_settings(*,deny=DENY,allow=()):
     """Per-invocation subscription-only settings, never alter user settings."""
-    return {"useG1Credits":False,"permissions":{"deny":list(deny),"allow":list(allow)}}
+    return {"useG1Credits":False,
+            "permissions":{"deny":list(deny),"allow":list(allow)}}
+
+
+def verify_inventory(exe,cwd,env):
+    """Reject inherited customization before handing any assignment to CLI.
+
+    Read only presence metadata of documented customization paths and
+    compare official inventory commands to the observed empty responses.
+    Never expose their output, modify configuration, or read credentials.
+    """
+    try:
+        home=Path(env["HOME"])/".gemini"
+        for base in (home/"config",home/"antigravity-cli",home):
+            for name in ("hooks.json","customizations.json","agents","rules","skills","plugins","mcp_config.json"):
+                path=base/name
+                if path.is_symlink() or (path.exists() and
+                    (any(path.iterdir()) if path.is_dir() else path.stat().st_size>0)):
+                    raise AgentError("agent_inherited_customization",started=False)
+        for args,expected in ((["mcp","list"],"No MCP servers configured."),
+                (["plugin","list"],"No plugins installed."),
+                (["agents"],"")):
+            probe=subprocess.run([str(exe),*args],cwd=cwd,env=env,
+                stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=10)
+            if probe.returncode or (probe.stdout+probe.stderr).strip()!=expected:
+                raise AgentError("agent_inventory_not_accepted",started=False)
+    except (OSError,KeyError,UnicodeError,subprocess.TimeoutExpired) as exc:
+        raise AgentError("agent_inventory_unavailable",started=False) from exc
+
+
+def configure_tool_gate(root,scope):
+    """One deterministic pre-tool gate for both sealed and research lanes."""
+    root=Path(root)
+    d=root/".agents"
+    d.mkdir(exist_ok=True)
+    scope_path=root/"scope.json"
+    budget=root/"budget.txt"
+    script=Path(__file__).with_name("antigravity_public_tool.py").resolve()
+    scope_path.write_text(json.dumps(scope),encoding="utf-8")
+    (d/"hooks.json").write_text(json.dumps({"crm-pre-tool-gate":{"PreToolUse":[{
+        "matcher":"*","hooks":[{"type":"command",
+        "command":shlex.join([sys.executable,"-B",str(script),"gate",str(scope_path),str(budget)]),
+        "timeout":5}]}]}}))
+    return scope_path,budget
+
+
+def verify_init(event,cwd,model,*,optional_tools=()):
+    """Validate the initial tool manifest before sending the user input."""
+    if not isinstance(event,dict) or event.get("event")!="init":
+        raise AgentError("agent_init_missing",started=False)
+    meta=event.get("init")
+    if not isinstance(meta,dict) or meta.get("model")!=model or meta.get("permission_mode")!="request-review":
+        raise AgentError("agent_init_policy_mismatch",started=False)
+    if not isinstance(meta.get("cwd"),str) or Path(meta["cwd"]).resolve()!=Path(cwd).resolve():
+        raise AgentError("agent_init_workspace_mismatch",started=False)
+    tools=meta.get("tools")
+    if not isinstance(tools,list) or any(not isinstance(x,str) for x in tools):
+        raise AgentError("agent_tool_inventory_invalid",started=False)
+    names=set(tools)
+    # Built-in tool names and counts can change without a CRM release.
+    # Only reject unexpected external MCP entries here; this is not a
+    # general tool allowlist or proof of runtime isolation.
+    if len(names)!=len(tools) or any(x.startswith("mcp_") and x not in optional_tools for x in names):
+        raise AgentError("agent_tool_inventory_changed",started=False)
+
+
+def await_init(proc,output,cwd,model,*,optional_tools=()):
+    """Peek at the file without changing the shared child write offset."""
+    deadline=time.monotonic()+10
+    try:
+        while time.monotonic()<deadline:
+            raw=os.pread(output.fileno(),65537,0)
+            if b"\n" in raw:
+                first=raw.split(b"\n",1)[0]
+                verify_init(strict_json(first.decode("utf-8")),cwd,model,optional_tools=optional_tools)
+                if proc.poll() is not None:
+                    raise AgentError("agent_exit_before_assignment",started=False)
+                return
+            if len(raw)>65536 or proc.poll() is not None:break
+            time.sleep(.05)
+        raise AgentError("agent_init_unavailable",started=False)
+    except (ProtocolError,ValueError,TypeError,OSError,UnicodeError) as exc:
+        raise AgentError("agent_init_invalid",started=False) from exc
+
+
+def stop_process(proc):
+    try:os.killpg(proc.pid,signal.SIGKILL)
+    except ProcessLookupError:pass
+    proc.wait()
 
 
 def structured_failure(stderr,exit_code):
@@ -132,11 +223,15 @@ def parse_completed(stdout, exit_code, schema, model):
             raise fail("agent_conversation_mismatch")
         if final.get("error") or final.get("finished_reason") not in (None, "", "stop", "completed"):
             raise fail("agent_incomplete")
-        result = final.get("structured_output")
+        # Use the same single-object terminal contract as research. The CLI
+        # schema-repair loop has been observed to inject turns and duplicate
+        # results even for tool-free tasks. Never extract or repair fragments.
+        result = strict_json(final.get("response"))
         if not isinstance(result, dict):
             raise fail("agent_missing_structured_output")
         validate_value(result, schema)
-        if final.get("json_schema") != schema or strict_json(final.get("response")) != result:
+        if (final.get("structured_output") is not None and final["structured_output"]!=result
+                or final.get("json_schema") is not None and final["json_schema"]!=schema):
             raise fail("agent_result_mismatch")
         cid, usage = final.get("conversation_id"), final.get("usage")
         if not isinstance(cid, str) or not cid or len(cid) > 128:
@@ -167,14 +262,16 @@ def run_assignment(task, assignment, schema, *, executable,
     if not isinstance(schema, dict) or schema.get("type") != "object":
         raise AgentError("agent_invalid_schema", started=False)
     try:
+        schema_bytes = json.dumps(schema, ensure_ascii=False, allow_nan=False).encode()
         payload = (json.dumps({"event":"user","message":{"content":
             "Complete this CRM assignment independently. Return the requested structured result. "
             "Do not approve, send, schedule, modify records or use unauthorized tools. Task: "
-            + task + "\n" + assignment}}, ensure_ascii=False, allow_nan=False) + "\n").encode()
-        schema_bytes = json.dumps(schema, ensure_ascii=False, allow_nan=False).encode()
+            + task + "\n" + assignment
+            + "\nReturn exactly one JSON object, no markdown or extra text. Schema: "
+            + schema_bytes.decode("utf-8")}}, ensure_ascii=False, allow_nan=False) + "\n").encode()
     except (TypeError, ValueError, UnicodeError):
         raise AgentError("agent_invalid_input", started=False) from None
-    if len(payload) + len(schema_bytes) > 2 * 1024 * 1024:
+    if len(payload) > 2 * 1024 * 1024:
         raise AgentError("agent_input_too_large", started=False)
     exe = Path(executable)
     if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
@@ -183,11 +280,10 @@ def run_assignment(task, assignment, schema, *, executable,
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     with tempfile.TemporaryDirectory(prefix="lanjing-neon-agent-") as td:
-        schema_path = Path(td) / "schema.json"
-        schema_path.write_bytes(schema_bytes)
-        schema_path.chmod(0o600)
+        verify_inventory(exe,td,env)
+        configure_tool_gate(td,{"allowed_hosts":[],"search_queries":[],"max_searches":0,"max_reads":0})
         args = [str(exe), "--input-format", "stream-json", "--output-format", "stream-json",
-                "--model", model, "--json-schema", str(schema_path),
+                "--model", model,
                 "--sandbox", "--disable-slash-commands", "--settings",
                 json.dumps(session_settings()),
                 "--print-timeout", f"{timeout_seconds}s"]
@@ -197,6 +293,12 @@ def run_assignment(task, assignment, schema, *, executable,
                     stdout=output, stderr=errors, start_new_session=True)
             except OSError:
                 raise AgentError("agent_start_failed", started=False) from None
+            try:
+                await_init(proc,output,td,model)
+            except AgentError:
+                stop_process(proc)
+                if proc.stdin:proc.stdin.close()
+                raise
             try:
                 proc.communicate(payload, timeout=timeout_seconds + 5)
             except (subprocess.TimeoutExpired, OSError) as exc:

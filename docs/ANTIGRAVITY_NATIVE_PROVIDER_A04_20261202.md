@@ -561,3 +561,41 @@ restart. Remaining release decision: actual global tool isolation,
 bounded additional-host discovery, observed native quota error contract,
 retention policy and remaining live business acceptance. Keep manual-only
 selection; do not bypass the release gate or silently downgrade research.
+
+## Owner scope reduction: focus on capabilities and essential release gates
+
+Owner requests fewer artificial restrictions to preserve autonomous model
+quality. Supersedes exhaustive CLI feature acceptance: actual subscription
+exhaustion, automated conversation deletion, new third-party source
+features and per-tool exhaustive testing are not first-release gates.
+Do not deliberately exhaust Ultra or build unrelated functionality.
+Existing manual-only selection, business/QEV rules, private data boundary,
+authorized public research budgets, and durable single-result validation
+remain mandatory. Do not use a hidden downgrade or automatic fallback.
+
+Both transports now perform a before-payload CLI initialization check,
+verify the empty inherited MCP/plugin/custom agent inventory, and use
+the workspace pre-tool policy. Removed the provisional hardcoded CLI
+1.5.21 version and exact 60 built-in-tool manifest requirements; native
+built-in inventory changes alone are not rejection reasons. Unexpected
+external MCP entries, inherited customizations, wrong workspace/model or
+permission mode still block before business input is sent. These checks
+are not proof of universal isolation if a native tool bypasses a hook.
+
+Sealed classification tasks now use the already proven single terminal
+JSON contract with CRM-side schema validation instead of CLI schema
+repair, which had produced four turns and no structured result even on
+simple synthetic tasks. No fragment extraction or model retry. Live
+synthetic sealed result accepted in 4.163794s with a single JSON object.
+Public search accepts either the known domain or the full authorized
+company name as anchor, and expands the public purchasing/industry
+vocabulary. It no longer requires the domain in every query. The public
+vocabulary boundary and existing HTTPS URL authorization remain; arbitrary
+private-context queries and untrusted URL egress are not newly authorized.
+
+Live research with the public company-name anchor, one search and one
+verified original, passed in 22.944353s. 330 backend regressions and
+4 frontend tests passed. The first release is still gated by
+essential isolation and stable actual result delivery; no further
+nonessential features should be added before release. No production
+configuration/database change, real-customer test, send or restart.

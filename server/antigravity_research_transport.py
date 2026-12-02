@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
-from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr
+from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process
 from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope
 
 @dataclass(frozen=True)
@@ -155,16 +155,15 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
     env["PATH"]="/usr/bin:/bin:/usr/sbin:/sbin"
     script=Path(__file__).with_name("antigravity_public_tool.py").resolve()
     with tempfile.TemporaryDirectory(prefix="lanjing-neon-research-") as td:
-        root=Path(td);d=root/".agents";d.mkdir()
-        scope_path=root/"scope.json";ledger=root/"original.jsonl";budget=root/"budget.txt"
-        scope_path.write_text(json.dumps(scope),encoding="utf-8")
+        verify_inventory(exe,td,env)
+        root=Path(td);d=root/".agents"
+        scope_path,budget=configure_tool_gate(root,scope)
+        ledger=root/"original.jsonl"
         parse_scope(scope_path)
         if scope["max_reads"]:
             (d/"mcp_config.json").write_text(json.dumps({"mcpServers":{SERVER:{
                 "command":sys.executable,"args":["-B",str(script),"serve",str(scope_path),str(ledger)],
                 "cwd":td,"enabledTools":[TOOL],"tools":{TOOL:{"eager":True,"background":"off"}},"timeoutSeconds":20}}}))
-        (d/"hooks.json").write_text(json.dumps({"a06-gate":{"PreToolUse":[{"matcher":"*","hooks":[{
-            "type":"command","command":shlex.join([sys.executable,"-B",str(script),"gate",str(scope_path),str(budget)]),"timeout":5}]}]}}))
         settings=session_settings(deny=[x for x in DENY if x!="mcp(*)"] if scope["max_reads"] else DENY,
             allow=["mcp("+SERVER+"/"+TOOL+")"] if scope["max_reads"] else [])
         cmd=[str(exe),"--input-format","stream-json","--output-format","stream-json","--model",model,
@@ -174,6 +173,12 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
                 proc=subprocess.Popen(cmd,cwd=td,env=env,stdin=subprocess.PIPE,stdout=output,
                     stderr=errors,start_new_session=True)
             except OSError:raise AgentError("research_start_failed",started=False) from None
+            try:
+                await_init(proc,output,td,model,optional_tools=[EAGER] if scope["max_reads"] else [])
+            except AgentError:
+                stop_process(proc)
+                if proc.stdin:proc.stdin.close()
+                raise
             try:proc.communicate(payload,timeout=timeout_seconds+5)
             except (subprocess.TimeoutExpired,OSError):
                 try:os.killpg(proc.pid,signal.SIGKILL)

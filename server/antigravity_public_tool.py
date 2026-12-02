@@ -32,7 +32,7 @@ def parse_scope(path):
 
 def validate_scope(data):
     required={"allowed_hosts","search_queries","max_searches","max_reads"}
-    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries","allowed_urls"}:
+    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries","allowed_urls","public_identity_names"}:
         raise ValueError("invalid_scope")
     if type(data.get("dynamic_queries",False)) is not bool:
         raise ValueError("invalid_dynamic_scope")
@@ -43,6 +43,12 @@ def validate_scope(data):
             not re.fullmatch(r"[\w .-]+",q) or any(ord(c)<32 for c in q)
             for q in data["search_queries"])):
         raise ValueError("invalid_public_vocabulary")
+    identities=data.get("public_identity_names",[])
+    if (not isinstance(identities,list) or len(identities)>6 or any(
+            not isinstance(name,str) or not name.strip() or len(name)>160
+            or not re.fullmatch(r"[\w .-]+",name) or name not in data["search_queries"]
+            for name in identities)):
+        raise ValueError("invalid_public_identity")
     for key in ("max_searches","max_reads"):
         if data[key]==0 and type(data[key]) is int:
             continue
@@ -77,9 +83,12 @@ def valid_search(args,scope):
         return False
     words=query.casefold().split()
     vocab={word for phrase in scope["search_queries"] for word in phrase.casefold().split()}
-    # At least one approved identity anchor from the first public phrase.
+    # Either the known public domain or a full public company name is
+    # sufficient. Do not force domain-restricted searches.
     anchors=set(scope["search_queries"][0].casefold().split()) if scope["search_queries"] else set()
-    return bool(words and set(words)<=vocab and anchors.intersection(words))
+    identity_match=anchors.intersection(words) or any(
+        set(name.casefold().split())<=set(words) for name in scope.get("public_identity_names",[]))
+    return bool(words and set(words)<=vocab and identity_match)
 
 
 def valid_url(args,scope):
