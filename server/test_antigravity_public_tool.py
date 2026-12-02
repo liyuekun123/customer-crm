@@ -28,6 +28,25 @@ class PublicToolTests(unittest.TestCase):
         self.assertEqual(self.call("search_web",{"query":"IANA Example Domains"}),"allow")
         self.assertEqual(self.call("search_web",{"query":"IANA Example Domains"}),"deny")
 
+    def test_dynamic_public_search_vocabulary(self):
+        from antigravity_public_tool import valid_search,validate_scope
+        scope=validate_scope({**SCOPE,"search_queries":["IANA","Example Domains official"],
+                              "dynamic_queries":True})
+        self.assertTrue(valid_search({"query":"IANA official Domains"},scope))
+        for query in ("Example Domains","Example Domains official","IANA private quote","IANA user@example.com",
+                      "IANA site:example.com","IANA\nDomains","IANA https://iana.org"):
+            self.assertFalse(valid_search({"query":query},scope))
+        with self.assertRaises(ValueError):
+            validate_scope({**scope,"search_queries":["IANA","private@example.com"]})
+        exact={**scope,"dynamic_queries":False}
+        self.assertFalse(valid_search({"query":"IANA official Domains"},exact))
+        first=gate({"hookEventName":"PreToolUse","toolCall":{"name":"search_web",
+                   "args":{"query":"IANA official Domains"}}},scope,self.root/"dynamic-budget")
+        self.assertEqual(first["decision"],"allow")
+        second=gate({"hookEventName":"PreToolUse","toolCall":{"name":"search_web",
+                    "args":{"query":"IANA Example"}}},scope,self.root/"dynamic-budget")
+        self.assertEqual(second["decision"],"deny")
+
     def test_gate_only_exact_mcp_and_host(self):
         for name,args in (("call_mcp_tool",{"url":URL}),("run_command",{}),
                           ("browser_subagent",{}),("read_url_content",{"url":URL}),

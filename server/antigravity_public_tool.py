@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -26,17 +27,52 @@ MAX_LINE = 65536
 
 
 def parse_scope(path):
-    data=json.loads(Path(path).read_text(encoding="utf-8"))
-    if set(data)!={"allowed_hosts","search_queries","max_searches","max_reads"}:
+    return validate_scope(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def validate_scope(data):
+    required={"allowed_hosts","search_queries","max_searches","max_reads"}
+    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries"}:
         raise ValueError("invalid_scope")
+    if type(data.get("dynamic_queries",False)) is not bool:
+        raise ValueError("invalid_dynamic_scope")
     if not isinstance(data["search_queries"],list) or len(data["search_queries"])>12 or any(
             not isinstance(q,str) or not q.strip() or len(q)>240 for q in data["search_queries"]):
         raise ValueError("invalid_query_scope")
+    if data.get("dynamic_queries") and (not data["search_queries"] or any(
+            not re.fullmatch(r"[\w .-]+",q) or any(ord(c)<32 for c in q)
+            for q in data["search_queries"])):
+        raise ValueError("invalid_public_vocabulary")
     for key in ("max_searches","max_reads"):
         if type(data[key]) is not int or not 1<=data[key]<=12:
             raise ValueError("invalid_budget")
     PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"])
     return data
+
+
+def valid_search(args,scope):
+    """Allow independent query combinations of trusted public vocabulary.
+
+    Only the trusted caller supplies this vocabulary. Never derive it from
+    private correspondence or let the model enlarge its scope. Exact probes
+    retain their old semantics. Public host authorization remains separate.
+    """
+    if not isinstance(args,dict) or set(args)!={"query"}:
+        return False
+    query=args["query"]
+    if not isinstance(query,str) or not query.strip() or len(query)>240:
+        return False
+    if not scope.get("dynamic_queries"):
+        return query in scope["search_queries"]
+    # Plain words and public domain labels only, no URLs, mailbox addresses,
+    # search operators, control characters, arbitrary quoted private text.
+    if not re.fullmatch(r"[\w .-]+",query) or any(ord(c)<32 for c in query):
+        return False
+    words=query.casefold().split()
+    vocab={word for phrase in scope["search_queries"] for word in phrase.casefold().split()}
+    # At least one approved identity anchor from the first public phrase.
+    anchors=set(scope["search_queries"][0].casefold().split()) if scope["search_queries"] else set()
+    return bool(words and set(words)<=vocab and anchors.intersection(words))
 
 
 def valid_url(args,scope):
@@ -77,8 +113,7 @@ def gate(event,scope,budget_path):
             return {"decision":"deny","reason":"invalid_tool_summary"}
         args={k:v for k,v in args.items() if k!="toolSummary"}
     if name=="search_web":
-        if (not isinstance(args,dict) or set(args)!={"query"} or
-                args["query"] not in scope["search_queries"]):
+        if not valid_search(args,scope):
             return {"decision":"deny","reason":"query_outside_probe_scope"}
         if not reserve(budget_path,"search",scope["max_searches"]):
             return {"decision":"deny","reason":"search_budget_exhausted"}

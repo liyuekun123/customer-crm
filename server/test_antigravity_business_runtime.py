@@ -65,6 +65,70 @@ class NativeAdmissionTests(unittest.TestCase):
             with self.assertRaises(A.EmailAIError):self.run_task(prepared)
             run.assert_not_called()
 
+    def test_all_nine_native_research_task_contracts_and_receipts(self):
+        from antigravity_research_transport import ResearchResult
+        context={**self.context,"contact":{"name":"Synthetic","email":"fixture@example.invalid"},
+            "luoke_business_context":{"customer_copy_policy":{"mandatory":True}},
+            "strategy":{"intro_product_categories_only":False},"allowed_products":["AO-1010"]}
+        scope={"allowed_hosts":["www.iana.org"],"search_queries":["IANA","Example Domains"],
+               "dynamic_queries":True,"max_searches":1,"max_reads":1}
+        tasks=[task for task in sorted(T.TASKS) if B.RESEARCH.enabled(task)]
+        self.assertEqual(len(tasks),9)
+        with patch.object(N.QEV,"require_provider_context"),patch.object(T,"run_assignment") as sealed:
+            for task in tasks:
+                with self.subTest(task=task):
+                    prepared=N.prepare_research(task,"research-fixture",context,scope=scope)
+                    self.assertEqual(prepared.schema,A._codex_schema(task))
+                    self.assertIn("mcp_lanjing_public_read_public_original",prepared.prompt)
+                    self.assertNotIn("No tools, live search or filesystem access",prepared.prompt)
+                    self.assertEqual(prepared.research_scope,scope)
+                    data=fixture(prepared.schema)
+                    if "research" in data:
+                        data["research"]["status"]="not_needed"
+                    reply=T.AgentResult(data,"fixture-session",self.reply.usage,1,P.NEON_MODEL)
+                    outcome=ResearchResult(reply,0,0,(),0,0)
+                    with patch.object(B.RESEARCH_TRANSPORT,"run_isolated",return_value=outcome) as run:
+                        result,meta=self.run_task(prepared)
+                        again,cached=self.run_task(prepared)
+                        self.assertEqual(result,data)
+                        self.assertEqual(again,result)
+                        self.assertEqual(meta["research_activity"]["read_attempts"],0)
+                        self.assertEqual(meta["receipt_id"],cached["receipt_id"])
+                        self.assertFalse(cached["new_provider_call"])
+                        run.assert_called_once()
+            sealed.assert_not_called()
+
+    def test_research_scope_and_original_claim_binding(self):
+        from antigravity_research_transport import ResearchResult
+        scope={"allowed_hosts":["www.iana.org"],"search_queries":["IANA","Example Domains"],
+               "dynamic_queries":True,"max_searches":1,"max_reads":1}
+        ctx={**self.context,"contact":{"name":"Synthetic","email":"fixture@example.invalid"},
+            "luoke_business_context":{"customer_copy_policy":{"mandatory":True}}}
+        task="discover_procurement_contacts_v1"
+        with patch.object(N.QEV,"require_provider_context"):
+            with self.assertRaises(T.AgentError):
+                N.prepare_research(task,"budget",{**ctx,"remaining_source_attempts":0},scope=scope)
+            prepared=N.prepare_research(task,"original",ctx,scope=scope)
+        url="https://www.iana.org/help/example-domains"
+        original={"status":"opened_original","url":url,"final_url":url,"fetched_at":"fixture",
+                  "body_sha256":"a"*64,"excerpt":"Literal original. More.", "truncated":False}
+        data=fixture(prepared.schema)
+        data["research"]["sources"]=[{"url":url,"title":"Original","excerpt":"Literal original.","finding":"fixture"}]
+        reply=T.AgentResult(data,"fixture-session",self.reply.usage,1,P.NEON_MODEL)
+        with patch.object(B.RESEARCH_TRANSPORT,"run_isolated",return_value=ResearchResult(reply,1,1,(original,),1,1)) as run:
+            result,meta=self.run_task(prepared)
+            self.assertEqual(meta["research_activity"]["reads"],1)
+            self.assertNotIn("excerpt",meta["research_activity"]["originals"][0])
+            self.run_task(prepared)
+            run.assert_called_once()
+        with patch.object(N.QEV,"require_provider_context"):
+            other=N.prepare_research(task,"unbound",ctx,scope=scope)
+        data["research"]["sources"][0]["excerpt"]="Invented claim."
+        with patch.object(B.RESEARCH_TRANSPORT,"run_isolated",return_value=ResearchResult(reply,1,1,(original,),1,1)) as run:
+            for _ in range(2):
+                with self.assertRaises(A.ProviderResultUncertain):self.run_task(other)
+            run.assert_called_once()
+
     def test_started_timeout_and_bad_schema_never_replayed(self):
         with patch.object(T,"run_assignment",side_effect=T.AgentError("agent_timeout",started=True)) as run:
             for _ in range(2):

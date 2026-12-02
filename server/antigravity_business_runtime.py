@@ -1,7 +1,7 @@
 """Native Neon task admission and durable result receipts.
 
-A08 implementation, initially for the three existing tool-free semantic tasks.
-Research-enabled tasks MUST NOT be silently downgraded to this lane.
+A08 isolated implementation for both existing semantic and research tasks.
+Research-enabled tasks MUST use their native research assignment.
 Production activation remains closed until the research lane and worker
 integration pass acceptance.
 """
@@ -20,6 +20,8 @@ import provider_profiles as P
 import provider_efficiency_guard as G
 import provider_result_receipt as R
 import provider_research_policy as RESEARCH
+import antigravity_research_transport as RESEARCH_TRANSPORT
+from antigravity_public_tool import validate_scope,valid_url
 from agent_provider_adapter import validate_value
 
 
@@ -40,21 +42,55 @@ def singleflight(quota_path):
             fcntl.flock(lock,fcntl.LOCK_UN)
 
 
-def _receipt_schema(schema,model):
+def _receipt_schema(schema,model,*,research=False):
     usage={"type":"object","additionalProperties":False,
         "properties":{key:{"type":"integer","minimum":0} for key in TRANSPORT.USAGE},
         "required":list(TRANSPORT.USAGE)}
     props={"result":schema,"model":{"type":"string","enum":[model]},
            "conversation_id":{"type":"string"},"usage":usage,
            "duration_seconds":{"type":"number","minimum":0}}
+    if research:
+        counts={k:{"type":"integer","minimum":0} for k in
+                ("searches","reads","search_attempts","read_attempts")}
+        fields={k:{"type":"string"} for k in
+                ("status","url","final_url","fetched_at","body_sha256","excerpt")}
+        fields["truncated"]={"type":"boolean"}
+        counts["originals"]={"type":"array","maxItems":12,"items":{
+            "type":"object","properties":fields,"required":list(fields),
+            "additionalProperties":False}}
+        props["research_receipt"]={"type":"object","properties":counts,
+            "required":list(counts),"additionalProperties":False}
     return {"type":"object","additionalProperties":False,
             "properties":props,"required":list(props)}
 
 
-def _check_receipt(data,schema):
+def _check_receipt(data,schema,scope=None):
     validate_value(data,schema)
     if not data["conversation_id"] or len(data["conversation_id"])>128:
         raise ValueError("native_invalid_conversation_id")
+    if scope is not None:
+        import re
+        receipt=data["research_receipt"]
+        rows=receipt["originals"]
+        if not (0<=receipt["searches"]<=receipt["search_attempts"]<=scope["max_searches"]
+                and 0<=receipt["reads"]==len(rows)<=receipt["read_attempts"]<=scope["max_reads"]):
+            raise ValueError("native_research_budget_mismatch")
+        for row in rows:
+            if (row["status"]!="opened_original" or not valid_url({"url":row["url"]},scope)
+                or not valid_url({"url":row["final_url"]},scope)
+                or not row["excerpt"].strip() or not re.fullmatch(r"[0-9a-f]{64}",row["body_sha256"])):
+                raise ValueError("native_research_original_mismatch")
+        research=data["result"].get("research")
+        if isinstance(research,dict):
+            # The existing research.sources contract claims these pages were
+            # actually read during this assignment, not simply proposed leads.
+            for claim in research.get("sources",[]):
+                quote=" ".join(claim["excerpt"].split())
+                if not quote or not any(claim["url"]==row["url"] and quote in
+                        " ".join(row["excerpt"].split()) for row in rows):
+                    raise ValueError("native_research_claim_not_bound")
+        # Prospect and procurement candidate claims remain advisory. Their
+        # existing worker evidence/QEV verification is a separate authority.
 
 
 def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
@@ -67,19 +103,24 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
     """
     if not isinstance(prepared,TASK.PreparedAssignment):
         raise A.EmailAIError("Neon 未准备任务")
-    if RESEARCH.enabled(prepared.task):
-        raise A.EmailAIError("Neon 自主研究任务尚未完成生产接入；不得降级为无工具模式")
-    if prepared.research_mode!="crm_supplied_evidence" or prepared.model not in TRANSPORT.MODELS:
+    research=RESEARCH.enabled(prepared.task)
+    scope=None
+    if research:
+        if prepared.research_mode!="native_public_research" or prepared.research_scope is None:
+            raise A.EmailAIError("Neon 自主研究任务必须使用原生研究契约；不得降级为无工具模式")
+        scope=validate_scope(prepared.research_scope)
+    if (not research and prepared.research_mode!="crm_supplied_evidence") or prepared.model not in TRANSPORT.MODELS:
         raise A.EmailAIError("Neon 任务契约无效")
     A.require_provider_enabled()
     A.PUP.require_task(prepared.task)
     quota=P.quota_settings(settings,P.NEON_PROFILE)
-    schema=_receipt_schema(prepared.schema,prepared.model)
-    key=R.digest_request(prompt=prepared.prompt,task=prepared.task,
+    schema=_receipt_schema(prepared.schema,prepared.model,research=research)
+    digest_prompt=prepared.prompt if not research else prepared.prompt+"\nScope: "+json.dumps(scope,sort_keys=True,ensure_ascii=False)
+    key=R.digest_request(prompt=digest_prompt,task=prepared.task,
         prompt_version=prepared.prompt_version,model=P.NEON_ID+"|"+prepared.model,
-        effort="native-sealed-v1",schema=schema)
+        effort="native-research-v1" if research else "native-sealed-v1",schema=schema)
     root=quota.parent/"receipts"
-    limit=min(2_000_000,A.CODEX_MAX_OUTPUT+8192)
+    limit=min(2_000_000,A.CODEX_MAX_OUTPUT+(500000 if research else 8192))
     try:
         with G.admission(quota) as probe:
             # A completed exact receipt is safe to reuse even while quota is
@@ -94,7 +135,7 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
                 raise A.ProviderResultUncertain("Neon 请求结果未确认；禁止自动重复调用") from exc
             if cached is not None:
                 try:
-                    _check_receipt(cached,schema)
+                    _check_receipt(cached,schema,scope)
                 except (ValueError,TypeError,KeyError) as exc:
                     raise A.ProviderResultUncertain("Neon 已保存回执校验失败") from exc
                 return _deliver(prepared,cached,key,source,False)
@@ -107,12 +148,21 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
                     if not G.recovery_allows(state,prepared.task) or (state.get("phase")=="half_open" and not probe):
                         raise A.ProviderQuotaError("Neon 额度等待；未调用")
                     attempted=True
-                    reply=TRANSPORT.run_assignment(prepared.task,prepared.prompt,prepared.schema,
-                        executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
+                    if research:
+                        outcome=RESEARCH_TRANSPORT.run_isolated(prepared.prompt,prepared.schema,scope,
+                            executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
+                        reply=outcome.agent
+                    else:
+                        reply=TRANSPORT.run_assignment(prepared.task,prepared.prompt,prepared.schema,
+                            executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
                     data={"result":reply.result,"model":reply.model,
                           "conversation_id":reply.conversation_id,"usage":reply.usage,
                           "duration_seconds":reply.duration_seconds}
-                    _check_receipt(data,schema)
+                    if research:
+                        data["research_receipt"]={"searches":outcome.searches,"reads":outcome.reads,
+                            "search_attempts":outcome.search_attempts,"read_attempts":outcome.read_attempts,
+                            "originals":list(outcome.originals)}
+                    _check_receipt(data,schema,scope)
                     if len(json.dumps(data,ensure_ascii=False,allow_nan=False).encode())>limit:
                         raise ValueError("native_receipt_oversize")
                     R.commit(path,data)
@@ -145,7 +195,7 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120):
 
 
 def _deliver(prepared,data,key,source,new_call):
-    return dict(data["result"]),{
+    meta={
         "provider_mode":"antigravity","provider_profile_id":P.NEON_ID,
         "model":data["model"],"task_name":prepared.task,
         "prompt_version":prepared.prompt_version,"receipt_id":key[:20],
@@ -155,3 +205,11 @@ def _deliver(prepared,data,key,source,new_call):
         "research_mode":prepared.research_mode,"context_metrics":prepared.context_metrics,
         "knowledge_input_version":prepared.knowledge_input_version,
     }
+    if "research_receipt" in data:
+        receipt=data["research_receipt"]
+        meta["research_activity"]={k:receipt[k] for k in
+            ("searches","reads","search_attempts","read_attempts")}
+        meta["research_activity"]["originals"]=[
+            {k:row[k] for k in ("url","final_url","body_sha256","fetched_at","truncated")}
+            for row in receipt["originals"]]
+    return dict(data["result"]),meta

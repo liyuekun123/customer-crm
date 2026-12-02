@@ -324,3 +324,40 @@ plus 4 frontend tests. Remaining critical path: integrate the existing
 logical receipt, native task-specific audit, bounded dynamic research and
 worker evidence/budget accounting, then full regression and deployment.
 No automatic fallback or unrelated features.
+
+## A08 nine native research and writing contracts
+
+All nine research-enabled task schemas now have an isolated native
+research preparation and execution path, sharing the existing business
+task instructions, central writing policy, original Skill excerpts,
+QEV gates and durable admission/receipt mechanism. The prepared public
+scope is explicit and trusted-caller supplied, not inferred from private
+messages or supplied by model output. In dynamic mode the Agent can
+combine approved public words with an identity anchor, within existing
+budget ceilings and the independent exact-host public reader. Fixed
+public probes keep their prior semantics. Source/search attempts,
+actual successful reads, original excerpts and checksums persist in
+private receipts; only source metadata and counts are exposed in
+returned activity. Research.sources claims are checked against the
+originals actually opened, not search snippets. Prospect and procurement
+candidate evidence still needs the existing worker's verification/QEV.
+No-tool downgrading of research-enabled tasks remains prohibited.
+
+Live acceptance using public non-customer IANA documentation, actual
+research_prospect_business_v2 business schema: Neon High, 66.458897s,
+not_fit, two original page reads, three literal evidence matches,
+input 21661, output 5178, total 26839 tokens; outbound_authorized=false.
+Exact repeat reused the persisted result. No search was needed on this
+particular run because the Agent followed known public URLs first.
+Dynamic query vocabulary/budget behavior is unit-tested; prior A06
+live probe separately verified native search and MCP read together.
+
+All twelve task contracts now execute through the isolated durable
+runtime (nine research/writing plus three semantic), with synthetic
+transport tests for each. This is NOT production readiness. Native
+research still requires trusted scope construction from public business
+facts, approved local reference retrieval, worker-level budget and
+evidence accounting, cross-provider logical receipt/audit integration,
+actual CLI quota-refusal evidence and session retention/isolation gates.
+Do not claim unrestricted research or live acceptance of all nine
+business tasks. No production settings/data touched, no auto fallback.

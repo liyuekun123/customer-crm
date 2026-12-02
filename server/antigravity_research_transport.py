@@ -21,7 +21,7 @@ import tempfile
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
 from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail
-from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, parse_scope
+from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope
 
 @dataclass(frozen=True)
 class ResearchResult:
@@ -29,6 +29,8 @@ class ResearchResult:
     searches: int
     reads: int
     originals: tuple
+    search_attempts: int = 0
+    read_attempts: int = 0
 
 
 def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_budget, originals):
@@ -67,7 +69,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
                 if not isinstance(info,dict) or info.get("name")!=name:raise fail("research_tool_shape")
                 args=info.get("parameters")
                 if name=="search_web":
-                    if not isinstance(args,dict) or set(args)!={"query"} or args["query"] not in scope["search_queries"]:
+                    if not valid_search(args,scope):
                         raise fail("research_query_scope")
                     label="search"; value=args["query"]
                 elif name==EAGER and valid_url(args,scope):
@@ -123,7 +125,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
         raise fail("research_invalid_protocol") from exc
     agent=AgentResult(result,init["conversation_id"],{k:usage[k] for k in USAGE},float(duration),model)
     return ResearchResult(agent,sum(c[0]=="search" and c[2]=="DONE" for c in calls.values()),
-                          sum(good_reads.values()),tuple(originals))
+                          sum(good_reads.values()),tuple(originals),expected["search"],expected["read"])
 
 
 def verify_original_quote(result,url,quote):
