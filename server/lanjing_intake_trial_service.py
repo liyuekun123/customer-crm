@@ -3127,6 +3127,8 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
             grade_redraft=grade_redraft,inplace_redraft=inplace_redraft,inplace_natural=inplace_natural,
             replay_receipt=replay_receipt)
         rejection_info={}
+        if conn.in_transaction:
+            conn.commit()
         if copy_fn is None:
             subject,body,origin=COPY._ai_first_touch_copy(
                 conn,c,contact,warm_context=warm,

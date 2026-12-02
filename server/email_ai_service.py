@@ -1434,6 +1434,8 @@ def analyze_inbound(
 
     now = now_str()
     analysis_id = existing.get("id") if existing else IdGen(conn, "email_reply_analysis", "AIR").next()
+    if conn.in_transaction:
+        conn.commit()
     try:
         import ai_writing_correspondence_adapter as THREE_LAYER_REPLY
         raw=THREE_LAYER_REPLY.generate(
@@ -1842,6 +1844,8 @@ def _reanalyze_inbound_impl(
     context["human_review"] = _human_review_context(feedback_text, initial=False)
     ihash = _input_hash(context)
 
+    if conn.in_transaction:
+        conn.commit()
     try:
         import ai_writing_correspondence_adapter as THREE_LAYER_REPLY
         raw=THREE_LAYER_REPLY.generate(

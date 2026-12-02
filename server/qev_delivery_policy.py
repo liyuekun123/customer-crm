@@ -4,7 +4,14 @@ import sqlite3
 import quickemailverification_service as Q
 
 def addresses(row):
-    return list(dict.fromkeys(a.lower() for _,a in getaddresses([str(row.get("to_addr") or ""),str(row.get("cc") or "")]) if a))
+    """QEV is a customer To-recipient gate, not a CC permission gate.
+
+    Manually supplied CC addresses do not require QEV evidence and cannot
+    trigger QEV hold/cancel/recovery. An address also in To is still checked.
+    SMTP MIME recipient validation, approval hash and real delivery evidence
+    remain independently enforced for both To and CC.
+    """
+    return list(dict.fromkeys(a.lower() for _,a in getaddresses([str(row.get("to_addr") or "")]) if a))
 
 def available(conn):
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone())
@@ -38,6 +45,15 @@ def errors(conn,row,*,require_missing=False,repository=None):
         if not raw and (not require_missing or owner_test):continue
         a=Q.assess_cached(conn,raw,addr,customer_id=row.get("customer_id"),contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None,repository=store)
         if not a["allowed"]:issues.append("QEV 收件人待复核："+addr+" ("+str(a["reason"])+")")
+    # A real temporary SMTP/DSN failure remains independent of QEV.
+    # Never query QEV for CC-only addresses, even if a cached verdict exists.
+    from temporary_delivery_policy import cooldown
+    primary=set(addresses(row))
+    for addr in dict.fromkeys(a.lower() for _,a in getaddresses([str(row.get("cc") or "")]) if a):
+        if addr in primary:continue
+        wait=cooldown(conn,addr,repository=store)
+        if wait:
+            issues.append("临时投递失败，复核前暂停触达："+addr+"；最早 "+wait["until"])
     return issues
 
 def invalid_addresses(conn,row,*,repository=None):

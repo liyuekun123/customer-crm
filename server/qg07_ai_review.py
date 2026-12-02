@@ -199,7 +199,9 @@ def run_once(*,limit=PER_CYCLE_CAP,provider=None):
                     "processed":0,"reason":monitor["background_gate_reason"],
                     "provider_calls_today":monitor["today_calls"],
                     "no_outbound":True}
+        import release_drain as DRAIN
         for cid in _candidate_ids(conn):
+            if DRAIN.holding("crm"):break
             if len(results)>=max_items:break
             check=QG07.preflight(conn,cid)
             if check["status"] not in {"discovered","qualified"}:

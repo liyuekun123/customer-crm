@@ -33,12 +33,13 @@ CONTACTS = {key: Statement(
     stmt.parameters) for key, stmt in E.CONTACTS.items()}
 STATEMENTS = (E.QEV, E.TEMPORARY, E.REPLY_AFTER, E.SENT, E.SENT_CUST, E.REPLY,
               E.REPLY_CUST, E.CONTACT_REPLY, E.CARD_ROWS, E.CARD_RECEIPT,
-              *E.NEGATIVE.values(), *CONTACTS.values())
+              E.PERMANENT_OUTBOX, *E.NEGATIVE.values(), *CONTACTS.values())
 
 
 class QEVEvidence:
     """Narrow evidence port; deliberately does not inherit approval operations."""
     role = ROLE
+    dialect = "postgresql"
 
     def __init__(self, conn):
         self.conn = conn
@@ -84,6 +85,8 @@ class QEVEvidence:
     positive_sent = E.EvidenceRepository.positive_sent
     positive_reply = E.EvidenceRepository.positive_reply
     later_negative = E.EvidenceRepository.later_negative
+    later_permanent_failure = E.EvidenceRepository.later_permanent_failure
+    pending_signed_bounce = E.EvidenceRepository.pending_signed_bounce
     contact_reply = E.EvidenceRepository.contact_reply
     original_card = E.EvidenceRepository.original_card
     card_rows = E.EvidenceRepository.card_rows

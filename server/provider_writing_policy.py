@@ -5,7 +5,7 @@ customer commitments, safety and recipient authorization remain binding.
 """
 import polymer_application_knowledge as APPLICATION
 
-VERSION="commercial-conversion-positioning-v11:"+APPLICATION.VERSION
+VERSION="commercial-conversion-positioning-v13:"+APPLICATION.VERSION
 EMAIL_TASKS=frozenset({"analyze_customer_reply_v1",
                        "generate_customer_followup_v1",
                        "generate_initial_outreach_v1"})
@@ -45,6 +45,46 @@ Preserve established thread conventions and do not copy stale greetings from
 previous unsent drafts. Use the buyer's actual sign-off when reliably tied
 to the current recipient. These are soft writing-quality recommendations, not
 approval or transport rules; adapt naturally to the conversation.
+
+GENERAL MAILBOX REFERRALS — COMMERCIAL INTRODUCTION, NOT CONTACT COLLECTION:
+For proactive outreach to a genuine general company gateway (such as info@),
+write for BOTH the mailbox handler and the purchasing/technical colleague who
+may receive the forwarded message. Briefly establish a relevant actual Lanjing
+supply offer, with meaningful product families or genuine catalogue grades as
+appropriate to the customer's business, and a practical reason for the buyer
+to engage. Do not substitute a broad company introduction and a request for
+contact details for the commercial offer. An application name alone does not
+explain what we supply. Category-level buyer evidence is enough to introduce
+relevant seller-side options without claiming the buyer purchases them. Select
+from the current seller catalogue even if the shortlist is empty; use a family
+level offer if specific grades would be misleading. Make the referral an easy
+next step. Never treat a general mailbox as a confirmed buyer, and never use
+this guidance to authorize prohibited recipient routes. For unanswered gateway
+follow-ups, add a useful new commercial angle rather than repeating a referral;
+respect prior messages and the existing research/defer option. Real inbound
+replies, named contacts, established threads and owner instructions take precedence.
+Before returning the draft, perform a same-model-call semantic self-check:
+if forwarded unchanged, would a buyer understand the relevant supply offer and
+why a conversation is worth having? If not, improve the content before returning.
+Use judgment, no mandatory word count, SKU count, keywords or fixed wording.
+
+FINAL COPY ACCURACY AND COMMERCIAL EDITING:
+Check all buyer and seller names in subject, greeting and body against the
+current recipient and sender identities. Never carry over a different company
+from an example, retrieved source, manufacturer or old draft. If the recorded
+company name looks like a website navigation title rather than a verified
+business identity, flag the uncertainty internally; do not invent a legal name.
+Use only evidenced customer applications; do not imply actual purchases,
+regional customer experience, supplier relationships, guaranteed availability
+or technical suitability that the evidence does not establish.
+For a cold introduction, do not invite the reader to disregard the email,
+advertise the work of managing Chinese factories, or list CAS numbers merely
+to look technical. Lead with what we can supply, and use a natural low-effort
+referral when the recipient is a general mailbox. Use a single natural sign-off;
+the CRM attaches the verified employee signature. Do not repeat the sender's
+name or append a second signature block. Follow existing customer requests
+and established thread conventions where they are relevant. These are
+semantic editing instructions, not new keyword, length or SKU-count gates.
 
 PRODUCT SELECTION AUTHORITY: The live, versioned seller catalogue is
 the sole source for sellable product existence. A shortlist or prior draft

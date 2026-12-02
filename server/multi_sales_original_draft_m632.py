@@ -755,7 +755,7 @@ def refresh_local_time(database,uid,email_id,expected_content_hash:str):
             "send_at_beijing":new_time,"send_local":plan["send_local"],
             "tz":plan["tz"],"status":"awaiting_approval",
             "requires_reapproval":True,"remote_queued":False,"email_sent":False}
-    return BUSINESS._tx(database,work)
+    return BUSINESS._tx(database,work,lock_wait=30)
 
 
 def revoke_in_tx(store,uid,email_id,payload:RevokeIn):

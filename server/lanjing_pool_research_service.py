@@ -694,6 +694,8 @@ def run_once(*, current: dt.datetime | None = None, research_fn=None,
             )
             conn.commit()
             return {"ok":True,"action":"disqualified","task_id":task["id"],"sent":False}
+        # Persist planning/rebalance/recovery updates before official-site crawling.
+        conn.commit()
         result = CONTACT_RESEARCH.research_customer_contacts(
             conn,task["customer_id"],research_fn=research_fn,
             allow_official_referral=True

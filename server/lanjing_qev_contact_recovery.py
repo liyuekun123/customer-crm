@@ -620,6 +620,8 @@ def write_ready_one(conn,job,*,author=None,create_fn=None,receipt_fn=None):
         # Dry-run/research cannot consume writing credits. The paid V3
         # provider is ONLY called after every recipient and 4193 gate.
         diagnostics={}
+        if conn.in_transaction:
+            conn.commit()
         if author is None:
             subject,body,origin=COPY._ai_first_touch_copy(
                 conn,customer,person,parallel_recipient=True,

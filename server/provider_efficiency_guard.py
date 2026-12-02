@@ -132,16 +132,16 @@ def circuit_state(settings_path,*,now=None):
                 "reason":"codex_circuit_state_unreadable"}
 
 
-def trip(settings_path,message,*,now=None):
+def trip(settings_path,message,*,now=None,reason="codex_subscription_usage_limit"):
     if not exhausted(message):return False
     path=state_path(settings_path)
     path.parent.mkdir(parents=True,exist_ok=True)
     with open(path.with_suffix(".state.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        return _trip_locked(settings_path,message,now=now)
+        return _trip_locked(settings_path,message,now=now,reason=reason)
 
 
-def _trip_locked(settings_path,message,*,now=None):
+def _trip_locked(settings_path,message,*,now=None,reason="codex_subscription_usage_limit"):
     now=now or dt.datetime.now(SHANGHAI)
     if not exhausted(message):return False
     previous=circuit_state(settings_path,now=now)
@@ -153,7 +153,7 @@ def _trip_locked(settings_path,message,*,now=None):
         probe_after=max(probe_after,dt.datetime.fromisoformat(previous["probe_after"]))
         until=max(until,dt.datetime.fromisoformat(previous["until"]))
     _write_state(settings_path,{"until":until.isoformat(),"probe_after":probe_after.isoformat(),
-        "observed_at":now.isoformat(),"reason":"codex_subscription_usage_limit","backoff_level":level})
+        "observed_at":now.isoformat(),"reason":reason,"backoff_level":level})
     return True
 
 
@@ -286,7 +286,7 @@ def audit_counts(rows):
             "quota_paused":outcomes["quota_paused"],"deduplicated_no_call":outcomes["deduplicated_no_call"],
             "result_uncertain":outcomes["result_uncertain"],
             "cached_or_recovered":sum(x.get("receipt_source") in ("cached","recovered") for x in rows),
-            "new_cli_requests":sum(x.get("receipt_source") in ("new_codex_execution","cli_output_recovered") for x in rows),
+            "new_cli_requests":sum(x.get("receipt_source") in ("new_codex_execution","cli_output_recovered","new_antigravity_execution") for x in rows),
             "new_http_requests":sum(x.get("receipt_source")=="new_http_execution" for x in rows),
             "unknown_execution_provenance":sum(not x.get("receipt_source") for x in rows)}
 

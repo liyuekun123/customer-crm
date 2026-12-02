@@ -904,6 +904,7 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
         if intake_research_only else []
     )
 
+    was_in_tx = (repository is not None) or bool(getattr(conn, "in_transaction", False))
     for site in sites:
         try:
             research = fn(site, products)
@@ -987,6 +988,10 @@ def research_customer_contacts(conn, customer_id: str, *, research_fn=None,
             conn, customer, research, allowed_domains=allowed_domains,
             allow_official_referral=allow_official_referral,repository=repository,
         )
+        # Release implicit write lock between multi-site crawls so fetching the
+        # next official URL never holds SQLite's single writer lock.
+        if not was_in_tx and getattr(conn, "in_transaction", False):
+            conn.commit()
         for row in persisted["created"]:
             if row["id"] not in seen_contact_ids:
                 created.append(row); seen_contact_ids.add(row["id"])

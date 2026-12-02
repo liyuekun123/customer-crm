@@ -248,52 +248,60 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
             conn.commit()
     # Provenance backfill is based only on persisted Orchestrator step evidence.
     # It intentionally does not guess how legacy/manual Discovery Runs were started.
-    conn.execute(
-        """
-        UPDATE discovery_runs
-           SET created_by='daily_acquisition',
-               acquisition_run_id=COALESCE(
-                 acquisition_run_id,
-                 (
-                   SELECT json_extract(s.result_json,'$.daily_run.id')
-                     FROM worker_orchestrator_steps s
-                    WHERE s.step_name='daily_acquisition'
-                      AND json_extract(s.result_json,'$.discovery_run_id')=discovery_runs.id
-                    ORDER BY s.id DESC LIMIT 1
-                 )
-               )
-         WHERE (created_by IS NULL
-                OR created_by NOT IN ('daily_acquisition','manual_api')
-                OR (created_by='daily_acquisition' AND acquisition_run_id IS NULL))
-           AND EXISTS(
-           SELECT 1 FROM worker_orchestrator_steps s
-            WHERE s.step_name='daily_acquisition'
-              AND json_extract(s.result_json,'$.discovery_run_id')=discovery_runs.id
-         )
-        """
-    )
-    conn.execute(
-        """
-        UPDATE agent_work_runs
-           SET actor='daily_acquisition',
-               acquisition_run_id=COALESCE(
-                 acquisition_run_id,
-                 (
-                   SELECT json_extract(s.result_json,'$.daily_run.id')
-                     FROM worker_orchestrator_steps s
-                    WHERE s.step_name='daily_acquisition'
-                      AND json_extract(s.result_json,'$.result.run_id')=agent_work_runs.id
-                    ORDER BY s.id DESC LIMIT 1
-                 )
-               )
-         WHERE (actor IS NULL OR actor<>'daily_acquisition' OR acquisition_run_id IS NULL)
-           AND EXISTS(
-           SELECT 1 FROM worker_orchestrator_steps s
-            WHERE s.step_name='daily_acquisition'
-              AND json_extract(s.result_json,'$.result.run_id')=agent_work_runs.id
-         )
-        """
-    )
+    missing_disc = {
+        str(r[0]) for r in conn.execute(
+            """SELECT id FROM discovery_runs
+               WHERE created_by IS NULL
+                  OR created_by NOT IN ('daily_acquisition','manual_api')
+                  OR (created_by='daily_acquisition' AND acquisition_run_id IS NULL)"""
+        )
+    }
+    missing_work = {
+        str(r[0]) for r in conn.execute(
+            """SELECT id FROM agent_work_runs
+               WHERE actor IS NULL OR actor<>'daily_acquisition' OR acquisition_run_id IS NULL"""
+        )
+    }
+    if missing_disc or missing_work:
+        import json as _json
+        disc_map: dict[str, str | None] = {}
+        work_map: dict[str, str | None] = {}
+        for row in conn.execute(
+            """SELECT result_json FROM worker_orchestrator_steps
+               WHERE step_name='daily_acquisition'
+                 AND (instr(result_json,'discovery_run_id')>0 OR instr(result_json,'run_id')>0)
+               ORDER BY id DESC"""
+        ):
+            try:
+                payload = _json.loads(row[0] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            daily_id = (payload.get("daily_run") or {}).get("id") if isinstance(payload.get("daily_run"), dict) else None
+            disc_id = payload.get("discovery_run_id")
+            if disc_id and str(disc_id) in missing_disc and str(disc_id) not in disc_map:
+                disc_map[str(disc_id)] = daily_id
+            res = payload.get("result")
+            work_id = res.get("run_id") if isinstance(res, dict) else None
+            if work_id and str(work_id) in missing_work and str(work_id) not in work_map:
+                work_map[str(work_id)] = daily_id
+        if disc_map:
+            conn.executemany(
+                """UPDATE discovery_runs
+                      SET created_by='daily_acquisition',
+                          acquisition_run_id=COALESCE(acquisition_run_id,?)
+                    WHERE id=?""",
+                [(daily_id, disc_id) for disc_id, daily_id in disc_map.items()],
+            )
+        if work_map:
+            conn.executemany(
+                """UPDATE agent_work_runs
+                      SET actor='daily_acquisition',
+                          acquisition_run_id=COALESCE(acquisition_run_id,?)
+                    WHERE id=?""",
+                [(daily_id, work_id) for work_id, daily_id in work_map.items()],
+            )
     # Prospect Discovery MVP seed is additive only: existing product configuration
     # is never overwritten by startup.
     from prospect_discovery_seed import seed_mvp_products, sync_catalog_products

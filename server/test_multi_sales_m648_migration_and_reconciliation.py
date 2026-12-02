@@ -75,6 +75,21 @@ class MigrationDryRunTests(unittest.TestCase):
         self.assertEqual(set(seen),{'EML-ALEX','EML-LEGACY'})
         self.assertNotIn('EML-IRIS',seen)
 
+    def test_unified_scan_includes_only_bound_employee_4193_jobs(self):
+        c=self.conn
+        c.execute("PRAGMA foreign_keys=OFF")
+        c.execute("INSERT INTO customers(id,name) VALUES('CUS-SYN-SYNC','Synthetic')")
+        c.execute("INSERT INTO mailbox_transport_profiles(mailbox_account_id,transport_key,status) VALUES('MAIL-SYN-4193','http://127.0.0.1:4193','ready')")
+        for eid,account,job in [('EML-SYN-BOUND','MAIL-SYN-4193','MAIL-SYN-4193'),('EML-SYN-OTHER','MAIL-SYN-4193','MAIL-OTHER')]:
+            c.execute("INSERT INTO email_outbox(id,customer_id,status,sales_owner_user_id,mailbox_account_id,transport_job_account_id) VALUES(?,'CUS-SYN-SYNC','scheduled','usr_syn',?,?)",(eid,account,job))
+        c.commit()
+        seen=[]
+        def get():
+            r=sqlite3.connect(self.path);r.row_factory=sqlite3.Row;return r
+        with patch.dict(os.environ,{'LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED':'1','LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED':'1'}),patch.object(WORKER,'get_conn',side_effect=get),patch.object(WORKER,'sync_one',side_effect=lambda eid:seen.append(eid) or {'ok':True}):
+            WORKER._sync_all_unlocked()
+        self.assertEqual(seen,['EML-SYN-BOUND'])
+
 
 class ConfirmedCancelTests(unittest.TestCase):
     def setUp(self):

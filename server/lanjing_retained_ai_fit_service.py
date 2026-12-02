@@ -299,6 +299,8 @@ def run_batch(*,limit=MAX_PER_CYCLE):
                       ELSE 3 END, c.id LIMIT 150"""
         ).fetchall():
             if attempts>=max(0,min(int(limit),MAX_PER_CYCLE)):break
+            import release_drain as DRAIN
+            if DRAIN.holding("crm"):break
             customer=dict(row)
             contact=_safe_contact(conn,customer["id"])
             if not _eligible(conn,customer,contact):

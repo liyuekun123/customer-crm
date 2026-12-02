@@ -279,6 +279,8 @@ def prepare_task(conn, task_id: str, *, worker_id: str, run_id: str) -> dict:
     }
     target = _target_context(conn, task, customer)
     if not target.get("linkedin_url"):
+        # Release any caller task-claim transaction before official-site crawling.
+        conn.commit()
         try:
             CRS.research_customer_contacts(conn, task["customer_id"])
         except Exception:

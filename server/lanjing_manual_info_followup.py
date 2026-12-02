@@ -619,6 +619,8 @@ def reconcile_one(conn,email_id: str,*,author=None,today=None):
     contact_stamp=(contact["verify_result"],contact["verified_at"],
                    contact["email"],contact["verify_note"])
     diagnostics={}
+    if conn.in_transaction:
+        conn.commit()
     try:
         subject,body,origin=(
             author(conn,customer,contact) if author else

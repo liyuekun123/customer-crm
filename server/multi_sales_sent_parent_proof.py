@@ -2,7 +2,7 @@
 
 An outbound follow-up legitimately replies to a previously SENT introduction,
 not to an inbound buyer email. The parent must be a unique archived, accepted
-SMTP job for the same recipient/contact/customer and SAME personal sender.
+SMTP job or independently audited provider-confirmed delivery for the same recipient/contact/customer and SAME personal sender.
 Legacy Alex 4192 parents may be unbound only for Alex's new verified 4193
 account. Thread headers and quoted content must remain byte-consistent.
 This grants NO approval, scheduling, or sending authorization on its own.
@@ -75,6 +75,68 @@ def verified_legacy_alex_source(
     return len(rows)==1 and rows[0]["id"]==source.get("id")
 
 
+def verified_reconciled_source(conn, source, *, repository=None):
+    """Provider-confirmed delivery plus independently audited Sent recovery.
+    Never promote an unknown SMTP result to a synthetic 250. Only the
+    existing immutable approval, exact owner-bound Message-ID, event and
+    both independent reconciliation audit entries can establish a parent.
+    """
+    from email_outbox_service import approval_valid
+    store=repository or EvidenceRepository(conn)
+    mid=source.get("smtp_message_id") or ""
+    if not (source.get("status")=="sent"
+        and source.get("delivery_status")=="provider_delivered_correlated"
+        and source.get("smtp_status")=="delivery_unknown"
+        and source.get("archive_status")=="archived"
+        and source.get("mailbox_account_id")
+        and source.get("transport_job_account_id")==source["mailbox_account_id"]
+        and source.get("sales_owner_user_id")
+        and source.get("sent_at") and source.get("crm_event_id")
+        and _MID.fullmatch(mid) and source.get("email_mcp_msgid")==mid
+        and approval_valid(source)):
+        return False
+    try:
+        meta=json.loads(source.get("ai_metadata_json") or "{}")
+        proof=meta["provider_delivery_reconciliation"]
+        archive=meta["sent_archive_recovery"]
+        digest=archive.get("verified_mime_sha256") or archive.get("mime_sha256")
+        if not (proof.get("version")=="hostinger-owner-delivery-reconcile-v1"
+            and proof.get("provider")=="Hostinger" and proof.get("provider_result")=="delivered"
+            and proof.get("owner_attested_same_message") is True
+            and proof.get("smtp_final_250_observed") is False
+            and proof.get("sent_copy_in_imap_verified") is True
+            and proof.get("delivered_at_beijing")==source["sent_at"]
+            and re.fullmatch(r"[0-9a-f]{64}",proof.get("screenshot_sha256") or "")
+            and archive.get("smtp_reinvoked") is False and archive.get("verified_at")
+            and archive.get("message_id")==mid
+            and archive.get("folder") and archive.get("uid")
+            and re.fullmatch(r"[0-9a-f]{64}",digest or "")):
+            return False
+        # Current IMAP folder/UID can be overwritten by later inbound
+        # processing. The immutable archive evidence remains authoritative.
+        rows=store.message_ids(mid)
+        if len(rows)!=1 or rows[0]["id"]!=source["id"]:return False
+        event=store.form_event(source["crm_event_id"])
+        if not (event and event["direction"]=="out" and event["channel"]=="email"
+            and event["customer_id"]==source["customer_id"] and event["contact_id"]==source["contact_id"]
+            and event["message_id"]==mid):return False
+        delivered=False; archived=False
+        for row in store.sent_reconciliation_audit(source["id"]):
+            audit=json.loads(row["evidence_json"] or "{}")
+            if row["field"]=="provider_delivery_reconciliation":
+                delivered |= (audit.get("screenshot_sha256")==proof["screenshot_sha256"]
+                    and audit.get("delivered_at_beijing")==source["sent_at"]
+                    and audit.get("owner_attested_same_message") is True
+                    and audit.get("smtp_final_250_observed") is False)
+            elif row["field"]=="archive_status":
+                archived |= (audit.get("message_id")==mid and audit.get("smtp_reinvoked") is False
+                    and audit.get("folder")==archive["folder"] and str(audit.get("uid"))==str(archive["uid"])
+                    and (audit.get("verified_mime_sha256") or audit.get("mime_sha256"))==digest)
+        return bool(delivered and archived)
+    except (ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
+        return False
+
+
 def exact_parent(conn:sqlite3.Connection, row:dict,*,repository=None)->dict|None:
     mid=str(row.get("in_reply_to") or "")
     if (not _MID.fullmatch(mid) or row.get("reply_to_inbound_id")
@@ -94,8 +156,8 @@ def exact_parent(conn:sqlite3.Connection, row:dict,*,repository=None)->dict|None
     p=dict(parents[0])
     if (p["id"]==row.get("id") or
             p.get("status") not in ("sent","sent_archive_failed") or
-            p.get("smtp_status") not in ("sent","accepted") or
-            p.get("delivery_status") not in ("smtp_accepted_all",) or
+            not ((p.get("smtp_status") in ("sent","accepted") and p.get("delivery_status")=="smtp_accepted_all")
+                 or verified_reconciled_source(conn,p,repository=repository)) or
             p.get("archive_status")!="archived" or
             not p.get("sent_at") or not p.get("email_mcp_msgid") or
             p.get("to_addr","").strip().casefold() !=

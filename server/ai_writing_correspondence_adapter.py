@@ -69,10 +69,14 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
     mode=FLAGS.mode(lane,owner_user_id=owner,customer_id=customer_id)
     trace["three_layer_mode"]=mode
     if mode=="legacy":
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     if not owner:
         if mode in {"v3","canary"}:
             raise SALES.WriterError("v3_customer_owner_missing")
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     try:
         c=CONTEXT.build(conn,customer_id,contact_id=contact_id,
@@ -86,6 +90,8 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
             # on the formal V3 lane. The original draft remains untouched.
             raise SALES.WriterError(
                 "v3_context_unavailable:"+type(exc).__name__) from exc
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     if thread_subject:
         c=replace(c,stage_requirements={
@@ -93,6 +99,8 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
             context_hash="")
     trace["three_layer_context_hash"]=c.context_hash
     if mode=="shadow":
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     raw={}
     def provider(payload):
@@ -111,12 +119,25 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
                     "purchase or product use, and retain normal D7 cadence.")
         # Preserve real previously quoted grade focus separately; it is a
         # business commitment, not the complete seller SKU permission list.
+        # Omit when legacy_context merely passed the full sellable catalogue.
         offered=legacy_context.get("allowed_products") or []
         if offered:
-            enriched["historical_focused_products"]=offered
+            catalogue_codes={
+                str(item.get("code") or "").strip()
+                for item in (payload.get("seller_catalogue") or [])
+                if isinstance(item,dict) and item.get("code")
+            }
+            offered_codes={
+                str(item.get("code") if isinstance(item,dict) else item or "").strip()
+                for item in offered
+            } - {""}
+            if not (catalogue_codes and offered_codes >= catalogue_codes):
+                enriched["historical_focused_products"]=offered
         trace["three_layer_model_input_bytes"]=INPUT.json_bytes(enriched)
         trace["three_layer_legacy_input_bytes"]=INPUT.json_bytes(
             {**legacy_context,**payload})
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         out=legacy_provider(enriched)
         if not isinstance(out,dict):return out
         raw.update(out)

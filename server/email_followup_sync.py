@@ -111,7 +111,10 @@ def generate_due(*, limit: int | None = None,
             "needs_review": 0, "blocked": 0, "failed": 0, "drafts_created": 0,
             "errors": [], "at": now_str(),
         }
+        import release_drain as DRAIN
         for item in candidates:
+            if DRAIN.holding("crm"):
+                summary['skipped']='release_drain';break
             if AIP.quota_wait_state("generate_customer_followup_v1"):
                 summary['skipped']='provider_quota_wait';break
             conn = connect()

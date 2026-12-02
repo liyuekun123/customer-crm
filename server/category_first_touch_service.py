@@ -242,6 +242,15 @@ def _ai_message(conn, customer, contact, categories):
     if employee:identity.update(sender_name=employee["sender_display_name"],sender_email=employee["sender_email"],sender_tel="",sender_whatsapp="")
     business=BRAND.provider_context(conn,technical=False)
     business={**business,"company":identity}
+    import first_touch_catalog_supply_offers as OFFERS
+    import ai_product_master_service as MASTER
+    from contact_identity_policy import recipient_context
+    catalogue=MASTER.load(conn)
+    candidates=[]
+    try:
+        candidates=OFFERS.provider_options(conn,customer["id"],{p["code"]:p for p in catalogue})
+    except Exception:
+        pass  # Optional ranking must not restrict the genuine seller catalogue.
     context={
         "company_id":"LANJING",
         "company_identity":identity,
@@ -252,17 +261,18 @@ def _ai_message(conn, customer, contact, categories):
                     "domain":customer.get("domain"),
                     "company_type":customer.get("customer_type")},
         "contact":{"name":contact.get("name"),
-                   "role_class":contact.get("role_class")},
+                   "role_class":contact.get("role_class"),"email":contact.get("email"),
+                   "identity_and_greeting":recipient_context(contact)},
         "strategy":{"channel":"email","gateway_mode":True,
-                    "objective":"Qualify the correct buyer of polymer additives; "
-                                "ask one gentle sourcing question."},
-        "allowed_products":[],"product_matches":[],
+                    "objective":"Make a relevant supplier introduction worth forwarding to purchasing; choose an easy next step."},
+        "seller_catalogue":catalogue,"allowed_products":catalogue,
+        "seller_offer_candidates":candidates,"product_matches":[],
         "evidence":[{"type":"human_approved_official_business_category",
                      "categories":categories}],
         "constraints":[
-            "Use these independently human-reviewed public categories only.",
+            "Use independently human-reviewed public categories as buyer evidence; select relevant genuine seller products autonomously.",
             "Do not imply this customer buys, uses, or needs an additive.",
-            "No SKU, stock, pricing, technical claims, offer promises or factory ownership.",
+            "No invented seller SKU or buyer SKU purchase claim, unverified stock, pricing, technical claims, offer promises or factory ownership.",
             "Lanjing is independent of Luoke and sources/supplies polymer additives from China; do not claim factory ownership or advertise a trading-company label.",
             "Do not include signature; the CRM appends its own.",
             "This is only an editable draft; human approval is mandatory.",
@@ -280,6 +290,9 @@ def _ai_message(conn, customer, contact, categories):
         # Source-approved categories, real sender and human review own the
         # safety decision; risk labels/length/confidence are only advice.
         errors=FIRST.copy_errors(subject,body)
+        errors.extend(BRAND.validate_customer_facing_text(
+            subject+"\n"+body,task_allowed_products=catalogue,
+            sellable_products=catalogue))
         if not subject or not body:errors.append("missing_subject_or_body")
         if len(subject)>998 or len(body)>20000:errors.append("copy_size_limit")
         if errors:
@@ -292,7 +305,7 @@ def _ai_message(conn, customer, contact, categories):
                 "recipient_binding":{"customer_id":customer["id"],"contact_id":contact["id"],"email":contact["email"],"owner_user_id":customer.get("owner_user_id")},
                 "provider":{"mode":state["mode"],"model":state["effective_model"]},
                 "prompt_version":AIP.INITIAL_OUTREACH_PROMPT_VERSION,
-                "provider_calls":int((proposed.get("_provider_audit") or {}).get("result_delivery_source") in ("new_codex_execution","cli_output_recovered","new_http_execution")) if (proposed.get("_provider_audit") or {}).get("result_delivery_source") else None,
+                "provider_calls":int((proposed.get("_provider_audit") or {}).get("result_delivery_source") in ("new_codex_execution","cli_output_recovered","new_http_execution","new_antigravity_execution")) if (proposed.get("_provider_audit") or {}).get("result_delivery_source") else None,
                 "metadata":{"source_category_evidence":categories,
                             "human_category_review":True,
                             "copy_origin":"ai_provider",
@@ -436,8 +449,10 @@ def run_once(*,limit=MAX_PER_RUN):
             return {"ok":True,"processed":0,"created_drafts":0,"waiting":"pending_approval_capacity_full","no_send":True}
         ids=[r["id"] for r in pending(c) if BUDGET.check(c,"email",customer_id=r["crm_customer_id"])["allowed"]][:max(0,min(int(limit),MAX_PER_RUN))]
     finally:c.close()
+    import release_drain as DRAIN
     results=[]
     for cid in ids:
+        if DRAIN.holding("crm"):break
         try:results.append(prepare_once(cid))
         except Exception as ex:
             results.append({"ok":False,"candidate_id":cid,

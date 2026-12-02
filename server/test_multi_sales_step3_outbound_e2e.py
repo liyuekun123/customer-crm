@@ -134,6 +134,21 @@ class Step3AccountSMTPTests(unittest.TestCase):
             gc.collect()
         self.assertLessEqual(after-before,5,(before,after))
 
+    def test_unhealthy_smtp_keeps_due_job_unclaimed(self):
+        self.assertEqual(self.call('enqueue').status_code,200)
+        with patch.object(OUT,'_eligible',return_value=True),patch.object(
+                self.pool,'smtp_ready',return_value=False) as gate:
+            outcome=OUT.dispatch_due(self.db,self.root,self.pool,self.owner,self.account,
+                now='2035-11-15 09:02:00',synthetic=False)
+            self.assertEqual(outcome['status'],'smtp_channel_wait')
+            gate.assert_called_once()
+        job=self.call('receipt').json()
+        self.assertEqual(job['status'],'scheduled')
+        self.assertIsNone(job['last_attempt_at'])
+        result=OUT.dispatch_due(self.db,self.root,self.pool,self.owner,self.account,
+            now='2035-11-15 09:02:00',synthetic=True)
+        self.assertTrue(result['smtp_accepted'])
+
     def test_account_approved_scheduler_original_engine_single_delivery(self):
         first=self.call('enqueue')
         self.assertEqual(first.status_code,200,first.text)

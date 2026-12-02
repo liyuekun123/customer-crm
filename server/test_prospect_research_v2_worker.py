@@ -174,6 +174,73 @@ class OwnerResearchWorkerTests(unittest.TestCase):
         self.assertEqual(len(note['crm_prefetch_attempts']),2)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
 
+    def test_native_reservation_survives_interruption_and_settlement_is_idempotent(self):
+        import json
+        from antigravity_worker_budget import ProspectSourceAccount
+        self.conn.execute("UPDATE tasks SET processing_state='research_running' WHERE id=?",(self.tid,))
+        self.conn.commit()
+        item={"task_id":self.tid,"customer_id":"CUS-V2","attempt_index":0}
+        ctx={"source_attempts_consumed":0,"remaining_source_attempts":3}
+        account=ProspectSourceAccount(self.conn,item,ctx,"usr_alex")
+        wrong=ProspectSourceAccount(self.conn,item,ctx,"usr_iris")
+        key="a"*64
+        with self.assertRaises(WORKER.AI.ProviderQuotaError):wrong.reserve(key,2)
+        account.reserve(key,2)
+        note=lambda:json.loads(self.conn.execute("SELECT note FROM tasks WHERE id=?",(self.tid,)).fetchone()[0])
+        self.assertEqual(note()["source_attempts_consumed"],2)
+        with self.assertRaises(WORKER.AI.ProviderResultUncertain):account.reserve(key,2)
+        with self.assertRaises(WORKER.AI.ProviderQuotaError):account.reserve("b"*64,2)
+        with self.assertRaises(WORKER.AI.ProviderResultUncertain):account.assert_settled(key[:20],1)
+        account.settle(key,1);account.settle(key,1)
+        account.assert_settled(key[:20],1)
+        self.assertEqual(note()["source_attempts_consumed"],1)
+        account.reserve("c"*64,2);account.settle("c"*64,0)
+        self.assertEqual(note()["source_attempts_consumed"],1)
+        account.reserve("d"*64,0);account.settle("d"*64,0)
+        account.assert_settled("d"*20,0)
+        self.assertEqual(note()["source_attempts_consumed"],1)
+
+    def test_native_worker_reuses_receipt_without_second_network_fetch(self):
+        import json
+        from pathlib import Path
+        from contextlib import ExitStack
+        import antigravity_agent_transport as T
+        import antigravity_research_transport as RT
+        import provider_profiles as P
+        import email_ai_provider as A
+        from test_antigravity_crm_task import fixture
+        task="research_prospect_business_v2"
+        quote="Our synthetic factory makes polymer compounds for industrial customers."
+        url="https://example.org/products"
+        row={"dimension":"business","claim":"Polymer production","source_url":url,"excerpt":quote,
+             "source_date":"","confidence_reason":"Synthetic exact quote"}
+        data=fixture(A._codex_schema(task))
+        data["evidence"]=[row]
+        data["buyer_fit_assessment"]="uncertain"
+        reply=T.AgentResult(data,"fixture-session",{k:1 for k in T.USAGE},1.0,P.NEON_MODEL)
+        original={"status":"opened_original","url":url,"final_url":url,"fetched_at":"fixture",
+                  "body_sha256":"a"*64,"excerpt":quote,"truncated":False}
+        with tempfile.TemporaryDirectory() as td,ExitStack() as stack:
+            settings=Path(td)/"settings.json"
+            stack.enter_context(mock.patch.dict(os.environ,{WORKER.FLAG:"1",WORKER.COHORT_FLAG:"CUS-V2"}))
+            for obj,name,value in ((WORKER.SCOPE,"active_company",lambda:"LANJING"),
+                (WORKER,"get_conn",lambda:db.get_conn(self.path)),(A,"RUNTIME_SETTINGS_PATH",settings),
+                (A,"MODE","codex"),(A,"resolve_antigravity_bin",lambda:"/fixture/agy"),
+                (P,"native_activation_ready",lambda:True),(A,"_persist_provider_call_audit",lambda *a,**k:True)):
+                stack.enter_context(mock.patch.object(obj,name,value))
+            stack.enter_context(mock.patch("ai_mail_validation_log.note_provider"))
+            P.set_manual(settings,P.NEON_ID,True)
+            run=stack.enter_context(mock.patch.object(RT,"run_isolated",return_value=RT.ResearchResult(reply,0,1,(original,),0,1)))
+            fetch=stack.enter_context(mock.patch.object(WORKER.EVIDENCE_VERIFY.WEBSITE,"_default_fetch",side_effect=AssertionError("unexpected network fetch")))
+            out=WORKER.run_batch(owner_user_id="usr_alex")
+            run.assert_called_once();fetch.assert_not_called()
+        self.assertEqual(out["items"][0]["status"],"verified_original_source_review",out)
+        note=json.loads(self.conn.execute("SELECT note FROM tasks WHERE id=?",(self.tid,)).fetchone()[0])
+        self.assertEqual(note["source_attempts_consumed"],1)
+        self.assertEqual(note["round_source_attempts"],1)
+        self.assertEqual(len(note["native_source_reservations"]),1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
+
     def test_external_quota_after_prefetch_preserves_consumed_source_budget(self):
         import json
         import provider_independent_research as R

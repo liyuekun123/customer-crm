@@ -762,6 +762,11 @@ authorization and a separately reviewed path. Free MX/DNS recovery is not
 a QEV call. Reuse the V3 evidence-based risk assessment and actual business
 recipient policy, with read-only QEV proof at approval/schedule/physical
 SMTP. Known Invalid cannot be sent or restored as a new old-address draft.
+Operator clarification (2026-11-30): QEV delivery admission, QEV-induced
+holds/cancellations and paid customer preverification apply to To addresses,
+not CC-only addresses. An address present in both To and CC is still checked
+as To. Preserve actual SMTP/DSN evidence, MIME validation, recipient policy
+and immutable human approval for all recipients.
 Use signed cancellation/reconciliation and bounded alternative contact
 research; do not clear DNC or bypass human approval. See
 docs/QEV_DELIVERY_CACHE_V4_20261126.md.

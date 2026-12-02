@@ -2179,7 +2179,9 @@ def _step_notification_cleanup(_limit: int) -> dict:
         raise
     finally:
         conn.close()
-    return {**cleaned, "scheduler_incidents": incidents,"dispatch_repeat_incidents":repeats,"account_zero_yield":zero_yield,"database_performance":performance}
+    import email_ai_provider as NATIVE_AUDIT
+    native_audits=NATIVE_AUDIT.flush_native_provider_audits(limit=20)
+    return {**cleaned, "scheduler_incidents": incidents,"dispatch_repeat_incidents":repeats,"account_zero_yield":zero_yield,"database_performance":performance,"native_audit_replay":native_audits}
 
 
 def _step_recalculate_today(_limit: int) -> dict:

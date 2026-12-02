@@ -612,7 +612,10 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
     # An identifiable director, owner or business contact can answer about
     # the category or redirect voluntarily. Generic switchboard mailboxes
     # alone should receive referral-led copy.
-    gateway=not bool(str(contact.get("name") or "").strip())
+    from contact_identity_policy import recipient_context
+    identity_context=recipient_context(contact)
+    gateway=(identity_context["mailbox_kind"]=="general"
+             or not bool(str(contact.get("name") or "").strip()))
     company_policy=LBC.provider_context(conn,technical=False,**({"repository":repository} if repository is not None else {}))
     # A product visible in the seller's catalog plus a documented website
     # application match is a permitted *offer*, NOT evidence of buyer demand.
@@ -774,6 +777,8 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
         "contact":{
             "name":contact.get("name"),"role_class":contact.get("role_class"),
             "role":contact.get("role"),
+            "email":contact.get("email"),
+            "identity_and_greeting":identity_context,
             "source_kind":_source_kind(contact),
         },
         "strategy":{
@@ -1647,6 +1652,8 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
     try:
         FIRST._scope(conn)
         corrected=reconcile_missing_review_drafts(conn,apply=True)
+        if conn.in_transaction:
+            conn.commit()
         import provider_efficiency_guard as EFFICIENCY
         import provider_skill_retrieval as SOURCE_SKILLS
         skill_revision=SOURCE_SKILLS.source_revision(AIP.LBC.SKILL_PATHS)
@@ -1666,7 +1673,9 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
             str(pair[0].get("role_class") or "") not in ("采购","R&D"),
             not bool(pair[0].get("name")),
             pair[1]["id"]))
+        import release_drain as DRAIN
         for contact,customer in candidates:
+            if DRAIN.holding("crm"):break
             if ai_attempts>=call_budget:break
             generic_check=GENERIC_REVIEW.before_new_cold_draft(
                 conn,customer["id"],contact["email"])
@@ -1725,6 +1734,8 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
                 # Every first-contact email must be authored by the routed
                 # Codex/AI Provider. No deterministic wording fallback.
                 # Do not hold BEGIN IMMEDIATE during inference.
+                if conn.in_transaction:
+                    conn.commit()
                 ai_attempts+=1
                 diagnostics={}
                 context={"full_historical_relationship":historical}

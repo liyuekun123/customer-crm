@@ -167,6 +167,8 @@ def _generate_whatsapp(conn, task: dict, opp: dict, customer: dict) -> dict:
             customer_id=task["customer_id"],
         )
         return {"status":"failed","failure_kind":"provider_error","block_reason":reason,"channel":"whatsapp","outbox_id":None,"created_draft":False,"provider_failure_persisted":True}
+    if conn.in_transaction:
+        conn.commit()
     try:
         raw = AIP.generate_opportunity_whatsapp(context)
         NS.resolve_notification(conn, f"opportunity-wa-ai:{task['id']}")

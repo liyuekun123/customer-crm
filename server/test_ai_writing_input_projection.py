@@ -205,4 +205,44 @@ class ModelInputProjection(S1Contracts):
         self.assertEqual(out["unverified_recipient_hint"]["name"],
                          "Director Sample")
 
+    def test_merge_legacy_tiers_catalogue_and_dedups_correspondence_overlap(self):
+        base=self.context(stage="followup")
+        items=[{"code":f"UV-{n}","name":f"UV-{n}",
+            "category":"UV absorber","cas":f"100-{n}-1",
+            "aliases":[f"ALIAS-{n}"],
+            "application_keywords":["PE film","PP masterbatch","polymer compounding"],
+            "supplier_capability":True} for n in range(101,160)]
+        items.append({"code":"AO-1010","name":"AO-1010","category":"Antioxidant",
+                      "cas":"6683-19-8","aliases":["Irganox 1010"],
+                      "application_keywords":["monofilament","PP"],"supplier_capability":True})
+        ctx=replace(base,seller_catalogue=items,seller_offer_candidates=[],
+            correspondence={"sent_email":[{"id":"EML-1","body_text":"Hello buyer, we supply AO-1010 for your monofilament lines."}],
+                            "inbound_email":[]},
+            context_hash="")
+        payload=W.provider_payload(ctx)
+        legacy={
+            "recent_history":[
+                {"id":"EVT-1","channel":"email","body":"Hello buyer, we supply AO-1010 for your monofilament lines."},
+                {"id":"EVT-2","channel":"whatsapp","body":"Followed up via WhatsApp about sample testing."},
+            ],
+            "followup_memory":{
+                "first_outbound":{"id":"EVT-1","subject":"Intro","body":"Hello buyer, we supply AO-1010 for your monofilament lines."},
+                "previous_attempts":{"count":1,"items":[{"event_id":"EVT-1","body_excerpt":"Hello buyer, we supply AO-1010 for your monofilament lines."}]},
+                "asked_topics":[{"event_id":"EVT-1","questions":["Need grade?"]}],
+            },
+        }
+        out=I.merge_legacy(payload,legacy,lane="followup")
+        self.assertEqual(len(out["seller_catalogue"]),len(items))
+        ao=next(x for x in out["seller_catalogue"] if x["code"]=="AO-1010")
+        bg=next(x for x in out["seller_catalogue"] if x["code"]=="UV-101")
+        self.assertEqual(ao["aliases"],["Irganox 1010"])
+        self.assertIn("applications",ao)
+        self.assertEqual(bg,{"code":"UV-101","category":"UV absorber","cas":"100-101-1"})
+        # Email already in historical_communication is removed; non-email channel stays.
+        self.assertEqual([x["channel"] for x in out["recent_history"]],["whatsapp"])
+        self.assertNotIn("body",out["followup_memory"]["first_outbound"])
+        self.assertTrue(out["followup_memory"]["first_outbound"]["body_in_historical_communication"])
+        self.assertNotIn("body_excerpt",out["followup_memory"]["previous_attempts"]["items"][0])
+        self.assertEqual(out["followup_memory"]["asked_topics"],[{"event_id":"EVT-1","questions":["Need grade?"]}])
+
 if __name__=="__main__":unittest.main()

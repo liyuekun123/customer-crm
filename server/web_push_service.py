@@ -636,13 +636,17 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
                    WHERE id=?""",
                 ("employee_scope_revoked_or_unbound",now_str(),row["id"]),
             )
+            conn.commit()
             continue
         if row["source_key"].startswith("needs-human:supply:"):
             n=conn.execute("""SELECT n.kind,n.is_resolved,a.active,a.activation_no FROM web_push_alert_state a
                 JOIN crm_notifications n ON n.id=a.source_ref WHERE a.source_key=?""",(row["source_key"],)).fetchone()
             if n and n["kind"]=="acquisition_v3_health_attention" and (n["is_resolved"] or not n["active"] or n["activation_no"]!=row["activation_no"]):
                 conn.execute("UPDATE web_push_deliveries SET status='dead',last_error='incident_resolved_or_superseded',next_attempt_at=NULL,updated_at=? WHERE id=?",(now_str(),row["id"]))
+                conn.commit()
                 continue
+        if conn.in_transaction:
+            conn.commit()
         ok, code, error = _send_one(row, private_key)
         after = now_str()
         attempts = int(row.get("attempts") or 0) + 1
@@ -660,6 +664,7 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
                    WHERE id=?""",
                 (after, after, row["subscription_id"]),
             )
+            conn.commit()
             sent += 1
             continue
 
@@ -677,6 +682,7 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
                    WHERE id=?""",
                 (attempts, error, after, row["id"]),
             )
+            conn.commit()
             disabled += 1
             failed += 1
             continue
@@ -699,6 +705,7 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
                WHERE id=?""",
             (error, after, row["subscription_id"]),
         )
+        conn.commit()
         failed += 1
 
     return {

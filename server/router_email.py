@@ -3622,21 +3622,15 @@ def update_email_ai_profiles(request: Request, payload: dict):
     action=payload.get("action")
     try:
         previous=AIP.profile_status()
-        before=(str(previous.get("task_routes")) if action=="set_task_routes" else
-                previous["priority_order"] if action=="set_priority" else previous["active_id"])
+        before=previous.get("manual_id") or previous["active_id"]
         if action=="save":
             pid=AIP.PROFILES.save(AIP.RUNTIME_SETTINGS_PATH,payload)
-        elif action=="activate":
-            pid=payload.get("id")
-            AIP.PROFILES.activate(AIP.RUNTIME_SETTINGS_PATH,pid,payload.get("confirm_external") is True)
-        elif action=="set_priority":
-            pid=AIP.PROFILES.configure_priority(AIP.RUNTIME_SETTINGS_PATH,payload.get("order"),
+        elif action in ("activate","set_manual"):
+            if AIP.MODE!="codex":raise ValueError("手动切换需要 Codex / 兼容 API 混合模式")
+            pid=AIP.PROFILES.set_manual(AIP.RUNTIME_SETTINGS_PATH,payload.get("id"),
                 payload.get("confirm_external") is True)
-        elif action=="set_task_routes":
-            if AIP.MODE!="codex":raise ValueError("任务分流需要 Codex / 兼容 API 混合模式")
-            if "routes" not in payload:raise ValueError("请明确提交任务分流配置")
-            pid=AIP.PROFILES.configure_task_routes(AIP.RUNTIME_SETTINGS_PATH,payload["routes"],
-                payload.get("confirm_external") is True)
+        elif action in ("restore_auto","set_priority","set_task_routes"):
+            raise ValueError("仅支持手动启用单个 Provider，请刷新管理页面")
         elif action=="delete":
             pid=payload.get("id")
             AIP.PROFILES.delete(AIP.RUNTIME_SETTINGS_PATH,pid)

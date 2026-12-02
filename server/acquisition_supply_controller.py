@@ -90,7 +90,7 @@ def source_health(conn, snapshot: dict, *, as_of: datetime.datetime | None = Non
         """SELECT id,status,started_at,completed_at,progress_json
            FROM discovery_runs
            WHERE status='completed' AND json_valid(progress_json)
-             AND EXISTS (SELECT 1 FROM json_each(progress_json,'$.source_pilot_stats'))
+             AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL
              AND COALESCE(completed_at,started_at)>=?
              AND COALESCE(completed_at,started_at)<=?
            ORDER BY COALESCE(completed_at,started_at) DESC,id DESC""",

@@ -678,14 +678,33 @@ class AgentWorkServiceTests(unittest.TestCase):
         old_status = AWS.AIP.provider_status
         old_classify = AWS.AIP.classify_prospect
         old_generate = AWS.IOAI.generate
-        AWS._refresh_official_site_evidence = lambda *args, **kwargs: {"refreshed": False}
+        def assert_other_writer():
+            import sqlite3
+            # Separate connection, zero waiting: proves another UI writer
+            # can reserve the database during every simulated slow call.
+            probe = sqlite3.connect(self.path, timeout=0)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.rollback()
+            finally:
+                probe.close()
+        def refresh(conn, *args, **kwargs):
+            assert_other_writer()
+            # Simulate the evidence write that a real website refresh makes.
+            conn.execute("UPDATE prospect_candidates SET updated_at=updated_at WHERE id=?", ("PRO-TRIAGE-YES",))
+            return {"refreshed": False}
+        AWS._refresh_official_site_evidence = refresh
         AWS.AIP.provider_status = lambda: {"configured": True, "mode": "fake", "effective_model": "triage-test"}
-        AWS.AIP.classify_prospect = lambda context: {
+        def classify(context):
+            assert_other_writer()
+            return {
             "decision":"relevant_buyer","confidence":0.93,"business_role":"polymer distributor",
             "reason":"官网明确说明向塑料改性和母粒客户分销聚合物树脂及添加剂方案。",
             "evidence_refs":[{"source_url":"https://triage-yes.example/about","excerpt":official_text}],
         }
+        AWS.AIP.classify_prospect = classify
         def generate(*args, **kwargs):
+            assert_other_writer()
             if kwargs.get("prospect_triage"):
                 return {
                     "ok":True,"subject":"Polymer additive sourcing contact",

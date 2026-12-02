@@ -169,7 +169,7 @@ def fixtures(c,pg):
         add(c,"contacts",contact,pg)
         verdict="invalid" if label=="ledgerinvalid" else "valid"
         add(c,"crm_qev_verifications",dict(email=addr,status="passed" if verdict=="valid" else "blocked",
-            verdict=verdict,safe_to_send=0,accept_all=1,role_email=0,disposable=0,checked_at=AT,updated_at=AT),pg)
+            verdict=verdict,safe_to_send=0,accept_all=0,role_email=1,disposable=0,checked_at=AT,updated_at=AT),pg)
         if kind=="ledger" and label!="ledgermissing":
             proof=dict(customer_id="cb" if label=="ledgerwrongowner" else "ca",
                 contact_id=contact["id"],email="wrong@example.invalid" if label=="ledgerwrongemail" else addr,

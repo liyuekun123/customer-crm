@@ -91,6 +91,46 @@ class ProcurementFirstTests(unittest.TestCase):
         self.contact(cid,"maybe",name="Jane Example",role="Procurement Manager",verified=False,id="CON-B")
         self.assertFalse(S.admission(self.conn,cid,x)["allowed"])
         self.assertEqual(S.assessment(self.conn,cid)["state"],"buyer_verification_pending")
+    def test_bounded_held_referral_requires_two_actual_receipts_and_retained_exact_source(self):
+        import quickemailverification_service as Q
+        import email_outbox_service as EOS
+        r=self.promote();cid=r["customer_id"]
+        self.conn.execute("DELETE FROM contacts WHERE customer_id=?",(cid,))
+        ct=self.contact(cid)
+        self.conn.execute("""INSERT INTO prospect_contacts
+          (id,candidate_id,role_type,email,source_type,source_url,source_text,confidence,verification_status,created_at,updated_at)
+          VALUES('PC-S','PRO-P','general','info@promotable.example','company_homepage',
+          'https://promotable.example/contact','Contact: info@promotable.example',0.9,'accepted',?,?)""",(db.now_str(),db.now_str()))
+        self.conn.execute("UPDATE contacts SET notes='Prospect PRO-P / contact PC-S / https://promotable.example/contact' WHERE id=?",(ct["id"],))
+        ct=dict(self.conn.execute("SELECT * FROM contacts WHERE id=?",(ct["id"],)).fetchone())
+        self.completed(cid,[{"category":"ai_live_public_source","status":"completed"}])
+        GENERIC.ensure_schema(self.conn)
+        Q.ensure_schema(self.conn)
+        self.conn.execute("""INSERT INTO email_outbox(id,customer_id,task_id,contact_id,to_addr,subject,body_text,status,approval_status,review_held_at)
+          VALUES('EML-SYN',?,?,?,'info@promotable.example','Synthetic subject','Synthetic body','awaiting_approval','awaiting_approval','2026-11-25 09:00:00')""",(cid,r["task_id"],ct["id"]))
+        self.conn.execute("UPDATE tasks SET task_type='first_touch' WHERE id=?",(r["task_id"],))
+        mail=dict(self.conn.execute("SELECT * FROM email_outbox WHERE id='EML-SYN'").fetchone())
+        self.conn.execute("UPDATE email_outbox SET content_hash=? WHERE id='EML-SYN'",(EOS.compute_content_hash(mail),))
+        self.conn.execute("""INSERT INTO lanjing_generic_draft_reviews(email_id,customer_id,started_at,deadline_date,state,held_at,updated_at)
+          VALUES('EML-SYN',?,'2026-11-25','2026-11-30','ready_for_fallback_rewrite','2026-11-25 09:00:00','2026-11-25')""",(cid,))
+        # Mock only QEV cache adjudication and receipt counter; exercise the
+        # actual linked evidence, original draft, and route priority.
+        self.conn.execute("INSERT INTO crm_qev_verifications(email,status,updated_at) VALUES('info@promotable.example','completed','2026-11-25')")
+        with patch.object(Q,"assess_cached",return_value={"allowed":True}),patch.object(GENERIC,"_completed_ai_research_count",return_value=1) as receipts:
+            self.assertFalse(S.admission(self.conn,cid,ct)["allowed"])
+            receipts.return_value=2
+            a=S.admission(self.conn,cid,ct)
+            self.assertTrue(a["allowed"],a)
+            self.assertEqual(a["coverage_basis"],"bounded_held_referral_with_retained_first_party_source")
+            self.conn.execute("UPDATE prospect_contacts SET source_text='wrong-info@promotable.example' WHERE id='PC-S'")
+            self.assertFalse(S.admission(self.conn,cid,ct)["allowed"])
+            self.conn.execute("UPDATE prospect_contacts SET source_text='Contact: info@promotable.example' WHERE id='PC-S'")
+            self.completed(cid,[{"category":"ai_live_public_source","status":"completed","unopened_research_hints":[{"reported_role":"Procurement Manager"}]}])
+            self.assertFalse(S.admission(self.conn,cid,ct)["allowed"])
+            self.completed(cid,[{"category":"ai_live_public_source","status":"completed"}])
+            self.conn.execute("UPDATE email_outbox SET status='scheduled',approval_status='approved' WHERE id='EML-SYN'")
+            self.assertFalse(S.admission(self.conn,cid,ct)["allowed"])
+
     def test_research_context_reuses_first_party_prospect_source(self):
         r=self.promote();cid=r["customer_id"]
         c=dict(self.conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone())

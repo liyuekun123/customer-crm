@@ -238,6 +238,8 @@ def analyze_event(conn, event_id: str) -> dict[str, Any]:
 
     now = now_str()
     aid = existing.get("id") if existing else IdGen(conn, "whatsapp_reply_assist", "WRA").next()
+    if conn.in_transaction:
+        conn.commit()
     try:
         raw = AIP.generate_whatsapp_reply(context)
         normalized = _normalize(conn, event, context, raw)

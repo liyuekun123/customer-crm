@@ -350,11 +350,9 @@ def sync_all() -> dict[str, Any]:
 def _sync_all_unlocked() -> dict[str, Any]:
     conn = get_conn()
     try:
-        # M6-48: this is Alex's legacy background result reconciler. A
-        # personal Iris mail job needs its own frozen 4180<->4193 handoff,
-        # signed 4193 receipt and employee-approval state machine. Never let
-        # this global worker mutate an Iris scheduled/sending record. Preserve
-        # legacy (NULL owner) and known Alex rows so live operations continue.
+        # Preserve the historical Alex-only path for legacy mail. After
+        # unified cutover, also scan owner-bound 4193 jobs; sync_one still
+        # requires each employee's signed, immutable personal receipt.
         archive_cutoff=(datetime.now(ZoneInfo("Asia/Shanghai"))-timedelta(minutes=5)).strftime(
             "%Y-%m-%d %H:%M:%S")
         rows = conn.execute(
@@ -364,9 +362,15 @@ def _sync_all_unlocked() -> dict[str, Any]:
                    OR (status='sent_archive_failed' AND mailbox_account_id IS NULL
                        AND COALESCE(updated_at,sent_at,created_at,'')<=?)
                )
-                 AND (sales_owner_user_id IS NULL OR sales_owner_user_id=?)
+                 AND (sales_owner_user_id IS NULL OR sales_owner_user_id=?
+                      OR (?=1 AND transport_job_account_id=mailbox_account_id
+                          AND EXISTS (SELECT 1 FROM mailbox_transport_profiles p
+                            WHERE p.mailbox_account_id=email_outbox.mailbox_account_id
+                              AND p.transport_key='http://127.0.0.1:4193')))
                ORDER BY updated_at, id""",
-            (archive_cutoff,SALES_ID.ALEX_ID)
+            (archive_cutoff,SALES_ID.ALEX_ID,int(
+                os.environ.get(UNIFIED_TRANSPORT.ENABLED)=='1' and
+                os.environ.get('LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED')=='1'))
         ).fetchall()
         ids = [r["id"] for r in rows]
     finally:

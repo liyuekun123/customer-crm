@@ -369,21 +369,9 @@ def _smtp_command(engine,context,command,*,crm_db=None,on_transport_boundary=Non
     if on_transport_boundary is not None:
         on_transport_boundary()
     try:
-        # Retry only a proven pre-SMTP transport failure, within the same
-        # one-use claim. Never retry after SMTP MAIL FROM / DATA, including
-        # ambiguous timeouts or Sent archive failures.
-        import smtplib
-        import time
-        for attempt in range(3):
-            try:
-                receipt=engine.send_message(message,raw_rfc822=raw)
-                break
-            except engine.PreSendTransportError as preflight:
-                if (attempt==2 or
-                    getattr(preflight,'reason_code',None)!='connect' or
-                    isinstance(preflight.__cause__,smtplib.SMTPAuthenticationError)):
-                    raise
-                time.sleep(1.5*(attempt+1))
+        # The scheduler probes before claiming. Do not hide the initial
+        # transport exception behind a second failure and an open circuit.
+        receipt=engine.send_message(message,raw_rfc822=raw)
     except engine.PreSendTransportError as exc:
         # The original engine has NOT issued SMTP MAIL FROM / DATA.
         # Its distinct PreSendTransportError is thrown only during TLS,
@@ -419,6 +407,7 @@ def _smtp_command(engine,context,command,*,crm_db=None,on_transport_boundary=Non
                 'smtp_not_invoked':True,
                 'reason_code':'smtp_connection',
                 'failure_class':failure_class,
+                'exception_class':type(cause).__name__ if cause else 'none',
                 'smtp_messages_sent':0,'safe_to_auto_retry':False}
     except engine.SentButArchiveFailed:
         # SMTP accepted. Sent archive recovery is a DIFFERENT operation,
@@ -503,6 +492,8 @@ def _child(pipe, context, root):
         # Optional bounded persistent inspection loop, never a live dispatcher.
         if message.get('persistent'):
             used_mime_ids=set()
+            last_probe=0.0
+            last_probe_ok=False
             while True:
                 command=pipe.recv()
                 if command=='stop':break
@@ -512,7 +503,32 @@ def _child(pipe, context, root):
                                'queue':str(Path(config.DB_PATH).resolve())})
                 elif isinstance(command,dict):
                     try:
-                        if command.get('action')=='smtp_delivery':
+                        if command.get('action')=='smtp_readiness':
+                            # Owner-bound AUTH/NOOP only; never MAIL FROM/RCPT/DATA.
+                            if (command.get('account_id')!=context.account_id
+                                or command.get('owner_user_id')!=context.owner_user_id
+                                or command.get('sender')!=context.sender
+                                or os.environ.get('LANJING_4193_STEP3_SMTP_RELEASE_ENABLED')!='1'
+                                or os.environ.get('LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED')!='1'
+                                or os.environ.get('CRM_TEST_MODE')=='1'):
+                                raise LegacyContextError('SMTP readiness not commissioned')
+                            import time
+                            import mailsmtp
+                            tick=time.monotonic()
+                            state=mailsmtp.transport_status()
+                            unhealthy=(state['circuit']=='open' or state['consecutive_failures']>0)
+                            if last_probe_ok and not unhealthy and tick-last_probe<60:
+                                ready=True
+                            elif last_probe and tick-last_probe<180 and (unhealthy or not last_probe_ok):
+                                ready=False
+                            else:
+                                ready=bool(mailsmtp.probe_transport())
+                                last_probe=time.monotonic()
+                                last_probe_ok=ready
+                            pipe.send({'ok':True,'ready':ready,'circuit_open':mailsmtp.transport_status()['circuit']=='open','account_id':context.account_id,
+                                       'owner_user_id':context.owner_user_id,'sender':context.sender,
+                                       'smtp_messages_sent':0})
+                        elif command.get('action')=='smtp_delivery':
                             ref=command.get('email_id')
                             if (not isinstance(ref,str) or not 1<=len(ref)<=100
                                 or any(c.isspace() for c in ref) or

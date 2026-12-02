@@ -42,7 +42,8 @@ class WritingPolicyTests(unittest.TestCase):
             self.assertIn("writing_decision", payload["research_output_schema"]["required"])
             self.assertNotIn("max 2 codes", payload["first_touch_quality_rules"])
             return io.BytesIO(json.dumps(result).encode())
-        with (patch.object(AIP, "MODE", "http"),
+        with (patch.object(AIP, "active_profile", return_value=None),
+              patch.object(AIP, "MODE", "http"),
               patch.object(AIP, "HTTP_URL", "http://127.0.0.1:9999/synthetic"),
               patch.object(AIP, "require_provider_enabled"),
               patch.object(AIP, "_require_customer_copy_policy"),
@@ -72,6 +73,29 @@ class WritingPolicyTests(unittest.TestCase):
             self.assertIn("No extra planning call",prompt)
             self.assertIn("warm, fluent",prompt)
             self.assertIn("being truthful does not require",prompt.lower())
+
+    def test_gateway_referral_value_shared_across_email_tasks(self):
+        for task in POLICY.EMAIL_TASKS:
+            prompt=POLICY.instructions(task)
+            self.assertIn("mailbox handler",prompt)
+            self.assertIn("if forwarded unchanged",prompt)
+            self.assertIn("even if the shortlist is empty",prompt)
+            self.assertIn("same-model-call semantic self-check",prompt)
+            self.assertIn("rather than repeating a referral",prompt)
+            self.assertIn("never use",prompt)
+            self.assertIn("prohibited recipient routes",prompt)
+            self.assertIn("no mandatory word count, SKU count",prompt)
+
+    def test_final_copy_checks_identity_signature_and_commercial_offer(self):
+        for task in POLICY.EMAIL_TASKS:
+            prompt=POLICY.instructions(task)
+            for term in ("all buyer and seller names in subject, greeting and body",
+                         "Never carry over a different company",
+                         "website navigation title",
+                         "do not invite the reader to disregard the email",
+                         "Do not repeat the sender's",
+                         "not new keyword, length or SKU-count gates"):
+                self.assertIn(term,prompt)
 
     def test_salutation_policy_shared_by_all_email_stages(self):
         for task in POLICY.EMAIL_TASKS:

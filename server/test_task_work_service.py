@@ -2371,18 +2371,30 @@ class TaskWorkServiceTests(unittest.TestCase):
         original_research = TWS.CRS.research_customer_contacts
         original_provider = TWS.CRS.provider_review_customer_relevance
         calls = []
-        TWS.CRS.research_customer_contacts = lambda conn, customer_id: {
-            "ok": True,
-            "status": "needs_manual_review",
-            "official_evidence": [{"source_url": "https://example.com/about", "excerpt": "official company profile"}],
-            "created_count": 0,
-            "actionable_created_count": 0,
-            "existing_count": 0,
-            "actionable_existing_count": 0,
-            "conflict_count": 0,
-            "created": [],
-        }
+        def assert_writer_available(conn):
+            self.assertFalse(conn.in_transaction)
+            import sqlite3
+            with sqlite3.connect(self.path, timeout=0.1) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+        def research(conn, customer_id):
+            assert_writer_available(conn)
+            # Model the researcher's candidate/evidence checkpoint.
+            conn.execute("UPDATE customers SET updated_at=updated_at WHERE id=?", (customer_id,))
+            return {
+                "ok": True,
+                "status": "needs_manual_review",
+                "official_evidence": [{"source_url": "https://example.com/about", "excerpt": "official company profile"}],
+                "created_count": 0,
+                "actionable_created_count": 0,
+                "existing_count": 0,
+                "actionable_existing_count": 0,
+                "conflict_count": 0,
+                "created": [],
+            }
+        TWS.CRS.research_customer_contacts = research
         def provider(conn, customer_id, result):
+            assert_writer_available(conn)
             calls.append((customer_id, result["official_evidence"][0]["source_url"]))
             return {
                 "decision": "uncertain", "confidence": 0.74,

@@ -23,6 +23,8 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
                     customer_id=customer.get("id"))
     trace["three_layer_mode"]=mode
     if mode=="legacy" or conn is None or not owner:
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     try:
         ctx=CONTEXT.build(conn,customer["id"],owner_user_id=owner,
@@ -39,10 +41,14 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
         # no authoritative CRM evidence adapter; preserve its legacy
         # eligibility/approval behavior, don't manufacture a context.
         trace["three_layer_fallback"]="unresolved_customer_context"
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     trace["three_layer_context_hash"]=ctx.context_hash
     if mode=="shadow":
         # No extra model call, no external source discovery, no outbox writes.
+        if conn is not None and conn.in_transaction:
+            conn.commit()
         return legacy_provider(legacy_context)
     def engagement():
         if conn is not None:
@@ -50,10 +56,11 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
             return ENG.ai_context(conn,customer["id"],actor=owner)
         return None
     return generate_prepared(ctx,legacy_context,legacy_provider=legacy_provider,
-                             engagement=engagement,trace=trace)
+                             engagement=engagement,trace=trace,
+                             before_provider=(lambda: conn.commit() if getattr(conn,"in_transaction",False) else None) if conn is not None else None)
 
 
-def generate_prepared(ctx,legacy_context,*,legacy_provider,engagement,trace=None):
+def generate_prepared(ctx,legacy_context,*,legacy_provider,engagement,trace=None,before_provider=None):
     """Original active-mode adapter over an already verified context.
 
     The caller owns recipient admission, feature mode, evidence preparation
@@ -80,6 +87,8 @@ def generate_prepared(ctx,legacy_context,*,legacy_provider,engagement,trace=None
         trace["three_layer_model_input_bytes"]=INPUT.json_bytes(portable)
         trace["three_layer_legacy_input_bytes"]=INPUT.json_bytes(
             {**legacy_context,**new_payload})
+        if before_provider is not None:
+            before_provider()
         generated=legacy_provider(portable)
         if isinstance(generated,dict):raw_result.update(generated)
         return generated

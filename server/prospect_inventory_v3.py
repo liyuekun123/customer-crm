@@ -298,6 +298,7 @@ def sidecar_history(conn,key):
     # Use existing completed orchestrator results; no new ledger or worker.
     history=set()
     for row in conn.execute("""SELECT result_json FROM worker_orchestrator_steps
+        INDEXED BY idx_wos_daily_acq_inv
         WHERE step_name='daily_acquisition' AND instr(result_json,'inventory_fingerprint')>0"""):
         payload=_obj(row[0])
         block=payload.get(key) or {}

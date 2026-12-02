@@ -3756,6 +3756,9 @@ def _safe_research_contact(
             "reason": "customer_not_researchable",
         }
 
+    # The task claim and classification checkpoint are durable metadata.
+    # Do not retain the writer during external website research.
+    conn.commit()
     result = CRS.research_customer_contacts(conn, task["customer_id"])
     actionable_created = result.get("actionable_created_count")
     actionable_existing = result.get("actionable_existing_count")
@@ -3793,6 +3796,9 @@ def _safe_research_contact(
         # Ambiguous official-site research may not be deferred until Provider has
         # actually been attempted for this round. Provider failure is a separate
         # 1-day retry state and does not consume the 1/3/7/30 research ladder.
+        # Candidate/evidence writes do not grant approval or send authority.
+        # Persist them before the advisory provider call.
+        conn.commit()
         provider_review = CRS.provider_review_customer_relevance(
             conn, task["customer_id"], result,
         )
@@ -5883,6 +5889,8 @@ def _safe_research_bounce_recovery(
     # Otherwise perform one official-site contact research pass. Persisted
     # contacts remain unverified + do-not-send and can never become a send
     # target in this step.
+    # Keep the existing task claim, but release the writer before crawling.
+    conn.commit()
     research = CRS.research_customer_contacts(
         conn,
         str(task.get("customer_id") or ""),
@@ -6214,9 +6222,12 @@ def _explicit_recovery_claim_allowed(item: dict) -> bool:
 
 def _safe_write_items(selected: list[dict], *, run_id: str) -> list[dict]:
     import email_ai_provider as AIP
+    import release_drain as DRAIN
     worker_id = f"general-task-worker:{os.getpid()}"
     results = []
     for item in selected:
+        if DRAIN.holding("crm"):
+            break
         conn = get_conn()
         claimed = False
         try:
@@ -6487,6 +6498,8 @@ def _generate_followup_whatsapp_draft(conn, task_id: str) -> dict:
         },
     }
 
+    if conn.in_transaction:
+        conn.commit()
     try:
         raw = AIP.generate_followup(provider_context)
     except AIP.ProviderQuotaError:
@@ -6706,6 +6719,8 @@ def _generate_referral_whatsapp_draft(conn, task_id: str, referral: dict) -> dic
             "block_reason": "AI Provider 未配置", "outbox_id": None,
             "created_draft": False, "channel": "whatsapp",
         }
+    if conn.in_transaction:
+        conn.commit()
     try:
         raw = AIP.generate_initial_outreach(context)
     except AIP.ProviderQuotaError:
@@ -7069,6 +7084,8 @@ def _generate_bounce_recovery_whatsapp_draft(conn, task_id: str) -> dict:
             "provider_failure_persisted": True,
         }
 
+    if conn.in_transaction:
+        conn.commit()
     try:
         raw = AIP.generate_bounce_recovery_whatsapp(context)
     except AIP.ProviderQuotaError:
@@ -7504,7 +7521,10 @@ def _draft_items(selected: list[dict], *, run_id: str) -> list[dict]:
     worker_id = f"general-task-draft-worker:{os.getpid()}"
     results = []
     import email_ai_provider as AIP
+    import release_drain as DRAIN
     for item in selected:
+        if DRAIN.holding("crm"):
+            break
         conn = get_conn()
         claimed = False
         try:

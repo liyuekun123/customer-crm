@@ -14,7 +14,7 @@ RETENTION=90
 CALLS=contextvars.ContextVar("ai_mail_validation_calls",default=None)
 ATTEMPT=contextvars.ContextVar("ai_mail_validation_attempt",default=None)
 RECORDED=contextvars.ContextVar("ai_mail_validation_recorded",default=None)
-REAL_SOURCES={"new_http_execution","new_codex_execution","cli_output_recovered"}
+REAL_SOURCES={"new_http_execution","new_codex_execution","cli_output_recovered","new_antigravity_execution"}
 SECRET=re.compile(r"(?i)(api[_ -]?key|authorization|bearer|password|token)\s*[:= ]\s*[^\s,;]+")
 def safe(value,limit=350):
     return SECRET.sub(r"\1=[redacted]",EMAIL.sub("[redacted email]",str(value or "")))[:limit]

@@ -217,7 +217,10 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
         summary["prior_attestations_reused"]=reused
         summary["resumed_drafts"]=0
         summary["resume_errors"]=[]
+        import release_drain as DRAIN
         for item in resumes:
+            if DRAIN.holding("crm"):
+                summary['skipped']='release_drain';break
             if AIP.quota_wait_state("analyze_customer_reply_v1"):
                 summary['skipped']='provider_quota_wait';break
             conn=get_conn()
@@ -315,6 +318,8 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
             finally:
                 conn.close()
         for row in rows:
+            if DRAIN.holding("crm"):
+                summary['skipped']='release_drain';break
             if AIP.quota_wait_state("analyze_customer_reply_v1"):
                 summary['skipped']='provider_quota_wait';break
             conn = get_conn()

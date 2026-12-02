@@ -3072,6 +3072,9 @@ def run(admin,root,source):
                             both("UPDATE contacts SET is_do_not_send=0 WHERE id='purpose-buyer'")
                             assert not prep(start)["allowed"];checks+=1
                             both("UPDATE contacts SET is_do_not_send=1 WHERE id='purpose-buyer'")
+                            # Missing completed procurement outcome blocks deadline fallback on both engines.
+                            assert not prep(date(2026,12,4))["allowed"];checks+=1
+                            both("INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,created_at,updated_at) VALUES('purpose','v1','done_no_buyer',2,?,?)",(STAMP,STAMP))
                             # Deadline fallback and independent receipt-count fallback.
                             assert prep(date(2026,12,4))["allowed"];checks+=1
                             both("UPDATE lanjing_generic_prewrite_reviews SET state='research' WHERE customer_id='purpose'")
@@ -3081,6 +3084,7 @@ def run(admin,root,source):
                                 assert c.execute("SELECT state FROM lanjing_generic_prewrite_reviews WHERE customer_id='purpose'").fetchone()[0]=="fallback_ready";checks+=1
                             with draft_pool.transaction(read_only=True) as c:
                                 assert GENERIC.before_new_cold_draft(c,"purpose","info@purpose.example.invalid",today=date(2026,12,4),repository=RecoveryDraftPort(c))["allowed"];checks+=1
+                            both("DELETE FROM crm_procurement_research WHERE customer_id='purpose'")
                             for sql in ("DELETE FROM lanjing_generic_prewrite_reviews","UPDATE lanjing_generic_prewrite_reviews SET started_at='2000-01-01'","UPDATE contacts SET is_do_not_send=0","UPDATE email_outbox SET status='cancelled'","UPDATE crm_contact_recovery_jobs SET state='completed'","UPDATE provider_call_audit SET status='completed'"):
                                 try:
                                     with prewrite_pool.transaction() as c:c.execute(sql)

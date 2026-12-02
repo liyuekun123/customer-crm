@@ -336,12 +336,14 @@ def _priority_routes(task_name=None):
     data=PROFILES.read(RUNTIME_SETTINGS_PATH)
     routes=[]
     ordered=PROFILES.ordered(RUNTIME_SETTINGS_PATH,data,task_name)
-    if task_name is None and data.get("task_routes"):
+    if task_name is None and data.get("task_routes") and not data.get("manual_id"):
         ids={pid for pid,_ in ordered}
         ordered += [(pid,p) for pid,p in PROFILES.ordered(RUNTIME_SETTINGS_PATH,data,"classify_inbound_inquiry_v1") if pid not in ids]
     for pid,profile in ordered:
         q=EFFICIENCY.circuit_state(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,profile) if profile else RUNTIME_SETTINGS_PATH)
-        configured=bool(profile.get("api_key")) if profile else bool(resolve_codex_bin())
+        configured=(PROFILES.native_activation_ready() and bool(resolve_antigravity_bin())
+                    if profile and profile.get("kind")=="antigravity"
+                    else bool(profile.get("api_key")) if profile else bool(resolve_codex_bin()))
         ready=configured and not q.get("paused") and (not task_name or EFFICIENCY.recovery_allows(q,task_name))
         routes.append((pid,profile,q,ready))
     return data,routes
@@ -358,13 +360,14 @@ def active_profile(task_name=None):
     if MODE not in ("codex","http"):return None
     try:
         data=PROFILES.read(RUNTIME_SETTINGS_PATH)
-        if MODE=="codex" and (data.get("priority_order") is not None or data.get("task_routes")):return _priority_selected(task_name)[1]
+        if MODE=="codex" and (data.get("manual_id") or data.get("priority_order") is not None or data.get("task_routes")):return _priority_selected(task_name)[1]
         return PROFILES.active(RUNTIME_SETTINGS_PATH)
     except (OSError,ValueError,KeyError,TypeError):
         raise EmailAIError("AI Provider 配置异常，已停止模型调用") from None
 
 def current_mode(task_name=None):
-    return "http" if active_profile(task_name) else MODE
+    profile=active_profile(task_name)
+    return ("antigravity" if profile.get("kind")=="antigravity" else "http") if profile else MODE
 
 def current_model(task_name=None) -> str | None:
     profile=active_profile(task_name)
@@ -400,17 +403,24 @@ def resolve_codex_bin() -> str | None:
             return path
     return None
 
+def resolve_antigravity_bin() -> str | None:
+    # Use only the official CLI installed in the owner's known local path.
+    path=Path.home()/".local"/"bin"/"agy"
+    return str(path) if path.is_file() and os.access(path,os.X_OK) else None
+
 
 def profile_status():
     try:
         result=PROFILES.public(RUNTIME_SETTINGS_PATH,native_model(),EFFICIENCY.circuit_state)
-        if MODE=="codex" and (result["automatic_failover"] or result.get("task_routes")):
+        neon=next(p for p in result["profiles"] if p["id"]==PROFILES.NEON_ID)
+        neon["configured"]=bool(resolve_antigravity_bin())
+        if MODE=="codex" and (result.get("manual_id") or result["automatic_failover"] or result.get("task_routes")):
             data,routes=_priority_routes()
             selected=next((x for x in routes if x[3]),None)
             result["active_id"]=selected[0] if selected else None
             result["all_unavailable"]=selected is None
             result["preferred_id"]=routes[0][0]
-            if result.get("task_routes"):
+            if result.get("task_routes") and not result.get("manual_id"):
                 result["task_route_status"]={}
                 for group,task in (("simple","classify_inbound_inquiry_v1"),("reasoning","generate_initial_outreach_v1")):
                     _,group_routes=_priority_routes(task)
@@ -566,7 +576,7 @@ def _test_connectivity_admitted(model: str, timeout_seconds: float | None = None
 def _routed_mode():
     if MODE!="codex":return False
     data=PROFILES.read(RUNTIME_SETTINGS_PATH)
-    return data.get("priority_order") is not None or bool(data.get("task_routes"))
+    return bool(data.get("manual_id")) or data.get("priority_order") is not None or bool(data.get("task_routes"))
 
 def active_quota_state():
     if _PINNED_PROFILE.get() is _UNPINNED and _routed_mode():
@@ -655,7 +665,22 @@ def provider_status() -> dict[str, Any]:
     profile=active_profile()
     result["active_profile_id"]=profile["id"] if profile else "codex"
     result["active_profile_name"]=profile["name"] if profile else "Codex"
-    if profile:
+    if profile and profile.get("kind")=="antigravity":
+        import antigravity_crm_route as NATIVE_ROUTE
+        q=active_quota_state()
+        configured=bool(resolve_antigravity_bin()) and PROFILES.native_activation_ready()
+        result.update(mode="antigravity",configured=configured,paused=not enabled or q["paused"],
+            callable=bool(configured and enabled and not q["paused"]),codex_usage_circuit=q,
+            native_codex_usage_circuit=quota,tool_policy="bounded_native_public_research",
+            autonomous_research_tasks=sorted(RESEARCH_POLICY.WRITING_TASKS),
+            research_capabilities=["live_web_search","scoped_public_originals"],
+            skill_file_tool_exposed_to_model=False,knowledge_input_mode="shared_expert_original_excerpts",
+            http_configured=False,remote_allowed=False,http_host=None,codex_bin=None,
+            configured_codex_bin=None,codex_cwd=None,hard_timeout_enabled=True,
+            timeout_policy="native_agent_bounded",reply_analysis_timeout_seconds=NATIVE_ROUTE.RESEARCH_TIMEOUT_SECONDS,
+            initial_outreach_timeout_seconds=NATIVE_ROUTE.RESEARCH_TIMEOUT_SECONDS,
+            prospect_triage_timeout_seconds=NATIVE_ROUTE.SEMANTIC_TIMEOUT_SECONDS)
+    elif profile:
         q=active_quota_state()
         result.update(mode="http",configured=bool(profile["api_key"]),paused=not enabled or q["paused"],
             callable=bool(profile["api_key"] and enabled and not q["paused"]),codex_usage_circuit=q,
@@ -667,7 +692,7 @@ def provider_status() -> dict[str, Any]:
             codex_bin=None,configured_codex_bin=None,codex_cwd=None)
     if _PINNED_PROFILE.get() is _UNPINNED and _routed_mode():
         q=quota_wait_state()
-        result["automatic_failover"]=True
+        result["automatic_failover"]=not bool(PROFILES.read(RUNTIME_SETTINGS_PATH).get("manual_id"))
         result["all_providers_unavailable"]=bool(q)
         if q:
             result.update(paused=True,callable=False,codex_usage_circuit=q,
@@ -895,6 +920,92 @@ def _single_owner_voice_context(task_name: str, context: dict[str, Any]) -> dict
         policy["expert_routing"]=routing
     body["luoke_business_context"]=policy
     return body
+
+
+_NO_CATALOG_INTERNAL_TASKS = frozenset({
+    "classify_inbound_inquiry_v1",
+    "extract_bounce_replacement_contacts_v1",
+    "discover_procurement_contacts_v1",
+})
+_NON_COPY_INTERNAL_TASKS = _NO_CATALOG_INTERNAL_TASKS | frozenset({"classify_prospect_relevance_v1"})
+
+
+def _compact_provider_context(task_name: str, context: dict[str, Any]) -> dict[str, Any]:
+    """Trim non-task-relevant catalog/policy boilerplate before JSON serialization.
+
+    Original context remains untouched for deterministic gates and audit metrics.
+    """
+    body = _single_owner_voice_context(task_name, context)
+    if not isinstance(body, dict):
+        return body
+    biz = body.get("luoke_business_context")
+    if not isinstance(biz, dict):
+        return body
+    if task_name not in _NON_COPY_INTERNAL_TASKS and task_name not in {
+        "research_prospect_business_v2",
+        "generate_linkedin_outreach_v1",
+        "generate_whatsapp_reply_assist_v1",
+        "generate_bounce_recovery_whatsapp_v1",
+        "generate_opportunity_whatsapp_v1",
+    }:
+        return body
+
+    out = dict(body)
+    compact_biz = dict(biz)
+    if task_name in _NON_COPY_INTERNAL_TASKS:
+        for drop_key in (
+            "customer_copy_policy",
+            "outreach_policy",
+            "send_policy",
+            "approval_policy",
+            "expert_routing",
+            "legacy_customer_development",
+        ):
+            compact_biz.pop(drop_key, None)
+    else:
+        compact_biz.pop("send_policy", None)
+        compact_biz.pop("approval_policy", None)
+        routing = compact_biz.get("expert_routing")
+        if isinstance(routing, dict):
+            routing = dict(routing)
+            routing.pop("required_sequence", None)
+            routing.pop("skill_status", None)
+            compact_biz["expert_routing"] = routing
+
+    prod = compact_biz.get("product_policy")
+    if isinstance(prod, dict):
+        compact_prod = dict(prod)
+        cat = compact_prod.get("sellable_product_catalog")
+        if task_name in _NO_CATALOG_INTERNAL_TASKS:
+            compact_prod.pop("sellable_product_catalog", None)
+            if isinstance(compact_prod.get("rules"), list):
+                compact_prod["rules"] = compact_prod["rules"][:1]
+        elif task_name == "classify_prospect_relevance_v1" and isinstance(cat, list) and len(cat) > 10:
+            groups: dict[str, list[str]] = {}
+            for item in cat:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("code") or "").strip()
+                if not code:
+                    continue
+                category = str(item.get("category") or "其他助剂").strip()
+                groups.setdefault(category, []).append(code)
+            compact_prod.pop("sellable_product_catalog", None)
+            compact_prod["sellable_product_groups"] = groups
+        elif isinstance(cat, list) and len(cat) > 10:
+            compact_prod["sellable_product_catalog"] = [
+                {
+                    k: item[k]
+                    for k in ("code", "name", "cas", "category")
+                    if item.get(k) and (k != "name" or item.get("name") != item.get("code"))
+                }
+                for item in cat
+                if isinstance(item, dict) and item.get("code")
+            ]
+        compact_biz["product_policy"] = compact_prod
+
+    out["luoke_business_context"] = compact_biz
+    return out
 
 
 def _require_customer_copy_policy(task_name: str, context: dict[str, Any]) -> None:
@@ -1160,6 +1271,11 @@ def _write_provider_audit(conn,meta,*,status,error=None,repository=None):
             json.dumps(metrics,ensure_ascii=False,sort_keys=True))
 
 
+def flush_native_provider_audits(*,limit=20):
+    import antigravity_audit_outbox as OUTBOX
+    return OUTBOX.flush(RUNTIME_SETTINGS_PATH,_persist_provider_call_audit,limit=limit)
+
+
 def _provider_audit_meta(
     task_name: str, prompt_version: str, context: dict[str, Any],
     route: dict[str, Any], manifests: list[dict[str, Any]], started_at: str,
@@ -1214,9 +1330,13 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
     if selected_engine()=="postgresql":
         from postgres_provider_scope import current
         synthetic=current() is not None
-    persisted = _persist_provider_call_audit(
-        {**meta,"receipt_source":"synthetic_fixture"} if synthetic else meta,
-        status=meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,meta.get("receipt_source")), error=error)
+    effective_meta = {**meta,"receipt_source":"synthetic_fixture"} if synthetic else meta
+    status=effective_meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,effective_meta.get("receipt_source"))
+    if effective_meta.get("provider_mode")=="antigravity":
+        import antigravity_audit_outbox as OUTBOX
+        persisted=OUTBOX.submit(RUNTIME_SETTINGS_PATH,effective_meta,status=status,error=error,writer=_persist_provider_call_audit)
+    else:
+        persisted=_persist_provider_call_audit(effective_meta,status=status,error=error)
     public = {
         "audit_id": meta["audit_id"],
         "provider_mode":meta.get("provider_mode"),"model":meta.get("model"),
@@ -1433,16 +1553,54 @@ def test_saved_profile_connectivity(profile_id):
     require_provider_enabled()
     if profile_id==PROFILES.DEFAULT_ID:
         return test_connectivity(native_model())
+    if profile_id==PROFILES.NEON_ID:
+        import antigravity_business_runtime as NATIVE
+        quota=PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE)
+        def execute():
+            with NATIVE.singleflight(quota):
+                return _test_antigravity_connectivity_admitted()
+        return _manual_connectivity(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE),
+                                    execute)
     stored=PROFILES.find(PROFILES.read(RUNTIME_SETTINGS_PATH),profile_id)
     if not stored or not stored.get("api_key"):
         return {"ok":False,"kind":"not_configured","message":"请先保存此模型的 API Key"}
     return test_profile_connectivity({"id":stored["id"],"name":stored["name"],
         "base_url":stored["base_url"],"model":stored["model"]})
 
+def _test_antigravity_connectivity_admitted():
+    """Synthetic full Agent assignment; no customer input, writes or API key."""
+    import antigravity_agent_transport as transport
+    require_provider_enabled()
+    exe=resolve_antigravity_bin()
+    model=PROFILES.NEON_MODEL
+    if not exe:
+        return {"ok":False,"kind":"not_configured","model":model,"message":"未找到原生 Antigravity CLI"}
+    started=time.monotonic()
+    schema={"type":"object","properties":{"answer":{"type":"string","enum":["MODEL_OK"]}},
+            "required":["answer"],"additionalProperties":False}
+    try:
+        result=transport.run_assignment("classify_prospect_relevance_v1",
+            "Synthetic connectivity acceptance only. No tools or file access. Set answer to MODEL_OK.",
+            schema,executable=exe,model=model,timeout_seconds=55)
+    except (transport.AgentError,OSError,ValueError) as exc:
+        if getattr(exc,"code",None)=="agent_upstream_resource_exhausted":
+            EFFICIENCY.trip(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE),
+                "quota exhausted: upstream resource refusal",reason="antigravity_upstream_resource_exhausted")
+        return {"ok":False,"kind":"native_agent_error","model":model,
+                "message":getattr(exc,"code","agent_test_failed"),
+                "elapsed_seconds":round(time.monotonic()-started,2)}
+    ok=result.model==model and result.result=={"answer":"MODEL_OK"}
+    return {"ok":ok,"kind":"ok" if ok else "unexpected_response","model":model,
+            "message":"MODEL_OK" if ok else "原生 Agent 结果不符合测试要求",
+            "elapsed_seconds":round(time.monotonic()-started,2),"usage":result.usage,
+            "activation_ready":PROFILES.native_activation_ready()}
+
 
 def test_profile_connectivity(fields):
     require_provider_enabled()
     try:
+        if fields.get("id")==PROFILES.NEON_ID:
+            raise ValueError("原生 Neon 只支持已保存模型测试，无需 API Key")
         stored=PROFILES.find(PROFILES.read(RUNTIME_SETTINGS_PATH),fields.get("id")) if fields.get("id") else None
         # Never forward stored secret to a different URL during an unsaved edit.
         if stored and not fields.get("api_key") and PROFILES.validate_url(fields.get("base_url"))!=stored["base_url"]:
@@ -1752,8 +1910,35 @@ def _http_context(value):
     return value
 
 
+def _assemble_sealed_provider_task(task_name,prompt_version,context):
+    """Shared task contract for tool-free execution; not a native research route.
+
+    Preserve the existing compatible-provider model view byte-for-byte.
+    Antigravity A05 uses this only for isolated task-contract acceptance.
+    A06 must separately implement the owner-authorized native research path.
+    """
+    route=skill_route(task_name,context)
+    bundle,manifests=_load_routed_skills(route)
+    import ai_writing_prompt_sources as PROMPT_SOURCES
+    bundle=PROMPT_SOURCES.for_model(task_name,context,bundle,manifests,transport="http")
+    for location in LBC.SKILL_PATHS.values():
+        bundle=bundle.replace(str(Path(location).parent), "[local skill source]")
+    schema=_codex_schema(task_name)
+    prompt=(_shared_semantic_instruction()+_CORE_RUNTIME_POLICY+"\nUse ONLY the supplied evidence. No tools, live search or filesystem access. "
+        "Never invent a citation, contact or fact. Report missing evidence honestly. Return exactly one JSON object matching the schema.\n"
+        + _compatible_task_instruction(task_name,context)+"\n"
+        + "Internal analysis in Simplified Chinese; customer-facing text in professional English; no signature. "
+        + "Human approval and all deterministic CRM gates remain mandatory.\n"
+        + ("" if task_name in WRITING_POLICY.EMAIL_TASKS else commercial_posture_guardrail(task_name))
+        + WRITING_POLICY.instructions(task_name)+"\n"+bundle+"\nTask: "+task_name+"\nSchema: "
+        +json.dumps(schema,ensure_ascii=False)+"\nContext: "+json.dumps(_http_context(_compact_provider_context(task_name,context)),ensure_ascii=False,sort_keys=True))
+    return route,bundle,manifests,schema,prompt,PROMPT_SOURCES.VERSION
+
+
 def _compatible_request(task_name,prompt_version,context,profile):
     require_provider_enabled()
+    if profile.get("kind")=="antigravity":
+        raise EmailAIError("原生 Neon 不支持 HTTP 兼容调用")
     # AG-07: explicit test-scoped gateway plan at the existing selected
     # external-profile boundary. Default production behavior is unchanged.
     import agent_writing_entrypoints as AGENT_WRITING
@@ -1774,23 +1959,9 @@ def _compatible_request(task_name,prompt_version,context,profile):
             try:
                 _require_customer_copy_policy(task_name,context)
                 PUP.require_task(task_name)
-                route=skill_route(task_name,context)
-                bundle,manifests=_load_routed_skills(route)
-                import ai_writing_prompt_sources as PROMPT_SOURCES
-                bundle=PROMPT_SOURCES.for_model(task_name,context,bundle,manifests,transport="http")
-                for location in LBC.SKILL_PATHS.values():
-                    bundle=bundle.replace(str(Path(location).parent), "[local skill source]")
+                route,bundle,manifests,schema,prompt,source_version=_assemble_sealed_provider_task(task_name,prompt_version,context)
                 audit=_provider_audit_meta(task_name,prompt_version,context,route,manifests,time.strftime("%Y-%m-%d %H:%M:%S"))
-                audit["skill_routing"]={**audit["skill_routing"],"provider_profile_id":profile["id"],"provider_profile_name":profile["name"],"knowledge_input_version":PROMPT_SOURCES.VERSION,"research_mode":"crm_supplied_evidence"}
-                schema=_codex_schema(task_name)
-                prompt=(_shared_semantic_instruction()+_CORE_RUNTIME_POLICY+"\nUse ONLY the supplied evidence. No tools, live search or filesystem access. "
-                    "Never invent a citation, contact or fact. Report missing evidence honestly. Return exactly one JSON object matching the schema.\n"
-                    + _compatible_task_instruction(task_name,context)+"\n"
-                    + "Internal analysis in Simplified Chinese; customer-facing text in professional English; no signature. "
-                    + "Human approval and all deterministic CRM gates remain mandatory.\n"
-                    + ("" if task_name in WRITING_POLICY.EMAIL_TASKS else commercial_posture_guardrail(task_name))
-                    + WRITING_POLICY.instructions(task_name)+"\n"+bundle+"\nTask: "+task_name+"\nSchema: "
-                    +json.dumps(schema,ensure_ascii=False)+"\nContext: "+json.dumps(_http_context(_single_owner_voice_context(task_name,context)),ensure_ascii=False,sort_keys=True))
+                audit["skill_routing"]={**audit["skill_routing"],"provider_profile_id":profile["id"],"provider_profile_name":profile["name"],"knowledge_input_version":source_version,"research_mode":"crm_supplied_evidence"}
                 import provider_context_monitor as CONTEXT_MONITOR
                 packet=context.get("crm_independent_research")
                 if isinstance(packet,dict):
@@ -2098,6 +2269,11 @@ def load_completed_followup_decision_receipt(receipt_id: str) -> dict[str, Any]:
     return dict(cached)
 
 def _invoke_profile(profile,task_name,prompt_version,context):
+    if profile and profile.get("kind")=="antigravity":
+        if not PROFILES.native_activation_ready():
+            raise EmailAIError("Neon 原生业务调用尚未完成上线验收")
+        import antigravity_crm_route as NATIVE
+        return NATIVE.invoke(task_name,prompt_version,context,profile)
     if profile:return _compatible_request(task_name,prompt_version,context,profile)
     import agent_writing_entrypoints as AGENT_WRITING
     if AGENT_WRITING.active():
@@ -2119,7 +2295,7 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
     # Keep that choice first while eligible, never replace its input in flight.
     if pinned is not _UNPINNED:
         pid=pinned["id"] if pinned else "codex"
-        if data.get("task_routes") and not any(x[0]==pid for x in routes):
+        if (data.get("manual_id") or data.get("task_routes")) and not any(x[0]==pid for x in routes):
             raise ProviderQuotaError("任务分流配置已变化，原预备模型不再允许；等待重新准备")
         routes.sort(key=lambda x:x[0]!=pid)
     eligible=[x for x in routes if x[3]]
@@ -2128,7 +2304,7 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         # Native research can use tools; external research requires the
         # worker's separately budgeted prefetch. On quota refusal the next
         # natural round selects the external path and prepares it properly.
-        eligible=[x for x in eligible if x[1] is None]
+        eligible=[x for x in eligible if x[1] is None or x[1].get("kind")=="antigravity"]
     import agent_writing_entrypoints as AGENT_WRITING
     try:
         agent_plan=AGENT_WRITING.parent_plan(task_name,prompt_version,context,_codex_schema(task_name)) if AGENT_WRITING.active() else None
@@ -2150,7 +2326,7 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
     except (RECEIPTS.DuplicatePending,RECEIPTS.OutcomeUncertain) as exc:
         raise EmailAIError("跨模型请求已有未确认结果，禁止自动重复执行") from exc
     if cached is not None:
-        if data.get("task_routes"):
+        if data.get("manual_id") or data.get("task_routes"):
             audit=cached.get("_provider_audit") or {}
             cached_id=audit.get("provider_profile_id")
             if not cached_id and audit.get("provider_mode")=="codex":cached_id="codex"
@@ -2167,6 +2343,8 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         audit=dict(cached.get("_provider_audit") or {})
         audit["original_result_delivery_source"]=audit.get("result_delivery_source")
         audit["result_delivery_source"]="cached"
+        if audit.get("provider_mode")=="antigravity":
+            audit["new_provider_call"]=False
         audit["priority_route_receipt"]=logical[:20]
         cached["_provider_audit"]=audit
         return cached
@@ -2183,7 +2361,7 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
                 last=exc
                 continue
             if not isinstance(result,dict):raise EmailAIError("Provider returned non-object")
-            if data.get("task_routes"):
+            if data.get("manual_id") or data.get("task_routes"):
                 result["_provider_audit"]={**(result.get("_provider_audit") or {}),
                     "provider_profile_id":pid,"task_route_group":PROFILES.task_group(task_name)}
             RECEIPTS.commit(path,result)

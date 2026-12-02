@@ -597,6 +597,8 @@ def rewrite(conn, old_id, *, actor, expected_hash, request_id,
         try:
             import ai_writing_rewrite_adapter as THREE_LAYER_REWRITE
             three_layer_trace={}
+            if conn.in_transaction:
+                conn.commit()
             proposal=THREE_LAYER_REWRITE.generate(
                 conn,original,customer,contact,actor,context,
                 parent=parent,legacy_provider=writer,

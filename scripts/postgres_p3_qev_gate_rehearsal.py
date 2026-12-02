@@ -65,7 +65,7 @@ def run(admin, root, source):
         insert("email_inbound",dict(id="IN-FIX",customer_id=cid("reply"),from_addr=addr("reply"),kind="reply",match_status="applied",received_at_bj=STAMP,message_id="<reply@gate.example>",imap_folder="INBOX",imap_uid="3"))
         insert("email_bounces",dict(id="BOUNCE-FIX",recipient=addr("bounced"),imap_folder="INBOX",imap_uid="2",match_status="applied",bounced_at=STAMP))
         for label in ("invalid","official","card","uncertain"):
-            insert("crm_qev_verifications",dict(email=addr(label),status="blocked" if label=="invalid" else "uncertain",verdict="invalid" if label=="invalid" else "valid",safe_to_send=0,accept_all=1,role_email=0,disposable=0,checked_at=STAMP,updated_at=STAMP))
+            insert("crm_qev_verifications",dict(email=addr(label),status="blocked" if label=="invalid" else "uncertain",verdict="invalid" if label=="invalid" else "valid",safe_to_send=0,accept_all=0 if label=="card" else 1,role_email=1 if label=="card" else 0,disposable=0,checked_at=STAMP,updated_at=STAMP))
         insert("crm_qev_verifications",dict(email=addr("retry"),status="retry",updated_at=STAMP))
         insert("crm_qev_api_audit",dict(email=addr("retry"),requested_at="2026-11-29 10:00:00",result="retry",reason="api_timeout"))
     with admin.transaction():

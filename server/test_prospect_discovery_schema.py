@@ -153,6 +153,72 @@ class ProspectDiscoverySchemaTests(unittest.TestCase):
         ).fetchone()["category"]
         self.assertEqual(category, "Manual Override")
 
+    def test_provenance_backfill_and_performance_indexes(self):
+        db.init_db(self.conn)
+        now = db.now_str()
+        self.conn.execute(
+            "INSERT INTO discovery_runs(id,product_scope,country_scope,status,created_by,acquisition_run_id) VALUES(?,?,?,?,?,?)",
+            ("DRN-BF-1", "[]", "[]", "completed", "legacy", None),
+        )
+        self.conn.execute(
+            "INSERT INTO discovery_runs(id,product_scope,country_scope,status,created_by,acquisition_run_id) VALUES(?,?,?,?,?,?)",
+            ("DRN-MAN-1", "[]", "[]", "completed", "manual_api", None),
+        )
+        self.conn.execute(
+            "INSERT INTO agent_work_runs(id,actor,status,started_at) VALUES(?,?,?,?)",
+            ("AWR-BF-1", "other", "completed", now),
+        )
+        self.conn.execute(
+            "INSERT INTO worker_orchestrator_runs(id,mode,status,started_at,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            ("WOR-1", "execute", "completed", now, now, now),
+        )
+        self.conn.execute(
+            """INSERT INTO worker_orchestrator_steps
+               (id,run_id,step_index,step_name,status,result_json,started_at,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (
+                "WOS-1",
+                "WOR-1",
+                1,
+                "daily_acquisition",
+                "completed",
+                json.dumps({
+                    "daily_run": {"id": "DAR-99"},
+                    "discovery_run_id": "DRN-BF-1",
+                    "result": {"run_id": "AWR-BF-1"},
+                }),
+                now,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        db.init_db(self.conn)
+        disc_bf = self.conn.execute("SELECT created_by,acquisition_run_id FROM discovery_runs WHERE id='DRN-BF-1'").fetchone()
+        self.assertEqual(disc_bf["created_by"], "daily_acquisition")
+        self.assertEqual(disc_bf["acquisition_run_id"], "DAR-99")
+        disc_man = self.conn.execute("SELECT created_by,acquisition_run_id FROM discovery_runs WHERE id='DRN-MAN-1'").fetchone()
+        self.assertEqual(disc_man["created_by"], "manual_api")
+        self.assertIsNone(disc_man["acquisition_run_id"])
+        work_bf = self.conn.execute("SELECT actor,acquisition_run_id FROM agent_work_runs WHERE id='AWR-BF-1'").fetchone()
+        self.assertEqual(work_bf["actor"], "daily_acquisition")
+        self.assertEqual(work_bf["acquisition_run_id"], "DAR-99")
+
+        index_names = {r["name"] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        for name in (
+            "idx_wos_step_status_time",
+            "idx_wos_step_started",
+            "idx_wos_step_finished",
+            "idx_wos_daily_acq_inv",
+            "idx_discovery_runs_pilot_stats",
+            "idx_prospect_candidates_created_at",
+            "idx_prospect_candidates_last_contact_res",
+            "idx_prospect_candidates_updated_status",
+            "idx_customers_source_primary",
+            "idx_agent_work_runs_actor_status_started",
+        ):
+            self.assertIn(name, index_names)
+
 
 if __name__ == "__main__":
     unittest.main()

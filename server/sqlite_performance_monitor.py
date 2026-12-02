@@ -26,6 +26,7 @@ OPS=("execute","fetch","batch","script","begin_write","commit","rollback","conte
 MIB=1024*1024
 SERVER_DIR=Path(__file__).resolve().parent
 SLOW_SAMPLE_MS=250
+SLOW_TX_SAMPLE_MS=2000
 
 
 def scope_for(path):
@@ -75,7 +76,7 @@ class Monitor:
 
     def opened(self,token,scope,path):
         with self.lock:
-            self.active[token]=(scope,None)
+            self.active[token]=(scope,None,None)
             # Do not collect arbitrary paths or unbounded per-account labels.
             if len(self.paths)<64:self.paths[str(path)]=scope
 
@@ -84,7 +85,14 @@ class Monitor:
             if self.active.pop(token,None) is not None and gc:
                 self.closed_by_gc+=1
 
-    def record(self,token,scope,op,ms,code,in_tx,stamp,source=None):
+    def _record_slow(self,scope,op,source,ms):
+        key=(scope,op,source)
+        if key not in self.slow_sources and len(self.slow_sources)>=32:
+            key=(scope,op,"other")
+        row=self.slow_sources.setdefault(key,{"n":0,"max_ms":0})
+        row["n"]+=1;row["max_ms"]=max(row["max_ms"],round(ms,2))
+
+    def record(self,token,scope,op,ms,code,in_tx,stamp,source=None,tx_source=None):
         with self.lock:
             h=self.metrics.setdefault((scope,op),_empty())
             h["n"]+=1;h["max_ms"]=max(h["max_ms"],ms)
@@ -94,20 +102,19 @@ class Monitor:
                 h["busy"]+=int(code==sqlite3.SQLITE_BUSY)
                 h["locked"]+=int(code==sqlite3.SQLITE_LOCKED)
             if source is not None:
-                key=(scope,op,source)
-                if key not in self.slow_sources and len(self.slow_sources)>=32:
-                    key=(scope,op,"other")
-                row=self.slow_sources.setdefault(key,{"n":0,"max_ms":0})
-                row["n"]+=1;row["max_ms"]=max(row["max_ms"],round(ms,2))
+                self._record_slow(scope,op,source,ms)
             if token not in self.active:return
-            _,start=self.active[token]
-            if in_tx and start is None:self.active[token]=(scope,stamp)
+            _,start,opener=self.active[token]
+            if in_tx and start is None:
+                self.active[token]=(scope,stamp,tx_source or source or "other")
             elif not in_tx and start is not None:
                 age=max(0,(stamp-start)*1000)
                 th=self.tx.setdefault(scope,_empty())
                 th["n"]+=1;th["max_ms"]=max(th["max_ms"],age)
                 th["bins"][bisect.bisect_left(BUCKETS,age)]+=1
-                self.active[token]=(scope,None)
+                if age>=SLOW_TX_SAMPLE_MS and opener:
+                    self._record_slow(scope,"transaction",opener,age)
+                self.active[token]=(scope,None,None)
 
     def sustained(self,code,condition):
         # Three full observation windows, not a single cold query.
@@ -124,6 +131,15 @@ class Monitor:
             active=list(self.active.values())
             gc,self.closed_by_gc=self.closed_by_gc,0
             window=max(.001,stamp-self.started);self.started=stamp
+        for s,start,opener in active:
+            if start is not None and opener:
+                age=max(0,(stamp-start)*1000)
+                if age>=10000:
+                    key=(s,"active_transaction",opener)
+                    if key not in slow and len(slow)>=32:
+                        key=(s,"active_transaction","other")
+                    row=slow.setdefault(key,{"n":0,"max_ms":0})
+                    row["n"]+=1;row["max_ms"]=max(row["max_ms"],round(age,2))
         result={"sampled_at":datetime.now(timezone.utc).isoformat(timespec="seconds"),"window_seconds":round(window,3),"pid":os.getpid(),"scopes":{},
                 "unclosed_finalized":gc,"storage":{},
                 "slow_sources":[{"scope":s,"operation":op,"source":source,**row}
@@ -131,16 +147,16 @@ class Monitor:
         warnings=set()
         for scope in SCOPES:
             ops={op:_public(h) for (s,op),h in metrics.items() if s==scope}
-            ages=[max(0,stamp-start)*1000 for s,start in active if s==scope and start is not None]
+            ages=[max(0,stamp-start)*1000 for s,start,_ in active if s==scope and start is not None]
             latency=[metrics[(scope,op)] for op in ("execute","fetch") if (scope,op) in metrics]
             measured=sum(h["n"] for h in latency)
-            slow=sum(sum(h["bins"][bisect.bisect_left(BUCKETS,500)+1:]) for h in latency)
-            if self.sustained(scope+":slow_burst",window>=30 and measured>=100 and slow*20>measured):
+            slow_count=sum(sum(h["bins"][bisect.bisect_left(BUCKETS,500)+1:]) for h in latency)
+            if self.sustained(scope+":slow_burst",window>=30 and measured>=100 and slow_count*20>measured):
                 warnings.add(scope+":slow_burst")
-            if not ops and not ages and not any(s==scope for s,_ in active):continue
+            if not ops and not ages and not any(s==scope for s,_,_ in active):continue
             busy=sum(h["busy"]+h["locked"] for h in ops.values())
             result["scopes"][scope]={"operations":ops,"transactions":_public(tx.get(scope,_empty())),
-                "open_connections":sum(s==scope for s,_ in active),
+                "open_connections":sum(s==scope for s,_,_ in active),
                 "active_transactions":len(ages),"oldest_transaction_ms":round(max(ages,default=0),2),
                 "lock_errors":busy}
             if busy:warnings.add(scope+":lock_error")
@@ -311,12 +327,13 @@ class ObservedCursor(sqlite3.Cursor):
 
 class ObservedConnection(sqlite3.Connection):
     def observe(self,monitor,scope,path):
-        self._monitor=monitor;self._scope=scope;self._token=object()
+        self._monitor=monitor;self._scope=scope;self._token=object();self._tx_active=False
         monitor.opened(self._token,scope,path)
         self._finalizer=weakref.finalize(self,monitor.closed,self._token,True)
 
     def measure(self,op,fn):
         start=time.monotonic();code=None
+        was_in_tx=getattr(self,"_tx_active",False)
         try:return fn()
         except BaseException as exc:
             raw=getattr(exc,"sqlite_errorcode",0)
@@ -327,9 +344,11 @@ class ObservedConnection(sqlite3.Connection):
                 stamp=time.monotonic()
                 try:in_tx=self.in_transaction
                 except sqlite3.Error:in_tx=False
+                self._tx_active=bool(in_tx)
                 ms=(stamp-start)*1000
                 source=_slow_source() if ms>=SLOW_SAMPLE_MS else None
-                self._monitor.record(self._token,self._scope,op,ms,code,in_tx,stamp,source)
+                tx_source=(source or _slow_source()) if (in_tx and not was_in_tx) else None
+                self._monitor.record(self._token,self._scope,op,ms,code,in_tx,stamp,source,tx_source=tx_source)
             except Exception:
                 pass
 

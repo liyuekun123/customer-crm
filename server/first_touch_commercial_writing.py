@@ -33,16 +33,16 @@ def brief(contact, *, recipient_grade_verified=False, allowed_products=None,
         depth="Include meaningful product or application detail where evidenced."
         role="named_business_contact"
     elif role=="referral_gateway":
-        primary="Find the responsible raw-material purchasing or formulation contact."
+        primary="Introduce a commercially relevant supplier offer worth forwarding to the responsible raw-material purchasing or formulation contact."
         cta=("Ask to forward this email to raw-material purchasing or the "
              "relevant formulation/technical colleague. Optionally allow an "
              "equally easy alternative: provide the correct business email. "
-             "This is ONE referral goal, not two separate sales requests.")
+             "Referral is the low-friction next action, not a substitute for a meaningful supplier offer.")
         subject=("A brief supplier introduction with a useful additive-family "
                  "or application cue; an optional 'purchasing / formulation "
                  "contact' phrase is natural. Do NOT require 'supply' as the "
                  "first word or pretend the recipient requested an RFQ.")
-        depth="Almost no technical discussion. One relevant product or application cue is enough."
+        depth="Keep technical depth proportionate. Explain relevant genuine product families or grades and a practical reason for purchasing to engage; application alone is not a supply offer."
     elif role=="technical_contact":
         primary="Open a technical conversation about a relevant additive family."
         cta="Consider a useful application or formulation question when it advances the conversation."

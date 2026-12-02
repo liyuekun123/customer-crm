@@ -3847,9 +3847,13 @@ def _prepare_initial(customer_id: str, candidate_id: str, prospect_state: str, p
                     "channel": channel,
                     "ai_provider": (ai_draft.get("provider") or {}).get("mode"),
                 }
+            # The failure notice is durable before slow website/AI work.
+            # Never hold the SQLite writer while another service is called.
+            conn.commit()
             unrelated = _obvious_unrelated_nonbuyer(conn, candidate_id)
             if not unrelated:
                 refresh = _refresh_official_site_evidence(conn, candidate_id)
+                conn.commit()
                 if refresh.get("refreshed"):
                     unrelated = _obvious_unrelated_nonbuyer(conn, candidate_id)
             if unrelated:
@@ -3899,6 +3903,9 @@ def _prepare_initial(customer_id: str, candidate_id: str, prospect_state: str, p
                 }
 
             if triage.get("auto_relevant"):
+                # The triage evidence insert opens a transaction. Release it
+                # before the next Provider call, just like the first call.
+                conn.commit()
                 # Retry the actual outreach Provider once with the triage result as
                 # business-role context only. The normal copy safety checks still apply.
                 retried = IOAI.generate(
@@ -4367,8 +4374,11 @@ def _process_research_only_unlocked(
     finally:
         conn.close()
 
+    import release_drain as DRAIN
     results = []
     for item in selected:
+        if DRAIN.holding("crm"):
+            break
         try:
             conn=get_conn()
             try:
@@ -4525,8 +4535,11 @@ def _process_batch_unlocked(limit: int = 5, *, provider_only: bool = False) -> d
     finally:
         conn.close()
 
+    import release_drain as DRAIN
     results = []
     for item in selected:
+        if DRAIN.holding("crm"):
+            break
         try:
             if RESEARCH_CONTINUITY.research_item(item):
                 conn=get_conn()

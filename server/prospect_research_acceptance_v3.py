@@ -79,7 +79,7 @@ def snapshot(conn,*,as_of=None,receipt_root=None):
         calls=[dict(r) for r in conn.execute(f"""SELECT id,status,provider_mode,model,started_at,finished_at,crm_task_id,{receipt_fields}
              FROM provider_call_audit WHERE customer_id=? AND task_name='research_prospect_business_v2'
              AND created_at<=? ORDER BY created_at,id""",(cid,stamp.replace('T',' ')))]
-        executions=[x for x in calls if x.get("receipt_source") in ("new_codex_execution","cli_output_recovered","new_http_execution")]
+        executions=[x for x in calls if x.get("receipt_source") in ("new_codex_execution","cli_output_recovered","new_http_execution","new_antigravity_execution")]
         durations=[_duration(x["started_at"],x["finished_at"]) for x in executions]
         no_call=sum(x.get("receipt_source")=="deduplicated_no_call" for x in calls)
         reused=sum(x.get("receipt_source") in ("cached","recovered") for x in calls)
