@@ -1135,5 +1135,10 @@ production PostgreSQL migration or premature approval-write authorization.
     - `crm_readonly` 二次独立全表流式 SHA-256 对账：**154/154 表、360,914/360,914 行，`row_mismatches=0`、`digest_mismatches=0`**（耗时 `37.88s`）；
     - `crm_app` 双库只读查询对等核验（核心表计数、客户目录多排序 Top30 ID、看板分列计数、Today 工作台 20+ 分桶、昨日自动活动计数、中英文全文检索 `1010`/`报价` 精确 ID、`email_outbox` 线程头/附件/状态分布、`migrate --check` 0 缺列 0 缺表）：**`diffs=0`**；同批只读查询耗时 SQLite `2.08s` vs PG 17.12 `0.54s`（约 **3.85× 提速**）；
     - 演练全程零外部网络/发信调用，结束后私有 PG 17.12 集群已彻底停机清理；**实测停写维护窗口耗时基线约 2 ~ 3 分钟**（在线备份 ~13s + COPY 导入与双重 SHA-256 对账 ~115s）。
+- [x] **本机正式常驻 PostgreSQL 17.12 服务与生产 `.venv` 驱动就绪（2026-12-03）**：
+  - 初始化独立硬化数据目录 `runtime/pg17_prod/data`（`UTF8` / `locale=C` / `--data-checksums` / `127.0.0.1:5432` 仅回环监听 / `scram-sha-256` 强制认证），通过 `~/Library/LaunchAgents/com.lanjing.postgres17.plist` 常驻运行；
+  - 创建正式空库 `lanjing_crm` 及最小权限三角色（`crm_migrator` / `crm_app` / `crm_readonly`），32 字节随机强口令保存于 `.gitignore` 排除的 `runtime/pg17_prod/secrets/lanjing_pg_{app,migrator,readonly}.env`（`0600`）；
+  - 在生产 `.venv` 安装锁定版本 `psycopg==3.2.12`、`psycopg-binary==3.2.12`、`psycopg-pool==3.2.8`（默认仍 `CRM_DB_ENGINE=sqlite`，不改动线上配置）；
+  - 使用生产 `.venv` 通过 `127.0.0.1:5432` 在临时 `lanjing_smoke_verify` Schema 完成建表（160 表 / 240 索引 / 5 触发器 / 25 编号实体）、连接池 `IdGen` 分配、错误口令拒绝、三角色越权拦截验证，随后 `DROP SCHEMA lanjing_smoke_verify CASCADE` 保持正式库洁净；并已按 Owner 要求清理 1.32 GB P3-6 临时演练快照。
 - [ ] **等待 Owner 独立授权门禁（当前严禁自动执行）**：
-  - [ ] **P3-7（正式 PG 17 实例搭建、合并 `main` 与生产维护窗口手动切换）**：按 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 准备常驻 PG 17 实例与 `.venv` 驱动、待 `main` 现有 4 个未提交业务文件收尾后安全合入、经 Owner 批准低峰维护窗口执行最终全量迁移与手动切换 `CRM_DB_ENGINE=postgresql`。
+  - [ ] **P3-7（合并 `main` 与生产维护窗口手动切换）**：待 `main` 现有 4 个未提交业务文件收尾后安全合入（默认先保持 `sqlite` 稳跑验证），随后经 Owner 批准低峰维护窗口按 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 重新生成最终冻结备份、执行最终全量迁移与双重 SHA-256 对账并手动切换 `CRM_DB_ENGINE=postgresql`。

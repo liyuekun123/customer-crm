@@ -18,6 +18,19 @@ PostgreSQL 运行时采用收敛后的 **3 角色最小权限模型**：
 | `crm_app` | FastAPI `app.py`、`worker_orchestrator_service`、`auth_gateway` 正式运行角色 | 仅具备目标 Schema `USAGE`、业务表受控 DML 及 `allocate_display_id(text)` 执行权；**无建表/删表/TRUNCATE/改 `display_id_counters` 权限**；受 `p3_customer_update/delete`、`p3_feedback_immutable`、`p3_active_task_guard` 触发器硬约束 |
 | `crm_readonly` | 对账校验（`--verify-only`）、只读排障与报表核查 | 仅具备目标 Schema 全部表的 `SELECT` 权限；任何写入或 ID 分配立即报 `42501 InsufficientPrivilege` |
 
+### 本机常驻 PostgreSQL 17 服务与凭据位置（2026-12-03 已就绪）
+
+- **服务管理（macOS `launchd`）**：`~/Library/LaunchAgents/com.lanjing.postgres17.plist`（PostgreSQL `17.12`，仅监听 `127.0.0.1:5432` 与本地私有 Socket，启用 `--data-checksums`、`--locale=C`、`scram-sha-256` 认证）。
+- **数据与日志目录（`.gitignore` 排除，不入 Git）**：
+  - `PGDATA`：`/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/data`（`0700`）
+  - Unix Socket：`/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/run`（`0700`）
+  - 服务日志：`/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/logs/postgres.{out,err}.log`
+- **三角色凭据环境文件（`0600`，不入 Git）**：
+  - 应用运行（`crm_app`）：`/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/secrets/lanjing_pg_app.env`
+  - 离线迁移（`crm_migrator`）：`/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/secrets/lanjing_pg_migrator.env`
+  - 只读对账（`crm_readonly`）：`/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/secrets/lanjing_pg_readonly.env`
+- **生产 Python `.venv` 驱动**：已安装锁定版本 `psycopg==3.2.12`、`psycopg-binary==3.2.12`、`psycopg-pool==3.2.8`（默认 `CRM_DB_ENGINE` 仍为 `sqlite`）。
+
 ### 生产运行环境变量（`CRM_DB_ENGINE=postgresql`）
 
 切换前默认 `CRM_DB_ENGINE=sqlite`（未设置时同为 `sqlite`）。切换至 PostgreSQL 时，管理员显式配置：
