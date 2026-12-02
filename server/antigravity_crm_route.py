@@ -148,6 +148,14 @@ def build_scope(task,context):
     if not scope["max_reads"]:
         scope["allowed_hosts"]=[]
         scope.pop("allowed_urls",None)
+    elif task=="discover_procurement_contacts_v1":
+        import local_chrome_cdp as CDP
+        if CDP.is_available():
+            allowed=list(scope.get("allowed_hosts") or [])
+            for extra_host in CDP.RESEARCH_CDP_HOSTS:
+                if extra_host not in allowed and len(allowed)<24:
+                    allowed.append(extra_host)
+            scope["allowed_hosts"]=allowed
     if not scope["max_searches"]:
         scope["search_queries"]=[]
         scope.pop("dynamic_queries",None)

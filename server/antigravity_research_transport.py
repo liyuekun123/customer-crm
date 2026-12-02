@@ -169,7 +169,10 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
         "\nReturn exactly one JSON object with no markdown or extra text. Schema: "+
         json.dumps(schema,ensure_ascii=False,allow_nan=False)}},ensure_ascii=False,allow_nan=False)+"\n").encode()
     if len(payload)>2*1024*1024:raise AgentError("research_input_oversize",started=False)
-    env={k:os.environ[k] for k in ("HOME","USER","LOGNAME","LANG","LC_ALL","TMPDIR") if k in os.environ}
+    env={k:os.environ[k] for k in (
+        "HOME","USER","LOGNAME","LANG","LC_ALL","TMPDIR",
+        "CRM_CHROME_CDP_URL","CRM_CHROME_CDP_PORTS","CRM_CHROME_CDP_ENABLED","CRM_TEST_MODE",
+    ) if k in os.environ}
     env["PATH"]="/usr/bin:/bin:/usr/sbin:/sbin"
     script=Path(__file__).with_name("antigravity_public_tool.py").resolve()
     timings={}
