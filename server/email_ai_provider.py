@@ -333,7 +333,9 @@ def _priority_routes(task_name=None):
         ordered += [(pid,p) for pid,p in PROFILES.ordered(RUNTIME_SETTINGS_PATH,data,"classify_inbound_inquiry_v1") if pid not in ids]
     for pid,profile in ordered:
         q=EFFICIENCY.circuit_state(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,profile) if profile else RUNTIME_SETTINGS_PATH)
-        configured=bool(profile.get("api_key")) if profile else bool(resolve_codex_bin())
+        configured=(PROFILES.native_activation_ready() and bool(resolve_antigravity_bin())
+                    if profile and profile.get("kind")=="antigravity"
+                    else bool(profile.get("api_key")) if profile else bool(resolve_codex_bin()))
         ready=configured and not q.get("paused") and (not task_name or EFFICIENCY.recovery_allows(q,task_name))
         routes.append((pid,profile,q,ready))
     return data,routes
@@ -356,7 +358,8 @@ def active_profile(task_name=None):
         raise EmailAIError("AI Provider 配置异常，已停止模型调用") from None
 
 def current_mode(task_name=None):
-    return "http" if active_profile(task_name) else MODE
+    profile=active_profile(task_name)
+    return ("antigravity" if profile.get("kind")=="antigravity" else "http") if profile else MODE
 
 def current_model(task_name=None) -> str | None:
     profile=active_profile(task_name)
@@ -654,7 +657,20 @@ def provider_status() -> dict[str, Any]:
     profile=active_profile()
     result["active_profile_id"]=profile["id"] if profile else "codex"
     result["active_profile_name"]=profile["name"] if profile else "Codex"
-    if profile:
+    if profile and profile.get("kind")=="antigravity":
+        q=active_quota_state()
+        configured=bool(resolve_antigravity_bin()) and PROFILES.native_activation_ready()
+        result.update(mode="antigravity",configured=configured,paused=not enabled or q["paused"],
+            callable=bool(configured and enabled and not q["paused"]),codex_usage_circuit=q,
+            native_codex_usage_circuit=quota,tool_policy="bounded_native_public_research",
+            autonomous_research_tasks=sorted(RESEARCH_POLICY.WRITING_TASKS),
+            research_capabilities=["live_web_search","scoped_public_originals"],
+            skill_file_tool_exposed_to_model=False,knowledge_input_mode="shared_expert_original_excerpts",
+            http_configured=False,remote_allowed=False,http_host=None,codex_bin=None,
+            configured_codex_bin=None,codex_cwd=None,hard_timeout_enabled=True,
+            timeout_policy="native_agent_bounded",reply_analysis_timeout_seconds=120,
+            initial_outreach_timeout_seconds=120,prospect_triage_timeout_seconds=120)
+    elif profile:
         q=active_quota_state()
         result.update(mode="http",configured=bool(profile["api_key"]),paused=not enabled or q["paused"],
             callable=bool(profile["api_key"] and enabled and not q["paused"]),codex_usage_circuit=q,
@@ -1804,6 +1820,8 @@ def _assemble_sealed_provider_task(task_name,prompt_version,context):
 
 def _compatible_request(task_name,prompt_version,context,profile):
     require_provider_enabled()
+    if profile.get("kind")=="antigravity":
+        raise EmailAIError("原生 Neon 不支持 HTTP 兼容调用")
     # AG-07: explicit test-scoped gateway plan at the existing selected
     # external-profile boundary. Default production behavior is unchanged.
     import agent_writing_entrypoints as AGENT_WRITING
@@ -2135,7 +2153,10 @@ def load_completed_followup_decision_receipt(receipt_id: str) -> dict[str, Any]:
 
 def _invoke_profile(profile,task_name,prompt_version,context):
     if profile and profile.get("kind")=="antigravity":
-        raise EmailAIError("Neon 原生业务调用尚未完成上线验收")
+        if not PROFILES.native_activation_ready():
+            raise EmailAIError("Neon 原生业务调用尚未完成上线验收")
+        import antigravity_crm_route as NATIVE
+        return NATIVE.invoke(task_name,prompt_version,context,profile)
     if profile:return _compatible_request(task_name,prompt_version,context,profile)
     import agent_writing_entrypoints as AGENT_WRITING
     if AGENT_WRITING.active():
@@ -2166,7 +2187,7 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         # Native research can use tools; external research requires the
         # worker's separately budgeted prefetch. On quota refusal the next
         # natural round selects the external path and prepares it properly.
-        eligible=[x for x in eligible if x[1] is None]
+        eligible=[x for x in eligible if x[1] is None or x[1].get("kind")=="antigravity"]
     import agent_writing_entrypoints as AGENT_WRITING
     try:
         agent_plan=AGENT_WRITING.parent_plan(task_name,prompt_version,context,_codex_schema(task_name)) if AGENT_WRITING.active() else None
@@ -2205,6 +2226,8 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         audit=dict(cached.get("_provider_audit") or {})
         audit["original_result_delivery_source"]=audit.get("result_delivery_source")
         audit["result_delivery_source"]="cached"
+        if audit.get("provider_mode")=="antigravity":
+            audit["new_provider_call"]=False
         audit["priority_route_receipt"]=logical[:20]
         cached["_provider_audit"]=audit
         return cached

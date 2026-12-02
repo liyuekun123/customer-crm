@@ -295,7 +295,7 @@ def audit_counts(rows):
             "quota_paused":outcomes["quota_paused"],"deduplicated_no_call":outcomes["deduplicated_no_call"],
             "result_uncertain":outcomes["result_uncertain"],
             "cached_or_recovered":sum(x.get("receipt_source") in ("cached","recovered") for x in rows),
-            "new_cli_requests":sum(x.get("receipt_source") in ("new_codex_execution","cli_output_recovered") for x in rows),
+            "new_cli_requests":sum(x.get("receipt_source") in ("new_codex_execution","cli_output_recovered","new_antigravity_execution") for x in rows),
             "new_http_requests":sum(x.get("receipt_source")=="new_http_execution" for x in rows),
             "unknown_execution_provenance":sum(not x.get("receipt_source") for x in rows)}
 

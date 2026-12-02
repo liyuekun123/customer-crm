@@ -305,7 +305,7 @@ def _ai_message(conn, customer, contact, categories):
                 "recipient_binding":{"customer_id":customer["id"],"contact_id":contact["id"],"email":contact["email"],"owner_user_id":customer.get("owner_user_id")},
                 "provider":{"mode":state["mode"],"model":state["effective_model"]},
                 "prompt_version":AIP.INITIAL_OUTREACH_PROMPT_VERSION,
-                "provider_calls":int((proposed.get("_provider_audit") or {}).get("result_delivery_source") in ("new_codex_execution","cli_output_recovered","new_http_execution")) if (proposed.get("_provider_audit") or {}).get("result_delivery_source") else None,
+                "provider_calls":int((proposed.get("_provider_audit") or {}).get("result_delivery_source") in ("new_codex_execution","cli_output_recovered","new_http_execution","new_antigravity_execution")) if (proposed.get("_provider_audit") or {}).get("result_delivery_source") else None,
                 "metadata":{"source_category_evidence":categories,
                             "human_category_review":True,
                             "copy_origin":"ai_provider",

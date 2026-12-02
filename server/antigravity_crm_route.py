@@ -1,0 +1,144 @@
+"""Native provider dispatch at the existing CRM logical-receipt boundary.
+
+No activation until the reviewed release gate opens. Public scope is derived
+only from structured business identity fields, not mail text, prices, contact
+emails or URLs nominated by the Agent. Worker budget integration is separate.
+"""
+from __future__ import annotations
+
+import re
+import time
+from urllib.parse import urlsplit
+
+import email_ai_provider as A
+import provider_profiles as P
+import provider_research_policy as RESEARCH
+import antigravity_crm_task as TASK
+import antigravity_business_runtime as RUNTIME
+import antigravity_agent_transport as TRANSPORT
+from agent_web_tools import safe_url
+from antigravity_public_tool import validate_scope
+
+# Public business research vocabulary, not buyer-use assertions.
+PUBLIC_WORDS = (
+    "official company about business products applications polymer additives plastics",
+    "purchasing procurement sourcing technical production management team contact",
+    "masterbatch compound rubber manufacturer distributor industry directory association",
+    "exhibition trade catalogue materials supplier polyethylene polypropylene",
+)
+
+
+def _identity_fields(context):
+    """Only known top-level and nested CRM identity projections."""
+    rows=[context]
+    rows.extend(context[k] for k in ("prospect","customer") if isinstance(context.get(k),dict))
+    hosts=set()
+    names=set()
+    for row in rows:
+        for key in ("official_domain","domain"):
+            value=row.get(key)
+            if not isinstance(value,str) or not value.strip():
+                continue
+            try:
+                raw=value.strip()
+                url=safe_url(raw if raw.startswith("https://") else "https://"+raw+"/")
+                host=urlsplit(url).hostname
+                # Domain fields may not authorize arbitrary paths or URLs.
+                if urlsplit(url).path!="/":raise ValueError("domain_field_path")
+                hosts.add(host[4:] if host.startswith("www.") else host)
+            except ValueError:
+                raise A.ProviderQuotaError("Neon 公开研究域名无效；未调用") from None
+        name=row.get("company_name") or (row.get("name") if row is not context else None)
+        if isinstance(name,str) and name.strip():
+            names.add(name.strip())
+    if len(hosts)>1:
+        raise A.ProviderQuotaError("Neon 公开研究公司域名存在冲突；未调用")
+    return hosts,names
+
+
+def build_scope(task,context):
+    hosts,names=_identity_fields(context)
+    if not hosts:
+        raise A.ProviderQuotaError("Neon 公开研究缺少已授权公司域名；未调用")
+    host=next(iter(hosts))
+    # Allow only the recorded domain and its standard www counterpart.
+    # Additional public hosts require separate trusted source authorization.
+    identity=host
+    public_names=[]
+    for name in sorted(names):
+        clean=" ".join(re.sub(r"[^\w .-]"," ",name).split())
+        if clean and len(clean)<=160:
+            public_names.append(clean)
+    # Use the domain as the anchor rather than private names or contact fields.
+    queries=[identity]+public_names+list(PUBLIC_WORDS)
+    budget=context.get("research_budget")
+    budget=budget if isinstance(budget,dict) else {}
+    search=budget.get("max_search_rounds",2)
+    reads=budget.get("max_sources",4)
+    remain=context.get("remaining_source_attempts",reads)
+    if any(type(v) is not int or v<0 for v in (search,reads,remain)):
+        raise A.ProviderQuotaError("Neon 研究预算异常；未调用")
+    if min(reads,remain)<1 or search<1:
+        raise A.ProviderQuotaError("Neon 研究预算已用完；未调用")
+    return validate_scope({"allowed_hosts":[host,"www."+host],
+        "search_queries":queries,"dynamic_queries":True,
+        "max_searches":min(12,search),"max_reads":min(12,reads,remain)})
+
+
+def invoke(task,prompt_version,context,profile):
+    if not P.native_activation_ready() or profile!=P.NEON_PROFILE:
+        raise A.EmailAIError("Neon 原生业务调用尚未完成上线验收")
+    import agent_writing_entrypoints as WRITING
+    if WRITING.active():
+        raise A.EmailAIError("隔离写作网关计划不能转入 Neon 原生调用")
+    exe=A.resolve_antigravity_bin()
+    if not exe:
+        raise A.ProviderQuotaError("Neon CLI 不可用；未调用")
+    token=A._PINNED_PROFILE.set(profile)
+    try:
+        # Scope is built before launching any model or writing a native
+        # receipt. The outer logical receipt treats definitive no-call
+        # errors as rearmable, never as permission to invoke another model.
+        if RESEARCH.enabled(task):
+            prepared=TASK.prepare_research(task,prompt_version,context,scope=build_scope(task,context))
+        else:
+            prepared=TASK.prepare(task,prompt_version,context)
+        audit=A._provider_audit_meta(task,prompt_version,context,prepared.skill_route,
+                                    prepared.skill_manifests,time.strftime("%Y-%m-%d %H:%M:%S"))
+        audit["provider_mode"]="antigravity"
+        audit["model"]=profile["model"]
+        audit["skill_routing"]={**audit["skill_routing"],
+            "provider_profile_id":profile["id"],"provider_profile_name":profile["name"],
+            "knowledge_input_version":prepared.knowledge_input_version,
+            "research_mode":prepared.research_mode}
+        audit["context_metrics"]=prepared.context_metrics
+        try:
+            result,meta=RUNTIME.execute_admitted(prepared,settings=A.RUNTIME_SETTINGS_PATH,executable=exe)
+        except A.ProviderQuotaError:
+            audit["receipt_source"]="deduplicated_no_call"
+            audit["receipt_outcome"]="quota_paused"
+            A._finish_provider_audit({},audit,error="native quota or admission wait")
+            raise
+        except A.ProviderResultUncertain:
+            audit["receipt_source"]="deduplicated_no_call"
+            audit["receipt_outcome"]="result_uncertain"
+            A._finish_provider_audit({},audit,error="native result uncertain")
+            raise
+        audit["receipt_source"]=meta["receipt_source"]
+        audit["receipt_id"]=meta["receipt_id"]
+        audit["skill_routing"]["native_usage"]={**meta["usage"],"new_provider_call":meta["new_provider_call"]}
+        audit["skill_routing"]["native_duration_seconds"]=meta["duration_seconds"]
+        if "research_activity" in meta:
+            activity=meta["research_activity"]
+            audit["research_activity"]={
+                "mode":"native_public_research","status":"recorded",
+                "web_calls":activity["search_attempts"]+activity["read_attempts"],
+                "source_attempts":activity["read_attempts"],"opened_originals":activity["reads"],
+                "local_commands":0,"search_attempts":activity["search_attempts"],
+                "originals":activity["originals"]}
+        delivered=A._finish_provider_audit(result,audit)
+        delivered["_provider_audit"]["new_provider_call"]=meta["new_provider_call"]
+        delivered["_provider_audit"]["native_usage"]=meta["usage"]
+        return delivered
+    finally:
+        A._PINNED_PROFILE.reset(token)

@@ -20,6 +20,11 @@ NEON_ID="antigravity-neon"
 NEON_MODEL="gemini-4-neon-high"
 NEON_PROFILE={"id":NEON_ID,"kind":"antigravity","name":"Gemini 4 Neon（Ultra 订阅）",
               "model":NEON_MODEL}
+
+def native_activation_ready():
+    # Release gate: only changed after full Worker/evidence and isolation acceptance.
+    return False
+
 PRESET_ID="agnes-flash"
 PRESET={"id":PRESET_ID,"name":"Agnes 2.5 Flash","model":"agnes-2.5-flash",
         "base_url":"https://apihub.agnes-ai.com/v1","api_key":"","kind":"openai_compatible"}
@@ -76,7 +81,12 @@ def read(settings):
         return {"active_id":DEFAULT_ID,"profiles":[dict(PRESET)]}
     if not isinstance(data,dict) or not isinstance(data.get("profiles"),list):
         raise ValueError("Provider 配置文件异常")
-    if data.get("active_id")!=DEFAULT_ID and not any(x["id"]==data.get("active_id") for x in data["profiles"]):
+    if any(x.get("id")==NEON_ID for x in data["profiles"]):
+        raise ValueError("原生 Provider 不得写入 API 配置")
+    native_manual=data.get("active_id")==NEON_ID and data.get("manual_id")==NEON_ID
+    if native_manual and ("priority_order" in data or "task_routes" in data):
+        raise ValueError("Neon 仅支持手动模式")
+    if data.get("active_id")!=DEFAULT_ID and not native_manual and not any(x["id"]==data.get("active_id") for x in data["profiles"]):
         raise ValueError("当前 Provider 配置不存在")
     order=data.get("priority_order")
     if order is not None:
@@ -87,7 +97,7 @@ def read(settings):
         _validate_task_routes(data,data["task_routes"])
     if "manual_id" in data:
         pid=data["manual_id"]
-        if not isinstance(pid,str) or (pid!=DEFAULT_ID and not any(
+        if not isinstance(pid,str) or (pid==NEON_ID and not native_manual) or (pid not in (DEFAULT_ID,NEON_ID) and not any(
                 x["id"]==pid and x.get("api_key") for x in data["profiles"])):
             raise ValueError("手动 Provider 配置异常")
     return data
@@ -226,6 +236,7 @@ def validate(fields,old=None):
             "base_url":url,"api_key":key}
 
 def find(data,pid):
+    if pid==NEON_ID:return dict(NEON_PROFILE)
     return next((x for x in data["profiles"] if x["id"]==pid),None)
 
 def ordered(settings,data=None,task_name=None):
@@ -287,8 +298,8 @@ def public(settings,codex_model,quota):
     # Built-in native profile, never an HTTP profile or editable API secret.
     # Production admission is deliberately closed until the native route is
     # integrated and accepted; CLI installation alone is not readiness.
-    out.append({**NEON_PROFILE,"configured":False,"activation_ready":False,
-                "activation_blocker":"原生业务调用尚未完成上线验收",
+    out.append({**NEON_PROFILE,"configured":False,"activation_ready":native_activation_ready(),
+                "activation_blocker":None if native_activation_ready() else "原生业务调用尚未完成上线验收",
                 "has_api_key":False,"quota":quota(quota_settings(settings,NEON_PROFILE))})
     return {"active_id":data.get("manual_id") or data["active_id"],
             "manual_id":data.get("manual_id"),"routing_mode":"manual" if data.get("manual_id") else "auto",
@@ -301,6 +312,7 @@ def public(settings,codex_model,quota):
 def save(settings,fields):
     with locked(settings) as data:
         pid=fields.get("id")
+        if pid==NEON_ID:raise ValueError("原生 Provider 不支持 API 配置编辑")
         old=find(data,pid) if pid else None
         if pid and not old:raise ValueError("配置不存在")
         profile=validate(fields,old)
@@ -327,9 +339,11 @@ def set_manual(settings,pid,confirm_external=False):
     with locked(settings) as data:
         if not isinstance(pid,str):
             raise ValueError("请选择有效的 Provider")
-        if pid==NEON_ID:
+        if pid==NEON_ID and not native_activation_ready():
             raise ValueError("Neon 原生业务调用尚未完成上线验收，可先测试连接")
-        if pid!=DEFAULT_ID:
+        if pid==NEON_ID:
+            if not confirm_external:raise ValueError("请确认 Neon 将接收 CRM 业务上下文")
+        elif pid!=DEFAULT_ID:
             profile=find(data,pid)
             if not profile or not profile.get("api_key"):
                 raise ValueError("配置不存在或缺少 API Key")
@@ -346,7 +360,7 @@ def set_manual(settings,pid,confirm_external=False):
 
 def delete(settings,pid):
     with locked(settings) as data:
-        if pid==DEFAULT_ID or pid in routed_ids(data):raise ValueError("不能删除原生或参与队列及任务分流的配置")
+        if pid in (DEFAULT_ID,NEON_ID) or pid in routed_ids(data):raise ValueError("不能删除原生或参与队列及任务分流的配置")
         if not find(data,pid):raise ValueError("配置不存在")
         data["profiles"]=[x for x in data["profiles"] if x["id"]!=pid]
         write(settings,data)

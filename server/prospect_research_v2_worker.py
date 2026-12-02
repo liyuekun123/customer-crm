@@ -731,7 +731,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                     owner=owner_user_id,task_id=item["task_id"]) if provider is None else None
                 # Real external model lane only. Custom test/provider injection
                 # and native Codex retain their original research flow.
-                if selected_profile and verifier is None and agent_plan is None:
+                if selected_profile and selected_profile.get("kind")!="antigravity" and verifier is None and agent_plan is None:
                     import provider_independent_research as INDEPENDENT
                     # Existing source ledger may be ahead of the old task note.
                     row=conn.execute("SELECT note FROM tasks WHERE id=?",(item["task_id"],)).fetchone()

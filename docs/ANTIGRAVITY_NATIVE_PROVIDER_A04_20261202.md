@@ -361,3 +361,46 @@ evidence accounting, cross-provider logical receipt/audit integration,
 actual CLI quota-refusal evidence and session retention/isolation gates.
 Do not claim unrestricted research or live acceptance of all nine
 business tasks. No production settings/data touched, no auto fallback.
+
+## Unified native Provider dispatch and audit integration
+
+The existing manual-only profile configuration can represent the built-in
+native profile (never an HTTP credential record). A dedicated source-code
+release gate, native_activation_ready(), remains False. Even a persisted
+native selection cannot call the model while that gate is closed, and no
+other model is selected in its place. Isolated tests explicitly patch the
+gate, use temporary configuration and receipts, and mock model transport
+and audit persistence. Selecting Neon requires explicit external-context
+confirmation. Native profile mode and readiness are distinct from HTTP.
+
+The existing _codex_request logical-receipt boundary invokes the native
+route, which prepares the original business contract, uses native admission
+and the exact-result receipt, and maps real usage and tool counts into the
+existing audit fields. Replaying a completed result does not re-invoke the
+model; switching Provider cannot replay a result of a different profile.
+New native execution is recognized by first-touch, procurement, mail
+validation and provider-usage statistics. Prospect Worker no longer routes
+native profiles into the HTTP prefetch branch.
+
+The initial trusted public scope builder reads only structured company
+identity fields (company_name/name and official_domain/domain), not contact
+emails, private correspondence or model-discovered URLs. It rejects
+conflicting or invalid domains, uses the recorded domain and www counterpart,
+and enforces the supplied search/source budget and remaining source attempts.
+For contexts lacking a budget, the provisional ceiling is two searches and
+four reads. This is an implementation limit, not a new commercial rule.
+Missing domain or exhausted scope currently yields a definitive no-call;
+optional research for writing without a known domain still needs a proper
+zero-network scope. No arbitrary local-reference pointer is dereferenced.
+
+Acceptance: 165 native/provider/audit unit tests, 108 existing prospect,
+first-touch and procurement regressions, plus frontend selection tests.
+Existing tests emitted unclosed SQLite connection ResourceWarnings, not
+test failures. No actual CRM customer was used; no production setting was
+changed. Remaining release blockers: durable Worker reservation of native
+source attempts including interrupted requests; reuse actual originals
+under the existing prospect/contacts verification policy; optional-research
+contexts without known domains, safe discovery of additional public hosts
+and full approved local context retrieval; session ownership/retention,
+hook isolation and authoritative quota-refusal classification. Complete
+these before opening the release gate. No automatic failover stage.

@@ -11426,7 +11426,7 @@ async function loadToolAIProvider() {
   body.querySelectorAll("[data-profile-enable]").forEach(btn=>btn.onclick=async()=>{
     const p=profiles[Number(btn.dataset.profileEnable)];
     if(!p?.configured||p.activation_ready===false||p.id===manualId)return;
-    const external=p.kind==="openai_compatible"||(!p.kind&&p.id!=="codex");
+    const external=p.kind==="openai_compatible"||p.kind==="antigravity"||(!p.kind&&p.id!=="codex");
     if(!confirm("手动启用 "+p.name+"？后续任务只使用该模型，不自动切换。"+
       (external?" 外部 API 可能接收 CRM 业务上下文并产生费用。":"")))return;
     const buttons=[...body.querySelectorAll("[data-profile-enable]")];

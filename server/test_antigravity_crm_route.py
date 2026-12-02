@@ -1,0 +1,104 @@
+"""Native route integration tests: temporary settings/receipts, no business DB."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import email_ai_provider as A
+import provider_profiles as P
+import antigravity_crm_route as ROUTE
+import antigravity_agent_transport as T
+import antigravity_research_transport as RT
+from antigravity_public_tool import valid_search,valid_url
+from test_antigravity_crm_task import fixture
+from contextlib import ExitStack
+
+
+class NativeRouteTests(unittest.TestCase):
+    def setUp(self):
+        td=tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.settings=Path(td.name)/"settings.json"
+        stack=ExitStack()
+        self.addCleanup(stack.close)
+        for key,val in (("RUNTIME_SETTINGS_PATH",self.settings),("MODE","codex"),
+                        ("MODEL","gpt-test"),("resolve_antigravity_bin",lambda:"/fixture/agy"),
+                        ("resolve_codex_bin",lambda:"/bin/echo")):
+            stack.enter_context(patch.object(A,key,val))
+        stack.enter_context(patch.object(A,"_persist_provider_call_audit",return_value=True))
+        stack.enter_context(patch("ai_mail_validation_log.note_provider"))
+        self.ctx={"company_id":"LANJING","company_name":"Synthetic Fixture",
+                  "official_domain":"example.org","research_budget":{"max_sources":3,"max_search_rounds":2},
+                  "remaining_source_attempts":1}
+        self.task="classify_prospect_relevance_v1"
+        self.usage={key:1 for key in T.USAGE}
+        self.gate=stack.enter_context(patch.object(P,"native_activation_ready",return_value=True))
+        P.set_manual(self.settings,P.NEON_ID,True)
+
+    def test_explicit_native_manual_and_release_gate(self):
+        self.assertEqual(A.current_mode(),"antigravity")
+        self.assertEqual(A.current_model(),P.NEON_MODEL)
+        self.assertEqual(A.profile_status()["active_id"],P.NEON_ID)
+        self.assertFalse(A.profile_status()["automatic_failover"])
+        self.assertEqual(A.provider_status()["mode"],"antigravity")
+        self.gate.return_value=False
+        self.assertTrue(A.quota_wait_state()["paused"])
+        self.assertFalse(A.provider_status()["callable"])
+        with patch.object(T,"run_assignment") as run:
+            with self.assertRaises(A.ProviderQuotaError):A._codex_request(self.task,"fixture",self.ctx)
+            run.assert_not_called()
+
+    def test_manual_native_routes_existing_logical_receipt_and_audit(self):
+        reply=T.AgentResult(fixture(A._codex_schema(self.task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)
+        with patch.object(T,"run_assignment",return_value=reply) as run,patch.object(A,"_compatible_request") as http,patch.object(A,"_native_codex_request") as codex:
+            first=A._codex_request(self.task,"fixture",self.ctx)
+            meta=first["_provider_audit"]
+            self.assertEqual(meta["provider_profile_id"],P.NEON_ID)
+            self.assertEqual(meta["provider_mode"],"antigravity")
+            self.assertEqual(meta["result_delivery_source"],"new_antigravity_execution")
+            self.assertTrue(meta["new_provider_call"])
+            self.assertEqual(meta["native_usage"],self.usage)
+            second=A._codex_request(self.task,"fixture",self.ctx)
+            self.assertFalse(second["_provider_audit"]["new_provider_call"])
+            self.assertEqual(second["_provider_audit"]["result_delivery_source"],"cached")
+            P.set_manual(self.settings,"codex")
+            with self.assertRaises(A.ProviderResultUncertain):A._codex_request(self.task,"fixture",self.ctx)
+            run.assert_called_once();http.assert_not_called();codex.assert_not_called()
+
+    def test_public_scope_never_includes_private_fields_or_model_urls(self):
+        ctx={**self.ctx,"inbound":{"body":"secret quote customer@example.net https://other.example/private"},
+             "contact":{"email":"customer@example.net","name":"Untrusted Contact"},
+             "previous_source_urls":["https://other.example/page"]}
+        scope=ROUTE.build_scope("research_prospect_business_v2",ctx)
+        self.assertEqual(scope["max_reads"],1)
+        self.assertEqual(scope["max_searches"],2)
+        self.assertTrue(valid_search({"query":"example.org procurement products"},scope))
+        self.assertFalse(valid_search({"query":"example.org secret quote"},scope))
+        self.assertFalse(valid_url({"url":"https://other.example/page"},scope))
+        self.assertTrue(valid_url({"url":"https://www.example.org/about"},scope))
+        for extra in ({"official_domain":"127.0.0.1"},{"customer":{"domain":"other.example"}},
+                      {"remaining_source_attempts":0},{"official_domain":"example.org/path"}):
+            with self.assertRaises(A.ProviderQuotaError):ROUTE.build_scope("research_prospect_business_v2",{**self.ctx,**extra})
+
+    def test_research_dispatch_no_http_prefetch_and_actual_audit_counts(self):
+        task="research_prospect_business_v2"
+        reply=T.AgentResult(fixture(A._codex_schema(task)),"fixture-session",self.usage,1.0,P.NEON_MODEL)
+        page={"status":"opened_original","url":"https://example.org/about","final_url":"https://example.org/about",
+              "fetched_at":"fixture","body_sha256":"a"*64,"excerpt":"Synthetic original.","truncated":False}
+        with patch.object(RT,"run_isolated",return_value=RT.ResearchResult(reply,1,1,(page,),1,1)) as run,patch.object(A,"_compatible_request") as http:
+            result=A._codex_request(task,"fixture",self.ctx)
+            activity=result["_provider_audit"]["research_activity"]
+            self.assertEqual(activity["opened_originals"],1)
+            self.assertEqual(activity["source_attempts"],1)
+            self.assertEqual(activity["web_calls"],2)
+            self.assertNotIn("excerpt",activity["originals"][0])
+            run.assert_called_once();http.assert_not_called()
+
+    def test_no_call_scope_failure_rearms_without_model_fallback(self):
+        task="research_prospect_business_v2"
+        ctx={**self.ctx,"remaining_source_attempts":0}
+        with patch.object(RT,"run_isolated") as run,patch.object(A,"_native_codex_request") as codex:
+            for _ in range(2):
+                with self.assertRaises(A.ProviderQuotaError):A._codex_request(task,"fixture",ctx)
+            run.assert_not_called();codex.assert_not_called()
+
+if __name__=="__main__":unittest.main()

@@ -1178,7 +1178,7 @@ def _next_customer(conn,current):
         if "receipt_source" in audit_fields else "")
     receipt_distinct="pa.receipt_id" if "receipt_id" in audit_fields else "pa.id"
     new_receipt_clause=(
-        "AND pa.receipt_source IN ('new_codex_execution','new_http_execution') AND COALESCE(pa.receipt_id,'')<>''"
+        "AND pa.receipt_source IN ('new_codex_execution','new_http_execution','new_antigravity_execution') AND COALESCE(pa.receipt_id,'')<>''"
         if {"receipt_source","receipt_id"}.issubset(audit_fields) else "AND 1=0")
     import account_limit_config as LIMIT
     eligible=[]
