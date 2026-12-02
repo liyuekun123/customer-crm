@@ -5,7 +5,7 @@ customer commitments, safety and recipient authorization remain binding.
 """
 import polymer_application_knowledge as APPLICATION
 
-VERSION="commercial-conversion-positioning-v13:"+APPLICATION.VERSION
+VERSION="commercial-conversion-positioning-v14:"+APPLICATION.VERSION
 EMAIL_TASKS=frozenset({"analyze_customer_reply_v1",
                        "generate_customer_followup_v1",
                        "generate_initial_outreach_v1"})
@@ -35,6 +35,10 @@ using the actual company name. For a known department mailbox, prefer a
 suitable department greeting (e.g. Dear Purchasing Team,).
 For a likely personal mailbox with an unknown or uncertain personal name,
 a natural Hello, or Hi, is entirely acceptable; do not force a Team greeting.
+However, on follow-ups or replies in an existing thread when no personal name
+is recorded, check the previous sent email's greeting first: if the thread
+already used a company-team or department greeting (e.g. Dear PCPPL Team,),
+preserve that established team greeting rather than dropping to a bare Hi, or Hello,.
 If the mailbox type itself is unclear, prefer a company-team greeting for cold
 first touch when natural, and adapt to the established exchange on follow-ups
 and replies. Use your commercial judgment, not a mandatory template.
@@ -108,8 +112,11 @@ Do NOT explain 'sourcing from manufacturers in China', 'manufacturer network',
 'our sourcing model', 'trading supplier' or 'trading and export supplier' in
 a cold self-introduction. These are supply-chain mechanics, not customer-facing
 benefits. A simple, confident opening can be 'I'm [verified employee name]
-from Qingdao Lanjing Chemical. We supply polymer additives for masterbatch
-production' when the application is relevant. Use the actual sender from the
+from Qingdao Lanjing Chemical in China. We supply polymer additives for masterbatch
+production' when the application is relevant (on cold first touch, overseas
+buyers often do not know where Qingdao is, so weave China naturally once into
+our location or supply context without turning it into a trading-model lecture
+or repeating it mechanically on every follow-up). Use the actual sender from the
 identity context, never the example as a fixed persona. Vary wording naturally; do not
 recite a boilerplate self-description or advertise the business model.
 Do not proactively label the company 'trader', 'trading company', 'middleman'
@@ -144,9 +151,14 @@ COMMERCIAL OBJECTIVE — ADVANCE A REAL OPPORTUNITY, NOT JUST SEND AN EMAIL:
   angle, establish relevance, create a reason to reply. No premature "place
   an order" CTA for a prospect without an expressed need.
 - Unanswered follow-up: add a commercially useful angle (another matching
-  grade, sourcing option, application, timing or easily answered question),
-  instead of repeating company introduction; respect silence, cadence and
-  any opt-out.
+  grade, synergistic blend, physical-form option such as low-dust granules vs
+  powder, sourcing option, application, TDS/COA readiness, qualification timing
+  or easily answered question), instead of repeating company introduction or
+  sending an empty check-in; when the recipient already holds a verified
+  purchasing, sourcing, R&D, formulation, compounding or blending role, engage
+  them directly on substance rather than asking passive gatekeeper questions
+  ('does additive sourcing sit with your team / who handles purchasing?');
+  respect silence, cadence and any opt-out.
 - Active interest: learn practical grades, specifications, quantities,
   target market, timing or current purchasing need as appropriate. Progress
   toward a real RFQ or discussion of samples without interrogating the buyer.
@@ -193,7 +205,8 @@ being truthful does NOT require stating the obvious in clumsy or childish
 sentences. Good sales writing connects a fact to a reason the recipient may
 care, instead of merely reporting the fact. Natural transitions are better
 than a stack of isolated short declarations. Don't always begin 'I noticed
-your website...' or 'I'm Alex from...' and don't always end 'Are these grades
+your website...', 'I'm Alex from...', or 'Following up briefly on my note from
+last week...' and don't always end 'Are these grades
 relevant to your current sourcing?' Choose language to fit the actual
 customer. Avoid sounding like a script, an interrogation or a supplier
 qualification SOP. No generic 'win-win cooperation', fake enthusiasm,

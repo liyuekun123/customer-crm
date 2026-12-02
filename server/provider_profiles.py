@@ -24,7 +24,7 @@ NEON_TASK_MODELS={
     "classify_inbound_inquiry_v1":"gemini-4-neon-low",
     "extract_bounce_replacement_contacts_v1":"gemini-4-neon-low",
     "classify_prospect_relevance_v1":"gemini-4-neon-medium",
-    "generate_customer_followup_v1":"gemini-4-neon-medium",
+    "generate_customer_followup_v1":"gemini-4-neon-high",
     "generate_linkedin_outreach_v1":"gemini-4-neon-medium",
     "generate_whatsapp_reply_assist_v1":"gemini-4-neon-medium",
     "generate_bounce_recovery_whatsapp_v1":"gemini-4-neon-medium",

@@ -121,24 +121,39 @@ class EmailFollowupSubjectTests(unittest.TestCase):
             result["risk_flags"],
         )
 
-    def test_product_list_repeat_is_blocked_when_task_explicitly_forbids_it(self):
+    def test_substantive_multi_grade_followup_is_not_blocked_by_legacy_count_gate(self):
         raw = self._raw()
         raw["suggested_body"] = (
-            "Dear Team,\n\nQingdao Luoke Chemical in China supplies AO-1010, AO-168, "
-            "AO-1076 and UV-531. Please let me know if any are relevant.\n\nBest regards,\nAlex Li"
+            "Dear Team,\n\nAlongside AO-1010 and AO-168, Qingdao Lanjing Chemical "
+            "supplies the AO-B215 blend (AO-168/AO-1010 2:1), AO-1076 and UV-531 "
+            "in low-dust granule form. Would TDS/COA on any of these grades help?\n\nBest regards,\nAlex Li"
         )
         products = [
             {"code": "AO-1010", "aliases": []},
             {"code": "AO-168", "aliases": []},
+            {"code": "AO-B215", "aliases": []},
             {"code": "AO-1076", "aliases": []},
             {"code": "UV-531", "aliases": []},
         ]
         result = EFS._normalize(raw, {
             "allowed_products": products,
+            "luoke_business_context": {"product_policy": {"sellable_product_catalog": products}},
             "latest_outbound": {"subject": "Earlier", "body": "Different prior email from China."},
             "task": {"action": "如无回复，仅做一次简短转介确认，不重复产品列表"},
         })
-        self.assertIn("repeated_product_list_in_followup", result["risk_flags"])
+        self.assertNotIn("repeated_product_list_in_followup", result["risk_flags"])
+        self.assertEqual(result["risk_flags"], [])
+
+    def test_inflight_task_guard_prevents_concurrent_duplicate_generation(self):
+        from unittest.mock import MagicMock
+        conn = MagicMock()
+        with EFS._claim_inflight_task("TSK-RACE-1") as first_acquired:
+            self.assertTrue(first_acquired)
+            second = EFS.generate_for_task(conn, "TSK-RACE-1")
+            self.assertEqual(second["status"], "blocked")
+            self.assertEqual(second["block_reason"], "generation_in_flight")
+            self.assertFalse(second["created_draft"])
+            conn.execute.assert_not_called()
     def test_bounce_recovery_to_new_contact_does_not_use_reply_prefix(self):
         raw = self._raw()
         raw["suggested_subject"] = "Re: Polymer additives"

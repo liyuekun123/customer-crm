@@ -105,6 +105,10 @@ def build_scope(task,context):
         from lanjing_procurement_contact_research_service import MAX_DOCUMENT_FETCH
         reads=min(reads,MAX_DOCUMENT_FETCH)
     if not host and task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
+    if (not host and task=="generate_initial_outreach_v1"
+            and isinstance(context.get("strategy"),dict)
+            and context["strategy"].get("first_contact_mode")=="named_card_first_without_verified_website"):
+        return no_network_scope()
     # Only dedicated public research can seek a missing company domain.
     # Other writing tasks keep their existing identity prerequisite.
     if not host and task not in ("research_prospect_business_v2","discover_procurement_contacts_v1"):
