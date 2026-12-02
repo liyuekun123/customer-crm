@@ -59,7 +59,7 @@ def session_settings(*,deny=DENY,allow=()):
             "permissions":{"deny":list(deny),"allow":list(allow)}}
 
 
-INVENTORY_CACHE_TTL_SECONDS = 120.0
+INVENTORY_CACHE_TTL_SECONDS = 300.0
 _INVENTORY_LOCK = threading.Lock()
 _INVENTORY_CACHE: dict[tuple, float] = {}
 

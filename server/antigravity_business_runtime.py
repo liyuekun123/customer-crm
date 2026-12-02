@@ -26,6 +26,7 @@ import provider_result_receipt as R
 import provider_research_policy as RESEARCH
 import antigravity_research_transport as RESEARCH_TRANSPORT
 from antigravity_public_tool import validate_scope,valid_url
+from agent_web_tools import safe_url
 from agent_provider_adapter import validate_value
 
 # Trusted in-process Worker accounting; never supplied by Agent/context JSON.
@@ -127,6 +128,27 @@ def _receipt_schema(schema,model,*,research=False):
             "properties":props,"required":list(props)}
 
 
+def _canonical_url(url:str)->str:
+    try:
+        return safe_url(str(url or ""))
+    except ValueError:
+        return str(url or "")
+
+
+def _excerpt_matches_original(claim_url:str,quote:str,row:dict)->bool:
+    target=_canonical_url(claim_url)
+    row_urls={_canonical_url(row.get("url","")),_canonical_url(row.get("final_url",""))}
+    if target not in row_urls:
+        return False
+    haystack=" ".join(str(row.get("excerpt") or "").split())
+    if quote in haystack:
+        return True
+    parts=[p.strip() for p in re.split(r"\s*(?:\.{3,}|…|\n+|;)\s*",quote) if p.strip()]
+    return (len(parts)>=2 and all(len(p)>=4 for p in parts)
+            and any(len(p)>=10 for p in parts)
+            and all(p in haystack for p in parts))
+
+
 def _check_receipt(data,schema,scope=None):
     validate_value(data,schema)
     if not data["conversation_id"] or len(data["conversation_id"])>128:
@@ -151,8 +173,7 @@ def _check_receipt(data,schema,scope=None):
             # actually read during this assignment, not simply proposed leads.
             for claim in research.get("sources",[]):
                 quote=" ".join(claim["excerpt"].split())
-                if not quote or not any(claim["url"]==row["url"] and quote in
-                        " ".join(row["excerpt"].split()) for row in rows):
+                if not quote or not any(_excerpt_matches_original(claim["url"],quote,row) for row in rows):
                     raise ValueError("native_research_claim_not_bound")
         # Prospect and procurement candidate claims remain advisory. Their
         # existing worker evidence/QEV verification is a separate authority.

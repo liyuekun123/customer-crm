@@ -128,6 +128,24 @@ class NativeAdmissionTests(unittest.TestCase):
             for _ in range(2):
                 with self.assertRaises(A.ProviderResultUncertain):self.run_task(other)
             run.assert_called_once()
+        # Multiple verbatim segments joined by '...' from the opened page are accepted,
+        # while any ungrounded segment still triggers ProviderResultUncertain.
+        with patch.object(N.QEV,"require_provider_context"):
+            ellipsed_ok=N.prepare_research(task,"ellipsed-ok",ctx,scope=scope)
+            ellipsed_bad=N.prepare_research(task,"ellipsed-bad",ctx,scope=scope)
+        multi_orig={**original,"excerpt":"First verified section on homepage. Middle filler text. Second verified section here."}
+        data["research"]["sources"][0]={"url":url.rstrip("/"),"title":"Original",
+            "excerpt":"First verified section on homepage. ... Second verified section here.","finding":"fixture"}
+        reply_ok=T.AgentResult(data,"fixture-session",self.reply.usage,1,P.NEON_MODEL)
+        with patch.object(B.RESEARCH_TRANSPORT,"run_isolated",return_value=ResearchResult(reply_ok,1,1,(multi_orig,),1,1)):
+            res,_=self.run_task(ellipsed_ok)
+            self.assertEqual(res["research"]["sources"][0]["title"],"Original")
+        bad_data=fixture(ellipsed_bad.schema)
+        bad_data["research"]["sources"]=[{"url":url,"title":"Original",
+            "excerpt":"First verified section on homepage. ... Invented segment.","finding":"fixture"}]
+        reply_bad=T.AgentResult(bad_data,"fixture-session",self.reply.usage,1,P.NEON_MODEL)
+        with patch.object(B.RESEARCH_TRANSPORT,"run_isolated",return_value=ResearchResult(reply_bad,1,1,(multi_orig,),1,1)):
+            with self.assertRaises(A.ProviderResultUncertain):self.run_task(ellipsed_bad)
 
     def test_upstream_resource_refusal_waits_without_replaying_or_switching(self):
         from antigravity_agent_transport import AgentError
