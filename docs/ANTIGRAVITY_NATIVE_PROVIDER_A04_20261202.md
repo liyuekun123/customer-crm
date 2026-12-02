@@ -159,3 +159,49 @@ retrospective audit), prove global MCP/browser/subagent isolation and
 retention controls, integrate the existing native research prompt/evidence
 contract, and then A07-A11. A06 remains in progress. A07 manual switching
 requirement unchanged. No production data, settings, or service restart.
+
+## A06 workspace public-tool integration — 2026-12-02
+
+Official CLI MCP and hook references:
+https://antigravity.google/docs/mcp?tab=cli
+https://antigravity.google/docs/hooks?tab=cli
+https://antigravity.google/docs/permissions?tab=cli
+
+Rechecked the global MCP config: the file exists but is empty (0 bytes);
+agy mcp list reports no configured servers. No global configuration edited.
+New isolated module antigravity_public_tool.py exposes exactly one stdio
+MCP tool (read_public_original), no resource or prompt access. Trusted
+caller provides allowed host scope, exact public probe queries and budgets.
+Workspace PreToolUse gate admits only the specified native search and
+exact eager MCP tool, validates arguments, reserves budget before calls,
+and denies browser, file, shell, delegation and other MCP tool requests.
+The MCP tool independently enforces URL scope, pinned public HTTPS,
+read budget, original evidence ledger and no credentials. A separate
+workspace ledger retains read budget across MCP server reconnection.
+Unknown or malformed gate requests deny. The CLI may ignore failing hooks;
+therefore hook alone is not considered a proven production isolation
+boundary. The exact-query allowlist is for this isolated probe, not a
+replacement for autonomous business research.
+
+Live probe 1: native search succeeded, eager MCP read was denied because
+agy adds toolSummary to hook args. A synthetic deny-only probe captured
+the actual argument envelope; the gate now strips only this bounded
+string metadata field, preserving strict validation of real tool args.
+Live probe 2: both search_web and mcp_lanjing_public_read_public_original
+completed in the SAME agy conversation. The CRM reader opened the IANA
+original, SHA-256 matches the previous independent fetch. Search took
+2.733s; original read took 2.443s; gate budget recorded search/read once
+each. One original ledger row. However CLI terminal SUCCESS/exit 0
+reported num_turns=4, structured_output=null, elapsed 64.924s.
+Consequently end-to-end business result acceptance FAILED; no verified
+final model quote, no production routing. Do not confuse tool rounds
+with independent user messages until exact stream semantics are verified.
+The sealed transport remains unchanged.
+
+114 isolated unit/regression tests pass, including 6 new public tool
+tests, with read-budget reconnect regression. The reconnect change was
+unit-tested after the live tool probe. A06 remains open: verify terminal
+result contract for multi-tool research, full autonomous task input and
+evidence binding, bounded dynamic research scope, hook failure isolation,
+conversation retention and then A07-A11. Manual switching remains a
+mandatory A07 deliverable. No production activation or API usage.
