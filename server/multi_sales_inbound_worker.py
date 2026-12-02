@@ -198,6 +198,11 @@ def run_one(*, owner_user_id: str, account_id: str, stream: str,
                     conn,owner_user_id=owner_user_id,account_id=account_id,
                     stream=stream,folder=folder,signed_scan=result)
                 result["applied"]+=result["recovered"]
+            elif result.get("ok") and stream=="bounces":
+                result["recovered"]=PIPE.recover_signed_review_bounces(
+                    conn,owner_user_id=owner_user_id,account_id=account_id,
+                    stream=stream,folder=folder,signed_scan=result)
+                result["applied"]+=result["recovered"]
             # Verify original owner and token after the remote IMAP read and
             # before committing a single business effect or cursor advancement.
             current = conn.execute(

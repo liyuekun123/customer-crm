@@ -37,14 +37,14 @@ def bounce_type(bounce: dict) -> str:
         "sender reputation", "domain reputation", "listed by dbl",
     )):
         return "sender_reputation"
+    if BOUNCE.proven_missing_mailbox(bounce):
+        return "invalid_mailbox"
     if code.startswith("5.4.") or any(x in diag for x in ("hop count exceeded", "mail loop", "routing loop")):
         return "routing_issue"
     if code.startswith("5.2.2") or any(x in diag for x in (
         "mailbox full", "mailbox is full", "quota exceeded", "over quota",
     )):
         return "recipient_mailbox_full"
-    if BOUNCE.proven_missing_mailbox(bounce):
-        return "invalid_mailbox"
     return "other_permanent"
 
 

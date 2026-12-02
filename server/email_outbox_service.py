@@ -566,12 +566,15 @@ def pre_send_errors(conn, row: Mapping[str, Any], action: str) -> list[str]:
                 errors.append("关联联系人已标记禁止发送")
             if contact.get("verify_result") in _BAD_VERIFY_RESULTS:
                 errors.append(f"关联联系人邮箱核验结果为 {contact.get('verify_result')}，禁止发送")
+            if str(contact.get("email_status") or "").strip().lower() in {"bounce", "delivery_issue"}:
+                errors.append(f"关联联系人邮箱存在退信/投递异常（{contact.get('email_status')}），禁止发送")
 
     to_pairs = getaddresses([row.get("to_addr") or ""])
     to_addrs = [(addr or "").strip().lower() for _, addr in to_pairs if (addr or "").strip()]
     if not to_addrs:
         errors.append("缺少有效 To 地址")
 
+    import email_bounce_service as EBS
     for addr in recipient_addresses(row):
         if "@" not in addr or addr.startswith("@") or addr.endswith("@"):
             errors.append(f"邮箱地址格式异常: {addr}")
@@ -582,7 +585,7 @@ def pre_send_errors(conn, row: Mapping[str, Any], action: str) -> list[str]:
             continue
         if not is_internal_address(addr):
             contacts = conn.execute(
-                "SELECT is_do_not_send,verify_result FROM contacts WHERE lower(email)=?", (addr,)
+                "SELECT is_do_not_send,verify_result,email_status FROM contacts WHERE lower(email)=?", (addr,)
             ).fetchall()
             for c in contacts:
                 if c["is_do_not_send"]:
@@ -591,10 +594,13 @@ def pre_send_errors(conn, row: Mapping[str, Any], action: str) -> list[str]:
                 if c["verify_result"] in _BAD_VERIFY_RESULTS:
                     errors.append(f"地址 {addr} 核验结果为 {c['verify_result']}，禁止发送")
                     break
+                if str(c["email_status"] or "").strip().lower() in {"bounce", "delivery_issue"}:
+                    errors.append(f"地址 {addr} 存在退信/投递异常（{c['email_status']}），禁止发送")
+                    break
         bounced = conn.execute(
             "SELECT 1 FROM events WHERE lower(bounce_addr)=? LIMIT 1", (addr,)
         ).fetchone()
-        if bounced:
+        if bounced or EBS.has_blocking_bounce(conn, addr):
             errors.append(f"地址 {addr} 有历史退信记录，禁止发送")
 
     # Permanent Lanjing development SOP, not a cohort-specific AQ-04 exception:

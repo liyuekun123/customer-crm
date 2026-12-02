@@ -68,17 +68,31 @@ _NON_ADDRESS_FAILURE = re.compile(
     r"full mailbox|mailbox full|temporary|routing loop)\b",re.I)
 
 
+_EXCHANGE_RECIPIENT_REJECTED_541 = re.compile(
+    r"\b550\s+5\.4\.1\b.{0,80}\brecipient address rejected\b"
+    r"|\brecipient address rejected\s*:\s*access denied\b",
+    re.I,
+)
+
+
 def proven_missing_mailbox(item:dict[str,Any]) -> bool:
-    """Only explicit nonexistent-address evidence authorizes permanent DNC.
+    """Only explicit nonexistent/permanently-rejected recipient evidence authorizes DNC.
 
     A final 5.x delivery failure can be a routing, policy or server issue;
     MX success likewise never proves a specific mailbox exists.
+    Microsoft 365 / Exchange Online 550 5.4.1 Recipient address rejected: Access denied
+    is Directory-Based Edge Blocking (nonexistent tenant recipient or permanent external
+    recipient refusal) and must never be retried.
     """
     action=str(item.get('action') or '').lower().strip()
     code=str(item.get('status_code') or '').strip()
     diagnostic=str(item.get('diagnostic') or '')
     if action not in ('','failed') or code.startswith('4.'):
         return False
+    if _sender_reputation_rejection(item):
+        return False
+    if (code == '5.4.1' and 'recipient address rejected' in diagnostic.lower()) or _EXCHANGE_RECIPIENT_REJECTED_541.search(diagnostic):
+        return True
     if _NON_ADDRESS_FAILURE.search(diagnostic):
         return False
     if code in ('5.1.1','5.1.10'):
@@ -86,6 +100,35 @@ def proven_missing_mailbox(item:dict[str,Any]) -> bool:
     if _EXPLICIT_MISSING_MAILBOX.search(diagnostic):
         return True
     return False
+
+
+def has_blocking_bounce(conn, email: str) -> dict[str, Any] | None:
+    """Return the latest non-sender-reputation permanent bounce for this address.
+
+    Protects downstream follow-up selection, first-touch preflight, and pre-send
+    gates even when a 5xx bounce was recorded as delivery_issue (without events.bounce_addr).
+    """
+    addr = _email(email)
+    if not addr or conn is None:
+        return None
+    try:
+        rows = conn.execute(
+            """SELECT id, status_code, diagnostic, bounced_at, outbox_id, match_status
+               FROM email_bounces
+               WHERE lower(TRIM(IFNULL(recipient,'')))=?
+                 AND match_status IN ('applied','contact_only')
+               ORDER BY COALESCE(bounced_at, created_at) DESC, id DESC
+               LIMIT 10""",
+            (addr,),
+        ).fetchall()
+    except Exception:
+        return None
+    for raw in rows:
+        item = dict(raw)
+        if _sender_reputation_rejection(item):
+            continue
+        return item
+    return None
 
 
 def classify_permanent_bounce(item: dict[str, Any]) -> dict[str, Any]:
@@ -226,7 +269,7 @@ def select_official_general_email_from_contacts(
         verify = str(contact.get("verify_result") or "").strip()
         if verify in {"退信", "无MX", "语法非法", "封禁"}:
             continue
-        if str(contact.get("email_status") or "").strip().lower() == "bounce":
+        if str(contact.get("email_status") or "").strip().lower() in {"bounce", "delivery_issue"}:
             continue
         if bool(contact.get("is_do_not_send")) and not _temporary_research_dnd(contact):
             continue
@@ -316,7 +359,7 @@ def select_official_business_email_from_contacts(
         verify = str(contact.get("verify_result") or "").strip()
         if verify in {"退信", "无MX", "语法非法", "封禁"}:
             continue
-        if str(contact.get("email_status") or "").strip().lower() == "bounce":
+        if str(contact.get("email_status") or "").strip().lower() in {"bounce", "delivery_issue"}:
             continue
         if bool(contact.get("is_do_not_send")) and not _temporary_research_dnd(contact):
             continue
@@ -720,7 +763,7 @@ def select_accepted_email_from_contacts(
             continue
         if str(contact.get("verify_result") or "").strip() != "通过":
             continue
-        if str(contact.get("email_status") or "").strip().lower() == "bounce":
+        if str(contact.get("email_status") or "").strip().lower() in {"bounce", "delivery_issue"}:
             continue
         seen_email.add(email)
         candidates.append(contact)

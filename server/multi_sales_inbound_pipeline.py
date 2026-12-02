@@ -337,6 +337,185 @@ def recover_signed_review_continuations(conn: sqlite3.Connection, *,
     return recovered
 
 
+def _unique_sent_outbox_for_bounce(conn: sqlite3.Connection, *,
+                                   account_id: str, owner_user_id: str,
+                                   recipient: str, bounced_at: str | None) -> dict | None:
+    """Resolve an unambiguous sent outbox row when an external DSN omitted Message-ID."""
+    target = _email(recipient)
+    if not target:
+        return None
+    rows = [
+        dict(r) for r in conn.execute(
+            """SELECT e.* FROM email_outbox e
+               JOIN customers c ON c.id=e.customer_id
+               WHERE e.status IN ('sent','sent_archive_failed')
+                 AND e.smtp_message_id IS NOT NULL
+                 AND e.sales_owner_user_id=?
+                 AND (e.mailbox_account_id=? OR e.mailbox_account_id IS NULL)
+                 AND c.owner_user_id=? AND IFNULL(c.excluded,0)=0 AND c.merged_into IS NULL
+               ORDER BY COALESCE(e.sent_at, e.created_at) DESC, e.id DESC""",
+            (owner_user_id, account_id, owner_user_id),
+        ).fetchall()
+        if target in (_addresses(r["to_addr"]) | _addresses(r["cc"]))
+    ]
+    if not rows:
+        return None
+    bounced_key = str(bounced_at or "")[:19]
+    if bounced_key:
+        prior = [r for r in rows if str(r.get("sent_at") or "")[:19] <= bounced_key]
+        if len(prior) == 1:
+            return prior[0]
+        if len(prior) > 1:
+            try:
+                from datetime import datetime, timedelta
+                b_dt = datetime.strptime(bounced_key, "%Y-%m-%d %H:%M:%S")
+                recent = [
+                    r for r in prior
+                    if r.get("sent_at")
+                    and (b_dt - datetime.strptime(str(r["sent_at"])[:19], "%Y-%m-%d %H:%M:%S")) <= timedelta(days=7)
+                ]
+                if len(recent) == 1:
+                    return recent[0]
+            except ValueError:
+                pass
+    return rows[0] if len(rows) == 1 else None
+
+
+def recover_signed_review_bounces(conn: sqlite3.Connection, *,
+                                  owner_user_id: str, account_id: str,
+                                  stream: str, folder: str,
+                                  signed_scan: dict, limit: int = 20) -> int:
+    """Replay previously quarantined signed bounce UIDs once outbound proof exists.
+
+    Handles the fast-bounce race (DSN arrived before result poller wrote sent +
+    smtp_message_id), unambiguous recipient-only matches when external MTAs strip
+    Original-Message-ID, and recipient_unconfirmed when our own immutable outbox
+    envelope proves the recipient. Never rewinds IMAP cursors or sends mail.
+    """
+    if (stream != "bounces" or folder != "INBOX" or not signed_scan.get("ok")
+            or signed_scan.get("attestation_verified") is not True):
+        return 0
+    rows = conn.execute(
+        """SELECT q.* FROM email_account_inbound_review q
+           JOIN email_account_message_receipts r
+             ON r.account_id=q.account_id AND r.stream=q.stream
+            AND r.folder=q.folder AND r.uidvalidity=q.uidvalidity AND r.uid=q.uid
+           WHERE q.account_id=? AND q.stream='bounces' AND q.folder=?
+             AND q.status='needs_review' AND r.event_id IS NULL
+             AND q.reason IN (
+                 'original_message_not_unique_or_missing',
+                 'no_original_message_id',
+                 'original_sender_mailbox_mismatch',
+                 'recipient_unconfirmed'
+             )
+           ORDER BY q.created_at ASC LIMIT ?""",
+        (account_id, folder, max(1, min(int(limit), 50))),
+    ).fetchall()
+    recovered = 0
+    for row in rows:
+        review = dict(row)
+        try:
+            item = json.loads(review.get("evidence_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        proof = item.pop("_imap_receipt_proof", None)
+        if not (isinstance(proof, dict) and proof.get("verified") is True
+                and proof.get("version") == signed_scan.get("attestation_version")
+                and proof.get("key_id") == signed_scan.get("attestation_key_id")
+                and isinstance(proof.get("scan_sha256"), str)
+                and len(proof["scan_sha256"]) == 64):
+            continue
+        if item.get("kind") != "bounce" or not item.get("bounces"):
+            continue
+        valid = []
+        resolution = "verified_bounce_recovered"
+        for raw_evidence in item["bounces"]:
+            evidence = {
+                **dict(raw_evidence),
+                "folder": f"acct:{account_id}:{folder}",
+                "imap_uidvalidity": review["uidvalidity"],
+                "uid": str(review["uid"]),
+            }
+            orig, reason = _bounce_match(conn, account_id, owner_user_id, evidence)
+            if reason == "recipient_unconfirmed" and evidence.get("original_message_id"):
+                cand, cand_reason = _original(
+                    conn, account_id=account_id, owner_user_id=owner_user_id,
+                    reference=evidence.get("original_message_id"),
+                )
+                if cand and _email(evidence.get("recipient")) in (
+                    _addresses(cand.get("to_addr")) | _addresses(cand.get("cc"))
+                ):
+                    evidence = {**evidence, "original_recipient_confirmed": True}
+                    orig, reason = _bounce_match(conn, account_id, owner_user_id, evidence)
+                    resolution = "verified_bounce_envelope_confirmed"
+            elif reason == "no_original_message_id" and evidence.get("recipient"):
+                cand = _unique_sent_outbox_for_bounce(
+                    conn, account_id=account_id, owner_user_id=owner_user_id,
+                    recipient=evidence.get("recipient"),
+                    bounced_at=evidence.get("bounced_at"),
+                )
+                if cand:
+                    evidence = {
+                        **evidence,
+                        "original_message_id": cand["smtp_message_id"],
+                        "original_subject": evidence.get("original_subject") or cand.get("subject"),
+                        "original_recipient_confirmed": True,
+                    }
+                    orig, reason = _bounce_match(conn, account_id, owner_user_id, evidence)
+                    resolution = "verified_bounce_unique_recipient_match"
+            if reason != "verified_bounce" or not orig:
+                valid = []
+                break
+            valid.append((evidence, orig))
+        if not valid or len(valid) != len(item["bounces"]):
+            continue
+        conn.execute("SAVEPOINT recovery_bounce_item")
+        try:
+            event_id = None
+            linked_customer_id = valid[0][1].get("customer_id")
+            for evidence, _ in valid:
+                applied = BOUNCE.ingest_bounce(conn, evidence)
+                if applied.get("id") and not applied.get("duplicate"):
+                    conn.execute(
+                        "UPDATE email_bounces SET mailbox_account_id=? WHERE id=? AND mailbox_account_id IS NULL",
+                        (account_id, applied["id"]),
+                    )
+                if (applied.get("match_status") not in {"applied", "temporary_applied"}
+                        and not applied.get("duplicate")):
+                    raise InboundApplyError("Recovered bounce match mismatch")
+                event_id = applied.get("event_id") or event_id
+                linked_customer_id = applied.get("customer_id") or linked_customer_id
+            if event_id:
+                conn.execute(
+                    """UPDATE email_account_message_receipts SET event_id=?
+                       WHERE account_id=? AND stream=? AND folder=?
+                         AND uidvalidity=? AND uid=? AND event_id IS NULL""",
+                    (event_id, account_id, stream, folder, review["uidvalidity"], review["uid"]),
+                )
+                conn.execute(
+                    """UPDATE activity_attribution SET channel_account_id=?,
+                       attribution_method='signed_imap_account_inbound'
+                       WHERE event_id=? AND sales_owner_user_id=?""",
+                    (account_id, event_id, owner_user_id),
+                )
+            conn.execute(
+                """UPDATE email_account_inbound_review
+                   SET status='recovered', linked_customer_id=?, resolved_at=?,
+                       resolution_reason=?
+                   WHERE account_id=? AND stream=? AND folder=?
+                     AND uidvalidity=? AND uid=? AND status='needs_review'""",
+                (linked_customer_id, now_str(), resolution,
+                 account_id, stream, folder, review["uidvalidity"], review["uid"]),
+            )
+            conn.execute("RELEASE SAVEPOINT recovery_bounce_item")
+            recovered += 1
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT recovery_bounce_item")
+            conn.execute("RELEASE SAVEPOINT recovery_bounce_item")
+            raise
+    return recovered
+
+
 def process_batch(conn: sqlite3.Connection, *, owner_user_id: str,
                   account_id: str, stream: str, folder: str="INBOX",
                   limit: int=25, transport=None) -> dict:

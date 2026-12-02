@@ -39,6 +39,10 @@ def new_first_touch(conn, customer, contact, *, parallel=False, check_generic=Tr
     if SALES_ROUTE.sales_address(conn,cid,who.get("email"),who):return fail(SALES_ROUTE.REASON)
     contact_errors=FIRST._contact_errors(who)
     if contact_errors:return fail("pre_provider_contact_not_verified",contact_errors)
+    import email_bounce_service as EBS
+    if (str(who.get("email_status") or "").strip().lower() in {"bounce", "delivery_issue"}
+            or EBS.has_blocking_bounce(conn, who.get("email") or "")):
+        return fail("pre_provider_contact_bounced_or_delivery_issue")
     if check_lifecycle:
         life=LIFE.automatic_outreach_guard(conn,cid)
         if not life["allowed"]:return fail(str(life.get("blocked") or "pre_provider_lifecycle_blocked"))
