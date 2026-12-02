@@ -290,3 +290,37 @@ No production database or customer context used. A07 management registration
 and test entry accepted; activation remains a production integration gate.
 Next: integrate existing admission, durable receipts and full dynamic
 research scope; no automatic fallback stage (owner superseded A09).
+
+## A08 native admission and durable semantic-task receipts
+
+Implemented antigravity_business_runtime.py, reusing the existing quota
+admission and atomic exact-input result receipt mechanisms. A separate
+native execution lock serializes real CLI calls, including manual
+connectivity tests, across processes. Initial limit: one concurrent Neon
+execution, not a claimed Google subscription concurrency limit.
+Per-provider quota state remains isolated. No model fallback.
+
+One named assignment uses the existing task prompt, Skills, QEV and
+business gate preparation and exact schema. Before returning, validate
+the original business result, model, usage and session metadata and
+commit a private durable receipt. Exact cached results retain their
+original usage but are never counted as new calls. A definitive local
+no-call can be rearmed; ambiguous post-start failures remain uncertain.
+The nine existing research-enabled task types are explicitly refused by
+this sealed lane, not silently downgraded. The three semantic tasks
+are exercised in isolated fixtures. No production activation or routing
+changes; native-specific receipt scope is separate from the shared
+cross-provider logical receipt, which must be integrated before release.
+Actual upstream quota-refusal classification still requires verified
+Antigravity error evidence; a generic timeout is not quota exhaustion.
+
+Live isolated task using existing classify_prospect_relevance_v1 schema
+and synthetic company evidence: Neon High, relevant_buyer, 31.941004s,
+input 13373, output 2946, total 16319. Exact subsequent request returned
+the saved result with the same receipt ID, no second model call.
+No CRM DB or actual customer accessed. 134 backend regression tests,
+including manual probe/business execution lock and sealed task contracts,
+plus 4 frontend tests. Remaining critical path: integrate the existing
+logical receipt, native task-specific audit, bounded dynamic research and
+worker evidence/budget accounting, then full regression and deployment.
+No automatic fallback or unrelated features.

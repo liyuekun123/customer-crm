@@ -1424,8 +1424,13 @@ def test_saved_profile_connectivity(profile_id):
     if profile_id==PROFILES.DEFAULT_ID:
         return test_connectivity(native_model())
     if profile_id==PROFILES.NEON_ID:
+        import antigravity_business_runtime as NATIVE
+        quota=PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE)
+        def execute():
+            with NATIVE.singleflight(quota):
+                return _test_antigravity_connectivity_admitted()
         return _manual_connectivity(PROFILES.quota_settings(RUNTIME_SETTINGS_PATH,PROFILES.NEON_PROFILE),
-                                    _test_antigravity_connectivity_admitted)
+                                    execute)
     stored=PROFILES.find(PROFILES.read(RUNTIME_SETTINGS_PATH),profile_id)
     if not stored or not stored.get("api_key"):
         return {"ok":False,"kind":"not_configured","message":"请先保存此模型的 API Key"}
