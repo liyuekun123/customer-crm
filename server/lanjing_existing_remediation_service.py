@@ -656,7 +656,7 @@ def _source_fingerprint(conn,customer_id):
     if DB_ACCESS.table_exists(conn,"lanjing_retained_product_evidence"):
         cols=DB_ACCESS.table_columns(conn,"lanjing_retained_product_evidence")
         if "customer_id" in cols:
-            order_col=DB_ACCESS.sql_for(conn,sqlite="rowid",pg="id")
+            order_col="evidence_id" if "evidence_id" in cols else DB_ACCESS.sql_for(conn,sqlite="rowid",pg="1")
             evidence=[tuple(x) for x in conn.execute(
                 f"SELECT * FROM lanjing_retained_product_evidence "
                 f"WHERE customer_id=? ORDER BY {order_col}",(customer_id,))]

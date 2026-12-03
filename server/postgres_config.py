@@ -149,7 +149,8 @@ def postgres_config(*, schema: str | None = None, require: bool = False) -> dict
     pool_max = _get_int("CRM_PG_POOL_MAX", max(10, pool_min), minimum=pool_min)
     connect_timeout = _get_int("CRM_PG_CONNECT_TIMEOUT", 5, minimum=1)
     lock_timeout_ms = _get_int("CRM_PG_LOCK_TIMEOUT_MS", 5000, minimum=0)
-    statement_timeout_ms = _get_int("CRM_PG_STATEMENT_TIMEOUT_MS", 30000, minimum=0)
+    statement_timeout_ms = _get_int("CRM_PG_STATEMENT_TIMEOUT_MS", 60000, minimum=0)
+    idle_tx_timeout_s = _get_int("CRM_PG_IDLE_TX_TIMEOUT_S", 300, minimum=0)
 
     if is_test_process() and not _is_isolated_test_target(dsn, host, database, target_schema):
         raise RuntimeError("测试进程禁止连接未隔离的 PostgreSQL 数据库")
@@ -167,4 +168,5 @@ def postgres_config(*, schema: str | None = None, require: bool = False) -> dict
         "connect_timeout": connect_timeout,
         "lock_timeout_ms": lock_timeout_ms,
         "statement_timeout_ms": statement_timeout_ms,
+        "idle_tx_timeout_s": idle_tx_timeout_s,
     }

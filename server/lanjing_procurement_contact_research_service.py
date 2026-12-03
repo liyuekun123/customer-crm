@@ -1607,7 +1607,7 @@ def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     if repo.conn is not conn:raise ValueError("Admission repository connection mismatch")
     kw={"repository":repo} if repository is not None else {}
-    if repo.index:
+    if repo.index and not getattr(conn,"_is_pg_compat",False):
         from postgres_rehearsal_adapter import require_transaction
         require_transaction(conn)
         if budget_for_owner is None:raise ValueError("Explicit admission budget contract required")
@@ -1629,7 +1629,7 @@ def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=
             return {"action":"reused_verified_buyer_route","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False},manual,None
     import lanjing_intake_dependency_recovery as DEP
     if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
-        e=DEP.business_evidence(conn,customer["id"],**kw,**({"receipt_root":receipt_root} if repo.index else {}))
+        e=DEP.business_evidence(conn,customer["id"],**kw,**({"receipt_root":receipt_root} if (repo.index and not getattr(conn,"_is_pg_compat",False)) else {}))
         if not e["ready"]:
             # Existing independently approved card route remains a draft-only
             # exception, not a grant to spend procurement AI without evidence.

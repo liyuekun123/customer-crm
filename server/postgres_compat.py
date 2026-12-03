@@ -175,6 +175,15 @@ def scan_and_adapt_sql(sql: str) -> tuple[str, bool, bool]:
                     mutated = True
                     i = j
                     continue
+            if ident.upper() == "LAST_INSERT_ROWID":
+                k = j
+                while k < n and sql[k] in " \t\r\n":
+                    k += 1
+                if k < n and sql[k] == "(":
+                    out.append("lastval")
+                    mutated = True
+                    i = j
+                    continue
             out.append(ident)
             i = j
             continue
@@ -436,15 +445,22 @@ class PGCompatConnection:
                 import hashlib as _hashlib
                 iname = m_idx.group(1).lower()
                 tname = m_idx.group(2).lower()
-                alias = "p3idx_" + _hashlib.sha256(repr((tname, iname)).encode()).hexdigest()[:24]
+                digest = _hashlib.sha256(repr((tname, iname)).encode()).hexdigest()[:24]
                 exists = self._pg_conn.execute(
-                    "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname IN (%s, %s)",
-                    (iname, alias),
+                    "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname IN (%s, %s, %s)",
+                    (iname, "idx_" + digest, "p3idx_" + digest),
                 ).fetchone()
                 if exists:
                     return _SyntheticRowCursor()
         if self._query_only and not self.in_transaction:
             self._pg_conn.execute("SET TRANSACTION READ ONLY")
+        if head.startswith("INSERT OR IGNORE "):
+            import re as _re
+            sql_body = _re.sub(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", sql, count=1, flags=_re.I)
+            if "on conflict" not in sql_body.lower():
+                sql_body = sql_body.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+            sql = sql_body
+            head = "INSERT INTO"
         adapted, bound = self._prepare_sql_and_params(sql, params)
         self._track_statement(head)
         cur = self._pg_conn.execute(adapted, bound) if bound is not None else self._pg_conn.execute(adapted)

@@ -82,7 +82,7 @@ def recover_interrupted(conn,now=None,*,repository=None,budget_for_owner=None):
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     if repo.conn is not conn:raise ValueError("Recovery repository connection mismatch")
     now=now or now_str()
-    if repo.index:
+    if repo.index and not getattr(conn,"_is_pg_compat",False):
         from postgres_rehearsal_adapter import require_transaction
         require_transaction(conn)
         if budget_for_owner is None:

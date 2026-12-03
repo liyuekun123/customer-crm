@@ -4,6 +4,7 @@ The source mail and original restrictions are authoritative. Repair never
 sends, approves, schedules, or lifts contact suppressions.
 """
 from __future__ import annotations
+from datetime import datetime, timedelta
 from db import now_str
 import lanjing_deleted_first_touch_recovery as DELETED
 

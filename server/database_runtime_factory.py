@@ -40,13 +40,14 @@ def _create_pg_pool(cfg: dict):
     schema = cfg["schema"]
     lock_ms = int(cfg["lock_timeout_ms"])
     stmt_ms = int(cfg["statement_timeout_ms"])
+    idle_tx_s = int(cfg.get("idle_tx_timeout_s", 300))
 
     def configure(conn):
         conn.execute(
             sql.SQL("SET search_path TO {}, pg_catalog").format(sql.Identifier(schema))
         )
         conn.execute("SET TIME ZONE 'UTC'")
-        conn.execute("SET idle_in_transaction_session_timeout = '60s'")
+        conn.execute(f"SET idle_in_transaction_session_timeout = '{idle_tx_s}s'")
         conn.execute(f"SET lock_timeout = {lock_ms}")
         conn.execute(f"SET statement_timeout = {stmt_ms}")
         if conn.info.transaction_status != pq.TransactionStatus.IDLE:

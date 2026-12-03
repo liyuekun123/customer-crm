@@ -140,7 +140,7 @@ def procurement_lock(conn,owner,*,session=None):
         with session.procurement_budget_lock(conn) as acquired:
             yield acquired
         return
-    if not isinstance(conn,sqlite3.Connection):
+    if not isinstance(conn,sqlite3.Connection) and not getattr(conn,"_is_pg_compat",False):
         raise RuntimeError("PostgreSQL procurement lock requires an explicit worker session")
     p=path(conn)
     if not enabled(conn) or not p:

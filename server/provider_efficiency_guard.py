@@ -36,7 +36,7 @@ def seller_catalogue_revision(conn,*,repository=None):
     unlock a previously rejected Provider-copy input, not elapsed time or a
     cosmetic scheduler status. Stable across equivalent SQL row ordering.
     """
-    if repository is None and not isinstance(conn,sqlite3.Connection):
+    if repository is None and not isinstance(conn,sqlite3.Connection) and not getattr(conn,"_is_pg_compat",False):
         # Older mock-driven unit fixtures expose execute() but return no
         # iterable SQL cursor. Do not mistake them for live seller evidence.
         return None
