@@ -190,21 +190,14 @@ class BounceContactRecoveryTests(unittest.TestCase):
         self.assertEqual(json.loads(new["ai_metadata_json"])["prior_email_id"],"EML-TEST")
         self.assertEqual(REC.summary(self.conn)["counts"]["awaiting_approval"],1)
 
-    def test_smtp_routing_loop_does_not_consume_any_contact_research_budget(self):
+    def test_smtp_routing_loop_queues_replacement_contact_recovery(self):
         self.conn.execute(
             """UPDATE email_bounces SET status_code='5.4.14',
                diagnostic='Hop count exceeded - possible mail loop' WHERE id='BNC-TEST'"""
         )
         REC.seed(self.conn)
-        self.assertEqual(self._record()["state"],"delivery_diagnosis_required")
-        with patch.object(REC.CR,"research_customer_contacts",
-                          side_effect=AssertionError("Do not research on routing error")):
-            result=REC.work_once(self.conn,self._record(),provider_fn=self._provider)
-        self.conn.commit()
-        self.assertEqual(result["state"],"delivery_diagnosis_required")
-        self.assertEqual(self._record()["attempts"],0)
-        self.assertEqual(self._record()["replacement_draft_id"],None)
-        self.assertEqual(self.conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0],1)
+        self.assertEqual(self._record()["state"],"queued")
+        self.assertEqual(REC.summary(self.conn)["items"][0]["bounce_cause"],"routing_issue")
 
     def test_sender_domain_blocklist_does_not_burn_contact_research_budget(self):
         self.conn.execute("""UPDATE email_bounces SET status_code='5.7.1',
@@ -217,15 +210,13 @@ class BounceContactRecoveryTests(unittest.TestCase):
         self.assertTrue(summary["search_not_solution"])
         self.assertEqual(summary["bounce_cause"],"sender_reputation")
 
-    def test_mailbox_full_does_not_spend_attempt_or_discard_original_email(self):
+    def test_mailbox_full_queues_replacement_contact_recovery(self):
         self.conn.execute("""UPDATE email_bounces SET status_code='5.0.0',
             diagnostic='552 5.2.2 mailbox is full, quota exceeded'
             WHERE id='BNC-TEST'""")
         REC.seed(self.conn)
         row=self._record()
-        self.assertEqual(row["state"],"delivery_diagnosis_required")
-        self.assertEqual(row["attempts"],0)
-        self.assertIsNone(row["replacement_draft_id"])
+        self.assertEqual(row["state"],"queued")
         self.assertEqual(REC.summary(self.conn)["items"][0]["bounce_cause"],
                          "recipient_mailbox_full")
 

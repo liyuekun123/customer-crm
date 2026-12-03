@@ -37,19 +37,19 @@ def bounce_type(bounce: dict) -> str:
         "sender reputation", "domain reputation", "listed by dbl",
     )):
         return "sender_reputation"
+    if BOUNCE.is_mailbox_full_bounce(bounce):
+        return "recipient_mailbox_full"
+    if BOUNCE.is_mx_or_routing_bounce(bounce):
+        return "routing_issue"
     if BOUNCE.proven_missing_mailbox(bounce):
         return "invalid_mailbox"
-    if code.startswith("5.4.") or any(x in diag for x in ("hop count exceeded", "mail loop", "routing loop")):
+    if code.startswith("5.4."):
         return "routing_issue"
-    if code.startswith("5.2.2") or any(x in diag for x in (
-        "mailbox full", "mailbox is full", "quota exceeded", "over quota",
-    )):
-        return "recipient_mailbox_full"
     return "other_permanent"
 
 
 NON_ADDRESS_FAILURES = frozenset({
-    "sender_reputation", "recipient_mailbox_full", "routing_issue",
+    "sender_reputation",
     "other_permanent",
 })
 

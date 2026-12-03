@@ -30,7 +30,13 @@ class InboundApplyError(RuntimeError):
 
 
 def _email(value) -> str:
-    return str(value or "").strip().lower()
+    addr = str(value or "").strip().lower()
+    if "@" in addr:
+        local, domain = addr.rsplit("@", 1)
+        if len(local) >= 2 and local.startswith('"') and local.endswith('"'):
+            local = local[1:-1]
+        addr = f"{local}@{domain}"
+    return addr
 
 
 def _non_customer_inbound(record:dict, mailbox_address:str) -> str|None:
@@ -213,6 +219,48 @@ def _reply_match(conn, account_id: str, owner_user_id: str,
         if existing and existing[0] not in (None,original["customer_id"]):
             return None,"message_id_already_assigned_other_customer"
     return original,"verified_thread_and_sender"
+
+
+def _resolve_bounce_evidence(conn, account_id: str, owner_user_id: str,
+                             evidence: dict) -> tuple[dict, str | None]:
+    """Normalize quoted local-parts and resolve unambiguous single-recipient forwarded bounces.
+
+    Never collapses multi-recipient/CC outbound emails: only when the verified
+    original outbox has a single envelope recipient can a forwarded-target DNC
+    bounce (e.g. mailbox full on internal forward target) be attributed back to
+    that single original recipient.
+    """
+    item = dict(evidence)
+    raw_rcpt = str(item.get("recipient") or "").strip()
+    norm_rcpt = _email(raw_rcpt)
+    if norm_rcpt:
+        item["recipient"] = norm_rcpt
+    if not item.get("original_message_id"):
+        return item, None
+    original, _ = _original(
+        conn, account_id=account_id, owner_user_id=owner_user_id,
+        reference=item.get("original_message_id"),
+    )
+    if not original:
+        return item, None
+    envelope = _addresses(original.get("to_addr")) | _addresses(original.get("cc"))
+    if norm_rcpt and norm_rcpt in envelope:
+        if item.get("original_recipient_confirmed") is not True:
+            item["original_recipient_confirmed"] = True
+            return item, "verified_bounce_envelope_confirmed"
+        return item, None
+    if (norm_rcpt and len(envelope) == 1
+            and BOUNCE.classify_permanent_bounce(item).get("recipient_invalid")):
+        orig_addr = next(iter(envelope))
+        diag = str(item.get("diagnostic") or "").strip()
+        tag = f"[forwarded_target={norm_rcpt}]"
+        if tag not in diag:
+            diag = f"{diag} {tag}".strip()
+        item["recipient"] = orig_addr
+        item["diagnostic"] = diag
+        item["original_recipient_confirmed"] = True
+        return item, "verified_bounce_forwarded_single_recipient"
+    return item, None
 
 
 def _bounce_match(conn, account_id: str, owner_user_id: str, evidence: dict):
@@ -407,7 +455,8 @@ def recover_signed_review_bounces(conn: sqlite3.Connection, *,
                  'original_message_not_unique_or_missing',
                  'no_original_message_id',
                  'original_sender_mailbox_mismatch',
-                 'recipient_unconfirmed'
+                 'recipient_unconfirmed',
+                 'bounce_recipient_not_in_original_envelope'
              )
            ORDER BY q.created_at ASC LIMIT ?""",
         (account_id, folder, max(1, min(int(limit), 50))),
@@ -437,19 +486,13 @@ def recover_signed_review_bounces(conn: sqlite3.Connection, *,
                 "imap_uidvalidity": review["uidvalidity"],
                 "uid": str(review["uid"]),
             }
+            evidence, resolved_hint = _resolve_bounce_evidence(
+                conn, account_id, owner_user_id, evidence,
+            )
+            if resolved_hint:
+                resolution = resolved_hint
             orig, reason = _bounce_match(conn, account_id, owner_user_id, evidence)
-            if reason == "recipient_unconfirmed" and evidence.get("original_message_id"):
-                cand, cand_reason = _original(
-                    conn, account_id=account_id, owner_user_id=owner_user_id,
-                    reference=evidence.get("original_message_id"),
-                )
-                if cand and _email(evidence.get("recipient")) in (
-                    _addresses(cand.get("to_addr")) | _addresses(cand.get("cc"))
-                ):
-                    evidence = {**evidence, "original_recipient_confirmed": True}
-                    orig, reason = _bounce_match(conn, account_id, owner_user_id, evidence)
-                    resolution = "verified_bounce_envelope_confirmed"
-            elif reason == "no_original_message_id" and evidence.get("recipient"):
+            if reason == "no_original_message_id" and evidence.get("recipient"):
                 cand = _unique_sent_outbox_for_bounce(
                     conn, account_id=account_id, owner_user_id=owner_user_id,
                     recipient=evidence.get("recipient"),
@@ -648,6 +691,9 @@ def process_batch(conn: sqlite3.Connection, *, owner_user_id: str,
                             evidence={**dict(raw_evidence),
                                       "folder":f"acct:{account_id}:{folder}",
                                       "imap_uidvalidity":batch["uidvalidity"],"uid":str(uid)}
+                            evidence, _ = _resolve_bounce_evidence(
+                                conn, account_id, owner_user_id, evidence,
+                            )
                             _, reason=_bounce_match(conn,account_id,owner_user_id,evidence)
                             if reason!="verified_bounce":break
                             valid.append(evidence)
