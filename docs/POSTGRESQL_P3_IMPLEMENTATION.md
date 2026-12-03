@@ -1140,5 +1140,16 @@ production PostgreSQL migration or premature approval-write authorization.
   - 创建正式空库 `lanjing_crm` 及最小权限三角色（`crm_migrator` / `crm_app` / `crm_readonly`），32 字节随机强口令保存于 `.gitignore` 排除的 `runtime/pg17_prod/secrets/lanjing_pg_{app,migrator,readonly}.env`（`0600`）；
   - 在生产 `.venv` 安装锁定版本 `psycopg==3.2.12`、`psycopg-binary==3.2.12`、`psycopg-pool==3.2.8`（默认仍 `CRM_DB_ENGINE=sqlite`，不改动线上配置）；
   - 使用生产 `.venv` 通过 `127.0.0.1:5432` 在临时 `lanjing_smoke_verify` Schema 完成建表（160 表 / 240 索引 / 5 触发器 / 25 编号实体）、连接池 `IdGen` 分配、错误口令拒绝、三角色越权拦截验证，随后 `DROP SCHEMA lanjing_smoke_verify CASCADE` 保持正式库洁净；并已按 Owner 要求清理 1.32 GB P3-6 临时演练快照。
-- [ ] **等待 Owner 独立授权门禁（当前严禁自动执行）**：
-  - [ ] **P3-7（合并 `main` 与生产维护窗口手动切换）**：待 `main` 现有 4 个未提交业务文件收尾后安全合入（默认先保持 `sqlite` 稳跑验证），随后经 Owner 批准低峰维护窗口按 `docs/POSTGRESQL_P3_SWITCHOVER_RUNBOOK.md` 重新生成最终冻结备份、执行最终全量迁移与双重 SHA-256 对账并手动切换 `CRM_DB_ENGINE=postgresql`。
+- [x] **P3-7（合并 `main` 与生产维护窗口手动切换至 PostgreSQL 17.12，2026-12-03 10:12–10:26 CST）**：
+  - **合并与伴生服务统一接入**：
+    - 同步生产 `main` 最新退信与门禁提交 `0042e30`、`2cd2197` 进 `p3-approval-gates`，补齐 4181 登录网关（`com.luoke.customercrm.authgateway`）、4193 统一邮件中心（`com.lanjing.crm.unified.emailhub`）及 `scripts/verify_step5_runtime_ready.py` 的双引擎统一接入（`SQLITE.open_connection` 对活跃 `CRM_DB` 透明路由 PG 并严格保留本地 4193 SQLite 传输队列与冻结 `luoke_crm.db`，`CRM_PG_ENV_FILE` 支持 `0600` 凭据文件免 plist 明文密码），全套 PG 17.12 + SQLite 回归 **32/32 通过（`24.54s`）**；
+    - 安全合并 `p3-approval-gates` 进入 `main`（完整保留工作区既有 4 个未提交业务文件改动，未擅自覆盖或提交）；SQLite 默认模式 `migrate.py --check` 零差异。
+  - **受控停写、冻结冷备与全量双角色 SHA-256 对账**：
+    - 依次停止 `4181` / `4180` / `4193`，确认 `lsof server/data/lanjing_crm.db` 清零；
+    - 执行 `PRAGMA wal_checkpoint(TRUNCATE)`（返回 `[(0, 0, 0)]`）并生成只读离线冷备 `backups/p37_cutover_20261203_101217/lanjing_final.db`（耗时 `8.97s`，权限 `0400`，`SHA-256: f6d231c51f2ea7cf1f571bb69a79157919b935131f91c3d0d14812a3fed016f6`）；原 `server/data/lanjing_crm.db` 保留为 `0440` 只读冷回滚基线（未删除），永久冻结库 `luoke_crm.db` 零触碰；
+    - `crm_migrator` 全量 `COPY` 迁入常驻 PG 17.12 `lanjing_crm` Schema（`--strip-nul-bytes` 审计剥离 3 条抓取 HTML 的 10 字节 `\x00`）并推进 11 个 `IDENTITY` 序列与 25 个显示 ID 计数器高水位，首次流式 SHA-256 对账：**154/154 业务表、362,054/362,054 行，`row_mismatches=0`、`digest_mismatches=0`、`unvalidated_constraints=0`、`active_task_reservations=47/47`**；
+    - `crm_readonly` 独立二轮流式 SHA-256 对账：**154/154 业务表、362,054/362,054 行，`row_mismatches=0`、`digest_mismatches=0`、`unvalidated_constraints=0`、`active_task_reservations=47/47`**。
+  - **三服务统一切换与生产巡检收尾**：
+    - 备份原启动配置至 `backups/p37_cutover_20261203_101217/pre_cutover_configs/`；为 `launchd_crm.sh`（4180）、`launchd_crm_auth_gateway.sh`（4181）与 `~/Library/LaunchAgents/com.lanjing.crm.unified.emailhub.plist`（4193）统一配置 `CRM_DB_ENGINE=postgresql` + `CRM_PG_ENV_FILE=.../lanjing_pg_app.env`（原发信/审批安全锁原样保留）；
+    - 按 `4193 → 4180 → 4181` 依赖顺序拉起服务并巡检实时日志，立刻修复 4 项线上后台 Worker 兼容细节：`postgres_compat.py` 自动改写 `IFNULL(` → `COALESCE(`、兼容 `PRAGMA database_list`、改用 `SET TRANSACTION READ ONLY/WRITE` 消除 `BEGIN` 重复告警；`multi_sales_signed_inbound_health_m716.py` 补全 `GROUP BY` 列；`account_limit_config.py` 补全 `Path` 导入；`database_runtime_factory.py` 注册 `atexit.register(close_pg_pools)`（`verify_step5_runtime_ready.py` 退出耗时 `20.5s → 0.63s`）；
+    - 最终实测验收：`4193 /health` `ok=true`、`runtime_policy_current=true`；`4180` `/api/stats`（`customers=1225`、`contacts=2426`、`events=856`、`tasks_open=502`）、`/api/customers`、`/api/board`、`/api/today`、`/api/search?q=1010`、`/api/search?q=报价`、`/api/quotes`、`/api/customers/CUS-0001`、`/api/ui-pulse` 全部 `200 OK`；`4181` 公网网关通过 4180 Iris 原生路由预检；`lsof server/data/lanjing_crm.db` 保持清零（零旧库残留读写）；`postgres.err.log` 零 `ERROR/FATAL`。

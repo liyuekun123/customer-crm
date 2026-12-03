@@ -80,6 +80,7 @@ def scan_and_adapt_sql(sql: str) -> tuple[str, bool, bool]:
     out: list[str] = []
     qmark_positions: list[int] = []
     has_pyformat = False
+    mutated = False
 
     while i < n:
         ch = sql[i]
@@ -158,11 +159,28 @@ def scan_and_adapt_sql(sql: str) -> tuple[str, bool, bool]:
             out.append(ch)
             i += 1
             continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            ident = sql[i:j]
+            if ident.upper() == "IFNULL":
+                k = j
+                while k < n and sql[k] in " \t\r\n":
+                    k += 1
+                if k < n and sql[k] == "(":
+                    out.append("COALESCE")
+                    mutated = True
+                    i = j
+                    continue
+            out.append(ident)
+            i = j
+            continue
         out.append(ch)
         i += 1
 
     if not qmark_positions:
-        return sql, False, has_pyformat
+        return ("".join(out) if mutated else sql), False, has_pyformat
     if has_pyformat:
         raise ValueError("SQL cannot mix '?' and '%s' placeholders")
 
@@ -341,6 +359,9 @@ class PGCompatConnection:
                 return _SyntheticRowCursor()
             if low == "query_only":
                 return _SyntheticRowCursor([(1 if self._query_only else 0,)])
+            if low == "database_list":
+                import os as _os
+                return _SyntheticRowCursor([(0, "main", _os.environ.get("CRM_DB") or "")])
             if (low.startswith("foreign_keys")
                     or low.startswith("busy_timeout")
                     or low.startswith("synchronous")
@@ -355,7 +376,7 @@ class PGCompatConnection:
             if self._tx_depth == 0 and not self._dirty_writes and self.in_transaction:
                 self._pg_conn.commit()
             if not self.in_transaction:
-                cur = self._pg_conn.execute("BEGIN")
+                cur = self._pg_conn.execute("SET TRANSACTION READ WRITE")
             else:
                 cur = None
             self._dirty_writes = True
@@ -363,13 +384,13 @@ class PGCompatConnection:
         if head in ("BEGIN", "BEGIN DEFERRED", "BEGIN TRANSACTION"):
             if self._query_only:
                 if not self.in_transaction:
-                    cur = self._pg_conn.execute("BEGIN READ ONLY")
+                    cur = self._pg_conn.execute("SET TRANSACTION READ ONLY")
                     return PGCompatCursor(cur)
                 return _SyntheticRowCursor()
             if self._tx_depth == 0 and not self._dirty_writes and self.in_transaction:
                 self._pg_conn.commit()
             if not self.in_transaction:
-                cur = self._pg_conn.execute("BEGIN")
+                cur = self._pg_conn.execute("SET TRANSACTION READ WRITE")
             else:
                 cur = None
             self._dirty_writes = True
@@ -402,7 +423,7 @@ class PGCompatConnection:
                 if exists:
                     return _SyntheticRowCursor()
         if self._query_only and not self.in_transaction:
-            self._pg_conn.execute("BEGIN READ ONLY")
+            self._pg_conn.execute("SET TRANSACTION READ ONLY")
         adapted, bound = self._prepare_sql_and_params(sql, params)
         self._track_statement(head)
         cur = self._pg_conn.execute(adapted, bound) if bound is not None else self._pg_conn.execute(adapted)

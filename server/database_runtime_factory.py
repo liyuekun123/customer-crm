@@ -6,6 +6,7 @@ When CRM_DB_ENGINE=postgresql, supports both:
   2. Configured unified PostgreSQL runtime (CRM_PG_DSN or CRM_PG_HOST/DB/USER).
 Missing/invalid PG config always fails closed without falling back to SQLite.
 """
+import atexit
 from contextlib import contextmanager
 import threading
 
@@ -105,6 +106,9 @@ def close_pg_pools() -> None:
     for pool, _ in pools:
         if not pool.closed:
             pool.close()
+
+
+atexit.register(close_pg_pools)
 
 
 @contextmanager

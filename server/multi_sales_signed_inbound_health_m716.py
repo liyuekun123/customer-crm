@@ -53,7 +53,7 @@ def audit(conn:sqlite3.Connection,*,accounts:dict[str,str],
                  ON u.id=b.user_id AND u.status='active'
                 AND u.role IN ('admin','sales')
                WHERE a.id=? AND a.company_id='LANJING' AND a.channel='email'
-               GROUP BY a.id""",(account_id,),
+               GROUP BY a.id,a.address_normalized,a.verification_status,p.status""",(account_id,),
         ).fetchall()
         valid_owner=(len(rows)==1 and rows[0][1]=="verified"
                      and rows[0][2]=="ready" and rows[0][3]==1)
