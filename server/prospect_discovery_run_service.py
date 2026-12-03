@@ -1286,15 +1286,15 @@ def _enrich_existing_prospect(
 
     conn.execute(
         """UPDATE prospect_candidates SET
-             country=CASE WHEN ? THEN COALESCE(?,country) ELSE country END,
-             country_validation_status=CASE WHEN ? THEN ? ELSE country_validation_status END,
-             country_validation_reason=CASE WHEN ? THEN ? ELSE country_validation_reason END,
-             country_validation_signals_json=CASE WHEN ? THEN ? ELSE country_validation_signals_json END,
+             country=CASE WHEN ?=1 THEN COALESCE(?,country) ELSE country END,
+             country_validation_status=CASE WHEN ?=1 THEN ? ELSE country_validation_status END,
+             country_validation_reason=CASE WHEN ?=1 THEN ? ELSE country_validation_reason END,
+             country_validation_signals_json=CASE WHEN ?=1 THEN ? ELSE country_validation_signals_json END,
              company_type=COALESCE(company_type,?),
              buyer_fit=?,buyer_fit_reason=?,buyer_fit_signals_json=?,
              review_priority=?,
-             review_tier=CASE WHEN ? THEN ? ELSE review_tier END,
-             review_priority_reason=CASE WHEN ? THEN ? ELSE review_priority_reason END,
+             review_tier=CASE WHEN ?=1 THEN ? ELSE review_tier END,
+             review_priority_reason=CASE WHEN ?=1 THEN ? ELSE review_priority_reason END,
              description=CASE WHEN COALESCE(LENGTH(description),0)<100 THEN ? ELSE description END,
              email=COALESCE(email,?),
              phone=COALESCE(phone,?),

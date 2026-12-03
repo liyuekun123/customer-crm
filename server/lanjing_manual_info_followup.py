@@ -427,7 +427,7 @@ def _set_state(conn,email_id,state,reason,*,contact_id=None,new_email_id=None,
            SET state=?,last_reason=?,proposed_contact_id=COALESCE(?,proposed_contact_id),
                new_email_id=COALESCE(?,new_email_id),updated_at=?,
                generation_attempts=generation_attempts+?,
-               generation_last_date=CASE WHEN ? THEN substr(?,1,10)
+               generation_last_date=CASE WHEN ?<>0 THEN substr(?,1,10)
                                          ELSE generation_last_date END
            WHERE email_id=?""",
         (state,reason,contact_id,new_email_id,stamp,

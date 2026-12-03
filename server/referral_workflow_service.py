@@ -605,7 +605,7 @@ def _wa_referral_contact(conn, detection: dict[str, Any], *, registered: bool) -
                role=CASE WHEN COALESCE(role,'')='' OR role='Referred contact' THEN ? ELSE role END,
                role_class=CASE WHEN COALESCE(role_class,'') IN ('','unknown') THEN ? ELSE role_class END,
                phone=COALESCE(NULLIF(phone,''),?),
-               whatsapp=CASE WHEN ? THEN ? ELSE whatsapp END,
+               whatsapp=CASE WHEN ?=1 THEN ? ELSE whatsapp END,
                source=COALESCE(NULLIF(source,''),'customer_referral_auto:whatsapp'),
                notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?""",
             (name or None, role, role_class, phone, 1 if registered else 0, phone, "\n" + note, contact["id"]),
