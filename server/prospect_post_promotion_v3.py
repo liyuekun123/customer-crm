@@ -59,9 +59,18 @@ def actors(conn,cid):
     return {x[0] for x in conn.execute("""SELECT actor FROM change_log WHERE entity='prospect_candidates'
         AND entity_id=? AND field='discovery_status' AND new_value='promoted_to_crm'""",(link["id"],))}
 
+def _has_bound_active_outbox(conn,task_id):
+    """Never close a task while an active outbox draft/schedule is bound to it."""
+    if not task_id:return False
+    row=conn.execute("""SELECT 1 FROM email_outbox
+        WHERE task_id=? AND status IN ('draft','awaiting_approval','approved','scheduled','sending')
+        LIMIT 1""",(task_id,)).fetchone()
+    return bool(row)
+
 def plan(conn,t,*,repository=None):
     cid=t["customer_id"]
     if V2.cohort_allows(cid):return {"action":"preserve_v2_canary"}
+    if _has_bound_active_outbox(conn,t.get("id")):return {"action":"preserve_bound_outbox"}
     if not STAGE.linked(conn,cid,repository=repository):return {"action":"hold_unlinked"}
     if FT.communication(conn,cid,repository=repository) or FT.outboxes(conn,cid,repository=repository) or FT.tasks(conn,cid,repository=repository):
         return {"action":"retire_redundant","reason":"existing_communication_outbox_or_initial_task"}
@@ -96,7 +105,7 @@ def transition(conn,t,state,reason,*,close=False,refs=None,repository=None):
 
 def migrate_one(conn,t,*,repository=None):
     p=plan(conn,t,repository=repository);a=p["action"]
-    if a=="preserve_v2_canary":return p
+    if a in {"preserve_v2_canary","preserve_bound_outbox"}:return p
     if a=="retire_redundant":transition(conn,t,"done",p["reason"],close=True,repository=repository)
     elif a=="procurement":
         STAGE.seed(conn,t["customer_id"],repository=repository)
@@ -120,6 +129,8 @@ def reconcile(conn,limit=50):
     for t in rows:
         if changed>=limit:break
         cid=t["customer_id"]
+        if _has_bound_active_outbox(conn,t.get("id")):
+            counts["preserved_bound_outbox"]+=1;continue
         if FT.communication(conn,cid) or FT.outboxes(conn,cid) or FT.tasks(conn,cid):
             transition(conn,t,"done","existing_communication_outbox_or_initial_task",close=True);counts["retired_after_handoff"]+=1;changed+=1;continue
         e=evidence(conn,cid)

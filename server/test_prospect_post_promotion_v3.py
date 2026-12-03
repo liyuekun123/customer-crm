@@ -117,3 +117,18 @@ class PostPromotionTests(unittest.TestCase):
             snap=B.budget_snapshot(self.conn,day=db.now_str()[:10],timezone="Asia/Shanghai",hard_cap=50)
             self.assertEqual(snap["chargeable_research_events"],1)
             self.assertEqual(P.reserve_canary_round(self.conn,r["customer_id"],r["task_id"]),(None,None))
+
+    def test_bound_active_outbox_never_closes_its_own_task(self):
+        self.set_flag()
+        with patch.object(P,"enabled",return_value=False):r=self.promote()
+        P.reconcile(self.conn);self.conn.commit()
+        self.assertEqual(self.task(r)["status"],"open")
+        self.assertEqual(self.task(r)["processing_state"],P.WAIT)
+        self.conn.execute("""INSERT INTO email_outbox(id,customer_id,task_id,to_addr,status,approval_status,subject,body_text)
+            VALUES('EML-BOUND',?,?,'buyer@promotable.example','awaiting_approval','awaiting_approval','hi','body')""",
+            (r["customer_id"],r["task_id"]))
+        self.conn.commit()
+        out=P.reconcile(self.conn)
+        self.assertEqual(out["counts"].get("preserved_bound_outbox"),1)
+        self.assertEqual(self.task(r)["status"],"open")
+        self.assertEqual(P.plan(self.conn,self.task(r))["action"],"preserve_bound_outbox")
