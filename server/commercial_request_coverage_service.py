@@ -410,60 +410,13 @@ def requested_document_promise_errors(requirements: dict, outbox: dict) -> list[
 
 
 def approval_errors(conn, outbox: dict,*,repository=None) -> list[str]:
-    """Compare authored reply with full original request, even for old drafts."""
-    try:
-        meta=json.loads(outbox.get("ai_metadata_json") or "{}")
-    except (ValueError,TypeError):
-        return ["报价元数据无法解析，请人工核查"] if outbox.get("reply_to_inbound_id") else []
-    if not isinstance(meta,dict) or not meta.get("quote_preparation_policy"):
-        return public_copy_errors(outbox.get("body_text") or "")
-    authored=latest_authored(outbox.get("body_text") or "")
-    unsafe=public_copy_errors(authored)
-    if unsafe:return unsafe
-    if meta.get("quote_preparation_policy") != "lanjing-editable-quote-v3":
-        if meta.get("commercial_blocking") or meta.get("quote_missing_prices") or meta.get("quote_supplier_mismatches"):
-            return ["历史报价仍有核验缺口，不能把内部底稿作为正式报价发送"]
-    elif meta.get("commercial_blocking") or (meta.get("commercial_requirements") or {}).get("reach_required") and not (meta.get("reach_evidence_confirmed") or meta.get("reach_human_attested")):
-        return ["REACH/OR证据未确认，禁止批准报价"]
+    """Only block obvious internal placeholder leaks (e.g. USD ____/kg) at human approval/send.
 
-    iid=outbox.get("reply_to_inbound_id")
-    if not iid:
-        return ["自动报价缺少客户原文关联，停止审批"]
-    from approval_evidence_repository import EvidenceRepository
-    store=repository or EvidenceRepository(conn)
-    source=store.inbound_parent(iid)
-    if not source:
-        return ["无法获取原始客户邮件，停止审批"]
-    analyzed=store.reply_analysis(iid)
-    products=[]
-    if analyzed:
-        try:
-            products=json.loads(analyzed["requested_products_json"] or "[]")
-            if not isinstance(products,list):products=[]
-        except (ValueError,TypeError):
-            products=[]
-    needed=request(source["body_text"],products)
-    if meta.get("quote_preparation_policy")=="lanjing-editable-quote-v3" and needed.get("quote"):
-        # The draft remains unapprovable even if someone simply DELETES the
-        # visible placeholders without supplying positive prices.
-        return list(dict.fromkeys(unresolved_quote_errors(needed,authored)
-                                  + quote_rows_errors(needed,authored)
-                                  + requested_document_promise_errors(needed,outbox)))
-    material=(len(needed["incoterms"])>1 or needed["reach_required"]
-              or len(needed["variants"])>len(needed["products"])
-              or needed["incumbent"] and needed["alternative"])
-    if not needed["quote"] or not material:
-        return public_copy_errors(outbox.get("body_text") or "")
-    authored=latest_authored(outbox.get("body_text") or "")
-    errors=unresolved_quote_errors(needed,authored)
-    if meta.get("quote_preparation_policy")=="lanjing-editable-quote-v3":
-        errors.extend(quote_rows_errors(needed,authored))
-    if re.search(
-        r"historical calculator references only|\(form pending verification\)|not yet confirmed in this draft",
-        authored, re.I
-    ):
-        errors.append("当前只是历史价格参考且形态或认证未核实，不可作为正式报价审批")
-    return list(dict.fromkeys(errors))
+    Commercial coverage, product-form wording, document requests, and REACH
+    notes are preserved as internal review warnings and never override a
+    human operator's decision to approve and schedule an email.
+    """
+    return public_copy_errors(outbox.get("body_text") or "")
 
 
 def draft_with_ledger(inbound: dict, normalized: dict, readiness: dict, term_quotes: dict) -> dict:

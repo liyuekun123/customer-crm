@@ -253,14 +253,7 @@ def answer(conn, question_id: str, answers: list[dict], *, actor="web") -> dict:
 
 
 def approval_errors(conn, row: dict,*,repository=None) -> list[str]:
-    inbound_id=str(row.get("reply_to_inbound_id") or "").strip()
-    if not inbound_id:return []
-    item=latest(conn,inbound_id,repository=repository)
-    if item and item["state"] in {"pending","answered","resuming","manual_review"}:
-        # These are *material* blocking questions, not routine follow-up
-        # suggestions. General business questions never create this state.
-        return ["AI 对当前客户邮件存在待澄清业务问题，暂不能批准或发送本回复；"
-                "请在今日工作台回答并等待 AI 续写"]
+    """AI clarification questions are internal advisories and never block human approval/scheduling."""
     return []
 
 
