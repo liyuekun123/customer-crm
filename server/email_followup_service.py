@@ -181,6 +181,7 @@ def _has_real_reply_after(conn, customer_id: str, anchor_at: str | None,
 
 
 def _sendable_contacts(conn, customer_id: str) -> list[dict[str, Any]]:
+    import email_bounce_service as EBS
     rows = [
         dict(r) for r in conn.execute(
             """SELECT * FROM contacts
@@ -192,12 +193,17 @@ def _sendable_contacts(conn, customer_id: str) -> list[dict[str, Any]]:
     out = []
     for c in rows:
         email = str(c.get("email") or "").strip().lower()
-        if c.get("is_do_not_send") or c.get("verify_result") in _BAD_VERIFY:
+        email_status = str(c.get("email_status") or "").strip().lower()
+        if (c.get("is_do_not_send")
+                or c.get("verify_result") in _BAD_VERIFY
+                or email_status in {"bounce", "delivery_issue"}):
             continue
         if conn.execute(
             "SELECT 1 FROM events WHERE lower(COALESCE(bounce_addr,''))=? LIMIT 1",
             (email,),
         ).fetchone():
+            continue
+        if EBS.has_blocking_bounce(conn, email):
             continue
         out.append(c)
     return out
