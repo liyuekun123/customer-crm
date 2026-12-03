@@ -493,14 +493,21 @@ def recover_signed_review_bounces(conn: sqlite3.Connection, *,
                 resolution = resolved_hint
             orig, reason = _bounce_match(conn, account_id, owner_user_id, evidence)
             if reason == "no_original_message_id" and evidence.get("recipient"):
+                bounced_ts = evidence.get("bounced_at")
+                if not bounced_ts and isinstance(proof.get("issued_at"), (int, float)):
+                    from datetime import datetime, timezone, timedelta
+                    bounced_ts = datetime.fromtimestamp(
+                        int(proof["issued_at"]), timezone(timedelta(hours=8))
+                    ).strftime("%Y-%m-%d %H:%M:%S")
                 cand = _unique_sent_outbox_for_bounce(
                     conn, account_id=account_id, owner_user_id=owner_user_id,
                     recipient=evidence.get("recipient"),
-                    bounced_at=evidence.get("bounced_at"),
+                    bounced_at=bounced_ts,
                 )
                 if cand:
                     evidence = {
                         **evidence,
+                        "bounced_at": evidence.get("bounced_at") or bounced_ts,
                         "original_message_id": cand["smtp_message_id"],
                         "original_subject": evidence.get("original_subject") or cand.get("subject"),
                         "original_recipient_confirmed": True,

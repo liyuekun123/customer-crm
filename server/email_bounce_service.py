@@ -78,7 +78,7 @@ _MX_OR_ROUTING_FAILURE = re.compile(
     r"\b(?:host or domain name not found|domain (?:does not exist|not found)|"
     r"no mx\b|mx (?:record )?not found|unroute?able address|unable to route|"
     r"hop count exceeded|mail loop|routing loop|"
-    r"sendernotauthenticatedforgroup|tenantattribution)\b",
+    r"sendernotauthenticatedforgroup|tenantattribution|relay access denied)\b",
     re.I,
 )
 

@@ -21,6 +21,7 @@ CASES=(
     ('5.0.0','smtp; 550 No such recipient here',True),
     ('5.7.133','smtp;550 5.7.133 RESOLVER.RST.SenderNotAuthenticatedForGroup; authentication required',True),
     ('5.0.0','smtp;550 5.7.64 TenantAttribution; Relay Access Denied',True),
+    ('5.7.1','smtp; 554 5.7.1 <info@hardlineksa.com>: Relay access denied',True),
     ('4.2.2','smtp; 452-4.2.2 The recipient inbox is out of storage space',True),
     ('5.2.2','smtp;554 5.2.2 mailbox full; QuotaExceededException',True),
     ('5.0.0','552 5.2.2 | LMTP RCPT TO | Quota exceeded (mailbox for user is full)',True),
@@ -218,6 +219,33 @@ class DsnIdentityClassificationTests(unittest.TestCase):
         self.assertEqual(tuple(self.conn.execute("SELECT is_do_not_send,verify_result,email_status FROM contacts WHERE id='CON-DOT'").fetchone()),(1,'退信','bounce'))
         self.assertEqual(tuple(self.conn.execute("SELECT is_do_not_send,verify_result,email_status FROM contacts WHERE id='CON-FWD'").fetchone()),(1,'退信','bounce'))
         self.assertEqual(tuple(self.conn.execute("SELECT is_do_not_send,verify_result,email_status FROM contacts WHERE id='CON-CC'").fetchone()),(0,'通过','unverified'))
+
+    def test_hostinger_relay_access_denied_without_mid_or_date_recovers_via_proof_timestamp(self):
+        import json
+        from datetime import datetime, timezone, timedelta
+        import multi_sales_inbound_pipeline as PIPE
+        self.conn.execute("UPDATE customers SET owner_user_id='usr_alex' WHERE id='CUS-SYN'")
+        self.conn.execute("""INSERT INTO email_outbox(id,customer_id,contact_id,to_addr,subject,status,approval_status,sent_at,smtp_message_id,sales_owner_user_id,mailbox_account_id)
+            VALUES('EML-OLD','CUS-SYN','CON-SYN','test@synthetic.example','Old','sent','approved','2026-11-18 14:00:51','<old@synthetic.example>','usr_alex','mail_alex_lanjing')""")
+        self.conn.execute("""INSERT INTO email_outbox(id,customer_id,contact_id,to_addr,subject,status,approval_status,sent_at,smtp_message_id,sales_owner_user_id,mailbox_account_id)
+            VALUES('EML-NEW','CUS-SYN','CON-SYN','test@synthetic.example','New','sent','approved','2026-12-03 14:26:15','<new@synthetic.example>','usr_alex','mail_alex_lanjing')""")
+        issued = int(datetime(2026, 12, 3, 14, 27, 56, tzinfo=timezone(timedelta(hours=8))).timestamp())
+        proof={'verified':True,'version':'m710-ed25519-imap-scan-v1','key_id':'key1','scan_sha256':'c'*64,'issued_at':issued}
+        rec={'kind':'bounce','uid':'162','_imap_receipt_proof':proof,'bounces':[{
+            'action':'failed','bounced_at':None,
+            'status_code':'5.7.1 <test@synthetic.example>: Relay access denied',
+            'diagnostic':'smtp; 554 5.7.1 <test@synthetic.example>: Relay access denied',
+            'recipient':'test@synthetic.example','original_message_id':None,
+            'original_recipient_confirmed':True,
+        }]}
+        self.conn.execute("INSERT INTO email_account_message_receipts(account_id,stream,folder,uidvalidity,uid,event_id) VALUES('mail_alex_lanjing','bounces','INBOX','77',162,NULL)")
+        self.conn.execute("INSERT INTO email_account_inbound_review(account_id,stream,folder,uidvalidity,uid,reason,evidence_json,assigned_user_id,status) VALUES('mail_alex_lanjing','bounces','INBOX','77',162,'no_original_message_id',?,'usr_alex','needs_review')", (json.dumps(rec),))
+        self.conn.commit()
+        signed={'ok':True,'attestation_verified':True,'attestation_version':proof['version'],'attestation_key_id':proof['key_id']}
+        self.assertEqual(PIPE.recover_signed_review_bounces(self.conn,owner_user_id='usr_alex',account_id='mail_alex_lanjing',stream='bounces',folder='INBOX',signed_scan=signed),1)
+        self.assertEqual(tuple(self.conn.execute("SELECT is_do_not_send,verify_result,email_status FROM contacts WHERE id='CON-SYN'").fetchone()),(1,'退信','bounce'))
+        self.assertEqual(self.conn.execute("SELECT delivery_status FROM email_outbox WHERE id='EML-NEW'").fetchone()[0],'bounced')
+        self.assertEqual(self.conn.execute("SELECT status,linked_customer_id FROM email_account_inbound_review WHERE uid=162").fetchone()[0],'recovered')
 
     def test_quarantined_fast_bounce_is_recovered_once_sent_receipt_arrives(self):
         import json
