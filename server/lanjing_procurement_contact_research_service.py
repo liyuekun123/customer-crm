@@ -27,7 +27,8 @@ VERSION="public-procurement-evidence-v3-ai-pdf-rosters"
 SOURCE_PREFIX="External Agent API:public_procurement_research:"
 MAX_QUERIES=6
 MAX_RESULTS_PER_QUERY=4
-MAX_DOCUMENT_FETCH=3
+MAX_DOCUMENT_FETCH=10
+MAX_AI_DOCUMENT_FETCH=8
 # Replaying a prior completed Provider receipt must not consume a second
 # *new-model-execution* research slot. Unknown or failed outcomes still count:
 # ambiguity must never be an excuse to bypass the owner's daily budget.
@@ -314,6 +315,54 @@ def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
     return result
 
 
+def _norm_role_phrase(value):
+    text=re.sub(r"\s*&\s*"," and ",str(value or "").casefold())
+    text=re.sub(r"[^a-z0-9\u4e00-\u9fff]+"," ",text)
+    return " ".join(text.split())
+
+
+def _independently_supported_official_personal_email(original, customer, url, proposed):
+    """Accept a literal non-generic same-domain email printed on the official site.
+
+    Many small/mid-size factories print the owner's or buyer's personal company
+    mailbox in their official Contact Us footer without a nearby job title
+    (e.g. salimkhan@babanplastic.com). Do not discard real first-party mailboxes
+    merely because no title word appeared next to them.
+    """
+    if not _safe_url(url):
+        return None
+    domain=str(customer.get("domain") or "").lower().removeprefix("www.")
+    if not domain or not RESEARCH_CONTEXT.domain_match(url,domain):
+        return None
+    email=str(proposed.get("email") or "").strip().lower()
+    if (not email or not PWR.EMAIL_RE.fullmatch(email)
+            or BAD_LOCAL.match(email.partition("@")[0])
+            or PURPOSE.is_shared_mailbox(email)):
+        return None
+    email_domain=email.rpartition("@")[2]
+    if not (email_domain==domain or email_domain.endswith("."+domain)):
+        return None
+    text=" ".join(str(original or "").split())[:160000]
+    pos=text.lower().find(email)
+    if pos<0:
+        return None
+    window=text[max(0,pos-400):min(len(text),pos+400)]
+    name=" ".join(str(proposed.get("name") or "").split())[:100]
+    if name and name.casefold() not in text.casefold():
+        name=""
+    role=" ".join(str(proposed.get("job_title") or "").split())[:110]
+    if role and _norm_role_phrase(role) not in _norm_role_phrase(window):
+        role=""
+    effective_role=role or "Official Personal Contact"
+    return {
+        "name":name or None,"email":email,"role":effective_role,
+        "role_class":_role_class(role) if role else "商务",
+        "source_url":url,"category":"ai_original_source","fetched":True,
+        "publication_status":"ai_cited_official_personal_mailbox_unverified",
+        "company_association":"same_domain",
+        "excerpt":window[:600]}
+
+
 def _independently_supported_ai_person(original, customer, url, proposed):
     """Check model-suggested people by LITERAL original text, not a job whitelist.
 
@@ -329,23 +378,29 @@ def _independently_supported_ai_person(original, customer, url, proposed):
     name=" ".join(str(proposed.get("name") or "").split())
     role=" ".join(str(proposed.get("job_title") or "").split())
     email=str(proposed.get("email") or "").strip().lower()
-    if (not name or not role or len(name)>110 or len(role)>180
-            or not (len(name.split())>=2 or re.search(r"[\u4e00-\u9fff]{2,}",name))):
-        return None
+    domain=str(customer.get("domain") or "").lower().removeprefix("www.")
     if email and (not PWR.EMAIL_RE.fullmatch(email)
                   or BAD_LOCAL.match(email.partition("@")[0])):
         # An unusable mailbox is not evidence against an independently
         # sourced name and literal role. Preserve the person as name-only.
         email=None
+    same_domain_personal=bool(
+        email and domain and not PURPOSE.is_shared_mailbox(email)
+        and (email.rpartition("@")[2]==domain or email.rpartition("@")[2].endswith("."+domain))
+        and email in text.lower())
+    if (not name or (not role and not same_domain_personal) or len(name)>110 or len(role)>180
+            or not (len(name.split())>=2 or re.search(r"[\u4e00-\u9fff]{2,}",name))):
+        return None
     # On a shared third-party directory, another company's name elsewhere on
     # the same page MUST NOT make this person belong to our target company.
     for match in re.finditer(re.escape(name),text,re.I):
-        window=text[max(0,match.start()-520):min(len(text),match.end()+390)]
-        literal_role=role
-        if role.casefold() not in window.casefold():
+        window=text[max(0,match.start()-900):min(len(text),match.end()+800)]
+        norm_window=_norm_role_phrase(window)
+        literal_role=role or "Business Contact"
+        if role and role.casefold() not in window.casefold():
             # Strip trailing parenthetical model annotations (e.g. "Director（...）")
-            # or slash-joined composite titles and check only for an exact
-            # word-bounded literal title present in the source window.
+            # or slash-joined composite titles and check for literal or &-normalized
+            # title text present in the source window.
             matched_literal=None
             clean_role=re.split(r"\s*[（(]",role,maxsplit=1)[0].strip()
             candidates=[clean_role] if clean_role else []
@@ -357,6 +412,10 @@ def _independently_supported_ai_person(original, customer, url, proposed):
                 found=re.search(rf"(?<!\w){re.escape(seg)}(?!\w)",window,re.I)
                 if found:
                     matched_literal=found.group(0)
+                    break
+                norm_seg=_norm_role_phrase(seg)
+                if len(norm_seg)>=4 and norm_seg in norm_window:
+                    matched_literal=seg
                     break
             if matched_literal:
                 literal_role=matched_literal
@@ -371,8 +430,12 @@ def _independently_supported_ai_person(original, customer, url, proposed):
                     and lead.get("role")
                     and str(lead["role"]).casefold() in window.casefold()),None)
                 if not corroborated:
-                    continue
-                literal_role=str(corroborated["role"])
+                    if same_domain_personal and email in window.lower():
+                        literal_role="Business Contact"
+                    else:
+                        continue
+                else:
+                    literal_role=str(corroborated["role"])
         if len(literal_role)>110:
             continue
         if not _company_attributed(window,customer,url,True):
@@ -388,7 +451,6 @@ def _independently_supported_ai_person(original, customer, url, proposed):
             # mailbox of the CEO/production manager listed on the page.
             email=None
         email=email or None
-        domain=str(customer.get("domain") or "").lower().removeprefix("www.")
         return {
             "name":name,"email":email,"role":literal_role,
             "role_class":_role_class(literal_role),"source_url":url,
@@ -1012,6 +1074,7 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 # Original-page network verification remains independently
                 # bounded by MAX_DOCUMENT_FETCH; every returned candidate
                 # still gets a durable, non-sendable evidence disposition.
+                ai_fetch_count=0
                 for row in (report.get("contacts") or []) if isinstance(report,dict) else []:
                     if not isinstance(row,dict):continue
                     url=str(row.get("source_url") or "").strip()
@@ -1051,9 +1114,9 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     entries=[]
                     opened_via_gateway=gateway_originals is not None and url in gateway_originals
                     source_opened=opened_via_gateway
-                    if opened_via_gateway or fetch_count<MAX_DOCUMENT_FETCH:
+                    if opened_via_gateway or ai_fetch_count<MAX_AI_DOCUMENT_FETCH:
                         if not opened_via_gateway:
-                            fetch_count+=1
+                            ai_fetch_count+=1
                         try:
                             actual=gateway_originals[url][1] if opened_via_gateway else fetcher(url)
                             if actual is not None:
@@ -1062,13 +1125,18 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                                 actual,customer,url,row)
                             if person is not None:
                                 entries=[person]
-                            elif not str(row.get("name") or "").strip():
-                                # Literal departmental buyer address without a
-                                # person's name still follows the strict
-                                # indexed corporate contact extractor.
-                                entries=_extract(
-                                    actual,customer,url,
-                                    "ai_live_public_source",fetched=True)
+                            else:
+                                official_mail=_independently_supported_official_personal_email(
+                                    actual,customer,url,row)
+                                if official_mail is not None:
+                                    entries=[official_mail]
+                                elif not str(row.get("name") or "").strip():
+                                    # Literal departmental buyer address without a
+                                    # person's name still follows the strict
+                                    # indexed corporate contact extractor.
+                                    entries=_extract(
+                                        actual,customer,url,
+                                        "ai_live_public_source",fetched=True)
                         except Exception:
                             pass
                     if not entries:
@@ -1191,8 +1259,9 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
 def persist(conn,customer,result,*,repository=None):
     """Only tentative contacts with preserved citations. Never unlock DNC."""
     created=[];existing=[];conflicts=[];enriched=[]
+    import database_access as DB_ACCESS
     from prospect_promotion_repository import PromotionRepository
-    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    repo=repository or PromotionRepository(conn,dialect=DB_ACCESS.db_dialect(conn))
     if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
     if repo.index:
         from postgres_rehearsal_adapter import require_transaction
@@ -1655,8 +1724,9 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
 
 def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=None,receipt_root=None,evidence=None):
     """Original pre-research decisions; caller owns transaction and Worker lock."""
+    import database_access as DB_ACCESS
     from prospect_promotion_repository import PromotionRepository
-    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    repo=repository or PromotionRepository(conn,dialect=DB_ACCESS.db_dialect(conn))
     if repo.conn is not conn:raise ValueError("Admission repository connection mismatch")
     kw={"repository":repo} if repository is not None else {}
     if repo.index and not getattr(conn,"_is_pg_compat",False):
@@ -1798,8 +1868,9 @@ def _start_research_record(conn,customer,original_name,now,*,repository=None):
 
     Caller retains the original scheduler lock and transaction boundary.
     """
+    import database_access as DB_ACCESS
     from prospect_promotion_repository import PromotionRepository
-    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    repo=repository or PromotionRepository(conn,dialect=DB_ACCESS.db_dialect(conn))
     if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
     if repo.index:
         from postgres_rehearsal_adapter import require_transaction
@@ -1822,8 +1893,9 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
     """Original result persistence; caller owns the research write transaction."""
     import procurement_schedule_policy as SCHED
     import prospect_procurement_first_v3 as STAGE
+    import database_access as DB_ACCESS
     from prospect_promotion_repository import PromotionRepository
-    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    repo=repository or PromotionRepository(conn,dialect=DB_ACCESS.db_dialect(conn))
     if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
     if repo.index:
         from postgres_rehearsal_adapter import require_transaction

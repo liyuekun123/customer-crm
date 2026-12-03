@@ -91,12 +91,14 @@ def build_scope(task,context):
     public_company=context.get("public_company")
     country=(public_company.get("country") if isinstance(public_company,dict) else None) or context.get("country")
     if isinstance(country,str) and country.strip() and len(country)<=80:
-        clean=" ".join(re.sub(r"[^\w .-]"," ",country).split())
+        from lanjing_procurement_contact_research_service import _english_country
+        country_en=_english_country(country) or country
+        clean=" ".join(re.sub(r"[^\w .-]"," ",country_en).split())
         if clean and len(queries)<12:queries.append(clean)
     budget=context.get("research_budget")
     budget=budget if isinstance(budget,dict) else {}
     search=budget.get("max_search_rounds",2)
-    reads=budget.get("max_sources",4)
+    reads=budget.get("max_sources",8)
     remain=context.get("remaining_source_attempts",reads)
     if any(type(v) is not int or v<0 for v in (search,reads,remain)):
         raise A.ProviderQuotaError("Neon 研究预算异常；未调用")

@@ -944,3 +944,29 @@ class BetterResearchBenchmark(unittest.TestCase):
         selin_hint=next(h for h in hints if h["name"]=="Selin Arican")
         self.assertTrue(selin_hint["source_opened"])
         self.assertEqual(selin_hint["evidence_grade"],"opened_original_unconfirmed")
+
+    def test_official_personal_email_without_title_and_normalized_external_role_accepted(self):
+        baban={"name":"BabanPlastic","domain":"babanplastic.com","country":"印度"}
+        footer="BabanPlastic Contact Us info@babanplastic.com salimkhan@babanplastic.com +91 9422206289"
+        found=P._independently_supported_official_personal_email(
+            footer,baban,"https://babanplastic.com/",
+            {"name":"","job_title":"","email":"salimkhan@babanplastic.com"})
+        self.assertIsNotNone(found)
+        self.assertEqual(found["email"],"salimkhan@babanplastic.com")
+        self.assertEqual(found["company_association"],"same_domain")
+        self.assertIsNone(P._independently_supported_official_personal_email(
+            footer,baban,"https://babanplastic.com/",
+            {"name":"","job_title":"","email":"info@babanplastic.com"}))
+        fic={"name":"First In Colours","domain":"firstincolours.com","country":"菲律宾"}
+        boi="BOI article: Joshua Tan, Product Design & Development Manager of First In Colours, Inc."
+        person=P._independently_supported_ai_person(
+            boi,fic,"https://boi.gov.ph/news/fic",
+            {"name":"Joshua Tan","job_title":"Product Design and Development Manager","email":""})
+        self.assertIsNotNone(person)
+        self.assertEqual(person["name"],"Joshua Tan")
+        pdf="FIRST IN COLOURS ... Noli Q. Jimenez | njimenez@firstincolours.com"
+        person2=P._independently_supported_ai_person(
+            pdf,fic,"https://www.natureworksllc.com/guide.pdf",
+            {"name":"Noli Q. Jimenez","job_title":"","email":"njimenez@firstincolours.com"})
+        self.assertIsNotNone(person2)
+        self.assertEqual(person2["email"],"njimenez@firstincolours.com")
