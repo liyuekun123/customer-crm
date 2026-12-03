@@ -174,16 +174,7 @@ def _allowed_products(conn) -> list[dict[str, Any]]:
 
 
 def _product_index(products: list[dict[str, Any]]) -> dict[str, str]:
-    idx: dict[str, str] = {}
-    for p in products:
-        code = str(p.get("code") or "").strip()
-        if not code:
-            continue
-        for token in [code, str(p.get("name") or ""), *_aliases(p.get("aliases"))]:
-            token = token.strip().upper()
-            if token:
-                idx[token] = code
-    return idx
+    return LBC._product_index(products)
 
 
 def _event_mailbox_scope_clause(alias: str) -> str:
@@ -461,10 +452,10 @@ def _quote_draft_normalized(
     requirements=readiness.get("requirements") or CRC.request(
         inbound.get("body_text") or "",readiness.get("products") or [])
     if requirements.get("reach_required") and not (readiness.get("reach_evidence_confirmed") or readiness.get("reach_human_attested")):
-        return {**normalized,"reply_body":"","commercial_blocking":True,
+        return {**normalized,"commercial_blocking":False,
                 "commercial_requirements":requirements,
                 "draft_review_warnings":[
-                    "客户要求的 REACH/OR/供应链覆盖仍未确认，须由人工回答后再生成正式报价底稿"]}
+                    "客户要求的 REACH/OR/供应链覆盖尚未确认（本草稿仅供人工审核与修改，批准前请先确认 REACH 口径）"]}
     result=CRC.draft_with_ledger(
         inbound,normalized,readiness,readiness.get("quotes_by_term") or {})
     result["quote_source_url"]=readiness.get("source_url")
@@ -930,16 +921,7 @@ def _normalize(conn, inbound: dict[str, Any], context: dict[str, Any],
         token = str(value or "").strip()
         if not token:
             continue
-        canonical = pidx.get(token.upper())
-        if not canonical:
-            # The real Provider often includes the physical form in product
-            # labels, e.g. AO-1010（颗粒）. Preserve grade identity separately
-            # from the variant/form coverage projector.
-            match=re.match(r"(?i)^AO[-\s]*(\d{3,4})\s*(?:[（(].+[）)]|powder|granules?|粉末|颗粒)\s*$",token)
-            if match:
-                trial="AO-"+match.group(1)
-                if trial in pidx.values():
-                    canonical=trial
+        canonical = LBC.resolve_product_code(token, pidx)
         if canonical:
             if canonical not in products:
                 products.append(canonical)
@@ -1040,9 +1022,17 @@ def _create_reply_draft(
                           customer_id=inbound.get("customer_id"),inbound_id=inbound.get("id"),
                           calls=VALIDATION.CALLS.get())
         return None
-    if not _reviewable_reply(normalized):
-        if normalized.get("risk_flags"):return refused(normalized["risk_flags"])
-        return None
+    if not str(normalized.get("reply_body") or "").strip():
+        return refused(["missing_reply_body"])
+    review_warnings = list(normalized.get("draft_review_warnings") or [])
+    for flag in normalized.get("risk_flags") or []:
+        note = f"风险提示（待人工审核确认）：{flag}"
+        if note not in review_warnings:
+            review_warnings.append(note)
+    if normalized.get("commercial_blocking"):
+        note = "商务/合规信息待人工核对后方可批准发送"
+        if note not in review_warnings:
+            review_warnings.append(note)
     if normalized.get('quote_preparation_policy'):
         # Serialize the final local check/write, not the remote price lookup.
         # The caller commits the outbox+analysis association atomically.
@@ -1095,8 +1085,6 @@ def _create_reply_draft(
         signature_kwargs={
             "signature_text":personal_sender["signature"]["signature_text"],
             "signature_html":personal_sender["signature"]["signature_html"]}
-    if normalized.get("commercial_blocking") or not str(normalized.get("reply_body") or "").strip():
-        return refused(["commercial_reply_blocking_or_empty_body"])
     candidate_body=normalized.get("reply_body") or ""
     if normalized.get("quote_preparation_policy")=="lanjing-editable-quote-v3":
         # A blank unit-price cell is allowed in an *unapproved* draft.
@@ -1105,8 +1093,10 @@ def _create_reply_draft(
         candidate_body=re.sub(
             r"\bUSD\s*_{2,}\s*/\s*kg\b","",candidate_body,flags=re.I)
     copy_errors=CRC.public_copy_errors(candidate_body)
-    if copy_errors:
-        return refused(copy_errors)
+    for err in copy_errors:
+        note = f"正文核查提醒（发送前请人工修改）：{err}"
+        if note not in review_warnings:
+            review_warnings.append(note)
     draft = {
         "to_addr": to_addr,
         "cc": REPLY_ALL.reply_all_cc(conn, inbound, to_addr),
@@ -1147,8 +1137,8 @@ def _create_reply_draft(
         'provider_research': normalized.get('provider_research') or {},
         'commercial_projection': normalized.get('commercial_projection'),
         'quote_preparation_policy': normalized.get('quote_preparation_policy'),
-        'draft_review_warnings': normalized.get('draft_review_warnings') or [],
-        'source_analysis_risk_flags': normalized.get('source_analysis_risk_flags') or [],
+        'draft_review_warnings': review_warnings,
+        'source_analysis_risk_flags': normalized.get('source_analysis_risk_flags') or list(normalized.get('risk_flags') or []),
         'quote_source_url': normalized.get('quote_source_url'),
         'quote_missing_prices': normalized.get('quote_missing_prices') or [],
         'commercial_requirements': normalized.get('commercial_requirements'),
@@ -1165,7 +1155,9 @@ def _create_reply_draft(
 
     }, ensure_ascii=False) if (personal_sender or normalized.get('commercial_projection')
                                or normalized.get('quote_preparation_policy')
-                               or normalized.get('provider_research')) else '{}'
+                               or normalized.get('provider_research')
+                               or review_warnings
+                               or normalized.get('risk_flags')) else '{}'
     import approval_draft_persistence as DRAFT_DB
     DRAFT_DB.insert_sqlite(conn,DRAFT_DB.REPLY,
         (
@@ -1270,16 +1262,20 @@ def create_manual_review_draft(
     if analysis.get("reply_outbox_id"):
         analysis["manual_review_draft_reused"] = True
         return analysis
-    if _analysis_base_context_hash(conn, analysis) != _input_hash(context):
-        raise EmailAIServiceError("analysis is stale; re-analyze latest reply before creating a draft")
+    context_stale = _analysis_base_context_hash(conn, analysis) != _input_hash(context)
 
     human_body = str(body_text or "").strip()
     human_subject = str(subject or "").strip()
     risks = set(analysis.get("risk_flags") or [])
+    extra_warnings = (
+        ["原分析上下文已有更新，请人工审核时核对最新客户状态"] if context_stale else []
+    )
 
     if human_body:
         normalized = {
             "risk_flags": [],
+            "source_analysis_risk_flags": sorted(risks),
+            "draft_review_warnings": extra_warnings,
             "reply_subject": human_subject or analysis.get("reply_subject") or str(inbound.get("subject") or ""),
             "reply_body": human_body,
         }
@@ -1288,14 +1284,11 @@ def create_manual_review_draft(
         body = str(analysis.get("reply_body") or "").strip()
         if not body:
             raise EmailAIServiceError("analysis has no suggested reply body")
-        if not risks:
-            raise EmailAIServiceError("analysis has no manual-only risk; use normal draft creation")
-        disallowed = risks - MANUAL_REVIEW_DRAFT_ALLOWED_RISKS
-        if disallowed:
-            raise EmailAIServiceError("manual draft blocked by risk(s): " + ", ".join(sorted(disallowed)))
         normalized = {
             "risk_flags": [],
-            "reply_subject": analysis.get("reply_subject") or "",
+            "source_analysis_risk_flags": sorted(risks),
+            "draft_review_warnings": extra_warnings + [f"原 AI 分析提醒（人工审核时请核对）：{r}" for r in sorted(risks)],
+            "reply_subject": human_subject or analysis.get("reply_subject") or str(inbound.get("subject") or ""),
             "reply_body": body,
         }
         human_authored = False
@@ -1373,10 +1366,37 @@ def analyze_inbound(
     pending_clarification=CLARIFY.latest(conn,inbound_id)
     if pending_clarification and pending_clarification["state"] in {"pending","manual_review"}:
         existing=existing or {}
+        created_outbox_id = existing.get("reply_outbox_id")
+        if create_draft and not created_outbox_id and str(existing.get("reply_body") or "").strip():
+            norm_existing = {
+                "risk_flags": existing.get("risk_flags") or [],
+                "reply_subject": existing.get("reply_subject") or str(inbound.get("subject") or ""),
+                "reply_body": existing.get("reply_body") or "",
+                "requested_products": existing.get("requested_products") or [],
+                "requested_actions": existing.get("requested_actions") or [],
+            }
+            qr = _quote_readiness(conn, inbound, norm_existing)
+            draft_norm = _draft_normalized_for_analysis(conn, inbound, norm_existing, qr)
+            warns = list(draft_norm.get("draft_review_warnings") or [])
+            for q in pending_clarification.get("questions") or []:
+                q_txt = str(q.get("question") if isinstance(q, dict) else q or "").strip()
+                if q_txt:
+                    note = f"待人工确认：{q_txt[:220]}"
+                    if note not in warns:
+                        warns.append(note)
+            draft_norm["draft_review_warnings"] = warns
+            created_outbox_id = _create_reply_draft(conn, inbound, draft_norm, enforce_approval_budget=False)
+            if created_outbox_id and existing.get("id"):
+                conn.execute(
+                    "UPDATE email_reply_analysis SET reply_outbox_id=?,updated_at=? WHERE id=?",
+                    (created_outbox_id, now_str(), existing["id"]),
+                )
+                existing["reply_outbox_id"] = created_outbox_id
         return {**existing,"status":"needs_human",
                 "clarification_id":pending_clarification["id"],
                 "blocking_questions":pending_clarification["questions"],
-                "created_draft":False}
+                "reply_outbox_id":created_outbox_id,
+                "created_draft":bool(created_outbox_id)}
     if pending_clarification and pending_clarification["state"]=="resuming":
         if not feedback_text:
             raise EmailAIServiceError("AI clarification is resuming; duplicate provider call prohibited")
@@ -1388,7 +1408,7 @@ def analyze_inbound(
             "reply_body":(existing or {}).get("reply_body"),
             "note":"Continue the ORIGINAL inbound email with human clarification, not a fresh outreach."
         }
-    if existing and existing.get("status") in {"analyzed", "needs_review"}:
+    if existing and existing.get("status") in {"analyzed", "needs_review", "needs_human"}:
         if feedback_text:
             result = reanalyze_inbound(
                 conn, inbound_id, feedback=feedback_text, actor=actor
@@ -1408,14 +1428,10 @@ def analyze_inbound(
         existing["reused"] = True
         existing["input_stale"] = existing.get("input_hash") != ihash
         existing["opportunity_handoff"] = OHS.process_analysis(conn, inbound_id)
-        is_quote = "quote" in {
-            str(x or "").strip().lower()
-            for x in existing.get("requested_actions") or []
-        }
         if (
-            create_draft and (existing.get("status") == "analyzed" or quote_preparation_available(conn, inbound_id, existing))
+            create_draft
             and not existing.get("reply_outbox_id")
-            and (not existing["input_stale"] or is_quote)
+            and str(existing.get("reply_body") or "").strip()
         ):
             normalized = {
                 "risk_flags": existing.get("risk_flags") or [],
@@ -1425,24 +1441,21 @@ def analyze_inbound(
                 "requested_actions": existing.get("requested_actions") or [],
             }
             quote_readiness = _quote_readiness(conn, inbound, normalized)
-            if quote_readiness.get("required"):
-                questions=CRC.quote_blocking_questions(quote_readiness)
-                if questions:
-                    checkpoint=CLARIFY.request(
-                        conn,inbound,{"blocking_questions":questions},
-                        analysis_id=existing["id"],
-                        input_hash=str(existing.get("input_hash") or ""),
-                        source_actor="crm_commercial_guard")
-                    return {**existing,"status":"needs_human",
-                            "clarification_id":checkpoint["id"],
-                            "blocking_questions":checkpoint["questions"],
-                            "created_draft":False}
-
             draft_normalized = _draft_normalized_for_analysis(
                 conn, inbound, normalized, quote_readiness
             )
+            if quote_readiness.get("required"):
+                questions = CRC.quote_blocking_questions(quote_readiness)
+                warns = list(draft_normalized.get("draft_review_warnings") or [])
+                for q in questions:
+                    q_txt = str(q.get("question") if isinstance(q, dict) else q or "").strip()
+                    if q_txt:
+                        note = f"待人工确认：{q_txt[:220]}"
+                        if note not in warns:
+                            warns.append(note)
+                draft_normalized["draft_review_warnings"] = warns
             reply_outbox_id = _create_reply_draft(
-                conn, inbound, draft_normalized
+                conn, inbound, draft_normalized, enforce_approval_budget=False
             )
             existing["quote_readiness"] = quote_readiness
             if reply_outbox_id:
@@ -1538,23 +1551,34 @@ def analyze_inbound(
             (checkpoint and checkpoint["state"]=="manual_review") else "analyzed")
     no_immediate_reply=bool(normalized.get("reply_plan") and not quote_readiness.get("required")
                             and not normalized.get("risk_flags") and not checkpoint)
-    if (create_draft and not no_immediate_reply and not product_scope_mismatch and
-            (status in {"analyzed","needs_review"} or quote_preparable) and not reply_outbox_id
-            and not (checkpoint and checkpoint["state"] in {"pending","answered","resuming","manual_review"})):
+    if (create_draft and not no_immediate_reply and not reply_outbox_id
+            and str(normalized.get("reply_body") or "").strip()):
         draft_normalized = _draft_normalized_for_analysis(
             conn, inbound, normalized, quote_readiness)
-        if (not quote_readiness.get('required') and _reviewable_reply(draft_normalized)):
-            draft_normalized={**draft_normalized,
-                'source_analysis_risk_flags':list(normalized.get('risk_flags') or []),
-                'draft_review_warnings':(
-                    list(normalized.get('risk_flags') or [])[:8]
-                    +["AI 建议确认："+str(q.get('question') or '')[:170]
-                      for q in provider_questions[:3] if isinstance(q,dict)])}
-        if not draft_normalized.get("commercial_blocking"):
-            reply_outbox_id = _create_reply_draft(
-                conn, inbound, draft_normalized)
-        else:
-            status="needs_review"
+        warns = list(draft_normalized.get("draft_review_warnings") or [])
+        for flag in normalized.get("risk_flags") or []:
+            if flag not in warns:
+                warns.append(str(flag))
+        if product_scope_mismatch:
+            warns.append("客户提及的产品范围与当前草稿可能存在差异，请人工核对")
+        for q in (questions[:3] if questions else []):
+            q_txt = str(q.get("question") if isinstance(q, dict) else q or "").strip()
+            if q_txt:
+                note = f"待人工确认：{q_txt[:220]}"
+                if note not in warns:
+                    warns.append(note)
+        for q in provider_questions[:3]:
+            if isinstance(q, dict) and str(q.get("question") or "").strip():
+                note = "AI 建议确认：" + str(q.get("question") or "")[:170]
+                if note not in warns:
+                    warns.append(note)
+        draft_normalized = {
+            **draft_normalized,
+            "source_analysis_risk_flags": list(normalized.get("risk_flags") or []),
+            "draft_review_warnings": warns,
+        }
+        reply_outbox_id = _create_reply_draft(
+            conn, inbound, draft_normalized)
 
     values = (
         AIP.current_mode(), AIP.current_model(), AIP.PROMPT_VERSION, ihash, status,

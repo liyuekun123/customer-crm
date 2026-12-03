@@ -599,7 +599,7 @@ class EmailAIReanalysisTests(unittest.TestCase):
         self.conn.commit()
 
         self.assertEqual(result["status"], "analyzed")
-        self.assertEqual(result["requested_products"], ["AO-1035", "783"])
+        self.assertEqual(result["requested_products"], ["AO-1035", "HALS-783"])
         self.assertEqual(result["unsupported_products"], [])
         self.assertEqual(result["risk_flags"], [])
 

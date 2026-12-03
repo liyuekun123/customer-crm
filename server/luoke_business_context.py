@@ -414,8 +414,13 @@ def allowed_products(conn,*,repository=None) -> list[dict[str, Any]]:
     return rows
 
 
+_NUM_GRADE_RE = re.compile(r"^(HALS|UV|AO|FR|BP|LS)-?(\d{2,4}[A-Z]?)$", re.I)
+
+
 def _product_index(products: list[dict[str, Any]]) -> dict[str, str]:
     idx: dict[str, str] = {}
+    numeric_owners: dict[str, set[str]] = {}
+    cross_family_candidates: list[tuple[str, str]] = []
     for row in products:
         code = str(row.get("code") or "").strip()
         if not code:
@@ -425,17 +430,63 @@ def _product_index(products: list[dict[str, Any]]) -> dict[str, str]:
         name = str(row.get("name") or "")
         tokens.extend(re.findall(r"[A-Za-z]+-?\d+[A-Za-z0-9-]*", name))
         for token in tokens:
-            normalized = str(token or "").strip().upper().replace(" ", "-")
-            if normalized:
-                idx[normalized] = canonical
+            raw = str(token or "").strip().upper()
+            if not raw:
+                continue
+            normalized = re.sub(r"\s+", "-", raw)
+            compact = re.sub(r"[\s-]+", "", raw)
+            idx[normalized] = canonical
+            if compact:
+                idx.setdefault(compact, canonical)
+            m = _NUM_GRADE_RE.match(normalized) or _NUM_GRADE_RE.match(compact)
+            if m:
+                prefix, suffix = m.group(1).upper(), m.group(2).upper()
+                idx.setdefault(f"{prefix}-{suffix}", canonical)
+                idx.setdefault(f"{prefix}{suffix}", canonical)
+                if len(suffix) >= 3:
+                    numeric_owners.setdefault(suffix, set()).add(canonical)
+                # Buyers commonly write HALS grades as UV-770 / UV 770 / UV770 / LS-770.
+                if prefix == "HALS":
+                    for alt in ("UV", "LS"):
+                        cross_family_candidates.append((f"{alt}-{suffix}", canonical))
+                        cross_family_candidates.append((f"{alt}{suffix}", canonical))
+    for alias_key, canonical in cross_family_candidates:
+        idx.setdefault(alias_key, canonical)
+    for num_suffix, owners in numeric_owners.items():
+        if len(owners) == 1:
+            idx.setdefault(num_suffix, next(iter(owners)))
     return idx
+
+
+def resolve_product_code(token: str, index: dict[str, str]) -> str | None:
+    """Flexibly resolve buyer shorthand like '-UV 770', 'UV 770', 'UV770', '770', 'AO-1010（颗粒）'."""
+    raw = str(token or "").strip().lstrip("-•*·").strip()
+    if not raw:
+        return None
+    cleaned = re.sub(
+        r"\s*(?:[（(][^）)]+[）)]|\b(?:powder|granules?|pastilles?|flakes?|liquid|粉末|颗粒)\b)\s*$",
+        "",
+        raw,
+        flags=re.I,
+    ).strip()
+    for candidate in (raw, cleaned):
+        if not candidate:
+            continue
+        upper = candidate.upper()
+        normalized = re.sub(r"\s+", "-", upper)
+        compact = re.sub(r"[\s-]+", "", upper)
+        for key in (upper, normalized, compact):
+            hit = index.get(key)
+            if hit:
+                return hit
+    return None
 
 
 def product_mentions(text: str) -> list[str]:
     value = str(text or "")
     found = []
     for match in list(_PRODUCT_PREFIX_RE.finditer(value)) + list(_EXPLICIT_PRODUCT_RE.finditer(value)):
-        token = match.group(0).strip().upper().replace(" ", "-")
+        token = re.sub(r"\s+", "-", match.group(0).strip().upper())
         # Prefix families (AO/UV/HALS/FR) are grade-like only when the suffix
         # contains a digit. This avoids ordinary prose such as "FR section" or
         # "FR portfolio" being misclassified as unknown product codes.
@@ -476,7 +527,7 @@ def validate_customer_facing_text(
     # license. Empty/weak research must not blacklist genuine Lanjing grades.
     # Trust the current live sellable catalog for supplier product identity.
     for token in product_mentions(value):
-        canonical = full_idx.get(token)
+        canonical = resolve_product_code(token, full_idx)
         if not canonical:
             risks.append(f"unknown_product_in_customer_copy:{token}")
     return list(dict.fromkeys(risks))

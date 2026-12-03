@@ -86,6 +86,34 @@ class LuokeBusinessContextTests(unittest.TestCase):
             LBC.validate_customer_facing_text("We supply FR-9999.",
                 task_allowed_products=[],sellable_products=sellable))
 
+    def test_flexible_shorthand_uv770_uv944_and_bare_numbers_match_catalog(self):
+        sellable = self.sellable + [
+            {"code": "HALS-770", "name": "HALS-770", "aliases": [], "source": "PRODUCT LIST-LUOKE CHEM.pdf"},
+            {"code": "HALS-944", "name": "HALS-944", "aliases": [], "source": "PRODUCT LIST-LUOKE CHEM.pdf"},
+            {"code": "BP-12", "name": "BP-12/UV-531", "aliases": ["UV-531"], "source": "PRODUCT LIST-LUOKE CHEM.pdf"},
+        ]
+        idx = LBC._product_index(sellable)
+        for token, expected in (
+            ("-UV 770", "HALS-770"),
+            ("UV 770", "HALS-770"),
+            ("UV770", "HALS-770"),
+            ("770", "HALS-770"),
+            ("UV-944", "HALS-944"),
+            ("UV944", "HALS-944"),
+            ("944", "HALS-944"),
+            ("UV 531", "BP-12"),
+            ("UV531", "BP-12"),
+            ("531", "BP-12"),
+            ("1010", "AO-1010"),
+        ):
+            self.assertEqual(LBC.resolve_product_code(token, idx), expected, token)
+        risks = LBC.validate_customer_facing_text(
+            "We can quote HALS-770 (UV 770 / UV770) and HALS-944 (UV 944 / UV944) with UV 531.",
+            task_allowed_products=[],
+            sellable_products=sellable,
+        )
+        self.assertEqual(risks, [])
+
     def test_business_constants_preserve_user_rules(self):
         self.assertEqual(LBC.COMPANY["manufacturer_status"], "not_a_factory_or_manufacturer")
         self.assertEqual(LBC.COMPANY["sender_name"], "Alex Li")

@@ -61,7 +61,9 @@ def fetch_history() -> dict[str, Any]:
         if not isinstance(history, list):
             raise ValueError("quote calculator returned no history array")
         return {"ok": True, "history": history, "source_url": HISTORY_URL, "error": None}
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+    except Exception as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
         return {
             "ok": False,
             "history": [],
