@@ -19,6 +19,13 @@ def _now():
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def _connection(path, *, readonly=False):
+    from database_engine_config import selected_engine
+    if selected_engine() == "postgresql":
+        import database_access as DB_ACCESS
+        if readonly:
+            return DB_ACCESS.open_readonly(timeout=8, rows=True)
+        import db as CRM_DB
+        return CRM_DB.get_conn()
     p=Path(path).expanduser().resolve(strict=True)
     conn=(sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=8) if readonly
           else sqlite3.connect(str(p),timeout=8))

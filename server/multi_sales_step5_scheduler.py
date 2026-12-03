@@ -135,28 +135,36 @@ def one_tick(database:Path,runtime:Path,pool):
         except (OUTBOUND.Stage3OutboundDenied,ValueError,
                 sqlite3.Error,OSError):
             counts['held_or_uncommissioned']+=1
+        except Exception as exc:
+            import database_access as DB_ACCESS
+            if isinstance(exc, DB_ACCESS.DBError):
+                counts['held_or_uncommissioned']+=1
+            else:
+                raise
     return {'ok':True,**counts,'unknown_never_retried':True}
 
 
 async def run(database:Path,runtime:Path,pool,*,interval:float=30.0):
+    import database_access as DB_ACCESS
     if not 10<=interval<=300:raise ValueError('Unsafe mailbox polling interval')
     while True:
         if commissioned():
             try:
                 await asyncio.to_thread(DRAIN.run,"hub",one_tick,database,runtime,pool)
-            except (sqlite3.Error,ValueError,OSError):
+            except (sqlite3.Error,DB_ACCESS.DBError,ValueError,OSError):
                 pass  # no retry of a claimed message; next tick sees queue
         await asyncio.sleep(interval)
 
 
 async def run_archive_recovery(database:Path,runtime:Path,*,interval:float=300.0):
     """A slow IMAP operation must never delay the separate SMTP scheduler."""
+    import database_access as DB_ACCESS
     from email_sent_archive_recovery import run_pending
     if not 60<=interval<=600: raise ValueError('Unsafe archive polling interval')
     while True:
         if commissioned():
             try:
                 await asyncio.to_thread(DRAIN.run,"hub",run_pending,database,runtime)
-            except (sqlite3.Error,ValueError,OSError):
+            except (sqlite3.Error,DB_ACCESS.DBError,ValueError,OSError):
                 pass
         await asyncio.sleep(interval)

@@ -63,9 +63,8 @@ def _normalized(s):
 
 
 def _table(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qg09_external_research_runs'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"qg09_external_research_runs")
 
 def budget(conn,*,as_of=None):
     as_of=as_of or dt.datetime.now(TZ)

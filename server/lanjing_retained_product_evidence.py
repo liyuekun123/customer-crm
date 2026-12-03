@@ -120,9 +120,8 @@ def repair_misattributed_task_evidence(conn,*,apply=False):
     Original row data are snapshotted in an audit table before deleting any
     obsolete active evidence. This routine never creates or approves mail.
     """
-    active=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='lanjing_retained_product_evidence'").fetchone())
+    import database_access as DB_ACCESS
+    active=DB_ACCESS.table_exists(conn,"lanjing_retained_product_evidence")
     if not active:
         return {"reviewed":0,"migratable":0,"false_match":0,
                 "unresolved":0,"applied":False}
@@ -172,10 +171,11 @@ def repair_misattributed_task_evidence(conn,*,apply=False):
                                 item["match_type"]))
                 eid=hashlib.sha256(token.encode()).hexdigest()[:24]
                 conn.execute(
-                    """INSERT OR IGNORE INTO lanjing_retained_product_evidence(
+                    """INSERT INTO lanjing_retained_product_evidence(
                         evidence_id,customer_id,source_url,category,product_code,
                         match_type,confidence,excerpt,observed_at,version)
-                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES(?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT DO NOTHING""",
                     (eid,cid,item["source_url"],item["category"],
                      item["product_code"],item["match_type"],item["confidence"],
                      item["excerpt"],item["observed_at"],VERSION))
@@ -183,11 +183,12 @@ def repair_misattributed_task_evidence(conn,*,apply=False):
                       ("evidence_id","customer_id","source_url","category",
                        "product_code","match_type","confidence","excerpt",
                        "observed_at","version")}
-            conn.execute("""INSERT OR IGNORE INTO
+            conn.execute("""INSERT INTO
                 lanjing_retained_product_evidence_repair_audit(
                     original_evidence_id,task_id,resolved_customer_id,
                     decision,source_snapshot_json,recorded_at)
-                VALUES(?,?,?,?,?,?)""",
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(original_evidence_id) DO NOTHING""",
                 (item["evidence_id"],item["customer_id"],cid,item["decision"],
                  json.dumps(snapshot,ensure_ascii=False),now_str()))
             conn.execute("DELETE FROM lanjing_retained_product_evidence "

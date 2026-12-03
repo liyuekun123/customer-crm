@@ -15,8 +15,10 @@ RELATED={"named_technical","named_management","technical_department"}
 def enabled():
     return os.environ.get(FLAG)=="1"
 
-def table(conn,name):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone())
+def table(conn,name,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return bool(repo._lookup("post_link_table",*(name,)).fetchone())
 
 def arr(raw):
     try:
@@ -35,12 +37,11 @@ def same_domain(url,domain):
 def norm(s):
     return " ".join(str(s or "").casefold().split())
 
-def linked(conn,cid):
-    if not table(conn,"prospect_candidates"):return None
-    row=conn.execute("""SELECT p.id,p.company_name,p.domain,p.website,p.country
-      FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id
-      WHERE c.id=? AND c.source_primary='Prospect Discovery'
-      AND c.source_ref=p.id AND p.discovery_status='promoted_to_crm'""",(cid,)).fetchone()
+def linked(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not table(conn,"prospect_candidates",repository=repo):return None
+    row=repo._lookup("post_link",*(cid,)).fetchone()
     return dict(row) if row else None
 
 def technical(contact):
@@ -49,10 +50,11 @@ def technical(contact):
         and not contact.get("is_do_not_send")
         and norm(contact.get("email_status")) not in {"hard_bounce","invalid","bounce","退信","封禁"})
 
-def official_prospect_contact(conn,p,contact):
+def official_prospect_contact(conn,p,contact,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     email=norm(contact.get("email"))
-    for row in conn.execute("""SELECT * FROM prospect_contacts WHERE candidate_id=?
-         AND verification_status='accepted' AND lower(trim(email))=?""",(p["id"],email)):
+    for row in repo.rows("official_accepted_contact",p["id"],email):
         r=dict(row)
         if not str(r.get("source_type") or "").startswith("company_"):continue
         if not same_domain(r.get("source_url"),p["domain"]):continue
@@ -69,12 +71,12 @@ def official_prospect_contact(conn,p,contact):
                 # Management is not a purchasing role; require a fresh
                 # independent named-role verifier instead of a loose excerpt.
                 continue
-            if not RI.named_buyer_page_proof(conn,{**p,"discovery_status":"qualified"},r):continue
+            if not RI.named_buyer_page_proof(conn,{**p,"discovery_status":"qualified"},r,repository=repo):continue
         if P.classification(contact)=="procurement_department" and not (P.BUYER.search(excerpt) or P.BUYER_ALIAS.fullmatch(email.partition("@")[0])):continue
         return True
     return False
 
-def source_proof(conn,p,contact):
+def source_proof(conn,p,contact,*,repository=None):
     purpose=P.classification(contact)
     email=norm(contact.get("email"))
     if not email or not same_domain(email.rpartition("@")[2],p["domain"]):return False
@@ -90,7 +92,7 @@ def source_proof(conn,p,contact):
             return True
     if purpose=="procurement_department" and note.startswith("公开名录采购部门邮箱MX技术通过") and "证据等级：已读取源页面" in str(contact.get("notes") or ""):
         return True
-    if official_prospect_contact(conn,p,contact):return True
+    if official_prospect_contact(conn,p,contact,repository=repository):return True
     if source.startswith("Agent官网研究:") and same_domain(source.split(":",1)[1],p["domain"]) and email in notes:
         if purpose=="general_inquiry":return True
         if purpose=="procurement_department" and P.BUYER.search(notes):return True
@@ -149,38 +151,48 @@ def _bounded_held_referral(conn,cid,research,contacts):
     return approved
 
 
-def assessment(conn,cid):
-    p=linked(conn,cid)
+def assessment(conn,cid,*,repository=None,evidence=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    p=linked(conn,cid,repository=repo)
     if not p:
-        customer=conn.execute("SELECT source_primary FROM customers WHERE id=?",(cid,)).fetchone()
+        customer=repo._lookup("procurement_customer_source",*(cid,)).fetchone()
         if customer and customer["source_primary"]=="Prospect Discovery":
             return {"scoped":True,"ready":False,"state":"promotion_link_unverified","selected_contact_id":None}
         return {"scoped":False,"ready":True,"state":"not_prospect"}
-    row=conn.execute("SELECT * FROM crm_procurement_research WHERE customer_id=?",(cid,)).fetchone() if table(conn,"crm_procurement_research") else None
+    row=repo._lookup("procurement_row",*(cid,)).fetchone() if table(conn,"crm_procurement_research",repository=repo) else None
     research=dict(row) if row else None
-    contacts=[dict(x) for x in conn.execute("SELECT * FROM contacts WHERE customer_id=?",(cid,))]
+    contacts=[dict(x) for x in repo._lookup("procurement_contacts",*(cid,))]
     import quickemailverification_service as QEV
     verified=[x for x in contacts if technical(x)]
-    usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"])]
+    if evidence is not None:
+        from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence,ProcurementAdmissionEvidence,DependencyEvidence
+        if type(evidence) not in (RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence,ProcurementAdmissionEvidence,DependencyEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
+            raise PermissionError("Isolated procurement evidence required")
+    if repo.index and verified and evidence is None:
+        raise NotImplementedError("PostgreSQL procurement verified-contact evidence repository not yet integrated")
+    from approval_evidence_repository import EvidenceRepository
+    if not repo.index:evidence=EvidenceRepository(conn)
+    usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"],repository=evidence)]
     # A terminal address review is NOT a DNC or a role downgrade. Exclude
     # that exact address from automatic route selection only while the
     # original task owns its unresolved, already-attempted dependency.
     import prospect_first_touch_qev as QDEP
     held=set()
-    for t in conn.execute("SELECT note FROM tasks WHERE customer_id=? AND status='open' AND task_type='first_touch' AND is_send=0",(cid,)):
+    for t in repo._lookup("procurement_held_tasks",*(cid,)):
         d=QDEP.active(t)
         if d and d.get("state")=="review" and d.get("reason")=="qev_paid_or_terminal_evidence_review":
             ct=next((x for x in usable if x["id"]==d.get("contact_id") and QEV.normalize(x["email"])==d.get("email")),None)
-            if ct and table(conn,"crm_qev_verifications"):
-                q=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(d["email"],)).fetchone()
-                if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"])["allowed"]:held.add(ct["id"])
+            if ct and table(conn,"crm_qev_verifications",repository=repo):
+                q=evidence.qev(d["email"])
+                if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"],repository=evidence)["allowed"]:held.add(ct["id"])
     usable=[x for x in usable if x["id"] not in held]
-    proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x)]
+    proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x,repository=repo)]
     qev_ready=[]
-    if table(conn,"crm_qev_verifications"):
+    if table(conn,"crm_qev_verifications",repository=repo):
         for x in usable:
-            verdict=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(norm(x["email"]),)).fetchone()
-            if verdict and QEV.assess_cached(conn,verdict,x["email"],customer_id=cid,contact_id=x["id"])["allowed"]:
+            verdict=evidence.qev(norm(x["email"]))
+            if verdict and QEV.assess_cached(conn,verdict,x["email"],customer_id=cid,contact_id=x["id"],repository=evidence)["allowed"]:
                 qev_ready.append(x)
     buyers=sorted([x for x in proved if P.classification(x) in BUYER],key=P.priority)
     related=sorted([x for x in proved if P.classification(x) in RELATED and not P.SALES_ROLE.search(str(x.get("role") or ""))],key=P.priority)
@@ -204,7 +216,7 @@ def assessment(conn,cid):
     elif research:
         state={"done":"buyer_evidence_review","done_no_buyer":"coverage_or_contact_review","deferred":"research_deferred","retry":"research_retry","identity_hold":"identity_hold","running":"researching","superseded":"identity_hold"}.get(research["status"],"research_due")
     import prospect_post_promotion_v3 as POST
-    post=conn.execute("SELECT processing_state,next_worker_at,note FROM tasks WHERE task_type=? AND customer_id=? AND status='open' ORDER BY created_at LIMIT 1",(POST.TYPE,cid)).fetchone() if POST.enabled() else None
+    post=repo._lookup("procurement_post",*(POST.TYPE,cid)).fetchone() if POST.enabled() else None
     if post and post["processing_state"] in (POST.DUE,POST.RUNNING,POST.REVIEW):
         state=post["processing_state"];ready=[]
     return {"scoped":True,"candidate_id":p["id"],"ready":bool(ready),"state":state,
@@ -225,24 +237,24 @@ def assessment(conn,cid):
         "technical_email_count":len(verified),"qev_eligible_email_count":len(qev_ready),"pending_buyer_count":len(pending_buyer),
         "named_leads_without_ready_email":[{"contact_id":x["id"],"name":x["name"],"role":x.get("role"),"source":x.get("source")} for x in hints if not technical(x) or x not in proved]}
 
-def admission(conn,cid,contact):
+def admission(conn,cid,contact,*,repository=None,evidence=None):
     if not enabled():return {"allowed":True,"scoped":False}
-    a=assessment(conn,cid)
+    a=assessment(conn,cid,repository=repository,evidence=evidence)
     if not a["scoped"]:return {"allowed":True,**a}
     import prospect_post_promotion_v3 as POST
-    if POST.enabled() and POST.blocks_business(conn,cid):
+    if POST.enabled() and POST.blocks_business(conn,cid,repository=repository):
         return {**a,"allowed":False,"reason":"business_evidence_review"}
     allowed=a["ready"] and contact.get("id")==a["selected_contact_id"]
     return {"allowed":allowed,**a,"reason":None if allowed else "procurement_first:"+a["state"]}
 
-def seed(conn,cid):
+def seed(conn,cid,*,repository=None):
     if not enabled():return
     import lanjing_procurement_contact_research_service as R
-    R.ensure_schema(conn)
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.index:R.ensure_schema(conn)
     stamp=now_str()
-    conn.execute("""INSERT OR IGNORE INTO crm_procurement_research
-        (customer_id,version,status,next_due_at,created_at,updated_at)
-        VALUES(?,?,'deferred',?,?,?)""",(cid,R.VERSION,stamp,stamp,stamp))
+    repo._lookup("procurement_seed",cid,R.VERSION,stamp,stamp,stamp)
 
 def reconcile(conn,limit=5):
     """Reuse one open original research task; only automatic admissions.

@@ -9,6 +9,8 @@ from __future__ import annotations
 from html import escape
 import sqlite3
 
+from crm_business_repository import ASCII_SORT
+import database_access as DB_ACCESS
 import multi_sales_company_shared_read as COMPANY
 import multi_sales_private_channels as PRIVATE
 
@@ -27,10 +29,15 @@ def board(conn:sqlite3.Connection,uid:str,*,excluded:str="0",limit_per_col:int=4
         params)]
     columns=[]
     for status in statuses:
-        rows=[dict(r) for r in conn.execute("""SELECT c.id,c.name,c.country,
+        rows=[dict(r) for r in conn.execute(
+            """SELECT c.id,c.name,c.country,
             c.priority FROM customers c WHERE """+predicate+
             " AND COALESCE(NULLIF(c.status,''),'未分类')=? "
-            "ORDER BY c.priority ASC,c.name COLLATE NOCASE LIMIT ?",
+            +DB_ACCESS.sql_for(
+                conn,
+                sqlite="ORDER BY c.priority ASC,c.name COLLATE NOCASE LIMIT ?",
+                pg="ORDER BY c.priority ASC,"+ASCII_SORT+" LIMIT ?",
+            ),
             [*params,status["status"],limit])]
         for r in rows:
             r.update(days_since_last=None,need_followup=False)

@@ -18,6 +18,7 @@ from db import IdGen, now_str
 import prospect_trade_evidence as PTE
 import prospect_web_search as PWS
 import prospect_website_research as PWR
+from prospect_score_repository import ProspectScoreRepository
 
 VERSION = "hq03-evidence-v1"
 SCORE_VERSION = "quality-v3-shadow-hq03-v1"
@@ -120,7 +121,7 @@ def classify_application_text(text: str) -> dict:
     }
 
 
-def _candidate_products(conn, *, resins: list[str], applications: list[str], buyer_fit: str) -> list[dict]:
+def _candidate_products(conn, *, resins: list[str], applications: list[str], buyer_fit: str, repository=None) -> list[dict]:
     """Return only SKU hypotheses with an explicit resin/application anchor.
 
     HQ-03 must be stricter than generic Discovery matching.  A broad term such
@@ -131,10 +132,8 @@ def _candidate_products(conn, *, resins: list[str], applications: list[str], buy
     """
     detected_resins = set(resins)
     rows = []
-    for row in conn.execute(
-        """SELECT product_code,category,application_keywords_json,buyer_type_keywords_json
-           FROM discovery_products WHERE is_active=1 ORDER BY category,product_code"""
-    ):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for row in repo.rows("application_products"):
         p = dict(row)
         app_keywords = _json(p.get("application_keywords_json"), [])
         canonical_apps = {
@@ -183,15 +182,10 @@ def _category_hypotheses(products: list[dict], applications: list[str]) -> list[
     return categories
 
 
-def _official_pages(conn, candidate: dict) -> list[dict]:
+def _official_pages(conn, candidate: dict, *, repository=None) -> list[dict]:
     pages = []
-    for row in conn.execute(
-        """SELECT source_url,source_title,raw_text,confidence,observed_at,created_at
-           FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type='website_page'
-           ORDER BY created_at,id""",
-        (candidate["id"],),
-    ):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for row in repo.rows("official_pages",candidate["id"]):
         d = dict(row)
         if _is_official_url(candidate, d.get("source_url")):
             pages.append({
@@ -204,13 +198,14 @@ def _official_pages(conn, candidate: dict) -> list[dict]:
     return pages
 
 
-def _research_official(candidate: dict, conn, *, researcher=None) -> tuple[list[dict], list[dict]]:
-    pages = _official_pages(conn, candidate)
+def _research_official(candidate: dict, conn, *, researcher=None, repository=None) -> tuple[list[dict], list[dict]]:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    pages = _official_pages(conn, candidate,repository=repo)
     errors = []
     if not candidate.get("website"):
         return pages, errors
     research = researcher or PWR.research_website
-    products = [dict(r) for r in conn.execute("SELECT * FROM discovery_products WHERE is_active=1")]
+    products = [dict(r) for r in repo.rows("research_products")]
     try:
         result = research(candidate["website"], products, max_pages=5)
     except TypeError:
@@ -280,13 +275,13 @@ def _search_trade_hints(candidate: dict, *, searcher=None) -> tuple[list[dict], 
     return hints[:8], errors
 
 
-def _app_profile(conn, candidate: dict, pages: list[dict]) -> dict:
+def _app_profile(conn, candidate: dict, pages: list[dict], *, repository=None) -> dict:
     combined = "\n".join(str(p.get("text") or "") for p in pages)
     base = classify_application_text(combined)
     resins = base["resins"]
     applications = base["applications"]
     products = _candidate_products(
-        conn, resins=resins, applications=applications, buyer_fit=str(candidate.get("buyer_fit") or "")
+        conn, resins=resins, applications=applications, buyer_fit=str(candidate.get("buyer_fit") or ""),repository=repository
     )
     categories = _category_hypotheses(products, applications)
     strength = base["strength"]
@@ -332,23 +327,18 @@ def _parse_date(raw: str | None):
     return None
 
 
-def _purchase_profile(conn, candidate: dict, app: dict, search_hints: list[dict]) -> dict:
+def _purchase_profile(conn, candidate: dict, app: dict, search_hints: list[dict], *, repository=None) -> dict:
     import prospect_multisource_v3 as MS
     items = []
     seen_shipments=set()
     today = datetime.date.today()
-    for row in conn.execute(
-        """SELECT evidence_type,source_url,source_title,raw_text,confidence,metadata_json,observed_at,created_at
-           FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type IN ('importyeti_trade','manual_trade_public')
-           ORDER BY created_at,id""",
-        (candidate["id"],),
-    ):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for row in repo.rows("purchase_trade",candidate["id"]):
         ev = dict(row)
         meta = _json(ev.get("metadata_json"), {})
         relation = PTE.normalize_relation(meta.get("relation"))
         description = str(meta.get("product_description") or "")
-        v=MS.validated_trade(conn,candidate,ev,today=today)
+        v=MS.validated_trade_from_products(candidate,ev,repo.active_products,today=today)
         specificity, product_code, category=v["specificity"],v["product_code"],v["category"]
         shipment_date=v["shipment_date"]
         dt=_parse_date(shipment_date)
@@ -442,13 +432,10 @@ def _purchase_profile(conn, candidate: dict, app: dict, search_hints: list[dict]
 
 
 def _insert_signal(conn, candidate_id: str, evidence_type: str, source_url: str, title: str,
-                   raw_text: str, confidence: float, metadata: dict, provenance: str):
-    eid = IdGen(conn, "prospect_evidence", "PEV").next()
-    conn.execute(
-        """INSERT INTO prospect_evidence(
-             id,candidate_id,product_code,evidence_type,source_url,source_title,raw_text,
-             confidence,metadata_json,provenance,observed_at,created_at
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   raw_text: str, confidence: float, metadata: dict, provenance: str, *, repository=None,next_id=None):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    eid = next_id() if next_id else IdGen(conn, "prospect_evidence", "PEV").next()
+    repo.insert_signal(
         (
             eid, candidate_id, None, evidence_type, source_url or "https://local.invalid/hq03",
             title, raw_text, confidence, json.dumps(metadata, ensure_ascii=False),
@@ -458,12 +445,11 @@ def _insert_signal(conn, candidate_id: str, evidence_type: str, source_url: str,
     return eid
 
 
-def persist_profile(conn, candidate: dict, app: dict, purchase: dict) -> dict:
-    conn.execute(
-        """DELETE FROM prospect_evidence
-           WHERE candidate_id=? AND provenance IN ('hq03:application:v1','hq03:purchase:v1')""",
-        (candidate["id"],),
-    )
+def persist_profile(conn, candidate: dict, app: dict, purchase: dict, *, repository=None,next_id=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    if repo.index and next_id is None:
+        raise ValueError("PostgreSQL signal ID allocator required")
+    repo.clear_profile(candidate["id"])
     app_url = (app.get("official_excerpts") or [{}])[0].get("source_url") or candidate.get("website") or "https://local.invalid/hq03"
     app_id = _insert_signal(
         conn, candidate["id"], "application_signal", app_url, "HQ-03 Application Evidence",
@@ -473,7 +459,7 @@ def persist_profile(conn, candidate: dict, app: dict, purchase: dict) -> dict:
              f"候选类别 {', '.join(app.get('category_hypotheses') or []) or '无'}"]
         ),
         0.85 if app.get("strength") == "strong" else 0.65,
-        app, "hq03:application:v1",
+        app, "hq03:application:v1",repository=repo,next_id=next_id,
     )
     strongest = purchase.get("strongest") or {}
     purchase_url = strongest.get("source_url") or app_url
@@ -481,12 +467,12 @@ def persist_profile(conn, candidate: dict, app: dict, purchase: dict) -> dict:
         conn, candidate["id"], "purchase_signal", purchase_url, "HQ-03 Purchase Evidence",
         f"{purchase.get('level','P0')} · {strongest.get('reason') or '尚无公开采购/进口证据'}",
         0.9 if purchase.get("level") in {"P2", "P3"} else 0.7 if purchase.get("level") == "P1" else 0.35,
-        purchase, "hq03:purchase:v1",
+        purchase, "hq03:purchase:v1",repository=repo,next_id=next_id,
     )
     return {"application_signal_id": app_id, "purchase_signal_id": purchase_id}
 
 
-def read_profile(conn, candidate_id: str) -> dict:
+def read_profile(conn, candidate_id: str, *, repository=None) -> dict:
     out = {
         "version": VERSION,
         "candidate_id": candidate_id,
@@ -495,14 +481,8 @@ def read_profile(conn, candidate_id: str) -> dict:
         "candidate_products": [],
         "needs_evidence": True,
     }
-    for row in conn.execute(
-        """SELECT evidence_type,metadata_json,observed_at,created_at
-           FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type IN ('application_signal','purchase_signal')
-             AND provenance IN ('hq03:application:v1','hq03:purchase:v1')
-           ORDER BY created_at DESC,id DESC""",
-        (candidate_id,),
-    ):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for row in repo.rows("profiles",candidate_id):
         d = dict(row)
         meta = _json(d.get("metadata_json"), {})
         if d["evidence_type"] == "application_signal" and out["application"] is None:
@@ -522,13 +502,10 @@ def read_profile(conn, candidate_id: str) -> dict:
     return out
 
 
-def _contact_score(conn, candidate: dict) -> int:
+def _contact_score(conn, candidate: dict, *, repository=None) -> int:
     best = 0
-    for row in conn.execute(
-        """SELECT role_type,is_gateway,email,phone,whatsapp,linkedin,verification_status
-           FROM prospect_contacts WHERE candidate_id=? AND verification_status IN ('accepted','verified')""",
-        (candidate["id"],),
-    ):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for row in repo.contacts(candidate["id"]):
         r = dict(row)
         role = str(r.get("role_type") or "")
         pts = 10 if role in {"procurement", "supply_chain"} else 8 if role in {"rd", "technical"} else 6 if role == "management" else 4 if r.get("is_gateway") else 2
@@ -538,12 +515,12 @@ def _contact_score(conn, candidate: dict) -> int:
     return min(best, 10)
 
 
-def _company_score(conn, candidate: dict, app: dict | None = None) -> int:
+def _company_score(conn, candidate: dict, app: dict | None = None, *, repository=None) -> int:
     app = app or {}
     score = 0
     if candidate.get("website"):
         score += 4
-    official = _official_pages(conn, candidate)
+    official = _official_pages(conn, candidate,repository=repository)
     official_count = max(len(official), int(app.get("official_page_count") or 0))
     if official_count:
         # Website + consistent official application/product pages establish the
@@ -560,28 +537,26 @@ def _company_score(conn, candidate: dict, app: dict | None = None) -> int:
     return min(score, 10)
 
 
-def _timing_score(conn, candidate: dict, purchase: dict) -> int:
+def _timing_score(conn, candidate: dict, purchase: dict, *, repository=None) -> int:
     strongest = purchase.get("strongest") or {}
     if strongest.get("recent_12m") and strongest.get("source_type") in PTE.TRADE_TYPES:
         return 5
     # Current exhibition participation is a weak priority signal only.
     current_year = str(datetime.date.today().year)
-    for row in conn.execute(
-        """SELECT raw_text FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type='exhibition_directory'""",
-        (candidate["id"],),
-    ):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    for row in repo.rows("exhibition",candidate["id"]):
         if current_year in str(row["raw_text"] or ""):
             return 1
     return 0
 
 
-def calculate_v3(conn, candidate_id: str, profile: dict | None = None) -> dict:
-    row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (candidate_id,)).fetchone()
+def calculate_v3(conn, candidate_id: str, profile: dict | None = None, *, repository=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
     c = dict(row)
-    profile = profile or read_profile(conn, candidate_id)
+    profile = profile or read_profile(conn, candidate_id,repository=repo)
     app = profile.get("application") or {}
     purchase = profile.get("purchase") or {}
     reasons = []
@@ -600,9 +575,7 @@ def calculate_v3(conn, candidate_id: str, profile: dict | None = None) -> dict:
         reasons.append(f"Purchase {purchase.get('level') or 'P0'} +{purchase_score}")
         signals.append("purchase:" + str(purchase.get("level") or "P0"))
 
-    matches = [dict(r) for r in conn.execute(
-        "SELECT match_type,match_score FROM prospect_product_matches WHERE candidate_id=?", (candidate_id,)
-    )]
+    matches = [dict(r) for r in repo.matches(candidate_id)]
     if any(m.get("match_type") == "strong" for m in matches):
         product_app = 20
         signals.append("product_application:exact")
@@ -623,9 +596,9 @@ def calculate_v3(conn, candidate_id: str, profile: dict | None = None) -> dict:
     if product_app:
         reasons.append(f"Product/Application +{product_app}")
 
-    contact = _contact_score(conn, c)
-    company = _company_score(conn, c, app)
-    timing = _timing_score(conn, c, purchase)
+    contact = _contact_score(conn, c,repository=repo)
+    company = _company_score(conn, c, app,repository=repo)
+    timing = _timing_score(conn, c, purchase,repository=repo)
     if contact:
         reasons.append(f"Contactability +{contact}")
     if company:
@@ -646,7 +619,7 @@ def calculate_v3(conn, candidate_id: str, profile: dict | None = None) -> dict:
         hard_cap = min(hard_cap or 29, 29)
     if not strong_core:
         hard_cap = min(hard_cap or 49, 49)
-    official_exists = bool(_official_pages(conn, c)) or int(app.get("official_page_count") or 0) > 0
+    official_exists = bool(_official_pages(conn, c,repository=repo)) or int(app.get("official_page_count") or 0) > 0
     trade_strong = str(purchase.get("level") or "P0") in {"P2", "P3"}
     if not official_exists and not trade_strong:
         hard_cap = min(hard_cap or 49, 49)
@@ -677,37 +650,19 @@ def calculate_v3(conn, candidate_id: str, profile: dict | None = None) -> dict:
     }
 
 
-def persist_v3(conn, score: dict) -> dict:
-    conn.execute(
-        """INSERT INTO prospect_quality_scores(
-             candidate_id,score_version,icp_score,purchase_score,product_application_score,
-             contactability_score,company_quality_score,timing_score,total_score,grade,hard_cap,
-             reason_json,signal_json,calculated_at
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(candidate_id) DO UPDATE SET
-             score_version=excluded.score_version,icp_score=excluded.icp_score,
-             purchase_score=excluded.purchase_score,product_application_score=excluded.product_application_score,
-             contactability_score=excluded.contactability_score,company_quality_score=excluded.company_quality_score,
-             timing_score=excluded.timing_score,total_score=excluded.total_score,grade=excluded.grade,
-             hard_cap=excluded.hard_cap,reason_json=excluded.reason_json,signal_json=excluded.signal_json,
-             calculated_at=excluded.calculated_at""",
-        (
-            score["candidate_id"], score["score_version"], score["icp_score"], score["purchase_score"],
-            score["product_application_score"], score["contactability_score"],
-            score["company_quality_score"], score["timing_score"], score["total_score"], score["grade"],
-            score["hard_cap"], json.dumps(score["reason"], ensure_ascii=False),
-            json.dumps(score["signals"], ensure_ascii=False), score["calculated_at"],
-        ),
-    )
+def persist_v3(conn, score: dict, *, repository=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    repo.save_v3(score)
     return score
 
 
-def get_v3(conn, candidate_id: str, *, recalculate_if_missing: bool = False):
-    row = conn.execute("SELECT * FROM prospect_quality_scores WHERE candidate_id=?", (candidate_id,)).fetchone()
+def get_v3(conn, candidate_id: str, *, recalculate_if_missing: bool = False, repository=None):
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    row = repo.row("quality_score",candidate_id)
     if not row:
         if not recalculate_if_missing:
             return None
-        return persist_v3(conn, calculate_v3(conn, candidate_id))
+        return persist_v3(conn, calculate_v3(conn, candidate_id,repository=repo),repository=repo)
     d = dict(row)
     d["reason"] = _json(d.pop("reason_json"), [])
     d["signals"] = _json(d.pop("signal_json"), [])
@@ -717,12 +672,11 @@ def get_v3(conn, candidate_id: str, *, recalculate_if_missing: bool = False):
     return d
 
 
-def persist_purchase_only(conn, candidate: dict, app: dict, purchase: dict) -> str:
-    conn.execute(
-        """DELETE FROM prospect_evidence
-           WHERE candidate_id=? AND provenance='hq03:purchase:v1'""",
-        (candidate["id"],),
-    )
+def persist_purchase_only(conn, candidate: dict, app: dict, purchase: dict, *, repository=None,next_id=None) -> str:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    if repo.index and next_id is None:
+        raise ValueError("PostgreSQL signal ID allocator required")
+    repo.clear_profile(candidate["id"],purchase_only=True)
     strongest = purchase.get("strongest") or {}
     fallback_url = (app.get("official_excerpts") or [{}])[0].get("source_url") or candidate.get("website") or "https://local.invalid/hq03"
     purchase_url = strongest.get("source_url") or fallback_url
@@ -730,16 +684,19 @@ def persist_purchase_only(conn, candidate: dict, app: dict, purchase: dict) -> s
         conn, candidate["id"], "purchase_signal", purchase_url, "HQ-03 Purchase Evidence",
         f"{purchase.get('level','P0')} · {strongest.get('reason') or '尚无公开采购/进口证据'}",
         0.9 if purchase.get("level") in {"P2", "P3"} else 0.7 if purchase.get("level") == "P1" else 0.35,
-        purchase, "hq03:purchase:v1",
+        purchase, "hq03:purchase:v1",repository=repo,next_id=next_id,
     )
 
 
-def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
-    row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (candidate_id,)).fetchone()
+def research_trade_only(conn, candidate_id: str, *, searcher=None,repository=None,next_id=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    if repo.conn is not conn or (repo.index and next_id is None):
+        raise ValueError("Research repository and ID allocator required")
+    row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
     candidate = dict(row)
-    profile = read_profile(conn, candidate_id)
+    profile = read_profile(conn, candidate_id,repository=repo)
     app = profile.get("application") or {}
     if not app or app.get("strength") not in {"strong", "moderate"}:
         return {
@@ -748,7 +705,7 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
             "candidate_id": candidate_id,
             "reason": "application_evidence_required",
             "profile": profile,
-            "v3_score": get_v3(conn, candidate_id, recalculate_if_missing=False),
+            "v3_score": get_v3(conn, candidate_id, recalculate_if_missing=False,repository=repo),
             "research": {"search_hint_count": 0, "search_errors": []},
         }
     before = {
@@ -757,15 +714,12 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
         "crm_customer_id": candidate.get("crm_customer_id"),
     }
     search_hints, search_errors = _search_trade_hints(candidate, searcher=searcher)
-    purchase = _purchase_profile(conn, candidate, app, search_hints)
-    purchase_id = persist_purchase_only(conn, candidate, app, purchase)
-    profile = read_profile(conn, candidate_id)
-    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile))
-    conn.commit()
-    after = dict(conn.execute(
-        "SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?",
-        (candidate_id,),
-    ).fetchone())
+    purchase = _purchase_profile(conn, candidate, app, search_hints,repository=repo)
+    purchase_id = persist_purchase_only(conn, candidate, app, purchase,repository=repo,next_id=next_id)
+    profile = read_profile(conn, candidate_id,repository=repo)
+    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile,repository=repo),repository=repo)
+    if not repo.index:conn.commit()
+    after = dict(repo.row("research_state",candidate_id))
     return {
         "ok": True,
         "status": "completed",
@@ -785,8 +739,11 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None) -> dict:
     }
 
 
-def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=None) -> dict:
-    row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (candidate_id,)).fetchone()
+def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=None,repository=None,next_id=None) -> dict:
+    repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
+    if repo.conn is not conn or (repo.index and next_id is None):
+        raise ValueError("Research repository and ID allocator required")
+    row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
     candidate = dict(row)
@@ -796,18 +753,16 @@ def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=Non
         "crm_customer_id": candidate.get("crm_customer_id"),
     }
 
-    pages, website_errors = _research_official(candidate, conn, researcher=researcher)
-    app = _app_profile(conn, candidate, pages)
+    pages, website_errors = _research_official(candidate, conn, researcher=researcher,repository=repo)
+    app = _app_profile(conn, candidate, pages,repository=repo)
     search_hints, search_errors = _search_trade_hints(candidate, searcher=searcher)
-    purchase = _purchase_profile(conn, candidate, app, search_hints)
-    ids = persist_profile(conn, candidate, app, purchase)
-    profile = read_profile(conn, candidate_id)
-    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile))
-    conn.commit()
+    purchase = _purchase_profile(conn, candidate, app, search_hints,repository=repo)
+    ids = persist_profile(conn, candidate, app, purchase,repository=repo,next_id=next_id)
+    profile = read_profile(conn, candidate_id,repository=repo)
+    v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile,repository=repo),repository=repo)
+    if not repo.index:conn.commit()
 
-    after_row = dict(conn.execute(
-        "SELECT discovery_status,total_score,crm_customer_id FROM prospect_candidates WHERE id=?", (candidate_id,)
-    ).fetchone())
+    after_row = dict(repo.row("research_state",candidate_id))
     safety = {
         "v2_unchanged": int(after_row.get("total_score") or 0) == int(before.get("total_score") or 0),
         "status_unchanged": after_row.get("discovery_status") == before.get("discovery_status"),

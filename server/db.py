@@ -44,7 +44,37 @@ def now_str() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def get_conn(db_path: str | None = None) -> sqlite3.Connection:
+def get_conn(db_path: str | None = None):
+    from database_engine_config import selected_engine
+    engine = selected_engine()
+    if engine == "postgresql":
+        if db_path is not None:
+            raise RuntimeError("Explicit SQLite path cannot be passed when CRM_DB_ENGINE=postgresql")
+        from database_runtime_factory import open_pg_connection
+        conn = open_pg_connection()
+        if not _running_test_process():
+            import luoke_business_context as _brand
+            if _brand.PUBLIC_BRAND == "lanjing":
+                try:
+                    _sig = conn.execute(
+                        "SELECT signature_text,signature_html FROM email_signature_settings "
+                        "WHERE company_id='LANJING'"
+                    ).fetchone()
+                    if conn.in_transaction:
+                        conn.rollback()
+                except DB_ACCESS.DBError as exc:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    if "does not exist" not in str(exc).lower() and "no such table" not in str(exc).lower():
+                        conn.close()
+                        raise
+                else:
+                    if _sig:
+                        _brand.EMAIL_SIGNATURE_TEXT = _sig["signature_text"]
+                        _brand.EMAIL_SIGNATURE_HTML = _sig["signature_html"]
+        return conn
+    from database_engine_config import require_legacy_sqlite
+    require_legacy_sqlite()
     path = db_path or DB_PATH
     _assert_safe_db_path(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -76,7 +106,45 @@ def get_conn(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
-def init_db(conn: sqlite3.Connection | None = None) -> None:
+def init_db(conn: sqlite3.Connection | None = None, *, _force_sqlite_reference: bool = False) -> None:
+    from database_engine_config import selected_engine
+    engine = "sqlite" if _force_sqlite_reference else selected_engine()
+    if engine == "postgresql":
+        if conn is not None and DB_ACCESS.db_dialect(conn) != "postgresql":
+            raise RuntimeError(
+                "SQLite connection is not yet enabled when CRM_DB_ENGINE=postgresql"
+            )
+        own = conn is None
+        if own:
+            conn = get_conn()
+        try:
+            schema = getattr(conn, "schema", "public") or "public"
+            from postgres_schema_installer import verify_installed_schema
+            counts = verify_installed_schema(conn, schema=schema)
+            if counts["ordinary_tables"] == 0:
+                if os.environ.get("CRM_PG_AUTO_INSTALL_SCHEMA") == "1":
+                    from postgres_schema_installer import install_schema
+                    with DB_ACCESS.begin_write(conn):
+                        install_schema(conn, schema=schema)
+                else:
+                    raise RuntimeError(
+                        f"PostgreSQL schema {schema!r} is not initialized"
+                    )
+            import multi_sales_identity as MULTI_SALES
+            from prospect_discovery_seed import seed_mvp_products, sync_catalog_products
+            from prospect_discovery_settings import seed_defaults
+            with DB_ACCESS.begin_write(conn):
+                MULTI_SALES.seed_bootstrap(conn)
+                seed_mvp_products(conn, now_str())
+                sync_catalog_products(conn, now_str())
+                seed_defaults(conn, now_str())
+            return
+        finally:
+            if own:
+                conn.close()
+    if not _force_sqlite_reference:
+        from database_engine_config import require_legacy_sqlite
+        require_legacy_sqlite()
     own = conn is None
     if own:
         conn = get_conn()
@@ -263,10 +331,18 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
         disc_map: dict[str, str | None] = {}
         work_map: dict[str, str | None] = {}
         for row in conn.execute(
-            """SELECT result_json FROM worker_orchestrator_steps
-               WHERE step_name='daily_acquisition'
-                 AND (instr(result_json,'discovery_run_id')>0 OR instr(result_json,'run_id')>0)
-               ORDER BY id DESC"""
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""SELECT result_json FROM worker_orchestrator_steps
+                   WHERE step_name='daily_acquisition'
+                     AND (instr(result_json,'discovery_run_id')>0 OR instr(result_json,'run_id')>0)
+                   ORDER BY id DESC""",
+                pg="""SELECT result_json FROM worker_orchestrator_steps
+                   WHERE step_name='daily_acquisition'
+                     AND (pg_catalog.strpos(COALESCE(result_json,''),'discovery_run_id')>0
+                          OR pg_catalog.strpos(COALESCE(result_json,''),'run_id')>0)
+                   ORDER BY id DESC""",
+            )
         ):
             try:
                 payload = _json.loads(row[0] or "{}")
@@ -327,21 +403,34 @@ class IdGen:
         self.prefix = prefix
         self.width = width
         self._used: set[str] = set()
-        row = DB_ACCESS.last_display_id(conn,table,prefix)
+        self._dialect = DB_ACCESS.db_dialect(conn)
         self.n = 0
-        if row:
-            try:
-                self.n = int(str(row[0]).split("-")[-1])
-            except (ValueError, IndexError):
-                self.n = 0
+        if self._dialect == "sqlite":
+            row = DB_ACCESS.last_display_id(conn, table, prefix)
+            if row:
+                try:
+                    self.n = int(str(row[0]).split("-")[-1])
+                except (ValueError, IndexError):
+                    self.n = 0
 
     def next(self) -> str:
+        if self._dialect == "postgresql":
+            from postgres_display_ids import allocate_id
+
+            while True:
+                cand = allocate_id(self.conn, self.table, self.prefix, width=self.width)
+                if cand in self._used:
+                    continue
+                if DB_ACCESS.display_id_exists(self.conn, self.table, cand):
+                    continue
+                self._used.add(cand)
+                return cand
         while True:
             self.n += 1
             cand = f"{self.prefix}-{self.n:0{self.width}d}"
             if cand in self._used:
                 continue
-            if DB_ACCESS.display_id_exists(self.conn,self.table,cand):
+            if DB_ACCESS.display_id_exists(self.conn, self.table, cand):
                 continue
             self._used.add(cand)
             return cand

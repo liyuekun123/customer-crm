@@ -158,7 +158,7 @@ def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
     rows=conn.execute("""SELECT c.id,c.name,c.country,c.region,c.domain,c.priority,
         c.status,c.excluded,c.exclude_reason,c.source_primary,c.owner_user_id,
         c.merged_into,c.updated_at,c.created_at,u.display_name AS owner_name """+source+
-        " ORDER BY "+DB_ACCESS.CUSTOMER_ORDERS[order]+",c.id LIMIT ? OFFSET ?",(*bind,safe_limit,min(total,max(0,int(offset))))).fetchall()
+        " ORDER BY "+DB_ACCESS.customer_order_sql(conn,order)+",c.id LIMIT ? OFFSET ?",(*bind,safe_limit,min(total,max(0,int(offset))))).fetchall()
     # Show real due work for one's OWN active customers. Company-wide browsing
     # must not expose another employee's assigned-task schedule or action.
     own_ids=[r["id"] for r in rows if r["owner_user_id"]==uid
@@ -169,7 +169,7 @@ def customers(conn:sqlite3.Connection,uid:str,*,q:str="",priority:str="",
         due_rows=conn.execute(
             """SELECT t.customer_id,MIN(t.due_date) AS next_due
                FROM tasks t WHERE t.customer_id IN ("""+slots+""")
-                 AND """+DB_ACCESS.VALID_TASK_DUE_DATE_SQL+"""
+                 AND """+DB_ACCESS.valid_task_due_date_sql(conn)+"""
                  AND (t.assigned_user_id=? OR t.assigned_user_id IS NULL)
                  AND """+WORKBENCH.HUMAN_ACTION_WHERE+
                  " GROUP BY t.customer_id",

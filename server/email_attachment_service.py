@@ -140,13 +140,13 @@ def _doc_identity(path: Path) -> tuple[str | None, str | None]:
     return (product.upper() or None), doc_type
 
 
-def _candidate_files(conn=None) -> list[dict[str, Any]]:
+def _candidate_files(conn=None,*,repository=None) -> list[dict[str, Any]]:
     paths: list[Path] = []
     if BRANDED_DIR.is_dir():
         paths.extend(sorted(x.resolve() for x in BRANDED_DIR.iterdir() if x.is_file()))
     if conn is not None:
         try:
-            for row in conn.execute("SELECT attachments FROM events WHERE IFNULL(attachments,'')<>''"):
+            for row in (repository.attachment_events() if repository is not None else conn.execute("SELECT attachments FROM events WHERE COALESCE(attachments,'')<>''")):
                 for raw in _loads(row[0]):
                     hit = _resolve(raw)
                     if hit:
@@ -166,7 +166,7 @@ def _candidate_files(conn=None) -> list[dict[str, Any]]:
     return out
 
 
-def detect_request(subject: str | None, body: str | None, *, conn=None) -> dict[str, Any]:
+def detect_request(subject: str | None, body: str | None, *, conn=None,repository=None) -> dict[str, Any]:
     subject_text = str(subject or "").strip()
     body_text = _current_message(str(body or ""))
     # A reply retains the old subject; it cannot promise this reply's files.
@@ -181,7 +181,7 @@ def detect_request(subject: str | None, body: str | None, *, conn=None) -> dict[
     requested = bool(context and doc_types)
     products: list[str] = []
     if requested:
-        for item in _candidate_files(conn):
+        for item in _candidate_files(conn,repository=repository):
             product = item["product"]
             if product in products:
                 continue
@@ -230,9 +230,9 @@ def _size_label(size: int | None) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
-def audit(row: Mapping[str, Any], *, conn=None) -> dict[str, Any]:
+def audit(row: Mapping[str, Any], *, conn=None,repository=None) -> dict[str, Any]:
     attachments = _loads(row.get("attachments_json") if row.get("attachments_json") is not None else row.get("attachments"))
-    request = detect_request(row.get("subject"), row.get("body_text"), conn=conn)
+    request = detect_request(row.get("subject"), row.get("body_text"), conn=conn,repository=repository)
     details = []
     attached_pairs: set[tuple[str, str]] = set()
     errors: list[str] = []
@@ -277,11 +277,11 @@ def audit(row: Mapping[str, Any], *, conn=None) -> dict[str, Any]:
     }
 
 
-def validation_errors(row: Mapping[str, Any], *, conn=None) -> list[str]:
+def validation_errors(row: Mapping[str, Any], *, conn=None,repository=None) -> list[str]:
     """Hard stop only for a physically missing referenced attachment.
 
     Filename-to-body matching is an editorial hint; it cannot independently
     deny owner approval or scheduled/immediate dispatch. Actual file bytes,
     employee ownership and immutable SMTP receipts are checked separately.
     """
-    return audit(row, conn=conn)["errors"]
+    return audit(row, conn=conn,repository=repository)["errors"]

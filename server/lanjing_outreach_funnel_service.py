@@ -143,7 +143,7 @@ def snapshot(conn, *, now=None, cohort_day=None, sample_limit=20):
         """SELECT t.stage,t.last_error,COUNT(*) AS n
              FROM crm_intake_trial_jobs t JOIN customers c ON c.id=t.customer_id
             WHERE t.outbox_id IS NULL AND t.updated_at<?
-              AND c.source_primary='Customer Intake' AND IFNULL(c.merged_into,'')=''
+              AND c.source_primary='Customer Intake' AND COALESCE(c.merged_into,'')=''
               AND t.stage NOT IN ('awaiting_approval','completed')
             GROUP BY t.stage,t.last_error""", (stale_cutoff,),
     ).fetchall()

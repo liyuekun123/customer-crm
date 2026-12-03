@@ -163,10 +163,13 @@ def _current_local(as_of: datetime.datetime | None, timezone: str) -> datetime.d
     return current.astimezone(zone)
 
 
-def _latest_signal_maps(conn) -> tuple[dict[str, dict], dict[str, dict]]:
+def _latest_signal_maps(conn, *, repository=None) -> tuple[dict[str, dict], dict[str, dict]]:
     app: dict[str, dict] = {}
     purchase: dict[str, dict] = {}
-    rows = conn.execute(
+    if repository is not None:
+        rows=repository.rows("latest_signals")
+    else:
+        rows = conn.execute(
         """SELECT candidate_id,evidence_type,metadata_json,created_at,observed_at
            FROM prospect_evidence
            WHERE (evidence_type='application_signal' AND provenance='hq03:application:v1')
@@ -187,7 +190,9 @@ def _latest_signal_maps(conn) -> tuple[dict[str, dict], dict[str, dict]]:
     return app, purchase
 
 
-def _verified_contact_set(conn) -> set[str]:
+def _verified_contact_set(conn, *, repository=None) -> set[str]:
+    if repository is not None:
+        return {str(r["candidate_id"]) for r in repository.rows("verified_contacts")}
     return {
         str(r["candidate_id"])
         for r in conn.execute(
@@ -195,8 +200,8 @@ def _verified_contact_set(conn) -> set[str]:
                FROM prospect_contacts
                WHERE verification_status IN ('accepted','verified')
                  AND (
-                   IFNULL(email,'')<>'' OR IFNULL(phone,'')<>''
-                   OR IFNULL(whatsapp,'')<>'' OR IFNULL(linkedin,'')<>''
+                   COALESCE(email,'')<>'' OR COALESCE(phone,'')<>''
+                   OR COALESCE(whatsapp,'')<>'' OR COALESCE(linkedin,'')<>''
                    OR COALESCE(is_gateway,0)=1
                  )"""
         )
@@ -210,8 +215,8 @@ def _verified_contact_activity(conn) -> dict[str, str]:
            FROM prospect_contacts
            WHERE verification_status IN ('accepted','verified')
              AND (
-               IFNULL(email,'')<>'' OR IFNULL(phone,'')<>''
-               OR IFNULL(whatsapp,'')<>'' OR IFNULL(linkedin,'')<>''
+               COALESCE(email,'')<>'' OR COALESCE(phone,'')<>''
+               OR COALESCE(whatsapp,'')<>'' OR COALESCE(linkedin,'')<>''
                OR COALESCE(is_gateway,0)=1
              )"""
     ):
@@ -221,7 +226,9 @@ def _verified_contact_activity(conn) -> dict[str, str]:
     return out
 
 
-def _specific_product_set(conn) -> set[str]:
+def _specific_product_set(conn, *, repository=None) -> set[str]:
+    if repository is not None:
+        return {str(r["candidate_id"]) for r in repository.rows("specific_products")}
     return {
         str(r["candidate_id"])
         for r in conn.execute(

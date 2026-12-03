@@ -57,8 +57,8 @@ def provider_efficiency(conn,uid,*,days=1):
                  "sample_truncated":False},
         "context_monitor":{"monitored_calls":0,"warning_counts":{}},
         "provider_receipts":{"by_status":{}}}
-    if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                            AND name='provider_call_audit'""").fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn,"provider_call_audit"):
         return result
     # The Provider audit is not tied to a CRM user. Never assign company-wide
     # or historical task charges based on today's customer owner alone.

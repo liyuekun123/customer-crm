@@ -59,9 +59,10 @@ class WebsiteInquirySyncError(RuntimeError):
 
 def _ensure_state(conn) -> dict[str, Any]:
     conn.execute(
-        """INSERT OR IGNORE INTO website_inquiry_sync_state
+        """INSERT INTO website_inquiry_sync_state
            (scope,last_remote_id,bootstrap_completed,last_sync_at,last_error,updated_at)
-           VALUES (?,0,0,NULL,NULL,?)""",
+           VALUES (?,0,0,NULL,NULL,?)
+           ON CONFLICT(scope) DO NOTHING""",
         (_SCOPE, now_str()),
     )
     return dict(

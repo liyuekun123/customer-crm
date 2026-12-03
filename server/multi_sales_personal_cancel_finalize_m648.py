@@ -82,7 +82,8 @@ def confirm_cancelled_in_synthetic_db(conn:sqlite3.Connection,uid:str,email_id:s
             raise CancelFinalizationError('Cancellation intent already changed')
         # Synthetic fixture may also contain M6-44's staging queue; ensure
         # it is not incorrectly left in pending state after the same commit.
-        has_stage=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_email_synthetic_queue'").fetchone()
+        import database_access as DB_ACCESS
+        has_stage=DB_ACCESS.table_exists(conn, 'personal_email_synthetic_queue')
         if has_stage:
             conn.execute("UPDATE personal_email_synthetic_queue SET status='cancelled',changed_at=? WHERE email_id=? AND status='scheduled'",
                          (stamp,email_id))

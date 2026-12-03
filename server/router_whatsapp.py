@@ -202,7 +202,7 @@ def list_whatsapp_approvals(request: Request = None):
                           (SELECT pt.id FROM tasks pt
                              WHERE pt.status='open'
                                AND pt.note LIKE '【系统高风险异常待处理】%'
-                               AND pt.note LIKE '%异常键：whatsapp:' || w.id || '%'
+                               AND pt.note LIKE ('%异常键：whatsapp:' || w.id || '%')
                              ORDER BY pt.created_at DESC,pt.id DESC LIMIT 1) p1_attention_task_id,
                           a.id reply_assist_id,a.event_id reply_context_event_id,a.status reply_assist_status,
                           a.summary reply_assist_summary,a.suggested_next_step reply_assist_next_step,

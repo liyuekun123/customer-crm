@@ -23,14 +23,14 @@ class CardApplicationIn(BaseModel):
     contact_id:str=Field(min_length=5,max_length=40)
     manual_message:str=Field(min_length=20,max_length=1450)
 
-def confirmed(conn,customer_id,code=None):
+def confirmed(conn,customer_id,code=None,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Card evidence repository connection mismatch")
     try:
-        rows=conn.execute(
-            """SELECT * FROM crm_card_application_evidence
-               WHERE customer_id=? AND source_kind=? AND source_status='owner_confirmed_card_notes'
-               ORDER BY confirmed_at DESC""",(customer_id,SOURCE_KIND)).fetchall()
+        rows=repo.rows("intake_progress_card",customer_id,SOURCE_KIND)
     except Exception as exc:
-        if "no such table" in str(exc).lower(): return []
+        if not repo.index and "no such table" in str(exc).lower(): return []
         raise
     items=[dict(r) for r in rows]
     return [x for x in items if x["product_code"]==code.upper()] if code else items

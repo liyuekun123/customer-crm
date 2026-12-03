@@ -231,7 +231,7 @@ def _crm_customer_mentions(conn, text: str) -> list[str]:
     for row in conn.execute(
         """SELECT id,name FROM customers
            WHERE excluded=0 AND merged_into IS NULL
-             AND trim(ifnull(name,''))<>''
+             AND trim(COALESCE(name,''))<>''
            ORDER BY length(name) DESC,id"""
     ).fetchall():
         name = str(row["name"] or "").strip()
@@ -786,7 +786,7 @@ def known_inbound_phones(conn, *, limit: int = 30) -> list[str]:
         """WITH known AS (
              SELECT phone_e164 phone,MAX(COALESCE(updated_at,created_at,'')) touched
              FROM whatsapp_outbox
-             WHERE TRIM(IFNULL(phone_e164,''))<>''
+             WHERE TRIM(COALESCE(phone_e164,''))<>''
                AND status IN (
                  'scheduled','sending','awaiting_confirmation','sent','failed'
                )
@@ -794,7 +794,7 @@ def known_inbound_phones(conn, *, limit: int = 30) -> list[str]:
              UNION ALL
              SELECT phone_e164 phone,MAX(COALESCE(updated_at,created_at,'')) touched
              FROM whatsapp_inbound
-             WHERE TRIM(IFNULL(phone_e164,''))<>''
+             WHERE TRIM(COALESCE(phone_e164,''))<>''
                AND match_status IN (
                  'matched','imported','unmatched','ambiguous'
                )

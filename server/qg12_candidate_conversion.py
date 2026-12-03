@@ -125,9 +125,8 @@ def _candidates(conn):
 
 
 def _present(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='qg12_contact_attestations' AND type='table'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"qg12_contact_attestations")
 
 
 def run_once(*,limit=MAX_PER_CYCLE):
@@ -135,7 +134,8 @@ def run_once(*,limit=MAX_PER_CYCLE):
     conn=get_conn()
     completed=[]
     try:
-        conn.execute(DDL)
+        if not _present(conn):
+            conn.execute(DDL)
         stamp=now_str()
         used=conn.execute(
             "SELECT COUNT(*) FROM qg12_contact_attestations WHERE checked_at>=?",

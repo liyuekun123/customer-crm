@@ -41,11 +41,11 @@ def status(*,root:Path=ROOT):
     except OSError:return 'hold'
     if os.environ.get('CRM_TEST_MODE')=='1':return 'hold'
     if not STOP.old_services_remain_disabled():return 'hold'
+    import database_access as DB_ACCESS
     db=root/'server/data/lanjing_crm.db'
     if not PINS.verify(db,root/'runtime'):return 'hold'
     try:
-        with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',
-                                    uri=True,timeout=5)) as conn:
+        with closing(DB_ACCESS.open_readonly(db.resolve(),timeout=5,rows=True)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute('PRAGMA query_only=ON')
             rows=conn.execute('''SELECT c.id,c.address_normalized,b.user_id,
@@ -110,7 +110,7 @@ def status(*,root:Path=ROOT):
                 or info.get('unified_scheduler_running') is not True):
             return 'hold'
         return 'ready'
-    except (sqlite3.Error,httpx.HTTPError,ValueError,TypeError,OSError,
+    except (sqlite3.Error,DB_ACCESS.DBError,httpx.HTTPError,ValueError,TypeError,OSError,
             QUEUE.QueueRefused,HUB.MailHubRegistryError,
             RUNTIME.RuntimeIsolationError):
         return 'hold'

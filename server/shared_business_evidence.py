@@ -75,11 +75,11 @@ class Headings(HTMLParser):
         if tag==self.active:
             self.values.append(" ".join(" ".join(self.parts).split()));self.active=None
 
-def sources(conn,country):
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_source_registry'").fetchone():return []
-    return [dict(r) for r in conn.execute("""SELECT id,source_type,source_name,entry_url,country,provider_type
-        FROM discovery_source_registry WHERE is_enabled=1 AND is_public=1 AND source_only=1
-        ORDER BY priority,id""") if r["source_type"] in SOURCE_TYPES and country_key(r["country"])==country_key(country)]
+def sources(conn,country,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo._lookup("shared_source_table",*()).fetchone():return []
+    return [dict(r) for r in repo._lookup("shared_source_rows",*()) if r["source_type"] in SOURCE_TYPES and country_key(r["country"])==country_key(country)]
 
 def profile_source(url,allowed,domain,country=None):
     try:p=T.validated_url(url)
@@ -137,10 +137,10 @@ def inspect_profile(customer,url,html,source):
             "operations":matches,"observed_at":now_str(),"verification":"fetched_original_scoped_profile",
             "purchase_proven":False,"contact_proven":False}
 
-def assess(conn,customer,rows):
+def assess(conn,customer,rows,*,repository=None):
     """Revalidate stored evidence on read, including active trust registry and
     exact current identity. Conflicting category/identity never auto-promotes."""
-    allowed=sources(conn,customer.get("country"))
+    allowed=sources(conn,customer.get("country"),repository=repository)
     accepted=[];cats={}
     for x in rows:
         if not isinstance(x,dict) or x.get("verification")!="fetched_original_scoped_profile":continue
@@ -175,18 +175,26 @@ def assess(conn,customer,rows):
             "reason":"independent_business_category_corroborated" if corroborated and target else "independent_domain_candidate" if candidate_domain else "independent_evidence_incomplete",
             "purchase_proven":False,"contact_proven":False}
 
-def stored(conn,customer):
+def stored(conn,customer,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     if not enabled() or not customer.get("country"):
         return {"ready":False,"sources":[],"categories":[],"reason":"independent_evidence_not_available"}
-    row=conn.execute("""SELECT evidence_json FROM change_log WHERE entity='customers' AND entity_id=? AND actor=? AND field=?
-        ORDER BY id DESC LIMIT 1""",(customer["id"],ACTOR,FIELD)).fetchone()
+    row=repo._lookup("shared_stored",*(customer["id"],ACTOR,FIELD)).fetchone()
     if not row:return {"ready":False,"sources":[],"categories":[],"reason":"independent_evidence_not_available"}
-    return assess(conn,customer,obj(row[0]).get("sources") or [])
+    return assess(conn,customer,obj(row[0]).get("sources") or [],repository=repo)
 
-def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
+def original_search_queries(customer,allowed):
+    name=str(customer["name"])[:160].replace('"',"")
+    country=str(allowed[0]["country"] if allowed else next((x for x in country_terms(customer["country"]) if x.isascii()),customer["country"]))[:80].replace('"',"")
+    return [f'"{name}" "{country}" member exhibitor company profile',f'"{name}" "{T.host(customer.get("domain") or "") or country}" manufacturer']
+
+
+def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=(),repository=None):
     """Bounded public source discovery. Existing registered trust is required;
     unknown search hosts remain hints, never promoted by the search result."""
-    allowed=sources(conn,customer.get("country"))
+    if repository is not None and (repository.conn is not conn or searcher is None or fetcher is None):raise ValueError('Explicit isolated shared research transport required')
+    allowed=sources(conn,customer.get("country"),repository=repository)
     if not customer.get("country"):
         return {"ready":False,"sources":[],"categories":[],"reason":"no_registered_source_or_identity","search_calls":0,"fetch_calls":0}
     from prospect_web_search import search
@@ -200,14 +208,12 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
                 return bool((target and h==target) or (cname and len(cname)>=5 and cname in label))
             return search(q,limit,relevance=match)
     fetcher=fetcher or T.fetch
-    saved=stored(conn,customer)
+    saved=stored(conn,customer,repository=repository)
     if saved["ready"]:
         return {**saved,"search_calls":0,"fetch_calls":0,"attempts":[],"reused_source_count":len(saved["sources"]),"new_source_count":0}
     urls=list(dict.fromkeys(extra_urls))
     calls=0
-    name=str(customer["name"])[:160].replace('"',"")
-    country=str(allowed[0]["country"] if allowed else next((x for x in country_terms(customer["country"]) if x.isascii()),customer["country"]))[:80].replace('"',"")
-    for q in [f'"{name}" "{country}" member exhibitor company profile',f'"{name}" "{T.host(customer.get("domain") or "") or country}" manufacturer']:
+    for q in original_search_queries(customer,allowed):
         calls+=1
         try:urls += [x.get("url") for x in searcher(q,limit=8) if isinstance(x,dict) and isinstance(x.get("url"),str)]
         except Exception:continue
@@ -249,8 +255,8 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
                 unreviewed.append({"source_url":url,"source_name":source["source_name"],"company_name":proof["company_name"],"domain":proof["domain"],"country":proof["country"],"heading":proof["heading"],"original_text":proof["original_text"][:3000],"content_sha256":proof["content_sha256"],"operations":proof["operations"],"observed_at":proof["observed_at"],"verification":"publisher_review_required"})
         except Exception as exc:
             attempts.append({"url":url,"status":"fetch_failed","reason":T.error_class(exc),"publisher_review_required":bool(rank)})
-        if (a:=assess(conn,customer,rows))["ready"] or a.get("domain_candidate"):break
-    result=assess(conn,customer,rows)
+        if (a:=assess(conn,customer,rows,repository=repository))["ready"] or a.get("domain_candidate"):break
+    result=assess(conn,customer,rows,repository=repository)
     result["publisher_review_candidates"]=unreviewed
     if not result["ready"] and unreviewed:result["reason"]="publisher_review_required"
     reused=len({x["source_url"] for x in previous}&{x["source_url"] for x in result["sources"]})
@@ -258,22 +264,22 @@ def collect(conn,customer,*,searcher=None,fetcher=None,extra_urls=()):
                   reused_source_count=reused,new_source_count=len(result["sources"])-reused)
     return result
 
-def adopt_domain(conn,customer,result):
+def adopt_domain(conn,customer,result,*,repository=None):
     """Only a normal Intake worker, with two original corroborating profiles.
     Existing company/domain collisions remain a human identity question.
     No first-party claim, no country/timezone invention."""
     import customer_intake as I
-    checked=assess(conn,customer,result.get("sources",[]))
+    checked=assess(conn,customer,result.get("sources",[]),repository=repository)
     domain=checked.get("domain_candidate")
     if customer.get("domain") or not domain or not checked.get("categories"):return False
-    if conn.execute("SELECT 1 FROM customers WHERE id<>? AND IFNULL(merged_into,'')='' AND (lower(trim(domain))=? OR (IFNULL(norm_name,'')<>'' AND norm_name=(SELECT norm_name FROM customers WHERE id=?))) LIMIT 1",(customer["id"],domain,customer["id"])).fetchone():return False
-    changed=conn.execute("""UPDATE customers SET domain=?,updated_at=? WHERE id=? AND trim(IFNULL(domain,''))=''
+    if (repository.shared_collision(customer["id"],domain) if repository else conn.execute("SELECT 1 FROM customers WHERE id<>? AND COALESCE(merged_into,'')='' AND (lower(trim(domain))=? OR (COALESCE(norm_name,'')<>'' AND norm_name=(SELECT norm_name FROM customers WHERE id=?))) LIMIT 1",(customer["id"],domain,customer["id"])).fetchone()):return False
+    changed=repository.adopt_shared_domain(customer,domain,now_str()) if repository else conn.execute("""UPDATE customers SET domain=?,updated_at=? WHERE id=? AND trim(COALESCE(domain,''))=''
         AND country=? AND name=? AND source_primary='Customer Intake' AND excluded=1 AND status='待背调'
-        AND exclude_reason=? AND IFNULL(merged_into,'')=''""",(domain,now_str(),customer["id"],customer["country"],customer["name"],I.HOLD)).rowcount
-    if changed:SV.log_change(conn,"customers",customer["id"],"domain",None,domain,reason="two independent fetched company profiles corroborate exact domain; not first-party verification",actor=ACTOR,evidence={"sources":[x["source_url"] for x in checked["sources"]],"domain_evidence_kind":"independent_original_profiles"})
+        AND exclude_reason=? AND COALESCE(merged_into,'')=''""",(domain,now_str(),customer["id"],customer["country"],customer["name"],I.HOLD)).rowcount
+    if changed:SV.log_change(conn,"customers",customer["id"],"domain",None,domain,reason="two independent fetched company profiles corroborate exact domain; not first-party verification",actor=ACTOR,evidence={"sources":[x["source_url"] for x in checked["sources"]],"domain_evidence_kind":"independent_original_profiles"},write_row=repository.audit_row if repository else None)
     return bool(changed)
 
-def record(conn,customer,result):
+def record(conn,customer,result,*,repository=None):
     # Source payload remains separate from official pages. No fake website
     # proof, no contact persistence, no approval changes.
     stamp=now_str()
@@ -282,53 +288,55 @@ def record(conn,customer,result):
            "attempts":result.get("attempts",[])[:MAX_PROFILES],"ready":bool(result.get("ready")),"reason":result.get("reason"),
            "reused_source_count":int(result.get("reused_source_count") or 0),"new_source_count":int(result.get("new_source_count") or 0),
            "publisher_review_candidates":result.get("publisher_review_candidates",[])[:2]}
-    SV.log_change(conn,"customers",customer["id"],FIELD,None,stamp+":"+str(result.get("reason")),reason="fetched public independent originals; not purchase/mailbox proof",actor=ACTOR,evidence=proof)
+    SV.log_change(conn,"customers",customer["id"],FIELD,None,stamp+":"+str(result.get("reason")),reason="fetched public independent originals; not purchase/mailbox proof",actor=ACTOR,evidence=proof,write_row=repository.audit_row if repository else None)
 
-def queue_intake(conn,*,limit=3,now=None):
+def queue_intake(conn,*,limit=3,now=None,repository=None):
     """At most three terminal gaps per normal Intake cycle. Audit one attempt
     per version/job. No reset of prior attempts or silent replacement of proof.
     Existing ready jobs and country/category-only recovery keep their lanes."""
+    if repository is not None and repository.conn is not conn:raise ValueError('Intake shared queue connection mismatch')
     if not enabled():return []
     import customer_intake as I
     now=now or now_str()
-    waiting=conn.execute("SELECT count(*) FROM crm_intake_research_jobs WHERE status IN ('retry','running') AND last_error=?",(QUEUED,)).fetchone()[0]
+    waiting=repository.shared_waiting(QUEUED) if repository else conn.execute("SELECT count(*) FROM crm_intake_research_jobs WHERE status IN ('retry','running') AND last_error=?",(QUEUED,)).fetchone()[0]
     limit=min(limit,max(0,6-waiting))
     if not limit:return []
-    rows=conn.execute("""SELECT r.id,r.customer_id,r.last_error,r.status,c.domain,c.country
+    rows=repository.shared_queue_rows(I.HOLD,ACTOR,limit*8) if repository else conn.execute("""SELECT r.id,r.customer_id,r.last_error,r.status,c.domain,c.country
         FROM crm_intake_research_jobs r JOIN customers c ON c.id=r.customer_id
         JOIN crm_intake_trial_jobs j ON j.customer_id=c.id
         WHERE c.source_primary='Customer Intake' AND c.excluded=1 AND c.status='待背调'
-          AND c.exclude_reason=? AND IFNULL(c.merged_into,'')='' AND j.outbox_id IS NULL
-          AND j.stage='category_evidence_waiting' AND trim(IFNULL(c.country,''))<>''
+          AND c.exclude_reason=? AND COALESCE(c.merged_into,'')='' AND j.outbox_id IS NULL
+          AND j.stage='category_evidence_waiting' AND trim(COALESCE(c.country,''))<>''
           AND r.status IN ('needs_human','auto_deferred','evidence_exhausted')
           AND NOT EXISTS(SELECT 1 FROM change_log l WHERE l.entity='crm_intake_research_jobs'
               AND l.entity_id=r.id AND l.field='shared_business_recovery_queued' AND l.actor=?)
-        ORDER BY CASE WHEN lower(IFNULL(r.last_error,'')) LIKE '%ssl%' OR lower(IFNULL(r.last_error,'')) LIKE '%tls%' OR lower(IFNULL(r.last_error,'')) LIKE '%certificate%' THEN 0 ELSE 1 END,r.updated_at,r.id LIMIT ?""",(I.HOLD,ACTOR,limit*8)).fetchall()
+        ORDER BY CASE WHEN lower(COALESCE(r.last_error,'')) LIKE '%ssl%' OR lower(COALESCE(r.last_error,'')) LIKE '%tls%' OR lower(COALESCE(r.last_error,'')) LIKE '%certificate%' THEN 0 ELSE 1 END,r.updated_at,r.id LIMIT ?""",(I.HOLD,ACTOR,limit*8)).fetchall()
     queued=[]
     from lanjing_intake_dependency_recovery import _soft_customer
     for r in rows:
         if len(queued)>=limit:break
-        if not r["country"] or not _soft_customer(conn,r["customer_id"]):continue
-        n=conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,last_error=?,updated_at=?
+        if not r["country"] or not _soft_customer(conn,r["customer_id"],repository=repository):continue
+        n=repository.shared_queue_row(r,now,QUEUED) if repository else conn.execute("""UPDATE crm_intake_research_jobs SET status='retry',due_at=?,last_error=?,updated_at=?
             WHERE id=? AND status=?""",(now,QUEUED,now,r["id"],r["status"])).rowcount
         if n:
             SV.log_change(conn,"crm_intake_research_jobs",r["id"],"shared_business_recovery_queued",r["status"],QUEUED,
-                reason="one bounded shared transport / independent originals pass",actor=ACTOR,evidence={"prior_error":str(r["last_error"] or "")[:450],"customer_id":r["customer_id"]})
+                reason="one bounded shared transport / independent originals pass",actor=ACTOR,evidence={"prior_error":str(r["last_error"] or "")[:450],"customer_id":r["customer_id"]},write_row=repository.recovery_audit if repository else None)
             queued.append(r["customer_id"])
     return queued
 
-def context(conn,customer):
-    p=stored(conn,customer)
+def context(conn,customer,*,repository=None):
+    p=stored(conn,customer,repository=repository)
     return {"ready":p["ready"],"categories":p.get("categories",[]),
       "sources":[{"source_url":x["source_url"],"source_type":x["source_type"],
           "operations":x.get("operations",[]),"scope":"independent_company_business_profile_not_purchase_or_contact_proof"}
           for x in p.get("sources",[])],
       "website_verified":False,"purchase_proven":False,"contact_proven":False}
 
-def finish(conn,job,customer,*,ready,reason,official=False):
+def finish(conn,job,customer,*,ready,reason,official=False,repository=None):
     SV.log_change(conn,"crm_intake_research_jobs",job["id"],"shared_business_recovery_finished",None,now_str()+":"+reason,
-        reason=reason,actor=ACTOR,evidence={"customer_id":customer["id"],"ready":bool(ready),"official":bool(official)})
-    conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),customer["id"]))
+        reason=reason,actor=ACTOR,evidence={"customer_id":customer["id"],"ready":bool(ready),"official":bool(official)},write_row=repository.audit_row if repository else None)
+    if repository:repository.wake_trial(customer["id"],now_str())
+    else:conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),customer["id"]))
 
 def metrics(conn):
     rows=conn.execute("""SELECT entity_id,evidence_json FROM change_log WHERE entity='customers' AND actor=? AND field=?

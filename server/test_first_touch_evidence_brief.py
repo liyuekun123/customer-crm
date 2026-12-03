@@ -388,10 +388,14 @@ class ResearchToWritingTests(unittest.TestCase):
 
 class FirstTouchProviderQualityGateTests(unittest.TestCase):
     def test_independent_angle_not_blocked_by_old_crm_terms_and_grade_guards_remain(self):
+        class EmptyContactCursor(list):
+            def fetchall(self):
+                return list(self)
+
         class DB:
             def execute(self,*a,**kw):
                 if a and "SELECT * FROM contacts WHERE customer_id=" in a[0]:
-                    return []
+                    return EmptyContactCursor()
                 return None
         customer={"id":"CUS-SYNTHETIC","name":"Synthetic Poly Pipes Ltd",
                   "country":"Fictional","domain":"fictionalpipes.example",

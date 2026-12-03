@@ -26,7 +26,7 @@ def restore_task(conn,task_id,source_id):
         return False
     if conn.execute(
         "SELECT 1 FROM customers WHERE id=? AND "
-        "(excluded=1 OR IFNULL(merged_into,'')<>'')",(cid,)).fetchone():
+        "(excluded=1 OR COALESCE(merged_into,'')<>'')",(cid,)).fetchone():
         return False
     from lanjing_initial_outreach_service import (
         _has_touch,_has_customer_inbound,_active_draft,

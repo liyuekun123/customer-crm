@@ -115,10 +115,19 @@ def _write(person,value,*,rotate):
     finally:
         os.close(master);os.close(slave)
 
+def _open_rw(timeout=20):
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        import db as CRM_DB
+        return CRM_DB.get_conn()
+    conn=SQLITE.open_connection(_db(),mode="rw",timeout=timeout,foreign_keys=True)
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
 def _apply(subject,actor,new,prior,event):
     # Keychain change and audit must be reconciled. Never log credentials.
-    db=SQLITE.open_connection(_db(),mode="rw",timeout=20,foreign_keys=True)
-    db.execute("PRAGMA foreign_keys=ON")
+    db=_open_rw(timeout=20)
     try:
         SQLITE.begin_write(db)
         row=db.execute("SELECT session_version,status,username,role FROM crm_users WHERE id=?",
@@ -133,8 +142,8 @@ def _apply(subject,actor,new,prior,event):
                        (subject["id"],))
             db.execute("""INSERT INTO crm_sales_onboarding_audit
                  (id,actor_user_id,subject_user_id,mailbox_account_id,event_type,details_json)
-                 VALUES (lower(hex(randomblob(16))),?,?,NULL,?,'{}')""",
-                 (actor["id"],subject["id"],event))
+                 VALUES (?,?,?,NULL,?,'{}')""",
+                 (secrets.token_hex(16),actor["id"],subject["id"],event))
             db.commit()
         except Exception:
             db.rollback()
@@ -196,8 +205,7 @@ async def admin_create_employee(req:Request):
             email.count("@")!=1):
         raise HTTPException(422,"员工登录账号必须是澜晶企业邮箱")
     _valid_new(data["new_password"],email)
-    db=SQLITE.open_connection(_db(),mode="rw",timeout=25,foreign_keys=True)
-    db.execute("PRAGMA foreign_keys=ON")
+    db=_open_rw(timeout=25)
     subject=None
     keychain_created=False
     try:
@@ -264,8 +272,7 @@ async def admin_initialize(req:Request):
     _service(subject)
     _valid_new(data["new_password"],subject["username"])
     import multi_sales_onboarding as ONBOARD
-    conn=SQLITE.open_connection(_db(),mode="rw",timeout=20,foreign_keys=True)
-    conn.execute("PRAGMA foreign_keys=ON")
+    conn=_open_rw(timeout=20)
     should_cleanup=False
     try:
         SQLITE.begin_write(conn)

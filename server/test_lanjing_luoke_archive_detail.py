@@ -177,6 +177,17 @@ class ArchivedLuokeViewerTests(unittest.TestCase):
                     self.assertEqual(local.get(path).status_code,403)
                     self.assertEqual(remote.get(path,headers={"crm_native_signed_admin":"true","x-forwarded-for":"127.0.0.1"}).status_code,403)
                     self.assertEqual(remote.get(path,headers=AUTH.make_headers("GET",path,b"","usr_alex",secret+"wrong")).status_code,401)
+                    signed=AUTH.make_headers("GET",path,b"","usr_archive_iris",secret)
+                    for key in AUTH.LEGACY_IDENTITY_HEADERS:
+                        partial={k:v for k,v in signed.items() if k!=key}
+                        self.assertEqual(remote.get(path,headers=partial).status_code,401)
+                    # Protocol extensions cannot turn a legacy assertion
+                    # into a PG approval assertion, or fall through unsigned.
+                    for key,value in ((AUTH.HDR_NONCE,"0"*32),(AUTH.HDR_SESSION_VERSION,"1")):
+                        self.assertEqual(remote.get(path,headers={key:value}).status_code,401)
+                        self.assertEqual(remote.get(path,headers={**signed,key:value}).status_code,401)
+                    pg=AUTH.make_nonce_headers("GET",path,b"","usr_archive_iris",secret,session_version=1)
+                    self.assertEqual(remote.get(path,headers=pg).status_code,401)
                     for uid in ("usr_alex","usr_archive_iris"):
                         good=remote.get(path,headers=AUTH.make_headers("GET",path,b"",uid,secret))
                         self.assertEqual(good.status_code,200,good.text)

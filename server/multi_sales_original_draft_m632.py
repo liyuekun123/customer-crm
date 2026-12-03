@@ -55,19 +55,20 @@ class ApprovalIn(BaseModel):
     confirm_country_policy_exception:bool=False
 
 
-def _mine(conn,uid,email_id):
-    row=conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone()
+def _mine(conn,uid,email_id,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Draft identity connection mismatch")
+    row=repository.parent(email_id) if repository else conn.execute("SELECT * FROM email_outbox WHERE id=?",(email_id,)).fetchone()
     if not row:raise HTTPException(404,"邮件不存在")
     data=dict(row)
-    BUSINESS._active_owner(conn,uid,data["customer_id"])
+    BUSINESS._active_owner(conn,uid,data["customer_id"],repository=repository.identity_store if repository else None)
     if not data.get("mailbox_account_id") or data.get("sales_owner_user_id")!=uid:
         raise HTTPException(403,"邮件发件身份未冻结为当前员工本人邮箱")
-    binding=conn.execute("""SELECT permission,active FROM user_channel_bindings
+    binding=repository.binding(uid,data["mailbox_account_id"]) if repository else conn.execute("""SELECT permission,active FROM user_channel_bindings
         WHERE user_id=? AND account_id=?""",(uid,data["mailbox_account_id"])).fetchone()
     if not binding or binding[0]!="owner" or not binding[1]:
         raise HTTPException(403,"只能操作本人独立邮箱，不可代理修改其他员工邮件")
     try:
-        mailbox=MAIL.bound_employee_identity_mailbox(conn,uid,data["mailbox_account_id"])
+        mailbox=MAIL.bound_employee_identity_mailbox(conn,uid,data["mailbox_account_id"],repository=repository.identity_store if repository else None)
     except MAIL.MailboxIdentityError as exc:
         raise HTTPException(403,"当前员工没有此邮箱的独立访问权限") from exc
     return data,mailbox
@@ -201,17 +202,15 @@ def preview(conn,uid,email_id):
     legacy_recoverable=LEGACY_RESTORE.eligible(conn,uid,before,release=release)
     has_intent=_has_personal_handoff(conn,email_id)
     handoff_state=None
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_email_handoff_intents'").fetchone():
+    from database_access import table_exists
+    if table_exists(conn,"personal_email_handoff_intents"):
         intent=conn.execute('''SELECT state FROM personal_email_handoff_intents
              WHERE email_id=? AND sales_owner_user_id=?''',(email_id,uid)).fetchone()
         handoff_state=intent['state'] if intent else None
-    # An existing prepared/reconciling 4193 handoff is NOT a new queue
-    # request. Keep the detail view consistent with the owner approval list.
-    # Never let an immediate-send intent authorize scheduled dispatch.
     can_continue_handoff=bool(handoff_state in ('prepared','needs_reconcile')
         and not (conn.execute('''SELECT 1 FROM personal_email_immediate_intents
-            WHERE email_id=?''',(email_id,)).fetchone() if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_email_immediate_intents'").fetchone() else None))
+            WHERE email_id=?''',(email_id,)).fetchone() if table_exists(
+            conn,"personal_email_immediate_intents") else None))
     voice_stage=("ongoing" if before.get("in_reply_to") or
                  before.get("reply_to_inbound_id") or
                  "followup" in str(before.get("ai_prompt_version") or "").lower()
@@ -405,9 +404,9 @@ def _has_personal_handoff(conn,email_id):
     # Older isolated fixture databases predate the opt-in personal schema.
     # A missing migration never permits dispatch (writer requires the table),
     # but must not turn ordinary draft editing into an authentication 401.
+    from database_access import table_exists
     for table in ("personal_email_handoff_intents","personal_email_immediate_intents"):
-        if conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                           AND name=?""",(table,)).fetchone():
+        if table_exists(conn,table):
             if conn.execute("SELECT 1 FROM "+table+" WHERE email_id=?",
                             (email_id,)).fetchone():
                 return True
@@ -736,7 +735,7 @@ def refresh_local_time(database,uid,email_id,expected_content_hash:str):
             approved_content_hash=NULL,approved_at=NULL,approved_by=NULL,
             approved_by_user_id=NULL,updated_at=?
             WHERE id=? AND sales_owner_user_id=? AND status=?
-              AND content_hash=? AND IFNULL(send_at_beijing,'')=?""",
+              AND content_hash=? AND COALESCE(send_at_beijing,'')=?""",
             (new_time,new_hash,json.dumps(metadata,ensure_ascii=False),now_str(),
              email_id,uid,before["status"],digest,old_time or "")).rowcount
         if updated!=1:

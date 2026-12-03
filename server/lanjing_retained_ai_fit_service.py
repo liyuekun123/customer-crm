@@ -34,9 +34,8 @@ TABLE="""CREATE TABLE IF NOT EXISTS lanjing_retained_ai_fit_audit(
 
 
 def _official_pages(conn, customer):
-    has_product=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='lanjing_retained_product_evidence'").fetchone())
+    import database_access as DB_ACCESS
+    has_product=DB_ACCESS.table_exists(conn,"lanjing_retained_product_evidence")
     pages=[]
     product_rows=(conn.execute(
         """SELECT source_url,excerpt,category,match_type FROM
@@ -54,9 +53,7 @@ def _official_pages(conn, customer):
                           "evidence_type":"official_product",
                           "category_hint":d["category"],
                           "match_type":d["match_type"]})
-    has_profile=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='lanjing_retained_company_page_evidence'").fetchone())
+    has_profile=DB_ACCESS.table_exists(conn,"lanjing_retained_company_page_evidence")
     if has_profile:
         for p in conn.execute(
             """SELECT source_url,excerpt,page_type FROM
@@ -204,8 +201,8 @@ def _eligible(conn,customer,contact):
 
 def positive_review(conn,customer_id):
     """Only auditable grounded positives on current CRM source evidence count."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                        "AND name='lanjing_retained_ai_fit_audit'").fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn,"lanjing_retained_ai_fit_audit"):
         return False
     row=conn.execute("SELECT * FROM lanjing_retained_ai_fit_audit "
                      "WHERE customer_id=?",(customer_id,)).fetchone()
@@ -283,7 +280,7 @@ def run_batch(*,limit=MAX_PER_CYCLE):
             """SELECT c.* FROM customers c
                LEFT JOIN lanjing_retained_ai_fit_audit fit
                  ON fit.customer_id=c.id
-               WHERE c.excluded=0 AND IFNULL(c.merged_into,'')=''
+               WHERE c.excluded=0 AND COALESCE(c.merged_into,'')=''
                  AND c.status='待开发'
                  AND EXISTS(SELECT 1 FROM contacts ct
                             WHERE ct.customer_id=c.id AND ct.is_do_not_send=0

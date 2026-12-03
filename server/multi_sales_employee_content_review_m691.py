@@ -46,8 +46,8 @@ class ContentReviewIn(BaseModel):
 
 
 def _stored(conn,email_id):
-    if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-        AND name='personal_email_content_reviews'""").fetchone():
+    from database_access import table_exists
+    if not table_exists(conn,"personal_email_content_reviews"):
         return None
     row=conn.execute(
         "SELECT * FROM personal_email_content_reviews WHERE email_id=?",
@@ -229,7 +229,9 @@ def decide(database,uid,email_id,payload:ContentReviewIn):
         if not _stored(conn,email_id):
             if payload.action=="revoke":
                 return {**outcome,"content_review_valid":False,"changed":False}
-            conn.execute(SCHEMA)
+            from database_access import table_exists
+            if not table_exists(conn,"personal_email_content_reviews"):
+                conn.execute(SCHEMA)
         if payload.action=="revoke":
             changed=conn.execute("DELETE FROM personal_email_content_reviews WHERE email_id=? AND reviewed_by_user_id=?",
                                  (email_id,uid)).rowcount

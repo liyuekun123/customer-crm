@@ -230,7 +230,7 @@ def verify(identity:Identity,method:str,path:str,headers,body:bytes,
             "payload":parsed["payload"]}
 
 
-def authorize_current(conn:sqlite3.Connection,identity:Identity,verified:dict)->dict:
+def authorize_current(conn:sqlite3.Connection,identity:Identity,verified:dict,*,repository=None)->dict:
     """Re-check formal approved mail + durable intent; never mutate or send.
 
     This is *in addition* to transport HMAC verification, not a substitute.
@@ -244,7 +244,9 @@ def authorize_current(conn:sqlite3.Connection,identity:Identity,verified:dict)->
     op=verified.get("operation")
     target(identity,op,email_id)
     actor=identity.owner_user_id
-    row=conn.execute("""SELECT e.*,u.username,u.role,u.status AS user_status,
+    if repository is not None and (repository.conn is not conn or op!="receipt"):
+        raise ControlAuthError("Receipt-only evidence port required")
+    row=repository.receipt_identity(email_id,actor,identity.mailbox_account_id) if repository else conn.execute("""SELECT e.*,u.username,u.role,u.status AS user_status,
           c.address_normalized,c.enabled,c.verification_status,
           c.company_id,c.channel,b.permission,b.active AS binding_active,
           p.status AS transport_status,p.transport_key

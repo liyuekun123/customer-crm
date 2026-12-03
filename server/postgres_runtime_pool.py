@@ -15,6 +15,32 @@ ROLES={
     "p3_business_alice":"p3_business","p3_business_iris":"p3_business",
     "usr_p3_manual_a":"p3_manual","usr_p3_manual_b":"p3_manual",
     "p3_evidence_reader":"p3_evidence",
+    "p3_approval_writer":"p3_evidence",
+    "p3_approval_authorizer":"p3_evidence",
+    "p3_session_authorizer":"p3_evidence",
+    "p3_worker_ledger":"p3_worker",
+    "p3_task_claim":"p3_task_claim",
+    "p3_notification_recovery":"p3_worker",
+    "p3_task_context_reader":"p3_task_claim",
+    "p3_prospect_score":"p3_prospect",
+    "p3_prospect_discovery":"p3_prospect",
+    "p3_qev_ledger":"p3_prospect",
+    "p3_qev_worker":"p3_prospect",
+    "p3_procurement_admission":"p3_prospect",
+    "p3_qev_recovery":"p3_prospect",
+    "p3_qev_purpose":"p3_prospect",
+    "p3_qev_purpose_seed":"p3_prospect",
+    "p3_qev_draft_reader":"p3_prospect",
+    "p3_first_touch_dependency":"p3_prospect",
+    "p3_intake_dependency":"p3_prospect",
+    "p3_intake_research_claim":"p3_prospect",
+    "p3_intake_research_result":"p3_prospect",
+    "p3_qev_prewrite":"p3_prospect",
+    "p3_qev_draft_claim":"p3_prospect",
+    "p3_qev_draft_swap":"p3_prospect",
+    "p3_provider_audit":"p3_prospect",
+    "p3_identity_reader":"p3_evidence",
+    "p3_cdc_replica":"p3_cdc",
     "p3_budget_worker":"p3_budget","p3_budget_config":"p3_budget",
     "p3_config":"p3_security","p3_queue_a":"p3_qa","p3_queue_b":"p3_qb",
 }
@@ -22,6 +48,89 @@ ROLES={
 
 class OutcomeUnknown(RuntimeError):
     """Commit transport failed: reconcile durable evidence; never replay."""
+
+
+PROCUREMENT_WORKER_LOCK=76431006
+PROCUREMENT_BUDGET_LOCK=76431008
+
+
+@contextmanager
+def _transaction_on(conn,*,read_only=False):
+    body_finished=False
+    try:
+        with conn.transaction():
+            if read_only:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            else:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
+            yield conn
+            body_finished=True
+    except BaseException as exc:
+        if body_finished and (conn.broken or error_kind(exc) in {"connection_lost","statement_outcome_unknown"}):
+            raise OutcomeUnknown("Commit outcome unknown; reconcile, do not retry") from exc
+        raise
+
+
+class _WorkerSession:
+    """Isolated connection lease; never changes backend or retries work."""
+    def __init__(self,conn):
+        self._conn=conn
+        self._active=True
+        self._budget_lock_active=False
+
+    @contextmanager
+    def procurement_budget_lock(self,conn):
+        """Original shared procurement mutex across short transactions."""
+        from psycopg.pq import TransactionStatus
+        if conn is not self._conn or not self._active or conn.closed or conn.broken:
+            raise RuntimeError("Procurement budget session unavailable")
+        if self._budget_lock_active or conn.info.transaction_status!=TransactionStatus.IDLE:
+            raise RuntimeError("Procurement budget lock requires an idle worker session")
+        from approval_repository import PostgresApprovalRepository
+        with self.transaction(read_only=True) as c:
+            if c.execute("SELECT session_user::text").fetchone()[0]=="p3_procurement_admission":
+                from postgres_procurement_admission import BudgetConfig
+                from postgres_qev_gate import ProcurementAdmissionEvidence
+                store=BudgetConfig(c,ProcurementAdmissionEvidence(c))
+            else:
+                store=PostgresApprovalRepository(c)
+            with store.snapshot():
+                configured=store.configured()
+        if not configured:
+            yield True
+            return
+        held=False
+        try:
+            held=bool(conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s)",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0])
+            self._budget_lock_active=held
+            yield held
+        finally:
+            self._budget_lock_active=False
+            if held:
+                try:
+                    if conn.closed or conn.broken or conn.info.transaction_status!=TransactionStatus.IDLE:
+                        raise RuntimeError("Procurement budget lock session lost")
+                    if not conn.execute("SELECT pg_catalog.pg_advisory_unlock(%s)",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0]:
+                        raise RuntimeError("Procurement budget lock lost")
+                except BaseException:
+                    self._active=False
+                    conn.close()
+                    raise
+
+    @contextmanager
+    def transaction(self,*,read_only=False):
+        from psycopg.pq import TransactionStatus
+        if not self._active or self._conn.closed or self._conn.broken:
+            raise RuntimeError("Worker session unavailable")
+        if self._conn.info.transaction_status!=TransactionStatus.IDLE:
+            raise RuntimeError("Worker transaction already active")
+        try:
+            with _transaction_on(self._conn,read_only=read_only) as conn:
+                yield conn
+        except BaseException as exc:
+            if isinstance(exc,OutcomeUnknown) or self._conn.broken or self._conn.closed:
+                self._active=False
+            raise
 
 
 def error_kind(exc):
@@ -99,17 +208,50 @@ class RuntimePool:
         # Raw cursor use only within a repository-owned transaction; callers
         # must not issue COMMIT/ROLLBACK or transaction control themselves.
         conn=self._pool.getconn()
-        body_finished=False
         try:
-            with conn.transaction():
-                if read_only:
-                    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                else:
-                    conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
-                yield conn
-                body_finished=True
-        except BaseException as exc:
-            if body_finished and (conn.broken or error_kind(exc) in {"connection_lost","statement_outcome_unknown"}):
-                raise OutcomeUnknown("Commit outcome unknown; reconcile, do not retry") from exc
-            raise
+            with _transaction_on(conn,read_only=read_only) as leased:
+                yield leased
         finally:self._pool.putconn(conn)
+
+    @contextmanager
+    def worker_session(self):
+        """Lease one backend across explicit short transactions.
+
+        Rehearsal only. No business authorization, automatic transaction
+        replay, replacement connection or session-wide mutex.
+        """
+        conn=self._pool.getconn()
+        session=_WorkerSession(conn)
+        try:
+            yield session
+        finally:
+            session._active=False
+            self._pool.putconn(conn)
+
+    @contextmanager
+    def procurement_worker_session(self):
+        """Candidate cross-transaction mutex for original procurement Worker.
+
+        Isolated rehearsal only; not authorization to run business operations.
+        A busy lock yields None, as the original nonblocking file lock does.
+        No open transaction during a gap between transactions.
+        """
+        conn=self._pool.getconn()
+        session=None
+        held=False
+        try:
+            held=bool(conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0])
+            if held:session=_WorkerSession(conn)
+            yield session
+        finally:
+            if session is not None:session._active=False
+            try:
+                if held and not conn.closed and not conn.broken:
+                    if not conn.execute("SELECT pg_catalog.pg_advisory_unlock(%s)",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]:
+                        raise RuntimeError("Procurement worker lock lost")
+            except BaseException:
+                # Never return a session with ambiguous ownership to the pool.
+                conn.close()
+                raise
+            finally:
+                self._pool.putconn(conn)

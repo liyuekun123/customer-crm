@@ -60,29 +60,25 @@ def _writer_failure_stage(exc):
     return "writer_contract"
 
 
-def _confirmed_email_sends(conn, customer_id):
+def _confirmed_email_sends(conn, customer_id,*,repository=None):
     """Only distinct SMTP-confirmed email sends can consume a stage."""
-    rows=conn.execute(
-        """SELECT id,sent_at,smtp_message_id FROM email_outbox
-           WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND IFNULL(sent_at,'')<>'' AND TRIM(IFNULL(smtp_message_id,''))<>''
-           ORDER BY sent_at,id""",(customer_id,)
-    ).fetchall()
+    from approval_evidence_repository import EvidenceRepository
+    rows=(repository or EvidenceRepository(conn)).confirmed_sends(customer_id)
     unique={}
     for row in rows:
         unique.setdefault(str(row['smtp_message_id']).strip().lower(),dict(row))
     return sorted(unique.values(),key=lambda x:(x['sent_at'],x['id']))
 
 
-def _stage_expected_due(conn, task, stage, sends=None):
+def _stage_expected_due(conn, task, stage, sends=None,*,repository=None):
     """Earliest stage time from the shared D7/D15/D30 policy."""
-    sends=sends if sends is not None else _confirmed_email_sends(conn,task['customer_id'])
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    sends=sends if sends is not None else _confirmed_email_sends(conn,task['customer_id'],repository=store)
     marker=_stage_from_note(task.get('note'))
     if not marker or len(sends)<stage-1 or sends[0]['id']!=marker[0]:
         return None
-    customer=conn.execute(
-        'SELECT country,tz FROM customers WHERE id=?',(task['customer_id'],)
-    ).fetchone()
+    customer=store.country(task['customer_id'])
     customer=dict(customer) if customer else {}
     policy=CCS.STAGES[stage-2]
     first=CCS._bj_workday_target(customer,sends[0]['sent_at'],policy['offset_days'])
@@ -90,12 +86,14 @@ def _stage_expected_due(conn, task, stage, sends=None):
     return max(first,previous).strftime('%Y-%m-%d %H:%M')
 
 
-def stage_validation_errors(conn, mail):
+def stage_validation_errors(conn, mail,*,repository=None):
     """Block stale-number or premature system cadence at approval AND dispatch."""
     tid=str(mail.get('task_id') or '')
     if not tid:
         return []
-    raw=conn.execute('SELECT * FROM tasks WHERE id=?',(tid,)).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    raw=store.purpose_task(tid)
     if not raw or raw['task_type']!=TYPE:
         return []
     task=dict(raw)
@@ -103,7 +101,7 @@ def stage_validation_errors(conn, mail):
     if not marker:
         return []  # Non-system or human-authored task.
     initial_id,stage=marker
-    sends=_confirmed_email_sends(conn,task['customer_id'])
+    sends=_confirmed_email_sends(conn,task['customer_id'],repository=store)
     if not sends or sends[0]['id']!=initial_id:
         return ['系统跟进任务无法匹配真实首封发件，禁止批准或发送旧草稿']
     if len(sends)>=stage:
@@ -111,7 +109,7 @@ def stage_validation_errors(conn, mail):
                 '属于跨流程重复跟进，禁止批准或发送']
     if len(sends)!=stage-1:
         return ['跟进阶段与真实已发件次数不连续，禁止批准或发送']
-    due=_stage_expected_due(conn,task,stage,sends)
+    due=_stage_expected_due(conn,task,stage,sends,repository=store)
     if not due:
         return ['无法核实下一次邮件的正确阶段和日期，禁止批准或发送']
     plan=str(mail.get('send_at_beijing') or '')[:16]
@@ -337,7 +335,7 @@ def _stopped(conn,customer_id):
         return True
     return bool(conn.execute(
         """SELECT 1 FROM events WHERE customer_id=?
-           AND (IFNULL(bounce_addr,'')<>'' OR event_type LIKE '%退信%')
+           AND (COALESCE(bounce_addr,'')<>'' OR event_type LIKE '%退信%')
            LIMIT 1""",(customer_id,)
     ).fetchone())
 
@@ -354,7 +352,8 @@ def reconcile_pristine_new_thread_cadence_drafts(conn, *, limit=24):
     report={"ok":True,"revoked":[],"skipped":0,"sent":False,"approved":False}
     # Older isolated cadence test fixtures intentionally model only the
     # pre-4193 minimal outbox; no recovery should run without native fields.
-    columns={r[1] for r in conn.execute("PRAGMA table_info(email_outbox)")}
+    import database_access as DB_ACCESS
+    columns=DB_ACCESS.table_columns(conn,"email_outbox")
     needed={"approval_status","in_reply_to","ai_metadata_json",
             "scheduled_at","email_mcp_msgid","smtp_message_id",
             "mailbox_account_id","sales_owner_user_id","content_hash"}

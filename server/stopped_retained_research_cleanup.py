@@ -8,7 +8,7 @@ def retire(conn, *, customer_id=None, owner_user_id=None):
         AND t.task_type IN ('lanjing_existing_contact_replacement',
                             'lanjing_existing_product_application_research')
         AND t.is_send=0 AND t.requires_approval=0
-        AND IFNULL(t.claimed_by,'')='' AND IFNULL(t.lease_until,'')=''
+        AND COALESCE(t.claimed_by,'')='' AND COALESCE(t.lease_until,'')=''
         AND t.outbound_account_id IS NULL
         AND t.event_id IS NULL AND t.source_event_id IS NULL AND t.sent_event_id IS NULL
         AND NOT EXISTS(SELECT 1 FROM email_outbox e WHERE e.task_id=t.id)

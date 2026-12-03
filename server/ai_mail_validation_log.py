@@ -62,7 +62,7 @@ def note_provider(meta):
 
 def record(conn=None, *, lane, stage, reasons, customer_id=None, task_id=None,
            contact_id=None, email_id=None, inbound_id=None, owner_user_id=None,
-           calls=None, root=None, at=None):
+           calls=None, root=None, at=None,repository=None):
     if root is None and not production_enabled():return False
     reasons=[safe(x) for x in (reasons if isinstance(reasons,(list,tuple)) else [reasons]) if x]
     if not reasons:return False
@@ -73,7 +73,8 @@ def record(conn=None, *, lane, stage, reasons, customer_id=None, task_id=None,
                     row=conn.execute("SELECT customer_id FROM "+table+" WHERE id=?",(ident,)).fetchone()
                     if row:customer_id=row[0]
             if customer_id and not owner_user_id:
-                row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
+                row=(repository.owner_for_customer(customer_id) if repository is not None else
+                     conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone())
                 if row:owner_user_id=row[0]
     except Exception:pass
     # None is unknown (e.g. final insertion after an external authoring

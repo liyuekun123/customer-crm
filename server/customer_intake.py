@@ -28,6 +28,9 @@ HOLD = "新接入客户待核验，禁止自动发信；人工确认准入后方
 
 
 def ensure_schema(conn):
+    from database_access import db_dialect
+    if db_dialect(conn) == "postgresql":
+        return
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS crm_integration_tokens(
       id TEXT PRIMARY KEY,owner_user_id TEXT NOT NULL REFERENCES crm_users(id),
@@ -961,8 +964,8 @@ def manual_first_touch_release(customer_id:str,request:Request):
             """UPDATE customers SET status='待开发',excluded=0,
                exclude_reason=NULL,updated_at=? WHERE id=? AND excluded=1
                AND status='待背调' AND exclude_reason=? AND owner_user_id=?
-               AND IFNULL(merged_into,'')=''
-               AND IFNULL(stop_reason,'')='' AND IFNULL(stop_note,'')=''""",
+               AND COALESCE(merged_into,'')=''
+               AND COALESCE(stop_reason,'')='' AND COALESCE(stop_note,'')=''""",
             (now,customer_id,HOLD,actor)).rowcount
         if changed!=1:
             raise HTTPException(409,"客户归属或暂挂状态已变化，请刷新")

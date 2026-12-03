@@ -58,8 +58,8 @@ def restore_paused_initial(conn,*,limit=10,provider_ready=None):
             new=G.current_gate(conn,wid)
             if not new or new["gate_type"]!="provider_failure":raise RuntimeError("provider retry handoff missing")
             G.resolve_gate(conn,g["task_id"],reason="superseded by exact provider_retry handoff "+wid,actor=ACTOR)
-            conn.execute("""UPDATE tasks SET status='closed',processing_state='done',done_at=?,updated_at=?,note=COALESCE(note,'')||char(10)||?
-                WHERE id=? AND status='open'""",(now_str(),now_str(),"Provider pause handed off to "+wid,g["task_id"]))
+            conn.execute("""UPDATE tasks SET status='closed',processing_state='done',done_at=?,updated_at=?,note=COALESCE(note,'')||?
+                WHERE id=? AND status='open'""",(now_str(),now_str(),"\nProvider pause handed off to "+wid,g["task_id"]))
             SV.log_change(conn,"tasks",tid,"provider_pause_recovery","non_send_review","approval_required_provider_retry",
                 actor=ACTOR,reason="explicit pre-execution pause lifted; no new provider call",evidence={"old_gate":g["id"],"wait_task_id":wid})
             conn.execute("RELEASE restore_provider_pause")

@@ -83,7 +83,7 @@ def _own_customer(conn,cid,actor,tid):
         raise HTTPException(403,"仅员工本人 direct Token 可补充正式客户")
     customer=conn.execute(
         """SELECT * FROM customers WHERE id=? AND owner_user_id=?
-           AND IFNULL(merged_into,'')=''""",(cid,actor["id"])).fetchone()
+           AND COALESCE(merged_into,'')=''""",(cid,actor["id"])).fetchone()
     if not customer:
         raise HTTPException(404,"客户不存在、不属于该员工或已并入其他客户")
     return dict(customer)
@@ -206,10 +206,10 @@ async def append_contact(cid,payload,request):
         elif payload.name and (payload.phone or payload.whatsapp or payload.wechat):
             prior=conn.execute(
                 """SELECT id FROM contacts WHERE customer_id=?
-                   AND lower(trim(IFNULL(name,'')))=lower(trim(?))
-                   AND ((?<>'' AND trim(IFNULL(phone,''))=trim(?))
-                     OR (?<>'' AND trim(IFNULL(whatsapp,''))=trim(?))
-                     OR (?<>'' AND trim(IFNULL(wechat,''))=trim(?)))
+                   AND lower(trim(COALESCE(name,'')))=lower(trim(?))
+                   AND ((?<>'' AND trim(COALESCE(phone,''))=trim(?))
+                     OR (?<>'' AND trim(COALESCE(whatsapp,''))=trim(?))
+                     OR (?<>'' AND trim(COALESCE(wechat,''))=trim(?)))
                    LIMIT 1""",(cid,payload.name,
                                payload.phone or "",payload.phone or "",
                                payload.whatsapp or "",payload.whatsapp or "",
@@ -217,10 +217,10 @@ async def append_contact(cid,payload,request):
         elif payload.name and payload.role:
             prior=conn.execute(
                 """SELECT id FROM contacts WHERE customer_id=?
-                   AND lower(trim(IFNULL(name,'')))=lower(trim(?))
-                   AND lower(trim(IFNULL(role,'')))=lower(trim(?))
-                   AND IFNULL(email,'')='' AND IFNULL(phone,'')=''
-                   AND IFNULL(whatsapp,'')='' LIMIT 1""",
+                   AND lower(trim(COALESCE(name,'')))=lower(trim(?))
+                   AND lower(trim(COALESCE(role,'')))=lower(trim(?))
+                   AND COALESCE(email,'')='' AND COALESCE(phone,'')=''
+                   AND COALESCE(whatsapp,'')='' LIMIT 1""",
                 (cid,payload.name,payload.role)).fetchone()
         else:
             prior=None

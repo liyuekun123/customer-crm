@@ -33,11 +33,8 @@ def _actor(request:Request):
 
 
 def _ro():
-    db=SCOPE.selected_db()
-    conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=6)
-    conn.row_factory=sqlite3.Row
-    conn.execute("PRAGMA query_only=ON")
-    return conn
+    import database_access as DB_ACCESS
+    return DB_ACCESS.open_readonly(SCOPE.selected_db(), timeout=6, rows=True)
 
 
 def _verify(conn,actor,role):

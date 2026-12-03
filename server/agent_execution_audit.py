@@ -321,8 +321,15 @@ def list_entries(conn, uid, *, day=None, source="all", limit=25, offset=0):
     kinds = (list(_QUERIES) if source == "all" else
              ["research", "source_research", "held_research", "category_research",
               "intake"] if source == "research" else [source])
-    existing = {r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        existing = {r[0] for r in conn.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = ANY(current_schemas(false))"
+        )}
+    else:
+        existing = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
     kinds = [kind for kind in kinds if _TABLES[kind] in existing]
     # Older employee fixtures and pre-migration deployments may have a table
     # without the newest optional audit columns; omit that source safely.
@@ -333,8 +340,7 @@ def list_entries(conn, uid, *, day=None, source="all", limit=25, offset=0):
         "first_touch": {"last_block", "retry_after"},
     }
     kinds = [kind for kind in kinds if not required.get(kind) or
-             required[kind].issubset({col[1] for col in conn.execute(
-                 "PRAGMA table_info(" + _TABLES[kind] + ")")})]
+             required[kind].issubset(DB_ACCESS.table_columns(conn, _TABLES[kind]))]
     if not kinds:
         return {"date": day, "source": source, "offset": offset, "limit": limit,
                 "total": 0, "total_pages": 1, "page": 1,
@@ -533,7 +539,8 @@ def entry_detail(conn, uid, source, entry_id):
             data["result"] = _safe(_parse(data.pop("result_json")))
         if source=="provider":
             # Optional existing JSON column, no schema migration on read.
-            columns={r[1] for r in conn.execute("PRAGMA table_info(provider_call_audit)")}
+            import database_access as DB_ACCESS
+            columns=DB_ACCESS.table_columns(conn, "provider_call_audit")
             routing={}
             if "skill_routing_json" in columns:
                 raw=conn.execute("SELECT skill_routing_json FROM provider_call_audit WHERE id=?",(entry_id,)).fetchone()

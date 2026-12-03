@@ -29,6 +29,7 @@ import lanjing_historical_referral_intelligence as REFERRAL
 import luoke_business_context as LBC
 import services as SV
 from db import IdGen,get_conn,now_str
+import database_access as DB_ACCESS
 
 VERSION = "lanjing-intake-timeboxed-first-touch-v1"
 COPY_RECOVERY_VERSION = "official_gateway_inquiry_v2"
@@ -56,7 +57,10 @@ def _parse(value):
         return None
 
 
-def _entry(conn, cid, *, manually_authorized=False):
+def _entry(conn, cid, *, manually_authorized=False,repository=None):
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Intake dependency entry mismatch")
+        return repository.entry(cid,manually_authorized=True) if manually_authorized else repository.entry(cid)
     # An owner-approved intake has already left the technical hold. It must
     # remain in the autonomous REVIEW-DRAFT lane; never require the owner to
     # hand-write the mail after explicitly approving first-touch preparation.
@@ -71,7 +75,7 @@ def _entry(conn, cid, *, manually_authorized=False):
              ON i.customer_id=c.id AND i.status='created_hold'
            WHERE c.id=? AND {status_sql}
              AND c.source_primary='Customer Intake'
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY i.created_at LIMIT 1""",values
     ).fetchone()
     return dict(r) if r else None
@@ -104,19 +108,15 @@ IMPORT_DNC_REPAIR_REASON="Correct audited exhibition import technical hold; veri
 SOURCE_CLEAR_ACTOR="human_requested_20261118"
 SOURCE_CLEAR_REASON="澜晶禁联清理：仅保留已证实收件人不存在永久退信；洛可历史限制、待核验、无MX、临时/策略性退信不作为澜晶禁联"
 
-def _intake_card_leads(conn,cid):
+def _intake_card_leads(conn,cid,*,repository=None):
     """Only explicit named+email card rows in the original saved intake.
 
     This is a card CLAIM, not verified employment or present buyer intent.
     Never synthesize an address or harvest an unlabeled free-mail candidate.
     """
     out=[]
-    rows=conn.execute(
-        """SELECT id,notes FROM crm_customer_intake
-           WHERE customer_id=? AND status='created_hold'
-             AND source IN ('external_agent','manual_quick','manual',
-                            'business_card','crm_api','card_import')
-           ORDER BY created_at,id LIMIT 8""",(cid,))
+    from approval_evidence_repository import EvidenceRepository
+    rows=(repository or EvidenceRepository(conn)).card_rows(cid)
     for row in rows:
         memo=str(row["notes"] or "")[:24000]
         if not re.search(r"名片|business\s*card",memo,re.I):
@@ -149,12 +149,12 @@ def _intake_card_leads(conn,cid):
     return out
 
 
-def _intake_original_leads(conn,cid):
+def _intake_original_leads(conn,cid,*,repository=None):
     """Exact saved original contact claims, not generic external research hints."""
-    out=_intake_card_leads(conn,cid)
-    rows=conn.execute("""SELECT id,notes FROM crm_customer_intake WHERE customer_id=?
-        AND status='created_hold' AND source IN ('manual','manual_quick','business_card','card_import','crm_api','external_agent')
-        ORDER BY created_at,id""",(cid,)).fetchall()
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    out=_intake_card_leads(conn,cid,repository=repo)
+    rows=repo.rows("original_material_rows",cid)
     explicit=re.compile(r"用户(?:上传|提供)(?:的)?(?:原始)?(?:资料|文档|名单|展会资料)|展会(?:联系人名单|资料)|owner[- ]supplied (?:document|contact list)|exhibition contact list",re.I)
     for row in rows:
         for line in str(row['notes'] or '').splitlines():
@@ -168,37 +168,46 @@ def _intake_original_leads(conn,cid):
             out.append({"intake_id":row["id"],"name":n,"email":e,"role":role.group(1).strip() if role else "","phone":"","source":ORIGINAL_MATERIAL_PREFIX+row["id"]})
     return out
 
-def _original_claim(conn,cid,contact):
+def _ledger_card_claim(store,cid,contact):
+    source=str(contact.get("source") or "")
+    addr=str(contact.get("email") or "").strip().lower()
+    name=str(contact.get("name") or "").strip().casefold()
+    if not source.startswith(LEDGER_CARD_PREFIX):return None
+    if not store.available("crm_customer_intake"):return None
+    # Only the audited local ledger receipt can establish this provenance.
+    # Source strings or mutable notes alone never establish a source claim.
+    row=store.card_receipt(contact.get("id"),LEDGER_CARD_ACTOR,LEDGER_CARD_REASON,source)
+    if not row:return None
+    try:proof=json.loads(row["evidence_json"] or "{}")
+    except (ValueError,TypeError):return None
+    if not isinstance(proof,dict) or not isinstance(proof.get("name",""),str):return None
+    if (proof.get("customer_id")!=cid or proof.get("contact_id")!=contact.get("id")
+            or proof.get("email")!=addr or proof.get("name","").casefold()!=name
+            or proof.get("source_key")!=source[len(LEDGER_CARD_PREFIX):]
+            or not proof.get("identity_resolved")):return None
+    return {"intake_id":None,"name":str(contact.get("name") or ""),"email":addr,
+        "role":str(contact.get("role") or ""),"phone":"","source":source}
+
+
+def _original_claim(conn,cid,contact,*,repository=None):
     if not contact:return None
     source=str(contact.get('source') or '')
     if source and not source.startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")):return None
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_customer_intake'").fetchone():return None
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.available("crm_customer_intake"):return None
     addr=str(contact.get('email') or '').strip().lower()
     name=str(contact.get('name') or '').strip().casefold()
     if source.startswith(LEDGER_CARD_PREFIX):
-        # Only the audited local ledger receipt can establish this provenance.
-        # Source strings or mutable notes alone never establish a source claim.
-        row=conn.execute("""SELECT evidence_json FROM change_log WHERE entity='contacts'
-            AND entity_id=? AND field='source' AND actor=? AND reason=? AND new_value=?
-            ORDER BY id DESC LIMIT 1""",(contact.get("id"),LEDGER_CARD_ACTOR,LEDGER_CARD_REASON,source)).fetchone()
-        if not row:return None
-        try:proof=json.loads(row["evidence_json"] or "{}")
-        except (ValueError,TypeError):return None
-        if (proof.get("customer_id")!=cid or proof.get("contact_id")!=contact.get("id")
-                or proof.get("email")!=addr or proof.get("name","").casefold()!=name
-                or proof.get("source_key")!=source[len(LEDGER_CARD_PREFIX):]
-                or not proof.get("identity_resolved")):return None
-        return {"intake_id":None,"name":str(contact.get("name") or ""),"email":addr,
-            "role":str(contact.get("role") or ""),"phone":"","source":source}
+        return _ledger_card_claim(repo,cid,contact)
     if name:
-        return next((x for x in _intake_original_leads(conn,cid)
+        return next((x for x in _intake_original_leads(conn,cid,repository=repo)
             if x['name'].casefold()==name and x['email']==addr
             and (not source or source==x['source'] or source.startswith("External Agent API:"))),None)
     # An explicitly recorded card email can be original evidence even if
     # the handwritten name was unreadable. Never infer a person from it.
     if not addr:return None
-    for row in conn.execute("""SELECT id,notes FROM crm_customer_intake
-        WHERE customer_id=? AND status='created_hold' AND source IN ('external_agent','manual_quick','manual','business_card','crm_api','card_import')""",(cid,)):
+    for row in repo.rows("original_card_email_rows",cid):
         ref=CARD_SOURCE_PREFIX+row["id"]
         if source and source!=ref and not source.startswith("External Agent API:"):continue
         for line in str(row["notes"] or "").splitlines():
@@ -301,44 +310,46 @@ def repair_card_import_holds(conn, *, apply=False):
     return {"scanned":len(rows),"eligible":fixed,"retained":retained,"requeued":requeued}
 
 
-def normalize_original_contacts(conn,cid,*,normalized_ids=None):
+def normalize_original_contacts(conn,cid,*,normalized_ids=None,repository=None):
     """Worker-only provenance repair; never establishes identity or validity."""
     import lanjing_contact_priority as P
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake normalization connection mismatch")
     n=0
-    for lead in _intake_original_leads(conn,cid):
-        row=conn.execute("SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=?",(cid,lead['email'])).fetchone()
+    for lead in _intake_original_leads(conn,cid,repository=repository):
+        row=repository.original_contact(cid,lead["email"]) if repository else conn.execute("SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=?",(cid,lead['email'])).fetchone()
         if not row:
             if not lead['source'].startswith(ORIGINAL_MATERIAL_PREFIX):continue
             if not P.cold_referral_eligible(lead):continue
-            if conn.execute("SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone():continue
-            contact_id=IdGen(conn,"contacts","CON").next()
-            conn.execute("INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,verify_note,is_do_not_send,notes) VALUES(?,?,?,?,?,?,'待核验',?,0,?)",
+            if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
+            contact_id=repository.allocate_original_contact() if repository else IdGen(conn,"contacts","CON").next()
+            if repository:repository.insert_original_contact(contact_id,cid,lead,CARD_PENDING_NOTE)
+            else:conn.execute("INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,verify_note,is_do_not_send,notes) VALUES(?,?,?,?,?,?,'待核验',?,0,?)",
                 (contact_id,cid,lead['name'],lead['role'],lead['email'],lead['source'],CARD_PENDING_NOTE,"Exact original supplied material; identity and role unverified."))
-            SV.log_change(conn,"contacts",contact_id,"source",None,lead['source'],reason="Structured original supplied contact, not verified",actor="lanjing_intake_trial_worker")
+            SV.log_change(conn,"contacts",contact_id,"source",None,lead['source'],reason="Structured original supplied contact, not verified",actor="lanjing_intake_trial_worker",write_row=repository.original_contact_audit if repository else None)
             n+=1
             if normalized_ids is not None:normalized_ids.append(contact_id)
             continue
         c=dict(row)
-        if not _original_claim(conn,cid,c) or not P.cold_referral_eligible(c):continue
+        if not _original_claim(conn,cid,c,repository=repository) or not P.cold_referral_eligible(c):continue
         if str(c.get('source') or '') not in ('',lead['source'],'External Agent API:unverified','External Agent API:third_party','External Agent API:official'):continue
         if c.get('verify_result') not in (None,'','待核验','通过'):continue
-        if c.get('is_do_not_send') or _contact_has_operator_restriction(conn,c,card_claim=True):continue
-        if conn.execute("SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone():continue
+        if c.get('is_do_not_send') or _contact_has_operator_restriction(conn,c,card_claim=True,repository=repository):continue
+        if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
         if c.get('verify_result')=='通过' and c.get('email_mx')==1 and c.get('verified_at'):
             if c.get('source')==lead['source']:continue
-            changed=conn.execute("UPDATE contacts SET source=? WHERE id=? AND customer_id=? AND is_do_not_send=0 AND IFNULL(source,'')=?",(lead['source'],c['id'],cid,c.get('source') or '')).rowcount
+            changed=repository.update_original_contact(c,cid,lead["source"],CARD_PENDING_NOTE,verified=True) if repository else conn.execute("UPDATE contacts SET source=? WHERE id=? AND customer_id=? AND is_do_not_send=0 AND COALESCE(source,'')=?",(lead['source'],c['id'],cid,c.get('source') or '')).rowcount
         else:
             if c.get('source')==lead['source'] and c.get('verify_note')==CARD_PENDING_NOTE:continue
-            changed=conn.execute("""UPDATE contacts SET source=?,verify_result='待核验',verify_note=?
-                WHERE id=? AND customer_id=? AND is_do_not_send=0 AND IFNULL(source,'')=? AND IFNULL(verify_result,'') IN ('','待核验','通过')""",(lead['source'],CARD_PENDING_NOTE,c['id'],cid,c.get('source') or '')).rowcount
+            changed=repository.update_original_contact(c,cid,lead["source"],CARD_PENDING_NOTE,verified=False) if repository else conn.execute("""UPDATE contacts SET source=?,verify_result='待核验',verify_note=?
+                WHERE id=? AND customer_id=? AND is_do_not_send=0 AND COALESCE(source,'')=? AND COALESCE(verify_result,'') IN ('','待核验','通过')""",(lead['source'],CARD_PENDING_NOTE,c['id'],cid,c.get('source') or '')).rowcount
         if changed:
-            SV.log_change(conn,"contacts",c['id'],"source",c.get('source'),lead['source'],reason="Exact original supplied contact; independent verification required",actor="lanjing_intake_trial_worker")
+            SV.log_change(conn,"contacts",c['id'],"source",c.get('source'),lead['source'],reason="Exact original supplied contact; independent verification required",actor="lanjing_intake_trial_worker",write_row=repository.original_contact_audit if repository else None)
             n+=1
             if normalized_ids is not None:normalized_ids.append(c["id"])
     return n
 
 
-def _card_contact(conn,customer,contact):
+def _card_contact(conn,customer,contact,*,repository=None):
     """Exact match to a saved source row; no website or mail-owner assumption."""
     if not customer or not contact or not contact.get("name"):
         return False
@@ -346,23 +357,26 @@ def _card_contact(conn,customer,contact):
     if not (source.startswith(CARD_SOURCE_PREFIX)
             or source.startswith("External Agent API:")):
         return False
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     if source.startswith(LEDGER_CARD_PREFIX):
-        return bool(_original_claim(conn,customer["id"],contact))
+        return bool(_ledger_card_claim(store,customer["id"],contact))
     return any(
         x["name"].casefold()==str(contact["name"]).strip().casefold()
         and x["email"]==str(contact.get("email") or "").strip().lower()
         and (source==x["source"] or source.startswith("External Agent API:"))
-        for x in _intake_card_leads(conn,customer["id"]))
+        for x in _intake_card_leads(conn,customer["id"],repository=store))
 
 
-def _contact_has_operator_restriction(conn,contact,*,card_claim=False):
+def _contact_has_operator_restriction(conn,contact,*,card_claim=False,repository=None):
     """An import audit is provenance, not an operator's no-contact decision.
 
     Only a card contact exactly matched to the original intake can ignore the
     precise legacy *creation* audit. Subsequent edits, opt-outs and bounces
     retain their normal priority.
     """
-    rows=conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Operator evidence connection mismatch")
+    rows=repository.operator_rows(contact["id"]) if repository else conn.execute(
         """SELECT actor,reason,field,new_value FROM change_log
            WHERE entity='contacts' AND entity_id=?
              AND field IN ('is_do_not_send','verify_result','email')
@@ -372,7 +386,7 @@ def _contact_has_operator_restriction(conn,contact,*,card_claim=False):
                  'system','agent','lanjing_legacy_referral_worker',
                  'lanjing_intake_trial_worker')""",
         (contact["id"],)).fetchall()
-    repaired=not contact.get("is_do_not_send") and bool(conn.execute(
+    repaired=not contact.get("is_do_not_send") and bool(repository.operator_repair(contact["id"],IMPORT_DNC_REPAIR_REASON) if repository else conn.execute(
         """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=? AND field='is_do_not_send'
             AND actor='lanjing_intake_trial_worker' AND reason=? AND old_value='1' AND new_value='0'""",
         (contact["id"],IMPORT_DNC_REPAIR_REASON)).fetchone())
@@ -385,7 +399,7 @@ def _contact_has_operator_restriction(conn,contact,*,card_claim=False):
                for x in rows)
 
 
-def _card_company_note_route(conn,customer,contact):
+def _card_company_note_route(conn,customer,contact,*,repository=None):
     """Owner card-business note plus a separately sourced company inbox.
 
     The historical annotation supports an introductory SUPPLY TOPIC only;
@@ -400,7 +414,7 @@ def _card_company_note_route(conn,customer,contact):
     if not PROGRESS._same_official(
             src[len(official_prefix):],customer.get("domain")):
         return False
-    return bool(COPY._exhibition_card_business_hints(conn,customer))
+    return bool(COPY._exhibition_card_business_hints(conn,customer,repository=repository) if repository else COPY._exhibition_card_business_hints(conn,customer))
 
 
 def reconcile_card_prefixed_seller_grade_gate_once(conn, *, limit=4):
@@ -421,7 +435,7 @@ def reconcile_card_prefixed_seller_grade_gate_once(conn, *, limit=4):
                  'draft_approval_gate:首封产品 % 未通过当前独立官方应用证据复核%'
              AND c.status='待背调' AND c.excluded=1
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                SELECT 1 FROM change_log l
                WHERE l.entity='crm_intake_trial_jobs'
@@ -496,9 +510,7 @@ def reconcile_card_only_false_demand_copy_once(conn,*,limit=4):
     independently passed MX. Fresh Provider prompt must be buyer-neutral;
     the central unsupported-demand/other actual safety gates stay unchanged.
     """
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='provider_copy_yield' "
-        "AND type='table'").fetchone():
+    if not DB_ACCESS.table_exists(conn,"provider_copy_yield"):
         return []
     rows=conn.execute(
         """SELECT t.customer_id
@@ -514,7 +526,7 @@ def reconcile_card_only_false_demand_copy_once(conn,*,limit=4):
              AND p.reason='asserted_unverified_customer_demand'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                SELECT 1 FROM change_log l
                WHERE l.entity='crm_intake_trial_jobs'
@@ -593,7 +605,7 @@ def reconcile_retired_v3_copy_failures(conn,*,limit=2,apply=False):
     The normal orchestrator is the only caller allowed to set apply=True.
     """
     import provider_efficiency_guard as COPY_GUARD
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='provider_copy_yield'").fetchone():
+    if not DB_ACCESS.table_exists(conn,"provider_copy_yield"):
         return {"eligible":0,"requeued":0,"reason":"no_copy_ledger"}
     sql="""SELECT t.customer_id,p.reason,p.guard_version
            FROM crm_intake_trial_jobs t JOIN customers c ON c.id=t.customer_id
@@ -605,7 +617,7 @@ def reconcile_retired_v3_copy_failures(conn,*,limit=2,apply=False):
              AND p.guard_version<>?
              AND c.source_primary='Customer Intake'
              AND c.status='待背调' AND c.excluded=1
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_trial_jobs' AND l.entity_id=c.id
                   AND l.field=?)
@@ -724,7 +736,7 @@ def reconcile_card_phone_new_verified_company_evidence(conn,*,limit=25):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
            ORDER BY t.updated_at,t.customer_id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),75)))
     ).fetchall()
@@ -783,7 +795,7 @@ def reconcile_card_phone_leads(conn,*,limit=20):
                   'evidence_insufficient_no_domain')
              AND c.source_primary='Customer Intake'
              AND c.excluded=1 AND c.status='待背调'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND (t.stage!='needs_human'
                   OR t.last_error='company_category_not_established')
              AND EXISTS (
@@ -887,7 +899,7 @@ def reconcile_card_first_touch(conn,*,limit=16):
                   'auto_deferred_no_contact','evidence_insufficient_no_contact')
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND (t.stage!='needs_human'
                   OR t.last_error='company_category_not_established')
              AND NOT EXISTS(
@@ -970,7 +982,7 @@ def reconcile_card_first_touch(conn,*,limit=16):
                        verify_note=?,is_do_not_send=0
                        WHERE id=? AND customer_id=?
                          AND is_do_not_send IN (0,1)
-                         AND IFNULL(trim(source),'')=''
+                         AND COALESCE(trim(source),'')=''
                          AND (verify_result IS NULL OR verify_result=''
                               OR verify_result='待核验')""",
                     (lead["source"],CARD_PENDING_NOTE,existing["id"],cid)
@@ -1039,7 +1051,7 @@ def reconcile_card_person_for_existing_sales_review(conn,*,limit=6):
          FROM email_outbox m JOIN customers a ON a.id=m.customer_id
          JOIN crm_intake_trial_jobs t ON t.customer_id=m.customer_id
          WHERE a.source_primary='Customer Intake' AND a.excluded=0
-           AND IFNULL(a.merged_into,'')=''
+           AND COALESCE(a.merged_into,'')=''
            AND t.stage='awaiting_approval' AND t.outbox_id=m.id
            AND m.status='awaiting_approval'
            AND m.approval_status='awaiting_approval'
@@ -1092,16 +1104,16 @@ def reconcile_card_person_for_existing_sales_review(conn,*,limit=6):
             if not hold:
                 continue
             if conn.execute("""SELECT 1 FROM events
-                 WHERE lower(trim(IFNULL(bounce_addr,'')))=? LIMIT 1""",
+                 WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1""",
                  (lead["email"],)).fetchone():
                 continue
             stamp=now_str()
             changed=conn.execute("""UPDATE contacts
                 SET source=?,verify_result='待核验',verify_note=?,
                     is_do_not_send=0,verified_at=NULL,email_mx=NULL
-                WHERE id=? AND customer_id=? AND IFNULL(trim(source),'')=''
+                WHERE id=? AND customer_id=? AND COALESCE(trim(source),'')=''
                   AND is_do_not_send=1 AND email_status='unverified'
-                  AND IFNULL(verify_result,'') IN ('','待核验')""",
+                  AND COALESCE(verify_result,'') IN ('','待核验')""",
                 (lead["source"],CARD_PENDING_NOTE,contact["id"],cid)).rowcount
             if changed:
                 SV.log_change(conn,"contacts",contact["id"],"source",None,
@@ -1133,7 +1145,7 @@ def reconcile_card_review_policy_v2(conn,*,limit=60):
                              'evidence_insufficient_no_domain')
              AND c.source_primary='Customer Intake'
              AND c.status='待背调' AND c.excluded=1
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND EXISTS(SELECT 1 FROM crm_customer_intake i
                         WHERE i.customer_id=c.id AND i.status='created_hold'
                           AND i.notes LIKE '%EXHIBITION-ARCHIVE-ID:%')
@@ -1166,7 +1178,7 @@ def reconcile_card_review_policy_v2(conn,*,limit=60):
             """SELECT 1 FROM contacts ct JOIN customers cu
                  ON cu.id=ct.customer_id
                WHERE ct.customer_id<>? AND lower(trim(ct.email))=lower(trim(?))
-                 AND IFNULL(cu.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(cu.merged_into,'')='' LIMIT 1""",
             (cid,contact["email"])).fetchone():
             continue
         if (contact.get("verify_result")=="通过"
@@ -1228,7 +1240,7 @@ def _contact_commercial_route_rank(c):
     }[kind]
 
 
-def _candidate(conn,customer):
+def _candidate(conn,customer,*,repository=None):
     """P0: named same-company contact; P3: corporate inbox ONLY as fallback.
 
     Imported cards/agent leads are not treated as first-party employment proof.
@@ -1237,16 +1249,18 @@ def _candidate(conn,customer):
     Invalid/bounced/explicitly suppressed people never block fallback.
     """
     import lanjing_parallel_named_contact_service as PERSON
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake candidate connection mismatch")
+    evidence=repository.identity if repository else None
     results=[]
     company_domain=PROGRESS._host(customer.get("domain"))
-    for row in conn.execute(
+    for row in (repository.candidate_contacts(customer["id"]) if repository else conn.execute(
         "SELECT * FROM contacts WHERE customer_id=? AND email IS NOT NULL ORDER BY id",
-        (customer["id"],)):
+        (customer["id"],))):
         c=dict(row)
         import quickemailverification_service as QEV
-        if QEV.explicitly_invalid(conn,c.get("email")):
+        if QEV.explicitly_invalid(conn,c.get("email"),repository=evidence):
             continue
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone() and conn.execute("SELECT 1 FROM crm_qev_verifications WHERE email=? AND status='mx_blocked'",(QEV.normalize(c.get("email")),)).fetchone():
+        if (repository.mx_blocked(QEV.normalize(c.get("email"))) if repository else DB_ACCESS.table_exists(conn,"crm_qev_verifications") and conn.execute("SELECT 1 FROM crm_qev_verifications WHERE email=? AND status='mx_blocked'",(QEV.normalize(c.get("email")),)).fetchone()):
             continue
         import lanjing_contact_priority as PRIORITY
         if not PRIORITY.cold_referral_eligible(c):
@@ -1263,8 +1277,8 @@ def _candidate(conn,customer):
                   PROGRESS._same_official(official_url,customer.get("domain")))
         same_company=(str(c.get("email") or "").strip().lower()
                       .rsplit("@",1)[-1]==company_domain)
-        card_claim=_card_contact(conn,customer,c)
-        original_claim=bool(_original_claim(conn,customer["id"],c) and str(c.get("source") or "").startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")))
+        card_claim=_card_contact(conn,customer,c,repository=evidence)
+        original_claim=bool(_original_claim(conn,customer["id"],c,repository=repository) and str(c.get("source") or "").startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")))
         card_personal=(original_claim and PERSON._named(c))
         personal=(card_personal or (same_company and PERSON._named(c) and
                   (official or source.startswith(PERSON.PREFIX))))
@@ -1282,7 +1296,7 @@ def _candidate(conn,customer):
             mail_host=str(c.get("email") or "").rsplit("@",1)[-1].lower()
             supported_procurement_alias=(
                 BUYER._first_party_published_related_domain(
-                    conn,customer["id"],company_domain,mail_host))
+                    conn,customer["id"],company_domain,mail_host,repository=repository))
         sourced_buyer_department=(
             supported_procurement_alias
             and source.startswith("External Agent API:public_procurement_research:")
@@ -1313,16 +1327,16 @@ def _candidate(conn,customer):
             and c.get("verify_result")=="待核验")
         if c.get("is_do_not_send") and not pending_machine_hold:
             continue
-        if _contact_has_operator_restriction(conn,c,card_claim=original_claim):
+        if _contact_has_operator_restriction(conn,c,card_claim=original_claim,repository=repository):
             continue
         if c.get("verify_result") in ("退信","无MX","语法非法","封禁"):
             continue
         if str(c.get("email_status") or "").lower() in ("bounce","退信","封禁"):
             continue
-        if conn.execute(
-            "SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? "
+        if (repository.bounced(c["email"]) if repository else conn.execute(
+            "SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? "
             "LIMIT 1",(str(c["email"]).lower().strip(),)
-        ).fetchone():
+        ).fetchone()):
             continue
         if not official and c.get("verify_result")!="通过" and not pending_machine_hold:
             continue
@@ -1346,7 +1360,9 @@ def _candidate(conn,customer):
 
 
 
-def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
+def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake hard limit connection mismatch")
+    card_options={"repository":repository} if repository else {}
     blockers=[]
     if not c or c.get("source_primary")!="Customer Intake":
         return ["not_intake_company"]
@@ -1355,8 +1371,8 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
     # An unknown location delays the sending slot; it need not prevent a
     # card-origin first-email DRAFT from reaching the owner's review queue.
     if not c.get("country") and not (
-            contact and (_card_contact(conn,c,contact)
-                         or _card_company_note_route(conn,c,contact))):
+            contact and (_card_contact(conn,c,contact,**card_options)
+                         or _card_company_note_route(conn,c,contact,**card_options))):
         blockers.append("country_missing")
     # Explicit customer opt-outs are hard stops, not transient worker errors.
     if HARD_STOP.search(str(c.get("notes") or "")):
@@ -1371,33 +1387,33 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
                 or not contact.get("verified_at") or contact.get("is_do_not_send")):
             blockers.append("official_email_mx_not_verified")
     domain=PROGRESS._host(c.get("domain"))
-    card_first=bool(contact and _card_contact(conn,c,contact))
+    card_first=bool(contact and _card_contact(conn,c,contact,**card_options))
     if (not domain or domain.endswith((".local",".invalid",".example",".test"))
             ) and not card_first:
         blockers.append("company_domain_invalid")
-    rows=conn.execute(
-        """SELECT id FROM customers WHERE id<>? AND IFNULL(merged_into,'')=''
+    rows=repository.trial_duplicate(c) if repository else conn.execute(
+        """SELECT id FROM customers WHERE id<>? AND COALESCE(merged_into,'')=''
            AND (lower(trim(coalesce(domain,'')))=lower(trim(?))
-                OR (IFNULL(norm_name,'')<>'' AND norm_name=?))
+                OR (COALESCE(norm_name,'')<>'' AND norm_name=?))
            LIMIT 2""",
         (c["id"],c.get("domain"),c.get("norm_name") or "")
     ).fetchall()
     if rows:
         blockers.append("duplicate_company")
     if contact:
-        another=conn.execute(
+        another=repository.trial_shared_recipient(c["id"],contact["email"]) if repository else conn.execute(
             """SELECT 1 FROM contacts ct JOIN customers cu ON cu.id=ct.customer_id
                WHERE ct.customer_id<>? AND lower(trim(ct.email))=lower(trim(?))
-                 AND IFNULL(cu.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(cu.merged_into,'')='' LIMIT 1""",
             (c["id"],contact["email"])
         ).fetchone()
         if another:
             blockers.append("recipient_shared_with_another_company")
-    if FIRST._has_touch(conn,c["id"]) or FIRST._has_customer_inbound(conn,c["id"]):
+    if FIRST._has_touch(conn,c["id"],**card_options) or FIRST._has_customer_inbound(conn,c["id"],**({"repository":repository.qev_repo} if repository else {})):
         blockers.append("already_contacted_or_replied")
-    active=FIRST._active_draft(conn,c["id"])
+    active=repository.trial_active_draft(c["id"]) if repository else FIRST._active_draft(conn,c["id"])
     if ignore_active_email_id and active and active["id"]==ignore_active_email_id:
-        other=conn.execute("""SELECT 1 FROM email_outbox
+        other=repository.trial_other_draft(c["id"],ignore_active_email_id) if repository else conn.execute("""SELECT 1 FROM email_outbox
             WHERE customer_id=? AND id<>? AND status NOT IN
               ('sent','sent_archive_failed','cancelled')
               AND NOT (status='failed' AND smtp_status='preflight_refused'
@@ -1407,7 +1423,7 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
         if other:blockers.append("existing_active_message")
     elif active:
         blockers.append("existing_active_message")
-    if FIRST._pending_whatsapp(conn,c["id"]):
+    if (repository.trial_pending_whatsapp(c["id"]) if repository else FIRST._pending_whatsapp(conn,c["id"])):
         blockers.append("existing_active_message")
     # Simulate removing ONLY the new intake technical hold for policy checks;
     # never actually release it until the draft is successfully validated.
@@ -1418,13 +1434,14 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None):
         blockers.extend(FIRST._contact_errors(contact))
         from lanjing_historical_referral_intelligence import relationship_first_touch_block
         reason=relationship_first_touch_block(
-            conn,candidate,history,contact["email"])
+            conn,candidate,history,contact["email"],**({"repository":repository.history_store()} if repository else {}))
         if reason:blockers.append(reason)
     return list(dict.fromkeys(blockers))
 
 
-def _mark(conn,cid,stage,error="",contact_id=None,outbox_id=None,delay=RETRY_MINUTES):
+def _mark(conn,cid,stage,error="",contact_id=None,outbox_id=None,delay=RETRY_MINUTES,*,repository=None):
     next_time=(_time()+dt.timedelta(minutes=delay)).strftime("%Y-%m-%d %H:%M:%S")
+    if repository is not None:return repository.mark_trial(cid,stage,str(error)[:420],contact_id,outbox_id,next_time,now_str())
     conn.execute(
         """UPDATE crm_intake_trial_jobs SET stage=?,last_error=?,
            contact_id=COALESCE(?,contact_id),outbox_id=COALESCE(?,outbox_id),
@@ -1453,7 +1470,7 @@ def reconcile_missing_official_domain(conn, *, limit=60):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY t.updated_at,t.customer_id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(limit,100)))
     ).fetchall()
@@ -1896,7 +1913,7 @@ def reconcile_sender_identity_false_rejections(conn, *, limit=6):
              AND c.source_primary='Customer Intake'
              AND c.excluded=1 AND c.status='待背调'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_trial_jobs'
@@ -2050,10 +2067,7 @@ def reconcile_named_referral_false_rejections(conn, *, limit=3):
     """
     # Old and isolated bootstrap databases may not have the optional shared
     # Provider efficiency cache. Never fail the entire intake worker for it.
-    if not conn.execute(
-        """SELECT 1 FROM sqlite_master
-           WHERE type='table' AND name='provider_copy_yield'"""
-    ).fetchone():
+    if not DB_ACCESS.table_exists(conn,"provider_copy_yield"):
         return {"requeued":0,"reason":"provider_cache_table_absent"}
     rows=conn.execute(
         """SELECT t.customer_id,t.outbox_id
@@ -2137,7 +2151,7 @@ def reconcile_named_priority_existing_reviews(conn, *, limit=3):
            WHERE t.stage='awaiting_approval'
              AND c.source_primary='Customer Intake'
              AND c.status='待开发' AND c.excluded=0
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND m.status='awaiting_approval'
              AND m.approval_status='awaiting_approval'
              AND m.approved_at IS NULL AND m.sent_at IS NULL
@@ -2228,6 +2242,377 @@ def reconcile_named_priority_existing_reviews(conn, *, limit=3):
     return {"requeued":len(recovered),"customer_ids":recovered}
 
 
+def _prepare_trial_jobs(conn,*,repository=None):
+    if repository is not None:return repository.prepare_trial_jobs(now_str(),INTAKE.HOLD,"policy_revision:"+COPY_RECOVERY_VERSION)
+    # Reconcile even pre-existing intake customers.
+    conn.execute(
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""INSERT OR IGNORE INTO crm_intake_trial_jobs
+               (customer_id,stage,next_attempt_at,updated_at)
+               SELECT i.customer_id,'pending',?,?
+               FROM crm_customer_intake i JOIN customers c
+                 ON c.id=i.customer_id
+               WHERE i.status='created_hold' AND c.excluded=1
+                 AND c.status='待背调' AND c.exclude_reason=?
+                 AND c.source_primary='Customer Intake'""",
+            pg="""INSERT INTO crm_intake_trial_jobs
+               (customer_id,stage,next_attempt_at,updated_at)
+               SELECT i.customer_id,'pending',%s,%s
+               FROM crm_customer_intake i JOIN customers c
+                 ON c.id=i.customer_id
+               WHERE i.status='created_hold' AND c.excluded=1
+                 AND c.status='待背调' AND c.exclude_reason=%s
+                 AND c.source_primary='Customer Intake'
+               ON CONFLICT (customer_id) DO NOTHING""",
+        ),
+        (now_str(),now_str(),INTAKE.HOLD))
+    # One controlled policy transition: rejected old generic prompt
+    # => materially different official-gateway inquiry prompt. Do NOT
+    # delete the shared rejection cache or reset attempt counters.
+    conn.execute(
+        """UPDATE crm_intake_trial_jobs SET stage='pending',
+           next_attempt_at=?,last_error=?,updated_at=?
+           WHERE stage='needs_human' AND attempts<3 AND
+             last_error IN ('copy_generation:provider_copy_rejected',
+                            'copy_generation:provider_copy_rejected_cached')""",
+        (now_str(),"policy_revision:"+COPY_RECOVERY_VERSION,now_str()))
+
+
+def _normalize_trial_deadline(conn,*,repository=None):
+    if repository is not None:return repository.normalize_trial_deadline(now_str())
+    # Migration/reconciliation: a retry created under the previous 48h/6h
+    # policy must never sleep through the new 30-minute decision deadline.
+    # Only affects retry *scheduling*, never contact suppression or sends.
+    conn.execute(
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""UPDATE crm_intake_trial_jobs
+               SET next_attempt_at=CASE
+                   WHEN (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold') < ?
+                   THEN ?
+                   ELSE (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold')
+               END,
+               updated_at=?
+                WHERE stage='retry' AND next_attempt_at > ?
+                  AND next_attempt_at >
+                    (SELECT MIN(datetime(i.created_at,'+30 minutes'))
+                     FROM crm_customer_intake i
+                     WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                       AND i.status='created_hold')""",
+            pg="""UPDATE crm_intake_trial_jobs
+               SET next_attempt_at=CASE
+                   WHEN (SELECT MIN(to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold') < %s
+                   THEN %s
+                   ELSE (SELECT MIN(to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS'))
+                         FROM crm_customer_intake i
+                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                           AND i.status='created_hold')
+               END,
+               updated_at=%s
+                WHERE stage='retry' AND next_attempt_at > %s
+                  AND next_attempt_at >
+                    (SELECT MIN(to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS'))
+                     FROM crm_customer_intake i
+                     WHERE i.customer_id=crm_intake_trial_jobs.customer_id
+                       AND i.status='created_hold')""",
+        ),
+        (now_str(),now_str(),now_str(),now_str()))
+
+
+_APPROVAL_EXCEPTIONAL_STAGES={"preflight_redraft","inplace_grade_redraft","inplace_natural_redraft","named_priority_redraft","manual_first_touch_authorized"}
+
+
+def _select_trial_job(conn,target_customer_id=None,*,repository=None):
+    row=repository.trial_rows(now_str(),target_customer_id) if repository else conn.execute(
+        """SELECT t.* FROM crm_intake_trial_jobs t
+           WHERE t.stage IN ('pending','retry','manual_first_touch_authorized',
+                             'preflight_redraft','grade_redraft',
+                             'inplace_grade_redraft','inplace_natural_redraft',
+                             'named_priority_redraft',
+                             'card_first_touch_pending')
+             AND (t.next_attempt_at<=? OR t.stage IN
+                  ('manual_first_touch_authorized','preflight_redraft',
+                   'grade_redraft','inplace_grade_redraft',
+                   'inplace_natural_redraft',
+                   'card_first_touch_pending'))
+             AND (CAST(? AS TEXT) IS NULL OR t.customer_id=?)
+           ORDER BY CASE WHEN t.stage='named_priority_redraft' THEN -7
+                         WHEN t.stage='card_first_touch_pending' THEN -6
+                         WHEN t.stage='inplace_natural_redraft' THEN -4
+                         WHEN t.stage='inplace_grade_redraft' THEN -3
+                         WHEN t.stage='grade_redraft' THEN -2
+                         WHEN t.stage='preflight_redraft' THEN -1
+                         WHEN t.last_error IN (
+              'employee_sender_binding_policy_recovered',
+              'owner_approval_capacity_recovered',
+              'personal_signature_db_check_recovered',
+              'sender_aware_copy_policy_recovered') THEN 0 ELSE 1 END,
+              t.next_attempt_at,t.customer_id""",
+        (now_str(),target_customer_id,target_customer_id)
+    ).fetchall()
+    import approval_budget_service as ACCOUNT_BUDGET
+    # Special owner-approved replacements retain existing validated
+    # exceptions at the final gate, never implicit permission to send.
+    exceptional=_APPROVAL_EXCEPTIONAL_STAGES
+    if (repository.approval_store().configured() if repository else ACCOUNT_BUDGET.CONFIG.enabled(conn)):
+        row=next((r for r in row if r["stage"] in exceptional or ACCOUNT_BUDGET.check(conn,"email",customer_id=r["customer_id"],**({"repository":repository.approval_store()} if repository else {}))["allowed"]),None)
+    else:row=row[0] if row else None
+    return row
+
+
+def _verify_trial_mx(conn,cid,contact,*,card_first,named_redraft=False,named_old_ref=None,check_fn=None,repository=None):
+    if repository is not None and (repository.conn is not conn or named_redraft or check_fn is None):
+        raise ValueError("Isolated ordinary Intake MX path requires explicit check")
+    pending_note=str(contact.get("verify_note") or "")
+    imported_personal=bool(
+        contact.get("_personal_priority") and
+        pending_note in ("external_agent_unverified_needs_research",
+                         CARD_PENDING_NOTE))
+    if (contact["verify_result"]=="待核验"
+            and contact["is_do_not_send"] in (0,1)
+            and pending_note in (
+                CONTACT.PENDING_VERIFY_NOTE,
+                "external_agent_unverified_needs_research",
+                "历史名片待重新核验",CARD_PENDING_NOTE)):
+        check=(check_fn or EC.check)(contact["email"],check_mx=True)
+        mx=str(check.get("mx_status") or "")
+        outcome=str(check.get("result") or "")
+        if mx=="ok" and outcome=="通过":
+            verified_note=(("名片个人邮箱MX技术检查通过；本人归属、任职及采购职责未核实；仅待人审"
+                            if card_first else
+                            "具名导入来源+同公司域名+独立MX通过；现任职及采购职责未核实，需人工审批")
+                           if imported_personal else
+                           "官网来源 + 独立 MX 通过；仅解除研究暂挂，外发仍需人工批准")
+            updated=repository.trial_mx_pass(contact,cid,pending_note,verified_note,now_str()) if repository else conn.execute(
+                """UPDATE contacts SET verify_result='通过',email_mx=1,
+                   verified_at=?,is_do_not_send=0,verify_note=?
+                   WHERE id=? AND customer_id=? AND verify_result='待核验'
+                     AND is_do_not_send IN (0,1) AND verify_note=?
+                     AND NOT EXISTS(SELECT 1 FROM change_log
+                        WHERE entity='contacts' AND entity_id=?
+                          AND field IN ('is_do_not_send','verify_result','email')
+                          AND actor NOT IN (
+                            'lanjing_research_verifier',
+                            'lanjing_parallel_person_verifier',
+                            'lanjing_legacy_card_sync',
+                            'lanjing_contact_dnd_reclass_v1','system','agent',
+                            'lanjing_legacy_referral_worker',
+                            'lanjing_intake_trial_worker')
+                          AND NOT (?=1 AND actor='web' AND reason IN (?,?,?,?,?,?))
+                          AND NOT (actor='web' AND field='is_do_not_send' AND reason IN (?,?,?,?,?,?)
+                              AND EXISTS(SELECT 1 FROM change_log fix WHERE fix.entity='contacts'
+                                  AND fix.entity_id=change_log.entity_id AND fix.field='is_do_not_send'
+                                  AND fix.actor='lanjing_intake_trial_worker' AND fix.reason=?
+                                  AND fix.old_value='1' AND fix.new_value='0')
+                              AND contacts.is_do_not_send=0)
+                          AND NOT (?=1 AND actor=? AND field='is_do_not_send' AND new_value='0' AND reason=?))""",
+                (now_str(),verified_note,contact["id"],cid,pending_note,
+                 contact["id"],int(bool(contact.get("_original_first"))),*CARD_IMPORT_AUDITS,*CARD_IMPORT_AUDITS,IMPORT_DNC_REPAIR_REASON,int(bool(contact.get("_original_first"))),SOURCE_CLEAR_ACTOR,SOURCE_CLEAR_REASON)
+            ).rowcount
+            if updated:
+                SV.log_change(
+                    conn,"contacts",contact["id"],"verify_result",
+                    "待核验","通过",
+                    reason=("具名联系人同公司域名MX技术验证，非在职/采购职责证明"
+                            if imported_personal else
+                            "官网公开邮箱独立MX可用；仍需人工审批"),
+                    actor="lanjing_parallel_person_verifier"
+                          if imported_personal else "lanjing_research_verifier",write_row=repository.trial_audit if repository else None)
+                if repository is None:conn.commit()
+                contact=dict(repository.contact(cid,contact["id"]) if repository else conn.execute(
+                    "SELECT * FROM contacts WHERE id=?",
+                    (contact["id"],)).fetchone())
+            else:
+                _mark(conn,cid,"retry","recipient_state_changed",contact["id"],repository=repository)
+                if repository is None:conn.commit()
+                return contact,{"ok":True,"action":"retry","reason":"recipient_state_changed",
+                        "sent":False}
+        elif mx=="none" or outcome in ("无MX","语法非法"):
+            if repository:repository.trial_mx_invalid(cid,contact["id"],"无MX" if mx=="none" else "语法非法")
+            else:conn.execute(
+                """UPDATE contacts SET verify_result=?,email_mx=0
+                   WHERE id=? AND verify_result='待核验'
+                     AND is_do_not_send IN (0,1)""",
+                ("无MX" if mx=="none" else "语法非法",contact["id"]))
+            if named_redraft:
+                _restore_general_review(conn,cid,named_old_ref,
+                                        "card_email_technical_verification_failed")
+                if repository is None:conn.commit()
+                return contact,{"ok":True,"action":"awaiting_approval",
+                        "reason":"card_email_invalid_no_replacement",
+                        "sent":False}
+            _mark(conn,cid,"retry","named_contact_invalid_try_next"
+                  if contact.get("_personal_priority")
+                  else "official_email_invalid",contact["id"],repository=repository)
+            if repository is None:conn.commit()
+            return contact,{"ok":True,"action":"retry",
+                    "reason":"email_invalid_try_next","sent":False}
+        else:
+            if named_redraft:
+                _retry_original_review(conn,cid,named_old_ref,
+                                        "card_email_mx_temporarily_unavailable",contact["id"])
+                if repository is None:conn.commit()
+                return contact,{"ok":True,"action":"awaiting_approval",
+                        "reason":"mx_temporarily_unavailable",
+                        "sent":False}
+            _mark(conn,cid,"retry","named_contact_mx_pending"
+                  if contact.get("_personal_priority")
+                  else "mx_lookup_temporarily_unavailable",contact["id"],repository=repository)
+            if repository:repository.trial_mx_attempt(cid)
+            else:conn.execute(
+                "UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=?",
+                (cid,))
+            if repository is None:conn.commit()
+            return contact,{"ok":True,"action":"retry","reason":"mx_unavailable",
+                    "sent":False}
+    return contact,None
+
+
+def _trial_warm_context(c,contact,*,history_pack,official,scope,card_first=False,card_note_route=False,
+        preflight_redraft=False,grade_redraft=False,inplace_redraft=False,inplace_natural=False,replay_receipt=False):
+    pack=history_pack
+    if scope.get("target_unit"):
+        official={**official,"application_terms":[],
+            "application_fit_products":[],"source_quality":"group_only"}
+    older=_official_research_excerpt(c.get("profile_md"),c.get("domain"))
+    legacy_evidence=([{"type":"official_website_research",
+                       "source":"official first-party CRM research",
+                       "url":"https://"+PROGRESS._host(c["domain"]),
+                       "summary":older}] if len(older)>35 else [])
+    if scope.get("target_unit"):
+        # A parent-group menu may describe other subsidiaries. Remove
+        # ALL parent-wide product hints rather than letting a model
+        # promote them to the account's specific manufacturing line.
+        legacy_evidence=[]
+        official={**official,"evidence":[]}
+    warm={
+        "card_first_touch_without_official_site":card_first,
+        "exhibition_business_note_context":card_note_route,
+        "card_contact_evidence":({
+            "name":contact.get("name"),"email":contact.get("email"),
+            "source":contact.get("source"),"role_as_printed":contact.get("role"),
+            "verification":"card claim + MX technical check only",
+            "current_purchase_or_employment_proven":False,
+        } if card_first else None),
+        "preflight_redraft_after_verified_no_smtp":preflight_redraft,
+        "grade_fit_redraft_after_bad_weak_match":grade_redraft,
+        "business_scope_quality_redraft":grade_redraft,
+        "inplace_quality_redraft":inplace_redraft,
+        "inplace_natural_rewrite":inplace_natural,
+        "verified_provider_receipt_replay":replay_receipt,
+        "business_scope":scope,
+        "full_historical_relationship":pack,
+        "evidence":official["evidence"]+legacy_evidence,
+        "official_application_terms":official["application_terms"],
+        "application_fit_products":official["application_fit_products"],
+        "official_evidence_quality":official["source_quality"],
+    }
+    return warm
+
+
+def _release_trial_hold(conn,cid,now,*,repository=None):
+    changed=repository.release_trial_hold(cid,now,INTAKE.HOLD) if repository else conn.execute(
+        """UPDATE customers SET status='待开发',excluded=0,exclude_reason=NULL,
+           updated_at=? WHERE id=? AND status='待背调'
+             AND excluded=1 AND exclude_reason=?""",
+        (now,cid,INTAKE.HOLD)).rowcount
+    return changed
+
+
+def _audit_trial_release(conn,cid,card_first,*,repository=None):
+    SV.log_change(conn,"customers",cid,"excluded","1","0",
+                  reason=("名片个人邮箱仅通过MX技术检查；官网及个人归属尚未核实；只准待审草稿"
+                          if card_first else
+                          "官网类别吻合+官方邮箱 MX 通过；仅放行人审首封草稿，非自动发送"),
+                  actor="lanjing_intake_trial_worker",write_row=repository.trial_draft_audit if repository else None)
+
+
+def _insert_trial_task(conn,cid,current,now,card_first,*,repository=None):
+    tid=repository.allocate_trial_task() if repository else IdGen(conn,"tasks","TSK").next()
+    note=(("名片具名联系人优先；官网/邮箱归属/在职未核验，仅人工审批草稿"
+           if card_first else
+           "优先具名同域名联系人；在职及采购职责未证实；仍须人审，未证明采购需求")
+          if current.get("name") else
+          "仅依据官网品类与通用邮箱；未证明采购需求；任何发送必须人工审批")
+    if repository:
+        repository.insert_trial_task(tid,cid,now,note)
+        return tid
+    conn.execute(
+        """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,
+           status,is_send,task_type,processing_state,requires_approval,
+           note,created_at,updated_at)
+           VALUES(?,?,?,?,'waiting','B','open',0,'first_touch',
+                   'awaiting_email_approval',1,?,?,?)""",
+        (tid,cid,"审核澜晶新接入客户试探性首封邮件",now,
+         note,
+         now,now))
+    return tid
+
+
+def _complete_trial_draft(conn,cid,contact_id,outbox_id,manually_authorized,*,repository=None):
+    if not manually_authorized:
+        SV.log_change(conn,"customers",cid,"status","待背调","待开发",
+                      reason="官网试探首封邮件仅进入待人工审批队列",
+                      actor="lanjing_intake_trial_worker",write_row=repository.trial_draft_audit if repository else None)
+    _mark(conn,cid,"awaiting_approval","",contact_id,outbox_id,repository=repository)
+
+
+def _settle_copy_failure(conn,job,c,contact,origin,rejection_info,*,expired,manually_authorized=False,repository=None):
+    import lanjing_intake_dependency_recovery as DEP
+    cid=c["id"]
+    if origin=="provider_receipt_unsettled":
+        # Never consume an additional *copy-quality* retry for an
+        # ambiguous upstream billable call. Human review is required
+        # once the time box has expired, unless a validated receipt
+        # later becomes available through the normal Provider path.
+        stage="needs_human" if expired else "retry"
+        _mark(conn,cid,stage,
+              "provider_receipt_unsettled:no_safe_duplicate_paid_call",
+              contact["id"],repository=repository)
+        if repository is None:conn.commit()
+        return {"ok":True,"action":stage,
+                "reason":"provider_receipt_unsettled","sent":False}
+    if str(origin).startswith("qev_") and not manually_authorized:
+        # A verification dependency is not a copy failure and must
+        # never spend the writing retry allowance or the SLA.
+        if origin in DEP.INVALID:
+            result=DEP._alternative(conn,job,c,contact["id"],repository=repository)
+            action="pending" if result=="alternative_ready" else "contact_research_pending"
+        else:
+            action=DEP.WAIT if origin in DEP.WAIT_REASONS else DEP.REVIEW
+            _mark(conn,cid,action,str(origin),contact["id"],repository=repository)
+        if repository is None:conn.commit()
+        return {"ok":True,"action":action,"reason":origin,"provider_called":False,"sent":False}
+    if origin=="provider_result_evidence_review":
+        _mark(conn,cid,"needs_human","copy_generation:provider_result_evidence_review:"+",".join(rejection_info.get("reasons") or [])[:240],contact["id"],repository=repository)
+        if repository is None:conn.commit()
+        return {"ok":True,"action":"needs_human","reason":origin,"sent":False}
+    stage="needs_human" if expired or job["attempts"]>=MAX_ATTEMPTS-1 else "retry"
+    # The central identical-source cache is intentional: no repeated
+    # billing until input/evidence/policy actually changes. Surface
+    # the blocked copy reason instead of hiding it behind "research".
+    detail=(":"+",".join(rejection_info.get("reasons") or [])[:190]
+            if rejection_info.get("reasons") else "")
+    if rejection_info.get("provider_hard_risks"):
+        detail+=(":actual_model_risk="+
+                 "|".join(rejection_info["provider_hard_risks"])[:155])
+    _mark(conn,cid,stage,"copy_generation:"+str(origin)+detail,contact["id"],repository=repository)
+    if repository:repository.trial_mx_attempt(cid)
+    else:conn.execute("UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=?",(cid,))
+    if repository is None:conn.commit()
+    return {"ok":True,"action":stage,"reason":"copy_generation:"+str(origin),"sent":False}
+
+
 def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
     """One bounded customer per periodic cycle; optionally one exact CRM customer.
 
@@ -2271,27 +2656,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
         # because focus_products held a valid category rather than an SKU.
         # The result is replayed through every current independent gate.
         inplace_family_replay=INPLACE.recover_rejected_focus_family(conn)
-        # Reconcile even pre-existing intake customers.
-        conn.execute(
-            """INSERT OR IGNORE INTO crm_intake_trial_jobs
-               (customer_id,stage,next_attempt_at,updated_at)
-               SELECT i.customer_id,'pending',?,?
-               FROM crm_customer_intake i JOIN customers c
-                 ON c.id=i.customer_id
-               WHERE i.status='created_hold' AND c.excluded=1
-                 AND c.status='待背调' AND c.exclude_reason=?
-                 AND c.source_primary='Customer Intake'""",
-            (now_str(),now_str(),INTAKE.HOLD))
-        # One controlled policy transition: rejected old generic prompt
-        # => materially different official-gateway inquiry prompt. Do NOT
-        # delete the shared rejection cache or reset attempt counters.
-        conn.execute(
-            """UPDATE crm_intake_trial_jobs SET stage='pending',
-               next_attempt_at=?,last_error=?,updated_at=?
-               WHERE stage='needs_human' AND attempts<3 AND
-                 last_error IN ('copy_generation:provider_copy_rejected',
-                                'copy_generation:provider_copy_rejected_cached')""",
-            (now_str(),"policy_revision:"+COPY_RECOVERY_VERSION,now_str()))
+        _prepare_trial_jobs(conn)
         # A missing official corporate email is a research dependency, NOT a
         # demand for the owner to research a prospect or write its mail.
         # Claim only first-party eligible inboxes; the normal MX, historical
@@ -2354,19 +2719,28 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                  AND t.outbox_id IS NULL
                  AND c.source_primary='Customer Intake'
                  AND c.status='待背调' AND c.excluded=1
-                 AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+                 AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
                ORDER BY t.updated_at,t.customer_id LIMIT 60""",
             (INTAKE.HOLD,)
         ).fetchall()
         for waiting_row in waiting:
             waiting_id=waiting_row["customer_id"]
             changed=conn.execute(
-                """UPDATE crm_intake_trial_jobs
-                   SET stage='category_evidence_waiting',
-                       last_error='insufficient_verified_business_category',
-                       next_attempt_at=datetime('now','+1 day'),updated_at=?
-                   WHERE customer_id=? AND stage='needs_human'
-                     AND last_error='company_category_not_established'""",
+                DB_ACCESS.sql_for(
+                    conn,
+                    sqlite="""UPDATE crm_intake_trial_jobs
+                       SET stage='category_evidence_waiting',
+                           last_error='insufficient_verified_business_category',
+                           next_attempt_at=datetime('now','+1 day'),updated_at=?
+                       WHERE customer_id=? AND stage='needs_human'
+                         AND last_error='company_category_not_established'""",
+                    pg="""UPDATE crm_intake_trial_jobs
+                       SET stage='category_evidence_waiting',
+                           last_error='insufficient_verified_business_category',
+                           next_attempt_at=to_char(now() AT TIME ZONE 'UTC' + interval '1 day','YYYY-MM-DD HH24:MI:SS'),updated_at=%s
+                       WHERE customer_id=%s AND stage='needs_human'
+                         AND last_error='company_category_not_established'""",
+                ),
                 (now_str(),waiting_id)
             ).rowcount
             if changed:
@@ -2428,30 +2802,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                            "待审批草稿，但禁止自动排程或发送。仍核验邮箱、禁联、"
                            "本人身份、签名和人工审批。",
                     actor="lanjing_intake_trial_worker")
-        # Migration/reconciliation: a retry created under the previous 48h/6h
-        # policy must never sleep through the new 30-minute decision deadline.
-        # Only affects retry *scheduling*, never contact suppression or sends.
-        conn.execute(
-            """UPDATE crm_intake_trial_jobs
-               SET next_attempt_at=CASE
-                   WHEN (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                         FROM crm_customer_intake i
-                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                           AND i.status='created_hold') < ?
-                   THEN ?
-                   ELSE (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                         FROM crm_customer_intake i
-                         WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                           AND i.status='created_hold')
-               END,
-               updated_at=?
-                WHERE stage='retry' AND next_attempt_at > ?
-                  AND next_attempt_at >
-                    (SELECT MIN(datetime(i.created_at,'+30 minutes'))
-                     FROM crm_customer_intake i
-                     WHERE i.customer_id=crm_intake_trial_jobs.customer_id
-                       AND i.status='created_hold')""",
-            (now_str(),now_str(),now_str(),now_str()))
+        _normalize_trial_deadline(conn)
         conn.commit()
         # A rejected Provider output is never casually re-used. The revised
         # prompt is materially different; this is an explicit one-time,
@@ -2584,40 +2935,9 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                     reason="本人邮件签名存在且核验连接已修复；仍须严格重新验签并人审",
                     actor="lanjing_intake_trial_worker")
         conn.commit()
-        row=conn.execute(
-            """SELECT t.* FROM crm_intake_trial_jobs t
-               WHERE t.stage IN ('pending','retry','manual_first_touch_authorized',
-                                 'preflight_redraft','grade_redraft',
-                                 'inplace_grade_redraft','inplace_natural_redraft',
-                                 'named_priority_redraft',
-                                 'card_first_touch_pending')
-                 AND (t.next_attempt_at<=? OR t.stage IN
-                      ('manual_first_touch_authorized','preflight_redraft',
-                       'grade_redraft','inplace_grade_redraft',
-                       'inplace_natural_redraft',
-                       'card_first_touch_pending'))
-                 AND (? IS NULL OR t.customer_id=?)
-               ORDER BY CASE WHEN t.stage='named_priority_redraft' THEN -7
-                             WHEN t.stage='card_first_touch_pending' THEN -6
-                             WHEN t.stage='inplace_natural_redraft' THEN -4
-                             WHEN t.stage='inplace_grade_redraft' THEN -3
-                             WHEN t.stage='grade_redraft' THEN -2
-                             WHEN t.stage='preflight_redraft' THEN -1
-                             WHEN t.last_error IN (
-                  'employee_sender_binding_policy_recovered',
-                  'owner_approval_capacity_recovered',
-                  'personal_signature_db_check_recovered',
-                  'sender_aware_copy_policy_recovered') THEN 0 ELSE 1 END,
-                  t.next_attempt_at,t.customer_id""",
-            (now_str(),target_customer_id,target_customer_id)
-        ).fetchall()
         import approval_budget_service as ACCOUNT_BUDGET
-        # Special owner-approved replacements retain existing validated
-        # exceptions at the final gate, never implicit permission to send.
-        exceptional={"preflight_redraft","inplace_grade_redraft","inplace_natural_redraft","named_priority_redraft","manual_first_touch_authorized"}
-        if ACCOUNT_BUDGET.CONFIG.enabled(conn):
-            row=next((r for r in row if r["stage"] in exceptional or ACCOUNT_BUDGET.check(conn,"email",customer_id=r["customer_id"])["allowed"]),None)
-        else:row=row[0] if row else None
+        exceptional=_APPROVAL_EXCEPTIONAL_STAGES
+        row=_select_trial_job(conn,target_customer_id)
         if not row:
             return {"ok":True,"action":"idle","sent":False}
         job=dict(row);cid=job["customer_id"]
@@ -2733,106 +3053,9 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
             return {"ok":True,"action":state,"reason":"official_contact_missing",
                     "sent":False}
 
-        pending_note=str(contact.get("verify_note") or "")
-        imported_personal=bool(
-            contact.get("_personal_priority") and
-            pending_note in ("external_agent_unverified_needs_research",
-                             CARD_PENDING_NOTE))
-        if (contact["verify_result"]=="待核验"
-                and contact["is_do_not_send"] in (0,1)
-                and pending_note in (
-                    CONTACT.PENDING_VERIFY_NOTE,
-                    "external_agent_unverified_needs_research",
-                    "历史名片待重新核验",CARD_PENDING_NOTE)):
-            check=(check_fn or EC.check)(contact["email"],check_mx=True)
-            mx=str(check.get("mx_status") or "")
-            outcome=str(check.get("result") or "")
-            if mx=="ok" and outcome=="通过":
-                verified_note=(("名片个人邮箱MX技术检查通过；本人归属、任职及采购职责未核实；仅待人审"
-                                if card_first else
-                                "具名导入来源+同公司域名+独立MX通过；现任职及采购职责未核实，需人工审批")
-                               if imported_personal else
-                               "官网来源 + 独立 MX 通过；仅解除研究暂挂，外发仍需人工批准")
-                updated=conn.execute(
-                    """UPDATE contacts SET verify_result='通过',email_mx=1,
-                       verified_at=?,is_do_not_send=0,verify_note=?
-                       WHERE id=? AND customer_id=? AND verify_result='待核验'
-                         AND is_do_not_send IN (0,1) AND verify_note=?
-                         AND NOT EXISTS(SELECT 1 FROM change_log
-                            WHERE entity='contacts' AND entity_id=?
-                              AND field IN ('is_do_not_send','verify_result','email')
-                              AND actor NOT IN (
-                                'lanjing_research_verifier',
-                                'lanjing_parallel_person_verifier',
-                                'lanjing_legacy_card_sync',
-                                'lanjing_contact_dnd_reclass_v1','system','agent',
-                                'lanjing_legacy_referral_worker',
-                                'lanjing_intake_trial_worker')
-                              AND NOT (?=1 AND actor='web' AND reason IN (?,?,?,?,?,?))
-                              AND NOT (actor='web' AND field='is_do_not_send' AND reason IN (?,?,?,?,?,?)
-                                  AND EXISTS(SELECT 1 FROM change_log fix WHERE fix.entity='contacts'
-                                      AND fix.entity_id=change_log.entity_id AND fix.field='is_do_not_send'
-                                      AND fix.actor='lanjing_intake_trial_worker' AND fix.reason=?
-                                      AND fix.old_value='1' AND fix.new_value='0')
-                                  AND contacts.is_do_not_send=0)
-                              AND NOT (?=1 AND actor=? AND field='is_do_not_send' AND new_value='0' AND reason=?))""",
-                    (now_str(),verified_note,contact["id"],cid,pending_note,
-                     contact["id"],int(bool(contact.get("_original_first"))),*CARD_IMPORT_AUDITS,*CARD_IMPORT_AUDITS,IMPORT_DNC_REPAIR_REASON,int(bool(contact.get("_original_first"))),SOURCE_CLEAR_ACTOR,SOURCE_CLEAR_REASON)
-                ).rowcount
-                if updated:
-                    SV.log_change(
-                        conn,"contacts",contact["id"],"verify_result",
-                        "待核验","通过",
-                        reason=("具名联系人同公司域名MX技术验证，非在职/采购职责证明"
-                                if imported_personal else
-                                "官网公开邮箱独立MX可用；仍需人工审批"),
-                        actor="lanjing_parallel_person_verifier"
-                              if imported_personal else "lanjing_research_verifier")
-                    conn.commit()
-                    contact=dict(conn.execute(
-                        "SELECT * FROM contacts WHERE id=?",
-                        (contact["id"],)).fetchone())
-                else:
-                    _mark(conn,cid,"retry","recipient_state_changed",contact["id"])
-                    conn.commit()
-                    return {"ok":True,"action":"retry","reason":"recipient_state_changed",
-                            "sent":False}
-            elif mx=="none" or outcome in ("无MX","语法非法"):
-                conn.execute(
-                    """UPDATE contacts SET verify_result=?,email_mx=0
-                       WHERE id=? AND verify_result='待核验'
-                         AND is_do_not_send IN (0,1)""",
-                    ("无MX" if mx=="none" else "语法非法",contact["id"]))
-                if named_redraft:
-                    _restore_general_review(conn,cid,named_old_ref,
-                                            "card_email_technical_verification_failed")
-                    conn.commit()
-                    return {"ok":True,"action":"awaiting_approval",
-                            "reason":"card_email_invalid_no_replacement",
-                            "sent":False}
-                _mark(conn,cid,"retry","named_contact_invalid_try_next"
-                      if contact.get("_personal_priority")
-                      else "official_email_invalid",contact["id"])
-                conn.commit()
-                return {"ok":True,"action":"retry",
-                        "reason":"email_invalid_try_next","sent":False}
-            else:
-                if named_redraft:
-                    _retry_original_review(conn,cid,named_old_ref,
-                                            "card_email_mx_temporarily_unavailable",contact["id"])
-                    conn.commit()
-                    return {"ok":True,"action":"awaiting_approval",
-                            "reason":"mx_temporarily_unavailable",
-                            "sent":False}
-                _mark(conn,cid,"retry","named_contact_mx_pending"
-                      if contact.get("_personal_priority")
-                      else "mx_lookup_temporarily_unavailable",contact["id"])
-                conn.execute(
-                    "UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=?",
-                    (cid,))
-                conn.commit()
-                return {"ok":True,"action":"retry","reason":"mx_unavailable",
-                        "sent":False}
+        contact,mx_result=_verify_trial_mx(conn,cid,contact,card_first=card_first,
+            named_redraft=named_redraft,named_old_ref=named_old_ref,check_fn=check_fn)
+        if mx_result is not None:return mx_result
 
 
         try:
@@ -2938,42 +3161,10 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
         # Example: a parent sells masterbatch in a separate country, while the
         # CRM's selected unit is a woven-sacks business. Do not hand the group
         # keyword to the Provider as if it described the chosen unit.
-        if scope.get("target_unit"):
-            official={**official,"application_terms":[],
-                "application_fit_products":[],"source_quality":"group_only"}
-        older=_official_research_excerpt(c.get("profile_md"),c.get("domain"))
-        legacy_evidence=([{"type":"official_website_research",
-                           "source":"official first-party CRM research",
-                           "url":"https://"+PROGRESS._host(c["domain"]),
-                           "summary":older}] if len(older)>35 else [])
-        if scope.get("target_unit"):
-            # A parent-group menu may describe other subsidiaries. Remove
-            # ALL parent-wide product hints rather than letting a model
-            # promote them to the account's specific manufacturing line.
-            legacy_evidence=[]
-            official={**official,"evidence":[]}
-        warm={
-            "card_first_touch_without_official_site":card_first,
-            "exhibition_business_note_context":card_note_route,
-            "card_contact_evidence":({
-                "name":contact.get("name"),"email":contact.get("email"),
-                "source":contact.get("source"),"role_as_printed":contact.get("role"),
-                "verification":"card claim + MX technical check only",
-                "current_purchase_or_employment_proven":False,
-            } if card_first else None),
-            "preflight_redraft_after_verified_no_smtp":preflight_redraft,
-            "grade_fit_redraft_after_bad_weak_match":grade_redraft,
-            "business_scope_quality_redraft":grade_redraft,
-            "inplace_quality_redraft":inplace_redraft,
-            "inplace_natural_rewrite":inplace_natural,
-            "verified_provider_receipt_replay":replay_receipt,
-            "business_scope":scope,
-            "full_historical_relationship":pack,
-            "evidence":official["evidence"]+legacy_evidence,
-            "official_application_terms":official["application_terms"],
-            "application_fit_products":official["application_fit_products"],
-            "official_evidence_quality":official["source_quality"],
-        }
+        warm=_trial_warm_context(c,contact,history_pack=pack,official=official,scope=scope,
+            card_first=card_first,card_note_route=card_note_route,preflight_redraft=preflight_redraft,
+            grade_redraft=grade_redraft,inplace_redraft=inplace_redraft,inplace_natural=inplace_natural,
+            replay_receipt=replay_receipt)
         rejection_info={}
         if conn.in_transaction:
             conn.commit()
@@ -2991,46 +3182,8 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                 _restore_general_review(conn,cid,named_old_ref,"provider_copy_unavailable")
                 conn.commit()
                 return {"ok":True,"action":"awaiting_approval","sent":False}
-            if origin=="provider_receipt_unsettled":
-                # Never consume an additional *copy-quality* retry for an
-                # ambiguous upstream billable call. Human review is required
-                # once the time box has expired, unless a validated receipt
-                # later becomes available through the normal Provider path.
-                stage="needs_human" if expired else "retry"
-                _mark(conn,cid,stage,
-                      "provider_receipt_unsettled:no_safe_duplicate_paid_call",
-                      contact["id"])
-                conn.commit()
-                return {"ok":True,"action":stage,
-                        "reason":"provider_receipt_unsettled","sent":False}
-            if str(origin).startswith("qev_") and not manually_authorized:
-                # A verification dependency is not a copy failure and must
-                # never spend the writing retry allowance or the SLA.
-                if origin in DEP.INVALID:
-                    result=DEP._alternative(conn,job,c,contact["id"])
-                    action="pending" if result=="alternative_ready" else "contact_research_pending"
-                else:
-                    action=DEP.WAIT if origin in DEP.WAIT_REASONS else DEP.REVIEW
-                    _mark(conn,cid,action,str(origin),contact["id"])
-                conn.commit()
-                return {"ok":True,"action":action,"reason":origin,"provider_called":False,"sent":False}
-            if origin=="provider_result_evidence_review":
-                _mark(conn,cid,"needs_human","copy_generation:provider_result_evidence_review:"+",".join(rejection_info.get("reasons") or [])[:240],contact["id"])
-                conn.commit()
-                return {"ok":True,"action":"needs_human","reason":origin,"sent":False}
-            stage="needs_human" if expired or job["attempts"]>=MAX_ATTEMPTS-1 else "retry"
-            # The central identical-source cache is intentional: no repeated
-            # billing until input/evidence/policy actually changes. Surface
-            # the blocked copy reason instead of hiding it behind "research".
-            detail=(":"+",".join(rejection_info.get("reasons") or [])[:190]
-                    if rejection_info.get("reasons") else "")
-            if rejection_info.get("provider_hard_risks"):
-                detail+=(":actual_model_risk="+
-                         "|".join(rejection_info["provider_hard_risks"])[:155])
-            _mark(conn,cid,stage,"copy_generation:"+str(origin)+detail,contact["id"])
-            conn.execute("UPDATE crm_intake_trial_jobs SET attempts=attempts+1 WHERE customer_id=?",(cid,))
-            conn.commit()
-            return {"ok":True,"action":stage,"reason":"copy_generation:"+str(origin),"sent":False}
+            return _settle_copy_failure(conn,job,c,contact,origin,rejection_info,expired=expired,manually_authorized=manually_authorized)
+
 
         conn.commit()  # AI result may have persisted immutable copy diagnostics
         conn.execute("BEGIN IMMEDIATE")
@@ -3071,11 +3224,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
         # send. Existing approval, mailbox, and scheduling guards still apply.
         now=now_str()
         if not manually_authorized:
-            changed=conn.execute(
-                """UPDATE customers SET status='待开发',excluded=0,exclude_reason=NULL,
-                   updated_at=? WHERE id=? AND status='待背调'
-                     AND excluded=1 AND exclude_reason=?""",
-                (now,cid,INTAKE.HOLD)).rowcount
+            changed=_release_trial_hold(conn,cid,now)
             if changed!=1:
                 conn.rollback()
                 _mark(conn,cid,"needs_human","intake_technical_hold_changed",
@@ -3083,11 +3232,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                 conn.commit()
                 return {"ok":True,"action":"needs_human",
                         "reason":"intake_hold_changed","sent":False}
-            SV.log_change(conn,"customers",cid,"excluded","1","0",
-                          reason=("名片个人邮箱仅通过MX技术检查；官网及个人归属尚未核实；只准待审草稿"
-                                  if card_first else
-                                  "官网类别吻合+官方邮箱 MX 通过；仅放行人审首封草稿，非自动发送"),
-                          actor="lanjing_intake_trial_worker")
+            _audit_trial_release(conn,cid,card_first)
         prior_named_task=None
         if named_redraft:
             old=_old_general_review_still_untouched(conn,cid,named_old_ref)
@@ -3124,20 +3269,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
 
                              (inplace_ref,)).fetchone()["task_id"]
         else:
-            tid=IdGen(conn,"tasks","TSK").next()
-            conn.execute(
-                """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,
-                   status,is_send,task_type,processing_state,requires_approval,
-                   note,created_at,updated_at)
-                   VALUES(?,?,?,?,'waiting','B','open',0,'first_touch',
-                           'awaiting_email_approval',1,?,?,?)""",
-                (tid,cid,"审核澜晶新接入客户试探性首封邮件",now,
-                 (("名片具名联系人优先；官网/邮箱归属/在职未核验，仅人工审批草稿"
-                   if card_first else
-                   "优先具名同域名联系人；在职及采购职责未证实；仍须人审，未证明采购需求")
-                  if current.get("name") else
-                  "仅依据官网品类与通用邮箱；未证明采购需求；任何发送必须人工审批"),
-                 now,now))
+            tid=_insert_trial_task(conn,cid,current,now,card_first)
         # Explicit owner request to replace exactly one deleted, unapproved
         # initial EML. Canonical draft constructor re-verifies the old ID,
         # signed ownership, state and audit before any approval-cap exception.
@@ -3245,11 +3377,7 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
             _mark(conn,cid,"needs_human","draft_approval_gate:"+",".join(errors),contact["id"])
             conn.commit()
             return {"ok":True,"action":"needs_human","reason":"draft_approval_gate","sent":False}
-        if not manually_authorized:
-            SV.log_change(conn,"customers",cid,"status","待背调","待开发",
-                          reason="官网试探首封邮件仅进入待人工审批队列",
-                          actor="lanjing_intake_trial_worker")
-        _mark(conn,cid,"awaiting_approval","",contact["id"],result["outbox_id"])
+        _complete_trial_draft(conn,cid,contact["id"],result["outbox_id"],manually_authorized)
         if named_redraft:
             if prior_named_task:
                 conn.execute(

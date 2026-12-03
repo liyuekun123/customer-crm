@@ -47,10 +47,11 @@ def reconcile(conn, *, limit=20) -> dict:
             html=SIGNATURES.render_signature_html(
                 plain,show_logo=True,logo_url=SIGNATURES.LANJING_LOGO_URL)
             conn.execute(
-                """INSERT OR IGNORE INTO email_account_signatures
+                """INSERT INTO email_account_signatures
                    (account_id,signature_text,signature_html,show_logo,
                     version,updated_by_user_id,updated_at)
-                   VALUES(?,?,?,?,1,?,?)""",
+                   VALUES(?,?,?,?,1,?,?)
+                   ON CONFLICT(account_id) DO NOTHING""",
                 (account,plain,html,1,uid,now_str()))
             SV.log_change(conn,"email_account_signatures",account,
                           "created",None,"employee_owned_generic_signature",

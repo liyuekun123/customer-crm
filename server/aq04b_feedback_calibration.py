@@ -59,9 +59,8 @@ def ensure_schema(conn):
 
 
 def _table_ready(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='aq04b_feedback_reviews'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn, "aq04b_feedback_reviews")
 
 
 def _replies(conn, customer_id):

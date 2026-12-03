@@ -62,12 +62,37 @@ def next_reset(*, day: str, timezone: str) -> str:
     return dt.datetime.combine(tomorrow, dt.time.min, zone).isoformat(timespec="seconds")
 
 
-def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int) -> dict:
+def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int,repository=None) -> dict:
     """Keep distinct outcome statistics separate from resource reservations.
 
     Real/uncertain attempts (including repeated attempts) remain chargeable.
     Only positively identified cache-only or preflight-skipped events are free.
     """
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    if repo.conn is not conn:raise ValueError("Prospect budget repository connection mismatch")
+    if repo.index and not getattr(conn,"_is_pg_compat",False):
+        from approval_repository import PostgresApprovalRepository
+        store=PostgresApprovalRepository(conn)
+        with store.snapshot():
+            return _budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap,
+                repository=repo,configuration=_budget_config(conn,store=store))
+    return _budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap,
+        repository=repo,configuration=_budget_config(conn))
+
+
+def _budget_config(conn,*,store=None):
+    if store is None:
+        configured=LIMIT.enabled(conn)
+        return (LIMIT.read(conn),[a["id"] for a in LIMIT.accounts(conn)]) if configured else (None,[])
+    if store.conn is not conn:raise ValueError("Prospect configuration connection mismatch")
+    with store.snapshot():
+        return (store.config(),[a["id"] for a in store.accounts()]) if store.configured() else (None,[])
+
+
+def _budget_snapshot(conn,*,day,timezone,hard_cap,repository,configuration):
+    repo=repository
+    config,owners=configuration
     start = (dt.date.fromisoformat(day)-dt.timedelta(days=1)).isoformat()+" 00:00:00"
     end = (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat() + " 00:00:00"
     latest = {}
@@ -79,12 +104,10 @@ def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int) -> dict:
     chargeable_events = 0
     no_call_events = Counter()
     productive_candidates = set()
-    configured=LIMIT.enabled(conn)
+    configured=config is not None
     if configured:
-        config=LIMIT.read(conn)
         scope=config["modes"]["prospect_daily"]
         hard_cap=config["defaults"]["prospect_daily"]
-        owners=[a["id"] for a in LIMIT.accounts(conn)]
     else:
         scope="company"; owners=[]
     owner_usage=Counter()
@@ -92,17 +115,9 @@ def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int) -> dict:
     unallocated=0
     candidate_owner={}
     if configured:
-        candidate_owner={r[0]:r[1] for r in conn.execute(
-            "SELECT p.id,c.owner_user_id FROM prospect_candidates p JOIN customers c ON c.id=p.crm_customer_id")}
+        candidate_owner={r[0]:r[1] for r in repo.prospect_budget_owners()}
 
-    for run in conn.execute(
-        """SELECT id,started_at,status,actor,result_json
-           FROM agent_work_runs
-           WHERE started_at>=? AND started_at<?
-             AND (actor='daily_acquisition' OR (json_valid(result_json) AND json_extract(result_json,'$.prospect_budget_ledger')=1))
-             AND (status IN ('running','completed','completed_with_errors') OR (json_valid(result_json) AND json_extract(result_json,'$.prospect_budget_ledger')=1))
-           ORDER BY started_at,id""", (start, end)
-    ):
+    for run in repo.prospect_budget_runs(start,end):
         for result in _json(run["result_json"]).get("results") or []:
             if not isinstance(result, dict):
                 continue
@@ -227,13 +242,13 @@ def research_item(item):
     return item.get("state") in RESEARCH_STATES or bool(item.get("qg08_research_only"))
 
 
-def assign_budget_owner(conn,item,snap):
+def assign_budget_owner(conn,item,snap,*,repository=None):
     """Budget attribution only, never customer assignment or sending rights."""
     cid=item["source_ref"]
-    row=conn.execute("""SELECT p.crm_customer_id,c.owner_user_id
-        FROM prospect_candidates p LEFT JOIN customers c ON c.id=p.crm_customer_id
-        WHERE p.id=?""",(cid,)).fetchone()
-    active=[a["id"] for a in LIMIT.accounts(conn)]
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    row=repo.prospect_budget_owner(cid)
+    active=[a["id"] for a in LIMIT.accounts(conn,repository=repo)]
     if row and row[0]:
         return row[1] if row[1] in active else None
     if not active:return None
@@ -243,8 +258,8 @@ def assign_budget_owner(conn,item,snap):
     return min(active,key=lambda u:(snap["owner_usage"].get(u,0),u))
 
 
-def configured_snapshot(conn,day,timezone,hard_cap,productive_count=0):
-    snap=budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap)
+def configured_snapshot(conn,day,timezone,hard_cap,productive_count=0,*,repository=None):
+    snap=budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap,repository=repository)
     unexplained=max(0,int(productive_count)-snap["productive_candidates_in_event_ledger"])
     snap["unexplained_controller_reservations"]=unexplained
     snap["budget_consumed"]=snap["chargeable_research_events"]+unexplained
@@ -295,12 +310,19 @@ def reserve(conn,run_id,item):
             conn.rollback()
             return None
         item={**item,"research_budget_owner":owner,"research_budget_day":day}
-        row=conn.execute("SELECT result_json FROM agent_work_runs WHERE id=? AND status='running'",(run_id,)).fetchone()
-        if not row:raise RuntimeError("research run is not active")
-        payload=_json(row[0]);payload["prospect_budget_ledger"]=1
-        payload.setdefault("results",[]).append({"item":item,"status":"research_reserved"})
-        conn.execute("UPDATE agent_work_runs SET result_json=? WHERE id=?",(json.dumps(payload,ensure_ascii=False),run_id))
+        _persist_reservation(conn,run_id,item)
         conn.commit()
         return item
     except Exception:
         conn.rollback();raise
+
+
+def _persist_reservation(conn,run_id,item,*,repository=None):
+    """Original ledger write after admission; caller owns transaction and quota lock."""
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    row=repo.prospect_reservation_payload(run_id)
+    if not row:raise RuntimeError("research run is not active")
+    payload=_json(row[0]);payload["prospect_budget_ledger"]=1
+    payload.setdefault("results",[]).append({"item":item,"status":"research_reserved"})
+    repo.save_prospect_reservation(run_id,json.dumps(payload,ensure_ascii=False))

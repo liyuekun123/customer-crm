@@ -271,7 +271,7 @@ def _known_accepted_evidence(conn, customer_id: str) -> list[dict]:
            WHERE crm_customer_id=?
              AND (
                country_validation_status IN ('confirmed','likely')
-               OR TRIM(IFNULL(domain,''))<>''
+               OR TRIM(COALESCE(domain,''))<>''
              )
            ORDER BY updated_at DESC,id""",
         (customer_id,),
@@ -334,7 +334,7 @@ def _linkedin_evidence(conn, customer_id: str) -> list[dict]:
                   pc.source_type,pc.source_url
            FROM prospect_contacts pc
            JOIN prospect_candidates p ON p.id=pc.candidate_id
-           WHERE p.crm_customer_id=? AND TRIM(IFNULL(pc.linkedin,''))<>''
+           WHERE p.crm_customer_id=? AND TRIM(COALESCE(pc.linkedin,''))<>''
            ORDER BY pc.updated_at DESC,pc.id""",
         (customer_id,),
     ):
@@ -345,7 +345,7 @@ def _linkedin_evidence(conn, customer_id: str) -> list[dict]:
             out.append(d)
     for row in conn.execute(
         """SELECT id,linkedin_url FROM prospect_candidates
-           WHERE crm_customer_id=? AND TRIM(IFNULL(linkedin_url,''))<>''
+           WHERE crm_customer_id=? AND TRIM(COALESCE(linkedin_url,''))<>''
            ORDER BY updated_at DESC,id""",
         (customer_id,),
     ):

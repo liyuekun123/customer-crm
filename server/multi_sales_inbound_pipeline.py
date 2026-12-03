@@ -122,7 +122,7 @@ def _verified_inbound_continuation(conn, account_id: str, owner_user_id: str,
         return None,"inbound_continuation_missing_evidence"
     customers=conn.execute(
         """SELECT DISTINCT c.id FROM contacts ct JOIN customers c ON c.id=ct.customer_id
-           WHERE lower(trim(IFNULL(ct.email,'')))=?""",(sender,)).fetchall()
+           WHERE lower(trim(COALESCE(ct.email,'')))=?""",(sender,)).fetchall()
     if len(customers)!=1:
         return None,"inbound_continuation_sender_ambiguous"
     customer_id=customers[0][0]
@@ -290,9 +290,10 @@ def _quarantine(conn, owner_user_id: str, account_id: str, stream: str,
     if attestation:
         evidence["_imap_receipt_proof"]=attestation
     conn.execute(
-        """INSERT OR IGNORE INTO email_account_inbound_review(
+        """INSERT INTO email_account_inbound_review(
            account_id,stream,folder,uidvalidity,uid,reason,evidence_json,assigned_user_id)
-           VALUES(?,?,?,?,?,?,?,?)""",
+           VALUES(?,?,?,?,?,?,?,?)
+           ON CONFLICT(account_id,stream,folder,uidvalidity,uid) DO NOTHING""",
         (account_id,stream,folder,uidvalidity,uid,reason,
          json.dumps(evidence,ensure_ascii=False,sort_keys=True,default=str),
          owner_user_id),

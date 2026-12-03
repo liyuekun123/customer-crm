@@ -281,25 +281,27 @@ def reconcile_customer(conn,customer,history,*,revision="legacy",commit=True):
                 or x["current_do_not_send"])) for x in source.values())}
 
 
-def load(conn,customer_id):
+def load(conn,customer_id,*,repository=None):
     """No per-call Luoke archive fetch. Missing sync returns None (fail closed)."""
-    exists=conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='unified_customer_relationships'").fetchone()
-    if not exists:return None
-    relation=conn.execute(
-        "SELECT * FROM unified_customer_relationships WHERE customer_id=?",
-        (customer_id,)).fetchone()
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Directory connection mismatch")
+        relation=repository.directory_relation(customer_id)
+    else:
+        import database_access as DB_ACCESS
+        if not DB_ACCESS.table_exists(conn,"unified_customer_relationships"):return None
+        relation=conn.execute(
+            "SELECT * FROM unified_customer_relationships WHERE customer_id=?",
+            (customer_id,)).fetchone()
     if not relation:return None
     # Current validation / DNC must never be read from a stale cached
-    # projection. The original two source tables still authoritatively gate
-    # approval and sending. A changed contact triggers a worker reconciliation.
-    current=_contacts(conn,customer_id)
+    # projection. The original source rows remain authoritative.
+    current=repository.directory_contacts(customer_id) if repository is not None else _contacts(conn,customer_id)
     if _digest(current)!=relation["contact_digest"]:
         return None
-    contacts=[dict(r) for r in conn.execute(
+    contacts=(repository.directory_records(customer_id) if repository is not None else
+        [dict(r) for r in conn.execute(
         "SELECT * FROM unified_contact_records WHERE customer_id=? "
-        "ORDER BY role_score DESC,eligible_for_lanjing DESC,email",(customer_id,))]
+        "ORDER BY role_score DESC,eligible_for_lanjing DESC,email",(customer_id,))])
     return {"relation":dict(relation),"contacts":contacts}
 
 
@@ -315,7 +317,7 @@ def sync_batch(conn,*,limit=60,history_lookup=None,revision=None):
         FROM customers c LEFT JOIN lanjing_history_links l
         ON l.lanjing_customer_id=c.id
         LEFT JOIN unified_customer_relationships u ON u.customer_id=c.id
-        WHERE IFNULL(c.merged_into,'')=''
+        WHERE COALESCE(c.merged_into,'')=''
           AND (u.customer_id IS NULL OR u.snapshot_revision<>?
              OR c.updated_at>u.synced_at OR u.synced_at<?
              OR u.local_contact_count<>(

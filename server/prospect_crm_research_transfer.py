@@ -38,17 +38,16 @@ def _json(value, default=None):
         return default if default is not None else {}
 
 
-def _research_contacts(conn, prospect_id):
-    return [dict(r) for r in conn.execute(
-        """SELECT * FROM prospect_contacts WHERE candidate_id=?
-           ORDER BY is_primary DESC,confidence DESC,created_at,id""",
-        (prospect_id,))]
+def _research_contacts(conn, prospect_id,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return [dict(r) for r in repo.rows("research_contacts",prospect_id)]
 
 
-def _timing_signals(conn, prospect_id):
-    return [dict(r) for r in conn.execute(
-        """SELECT * FROM prospect_timing_signals WHERE candidate_id=?
-           ORDER BY created_at,id""",(prospect_id,))]
+def _timing_signals(conn, prospect_id,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return [dict(r) for r in repo.rows("timing",prospect_id)]
 
 
 def _recent_signal(evidence, kind):
@@ -176,11 +175,11 @@ def _profile(candidate, evidence, matches, contacts, timing, category_check,
 
 
 def prepare(conn, candidate, evidence, matches, *,
-            category_check=None, actor_user_id=None, promotion_note="",product_admission=None):
+            category_check=None, actor_user_id=None, promotion_note="",product_admission=None,repository=None):
     """Pure read projection; caller persists within the promotion transaction."""
     pid=candidate["id"]
-    contacts=_research_contacts(conn,pid)
-    timing=_timing_signals(conn,pid)
+    contacts=_research_contacts(conn,pid,repository=repository)
+    timing=_timing_signals(conn,pid,repository=repository)
     captured_at=now_str()
     full={
         "version":VERSION,"candidate_id":pid,
@@ -204,19 +203,13 @@ def prepare(conn, candidate, evidence, matches, *,
     }
 
 
-def persist(conn, customer_id, candidate_id, prepared):
+def persist(conn, customer_id, candidate_id, prepared,*,repository=None):
     """Immutable one-time copy. The prospect FK is intentionally not cascading."""
-    conn.execute(
-        """INSERT INTO crm_prospect_research_snapshots(
-             customer_id,candidate_id,version,snapshot_json,snapshot_hash,
-             evidence_count,captured_at)
-           VALUES(?,?,?,?,?,?,?)
-           ON CONFLICT(customer_id) DO NOTHING""",
-        (customer_id,candidate_id,VERSION,prepared["snapshot_json"],
-         prepared["snapshot_hash"],prepared["evidence_count"],now_str()))
-    row=conn.execute(
-        "SELECT candidate_id,snapshot_hash FROM crm_prospect_research_snapshots WHERE customer_id=?",
-        (customer_id,)).fetchone()
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    repo._lookup("snapshot_insert",customer_id,candidate_id,VERSION,prepared["snapshot_json"],
+         prepared["snapshot_hash"],prepared["evidence_count"],now_str())
+    row=repo.row("snapshot",customer_id)
     if not row or row["candidate_id"]!=candidate_id:
         raise ValueError("customer research snapshot source mismatch")
     return row["snapshot_hash"]
@@ -239,10 +232,9 @@ def customer_pending_research_contacts(conn, customer_id):
     candidate=conn.execute(
         "SELECT id FROM prospect_candidates WHERE id=? AND crm_customer_id=?",
         (pid,customer_id)).fetchone()
+    import database_access as DB_ACCESS
     archive=None
-    if conn.execute(
-        """SELECT 1 FROM sqlite_master WHERE type='table'
-           AND name='crm_prospect_research_snapshots'""").fetchone():
+    if DB_ACCESS.table_exists(conn,"crm_prospect_research_snapshots"):
         archive=conn.execute(
             """SELECT snapshot_json FROM crm_prospect_research_snapshots
                WHERE customer_id=? AND candidate_id=?""",

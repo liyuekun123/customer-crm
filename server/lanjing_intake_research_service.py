@@ -16,6 +16,30 @@ import company_runtime_scope as SCOPE
 import crm_contact_research_service as CONTACT
 import customer_intake as INTAKE
 from db import get_conn, now_str
+import database_access as DB_ACCESS
+
+
+class _PgDirectRecoveryRepo:
+    """Routes direct PG recovery_query calls to audited postgres_intake_recovery_queries."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.recovery_audit = None
+
+    def recovery_query(self, key, args):
+        from postgres_intake_recovery_queries import QUERIES
+
+        return self.conn.execute(QUERIES[key], args)
+
+
+def _recovery_repo(conn, repository):
+    if repository is not None:
+        if repository.conn is not conn:
+            raise ValueError("Intake recovery connection mismatch")
+        return repository
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        return _PgDirectRecoveryRepo(conn)
+    return None
 
 VERSION = "lanjing-intake-research-v1"
 DOMAIN_SEARCH_VERSION = "intake_official_domain_from_company_name_v4_multilingual"
@@ -52,11 +76,14 @@ def _now():
     return dt.datetime.now(ZoneInfo("Asia/Shanghai"))
 
 
-def _valid_customer(conn, cid):
+def _valid_customer(conn, cid,*,repository=None):
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+        return repository.valid_customer(cid)
     row = conn.execute(
         """SELECT * FROM customers c
            WHERE c.id=? AND c.source_primary='Customer Intake'
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND (
                  (c.excluded=1 AND c.status='待背调'
                   AND c.exclude_reason=?)
@@ -72,16 +99,16 @@ def _valid_customer(conn, cid):
     return dict(row) if row else None
 
 
-def _original_card_country_hint(conn, customer_id):
+def _original_card_country_hint(conn, customer_id,*,repository=None):
     """A country search HINT, never evidence of incorporation or employment.
 
     A first-party site must independently identify the exact company before
     any country/time zone is written. Do not use generic provider domains,
     unlinked external-agent enrichments or an importer-created DNC as proof.
     """
-    rows=conn.execute("""SELECT c.id,c.email,c.source,c.notes
+    rows=repository.card_rows(customer_id,30) if repository else conn.execute("""SELECT c.id,c.email,c.source,c.notes
          FROM contacts c
-         WHERE c.customer_id=? AND trim(ifnull(c.email,''))<>''
+         WHERE c.customer_id=? AND trim(COALESCE(c.email,''))<>''
          ORDER BY c.id LIMIT 30""",(customer_id,)).fetchall()
     hints={}
     for row in rows:
@@ -90,11 +117,11 @@ def _original_card_country_hint(conn, customer_id):
         if not imported:
             imported=bool(
                 "历史展会名片" in str(row["notes"] or "") and
-                conn.execute("""SELECT 1 FROM change_log
+                (repository.card_import_audit(row["id"]) if repository else conn.execute("""SELECT 1 FROM change_log
                     WHERE entity='contacts' AND entity_id=?
                       AND field='email' AND actor='web'
                       AND reason LIKE '历史展会名片联系人逐条导入%'
-                    LIMIT 1""",(row["id"],)).fetchone())
+                    LIMIT 1""",(row["id"],)).fetchone()))
         if not imported:continue
         email=str(row["email"] or "").strip().lower()
         if not re.fullmatch(r"[^\s@,;<>]+@[a-z0-9.-]+",email):
@@ -112,24 +139,24 @@ def _original_card_country_hint(conn, customer_id):
     return {"domain":host,"country":country,"tz":zone}
 
 
-def _original_card_business_domain(conn, customer_id):
+def _original_card_business_domain(conn, customer_id,*,repository=None):
     """Exact original-card business mail host; COUNTRY is intentionally absent.
 
     Supports .com, .ae, .co.jp etc. Only the source-audited original card
     qualifies, never an agent suggestion or public/free email provider.
     """
-    rows=conn.execute("""SELECT id,email,source,notes FROM contacts
-        WHERE customer_id=? AND trim(ifnull(email,''))<>'' ORDER BY id LIMIT 35""",
+    rows=repository.card_rows(customer_id,35) if repository else conn.execute("""SELECT id,email,source,notes FROM contacts
+        WHERE customer_id=? AND trim(COALESCE(email,''))<>'' ORDER BY id LIMIT 35""",
         (customer_id,)).fetchall()
     hosts=set()
     for row in rows:
         src=str(row["source"] or "")
         trusted=src.startswith("Customer Intake business card:")
         if not trusted and "历史展会名片" in str(row["notes"] or ""):
-            trusted=bool(conn.execute("""SELECT 1 FROM change_log
+            trusted=bool((repository.card_import_audit(row["id"]) if repository else conn.execute("""SELECT 1 FROM change_log
                 WHERE entity='contacts' AND entity_id=? AND field='email'
                   AND actor='web' AND reason LIKE '历史展会名片联系人逐条导入%'
-                LIMIT 1""",(row["id"],)).fetchone())
+                LIMIT 1""",(row["id"],)).fetchone()))
         if not trusted:continue
         addr=str(row["email"] or "").lower().strip()
         if not re.fullmatch(r"[^\s@,;<>]+@[a-z0-9][a-z0-9.-]+",addr):
@@ -141,15 +168,16 @@ def _original_card_business_domain(conn, customer_id):
     return next(iter(hosts)) if len(hosts)==1 else None
 
 
-def enqueue(conn, *, limit=40, due_at=None):
+def enqueue(conn, *, limit=40, due_at=None,repository=None):
     """Idempotent backlog reconciliation (also picks up pre-release customers)."""
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
     created = 0
-    rows = conn.execute(
+    rows = repository.enqueue_rows(max(1,min(int(limit),200))) if repository else conn.execute(
         """SELECT i.id intake_id,i.customer_id FROM crm_customer_intake i
            JOIN customers c ON c.id=i.customer_id
            WHERE i.status='created_hold' AND c.excluded=1
              AND c.status='待背调' AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(SELECT 1 FROM crm_intake_research_jobs j
                             WHERE j.customer_id=c.id)
            ORDER BY i.created_at,i.id LIMIT ?""",
@@ -157,10 +185,17 @@ def enqueue(conn, *, limit=40, due_at=None):
     ).fetchall()
     for row in rows:
         now = now_str()
-        created += conn.execute(
-            """INSERT OR IGNORE INTO crm_intake_research_jobs
-               (id,intake_id,customer_id,status,due_at,created_at,updated_at)
-               VALUES(?,?,?,'pending',?,?,?)""",
+        created += repository.enqueue_row(row,due_at or now,now) if repository else conn.execute(
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO crm_intake_research_jobs
+                   (id,intake_id,customer_id,status,due_at,created_at,updated_at)
+                   VALUES(?,?,?,'pending',?,?,?)""",
+                pg="""INSERT INTO crm_intake_research_jobs
+                   (id,intake_id,customer_id,status,due_at,created_at,updated_at)
+                   VALUES(%s,%s,%s,'pending',%s,%s,%s)
+                   ON CONFLICT DO NOTHING""",
+            ),
             ("IRJ-"+row["intake_id"],row["intake_id"],row["customer_id"],
              due_at or now,now,now)
         ).rowcount
@@ -203,14 +238,14 @@ def _alternate_official_domain_queries(name: str, country: str) -> list[str]:
     return list(dict.fromkeys(queries))[:3]
 
 
-def _prior_weak_official_candidates(conn, customer_id: str, *, country="", limit=5):
+def _prior_weak_official_candidates(conn, customer_id: str, *, country="", limit=5,repository=None):
     """Retain only official-site candidates from prior worker search audits.
 
     A result that was weak under the *old* English-only name scorer is neither
     first-party evidence nor a contact. The new resolver must still fetch its
     homepage and match the registered company identity before saving a domain.
     """
-    row=conn.execute(
+    row=repository.domain_history(customer_id) if repository else conn.execute(
         "SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=?",
         (customer_id,)
     ).fetchone()
@@ -264,9 +299,9 @@ def _prior_weak_official_candidates(conn, customer_id: str, *, country="", limit
 INVALIDATED_COUNTRY_REPORT_MARKER="【作废·跨国同名官网误匹配·历史审计】"
 
 
-def _blocked_country_conflict_hosts(conn,cid: str) -> list[str]:
+def _blocked_country_conflict_hosts(conn,cid: str,*,repository=None) -> list[str]:
     """Only prior audited auto-rejected domains; never guess blocked hosts."""
-    rows=conn.execute(
+    rows=repository.blocked_hosts(cid) if repository else conn.execute(
         """SELECT old_value FROM change_log
            WHERE entity='customers' AND entity_id=? AND field='domain'
              AND actor='lanjing_intake_research_worker'
@@ -277,7 +312,7 @@ def _blocked_country_conflict_hosts(conn,cid: str) -> list[str]:
         for row in rows if row["old_value"]))
 
 
-def requeue_wrong_country_official_domains(conn, *, limit=3):
+def requeue_wrong_country_official_domains(conn, *, limit=3,repository=None):
     """One-shot correction of *worker-chosen* cross-country same-name sites.
 
     Read only the saved first-party snippets from the autonomous research
@@ -288,8 +323,9 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
     remains in the historical profile (visibly invalidated) and change log.
     No human-supplied site, reply, draft or other customer state is touched.
     """
+    repository=_recovery_repo(conn,repository)
     import prospect_source_identity_resolver as RESOLVER
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_wrong_country_official_domains_0",(INTAKE.HOLD,REPORT_MARKER,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT c.id,c.name,c.country,c.domain,c.profile_md,
                   j.id job_id,j.result_json
            FROM customers c JOIN crm_intake_research_jobs j
@@ -298,7 +334,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
            WHERE c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND COALESCE(trim(c.domain),'')<>''
              AND j.status='done'
              AND json_valid(j.result_json)
@@ -319,15 +355,15 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
                    AND l.field='country_identity_conflict_autorepair')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,REPORT_MARKER,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         cid,domain=row["id"],str(row["domain"] or "").strip().lower()
-        last=conn.execute(
+        last=(repository.recovery_query("requeue_wrong_country_official_domains_1",(cid,)) if repository else conn.execute(
             """SELECT actor,new_value FROM change_log
                WHERE entity='customers' AND entity_id=?
                  AND field='domain' ORDER BY id DESC LIMIT 1""",
-            (cid,)).fetchone()
+            (cid,))).fetchone()
         if (not last or last["actor"]!="lanjing_intake_research_worker"
                 or str(last["new_value"] or "").strip().lower()!=domain):
             continue
@@ -351,29 +387,29 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
         invalidated=str(row["profile_md"]).replace(
             REPORT_MARKER,INVALIDATED_COUNTRY_REPORT_MARKER,1)
         stamp=now_str()
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_wrong_country_official_domains_2",(invalidated,stamp,cid,domain,INTAKE.HOLD)) if repository else conn.execute(
             """UPDATE customers SET domain=NULL,profile_md=?,updated_at=?
                WHERE id=? AND domain=? AND excluded=1
                  AND status='待背调' AND source_primary='Customer Intake'
-                 AND exclude_reason=? AND IFNULL(merged_into,'')=''""",
+                 AND exclude_reason=? AND COALESCE(merged_into,'')=''""",
             (invalidated,stamp,cid,domain,INTAKE.HOLD)
-        ).rowcount
+        )).rowcount
         if not updated:
             continue
-        conn.execute(
+        (repository.recovery_query("requeue_wrong_country_official_domains_3",(stamp,stamp,row["job_id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='intake_domain_country_conflict_retry',updated_at=?
                WHERE id=? AND status='done'""",
-            (stamp,stamp,row["job_id"]))
-        conn.execute(
+            (stamp,stamp,row["job_id"])))
+        (repository.recovery_query("requeue_wrong_country_official_domains_4",(stamp,stamp,cid)) if repository else conn.execute(
             """UPDATE crm_intake_trial_jobs SET
                stage='auto_deferred_no_domain',
                last_error='company_category_not_established',
                next_attempt_at=?,updated_at=?
                WHERE customer_id=? AND stage='needs_human'
                  AND outbox_id IS NULL""",
-            (stamp,stamp,cid))
+            (stamp,stamp,cid)))
         import services as SV
         SV.log_change(
             conn,"customers",cid,"domain",domain,None,
@@ -382,7 +418,7 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
                     +str(mismatch["site_country"])
                     +"; original research retained as invalidated audit; "
                     "company website must be reverified autonomously"),
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         SV.log_change(
             conn,"crm_intake_research_jobs",row["job_id"],
             "country_identity_conflict_autorepair",domain,
@@ -390,25 +426,40 @@ def requeue_wrong_country_official_domains(conn, *, limit=3):
             reason="原Worker误将跨国英文同名公司认作官网；仅自动纠正尚无联系人/"
                    "邮件且为系统自行识别的软暂挂客户。保留失败记录与次数，"
                    "禁止沿用错误网站，重新核验目标国家企业；不能自动发送。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(cid)
     return recovered
 
 
+def original_domain_strategy(marker):
+    if marker=="intake_korean_card_context_retry":return "korean_card_context"
+    if marker in ("intake_domain_alias_retry","intake_domain_periodic_retry",
+                  "intake_korean_local_registry_retry","intake_short_name_deep_site_retry",
+                  "intake_country_tld_prior_retry"):return "alternate"
+    return None
+
+
+def original_official_options(marker):
+    return {"deep_official_channel_recovery":marker=="intake_gateway_sitemap_retry",
+            "rendered_official_recovery":marker in ("official_rendered_footer_retry",
+                "official_fakeip_doh_retry","official_chromium_coldstart_retry")}
+
+
 def resolve_missing_domain(conn, customer: dict, *, resolver=None,
-                           strategy: str | None = None) -> dict:
+                           strategy: str | None = None,repository=None) -> dict:
     """Owner-neutral, strong first-party verification for name-only intakes.
 
     Search results are candidate URLs, not evidence. The website content must
     independently match the exact submitted company identity. Do not guess
     company-name domains, automatically merge customers or enable sending.
     """
+    if repository is not None and (repository.conn is not conn or resolver is None):raise ValueError("Explicit isolated identity resolver required")
     if customer.get("domain"):
         return {"ok":True,"domain":customer["domain"],"changed":False}
     name=str(customer.get("name") or "").strip()
     country=str(customer.get("country") or "").strip()
-    card_domain=_original_card_business_domain(conn,customer["id"])
-    card_hint=(_original_card_country_hint(conn,customer["id"])
+    card_domain=_original_card_business_domain(conn,customer["id"],repository=repository)
+    card_hint=(_original_card_country_hint(conn,customer["id"],repository=repository)
                if not country else None)
     if card_hint and card_hint["domain"]!=card_domain:
         card_hint=None  # conflicting original sources; no ccTLD vote
@@ -421,7 +472,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     # Old country_missing exited with ZERO searches and could never recover
     # e.g. .com, .ae, .co.jp or an original card with no business mail host.
     country=country or (card_hint["country"] if card_hint else "")
-    intake_row=conn.execute(
+    intake_row=repository.identity_evidence(customer["id"],linked=True) if repository else conn.execute(
         """SELECT i.evidence_json FROM crm_intake_research_jobs j
            JOIN crm_customer_intake i ON i.id=j.intake_id
            WHERE j.customer_id=? AND i.status='created_hold'
@@ -429,7 +480,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         (customer["id"],),
     ).fetchone()
     if not intake_row:
-        intake_row=conn.execute(
+        intake_row=repository.identity_evidence(customer["id"],linked=False) if repository else conn.execute(
             """SELECT evidence_json FROM crm_customer_intake
                WHERE customer_id=? AND status='created_hold'
                ORDER BY created_at,id LIMIT 1""",
@@ -447,7 +498,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     # snapshot is not automatically updated when an Agent adds a source.
     # Bring these links into *candidate discovery only*. Resolver must still
     # fetch first-party pages and match the exact legal company identity.
-    incoming=conn.execute(
+    incoming=repository.identity_incoming(customer["id"]) if repository else conn.execute(
         """SELECT evidence_json FROM crm_customer_intake
            WHERE customer_id=? AND source='external_agent_enrichment'
              AND status IN ('research_appended','contact_added')
@@ -475,10 +526,10 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
               "card_email_domain_candidate_url":(
                   "https://"+card_domain+"/" if card_domain else ""),
               "prior_weak_search_candidate_urls":_prior_weak_official_candidates(
-                  conn,customer["id"],country=country),
+                  conn,customer["id"],country=country,repository=repository),
               "blocked_country_conflict_hosts":_blocked_country_conflict_hosts(
-                  conn,customer["id"])}
-    if card_domain and resolver is None:
+                  conn,customer["id"],repository=repository)}
+    if card_domain and (resolver is None or repository is not None):
         suffix=card_domain
         result=resolve(identity,country=country,search_queries=[
             f'"{name}" "{suffix}"',
@@ -486,12 +537,12 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
                 f'"{name}" official business address',
             f'site:{suffix} "{name}"',
         ],site_check_cap=3)
-    elif strategy=="korean_card_context" and resolver is None:
+    elif strategy=="korean_card_context" and (resolver is None or repository is not None):
         result=resolve(
             identity,country=country,
-            search_queries=_korean_card_context_queries(conn,customer["id"],name),
+            search_queries=_korean_card_context_queries(conn,customer["id"],name,repository=repository),
             site_check_cap=3)
-    elif strategy=="alternate" and resolver is None:
+    elif strategy=="alternate" and (resolver is None or repository is not None):
         result=resolve(
             identity,country=country,
             search_queries=_alternate_official_domain_queries(name,country),
@@ -550,28 +601,28 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         # do not silently overwrite customer or incorrectly assign time zone.
         verified_geo={}
         geo_country=geo_tz=""
-    collision=conn.execute(
+    collision=repository.domain_collision(customer["id"],domain) if repository else conn.execute(
         """SELECT id FROM customers WHERE id<>?
-           AND lower(trim(IFNULL(domain,'')))=?
-           AND IFNULL(merged_into,'')='' LIMIT 1""",
+           AND lower(trim(COALESCE(domain,'')))=?
+           AND COALESCE(merged_into,'')='' LIMIT 1""",
         (customer["id"],domain)).fetchone()
     if collision:
         return {"ok":False,"reason":"official_domain_conflicts_with_existing_customer",
                 "diagnostics":result.get("diagnostics") or {},
                 "candidate_domain":domain}
     geo_marker=geo_country or None
-    updated=conn.execute(
+    updated=repository.save_domain(customer,domain,geo_country,geo_tz,now_str()) if repository else conn.execute(
         """UPDATE customers SET domain=?,
-                  country=CASE WHEN ? IS NOT NULL
-                      AND trim(ifnull(country,''))='' THEN ? ELSE country END,
-                  tz=CASE WHEN ? IS NOT NULL
-                      AND trim(ifnull(tz,''))='' THEN ? ELSE tz END,
+                  country=CASE WHEN CAST(? AS TEXT) IS NOT NULL
+                      AND trim(COALESCE(country,''))='' THEN ? ELSE country END,
+                  tz=CASE WHEN CAST(? AS TEXT) IS NOT NULL
+                      AND trim(COALESCE(tz,''))='' THEN ? ELSE tz END,
                   updated_at=?
            WHERE id=? AND (domain IS NULL OR trim(domain)='')
              AND source_primary='Customer Intake'
-             AND IFNULL(merged_into,'')=''
-             AND trim(ifnull(country,''))=?
-             AND trim(ifnull(tz,''))=?
+             AND COALESCE(merged_into,'')=''
+             AND trim(COALESCE(country,''))=?
+             AND trim(COALESCE(tz,''))=?
              AND (
                  (excluded=1 AND status='待背调'
                   AND exclude_reason=?)
@@ -596,21 +647,21 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         reason=(DOMAIN_SEARCH_VERSION+
                 "; matching company name in first-party website HTML; "+
                 "not buyer demand or a verified mailbox"),
-        actor="lanjing_intake_research_worker")
+        actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     if geo_country and was_country_missing:
         SV.log_change(
             conn,"customers",customer["id"],"country",None,geo_country,
             reason=("first_party_office_geo_v1; "+str(verified_geo.get("source_url"))+
                     "; source excerpt: "+str(verified_geo.get("excerpt") or "")[:180]+
                     "; operational office location, not legal incorporation"),
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     if geo_tz and was_tz_missing:
         SV.log_change(
             conn,"customers",customer["id"],"tz",None,geo_tz,
             reason=("first_party_office_geo_v1; verified office "+geo_country+
                     "; "+str(verified_geo.get("source_url"))+
                     "; for multi-zone nations requires explicit local state/city"),
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     return {"ok":True,"domain":domain,"changed":True,
             "card_country_hint_verified":bool(card_hint and geo_country),
             "country_verified":bool(geo_country),
@@ -619,7 +670,7 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
             "diagnostics":result.get("diagnostics") or {}}
 
 
-def requeue_korean_local_registry_strategy(conn, *, limit=3):
+def requeue_korean_local_registry_strategy(conn, *, limit=3,repository=None):
     """One immediate Korean-local strategy after generic official lookup failed.
 
     A source-preserved named card can proceed independently through the
@@ -627,7 +678,8 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3):
     This retries using distinct Korean business/registry terms only once,
     with existing attempts retained, without fabricating a Hangul legal name.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_korean_local_registry_strategy_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            JOIN crm_customer_intake i ON i.customer_id=c.id
@@ -638,7 +690,7 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3):
                                'Republic of Korea','대한민국')
              AND COALESCE(trim(c.domain),'')=''
              AND c.source_primary='Customer Intake'
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND ( (c.excluded=1 AND c.status='待背调'
                     AND c.exclude_reason=?)
                 OR (c.excluded=0 AND c.status='待开发'
@@ -655,18 +707,18 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3):
                    AND l.field='korean_local_registry_query_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_korean_local_registry_strategy_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='intake_korean_local_registry_retry',
                    updated_at=?
                WHERE id=? AND status='auto_deferred'
                  AND last_error='official_company_domain_unverified'""",
-            (stamp,stamp,row["id"])).rowcount
+            (stamp,stamp,row["id"]))).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -677,18 +729,19 @@ def requeue_korean_local_registry_strategy(conn, *, limit=3):
                 reason="切换韩国本地企业登记/韩文公司检索关键词；"
                        "不等待原24小时官网复查。名片个人联系人另行"
                        "独立核验；不绕过国家身份、禁联、人工审批。",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def _korean_card_context_queries(conn, customer_id: str, name: str) -> list[str]:
+def _korean_card_context_queries(conn, customer_id: str, name: str,*,repository=None) -> list[str]:
     """Original card data is search context, never identity or buyer proof."""
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("_korean_card_context_queries_0",(customer_id,)) if repository else conn.execute(
         """SELECT notes FROM crm_customer_intake
            WHERE customer_id=? AND status='created_hold'
            ORDER BY created_at,id LIMIT 4""",(customer_id,)
-    ).fetchall()
+    )).fetchall()
     name=" ".join(str(name or "").replace('"'," ").split())[:90]
     for row in rows:
         memo=str(row["notes"] or "")[:24000]
@@ -710,9 +763,10 @@ def _korean_card_context_queries(conn, customer_id: str, name: str) -> list[str]
     return []
 
 
-def requeue_korean_card_context_once(conn, *, limit=3):
+def requeue_korean_card_context_once(conn, *, limit=3,repository=None):
     """One different autonomous search after the Korean registry probe fails."""
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_korean_card_context_once_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,c.name FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='auto_deferred'
@@ -722,7 +776,7 @@ def requeue_korean_card_context_once(conn, *, limit=3):
              AND COALESCE(trim(c.domain),'')=''
              AND c.source_primary='Customer Intake'
              AND c.excluded=1 AND c.status='待背调'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND EXISTS(SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_research_jobs' AND l.entity_id=j.id
                   AND l.field='korean_local_registry_query_recovery')
@@ -731,19 +785,19 @@ def requeue_korean_card_context_once(conn, *, limit=3):
                   AND l.field='korean_card_context_query_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        if not _korean_card_context_queries(conn,row["customer_id"],row["name"]):
+        if not _korean_card_context_queries(conn,row["customer_id"],row["name"],repository=repository):
             continue
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_korean_card_context_once_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='intake_korean_card_context_retry',updated_at=?
                WHERE id=? AND status='auto_deferred'
                  AND last_error='official_company_domain_unverified'""",
-            (stamp,stamp,row["id"])).rowcount
+            (stamp,stamp,row["id"]))).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -753,18 +807,19 @@ def requeue_korean_card_context_once(conn, *, limit=3):
                 "one_source_preserved_card_context_search",
                 reason="名片姓名与行业只作为差异化官网搜索词，不推定"
                        "公司身份、采购、邮箱有效，不重置尝试次数或解除禁联",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_alternate_domain_search(conn, *, limit=5):
+def requeue_alternate_domain_search(conn, *, limit=5,repository=None):
     """One fresh, bounded Vietnamese-name search after exact queries failed.
 
     An official domain still needs actual first-party legal-identity proof;
     external customs directories cannot become a company homepage.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_alternate_domain_search_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),12)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='needs_human' AND j.attempts>=?
@@ -772,7 +827,7 @@ def requeue_alternate_domain_search(conn, *, limit=5):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -780,18 +835,18 @@ def requeue_alternate_domain_search(conn, *, limit=5):
                    AND l.field='domain_alias_search_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),12)))
-    ).fetchall()
+    )).fetchall()
     out=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_alternate_domain_search_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='intake_domain_alias_retry',updated_at=?
                WHERE id=? AND status='needs_human'
                  AND last_error='official_company_domain_unverified'""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -802,12 +857,12 @@ def requeue_alternate_domain_search(conn, *, limit=5):
                 reason="用不同的本地化公司简称/越南语官网关键词补查一轮，"
                        "增加独立候选官网核验；不接收海关平台充当官网，"
                        "不重置背调次数或解除发信门禁",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             out.append(row["customer_id"])
     return out
 
 
-def requeue_localized_weak_domain_candidate(conn, *, limit=4):
+def requeue_localized_weak_domain_candidate(conn, *, limit=4,repository=None):
     """Retry once when a formerly discarded search result merits first-party proof.
 
     Previous search rejected accented/local-language or abbreviated candidate
@@ -817,7 +872,8 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4):
     Never copy a submitted URL or contact into customer records, grant sending,
     reset attempts, or loop after this bounded strategy is tried.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_localized_weak_domain_candidate_0",(INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status IN ('auto_deferred','needs_human','evidence_exhausted')
@@ -825,7 +881,7 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND json_valid(j.result_json)
              AND EXISTS(
                  SELECT 1 FROM json_each(
@@ -839,11 +895,11 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4):
                    AND l.field='localized_weak_candidate_identity_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),10)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_localized_weak_domain_candidate_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,last_error='intake_localized_name_retry',
                updated_at=?
@@ -851,7 +907,7 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4):
                    ('auto_deferred','needs_human','evidence_exhausted')
                  AND last_error='official_company_domain_unverified'""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if not updated:
             continue
         import services as SV
@@ -864,20 +920,21 @@ def requeue_localized_weak_domain_candidate(conn, *, limit=4):
                    "提前判为弱匹配，未访问官网；新策略优先检索"
                    "并核验官网正文，不依赖客户人工补填官网。"
                    "只复核一次，保留旧研究次数和所有发信门禁。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_short_company_name_site_path_recovery(conn, *, limit=3):
+def requeue_short_company_name_site_path_recovery(conn, *, limit=3,repository=None):
     """One bounded retry for old short country-brand legal-name false negatives.
 
     Only prior autonomous search with recorded unreadable/weak candidate
     URLs qualifies. A third-party hit remains a lead, not official proof.
     No resets, drafted mail, sender permissions or manual overrides.
     """
+    repository=_recovery_repo(conn,repository)
     import prospect_source_identity_resolver as RESOLVER
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_short_company_name_site_path_recovery_0",(INTAKE.HOLD,max(1,min(int(limit),12)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,c.name
            FROM crm_intake_research_jobs j JOIN customers c
              ON c.id=j.customer_id
@@ -886,7 +943,7 @@ def requeue_short_company_name_site_path_recovery(conn, *, limit=3):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND json_valid(j.result_json)
              AND EXISTS(
                  SELECT 1 FROM json_each(
@@ -902,7 +959,7 @@ def requeue_short_company_name_site_path_recovery(conn, *, limit=3):
                    AND l.field='short_name_deep_page_probe_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),12)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         name=str(row["name"] or "")
@@ -912,13 +969,13 @@ def requeue_short_company_name_site_path_recovery(conn, *, limit=3):
                 and any(w in RESOLVER._COUNTRY_TOKENS for w in words)):
             continue
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_short_company_name_site_path_recovery_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='intake_short_name_deep_site_retry',updated_at=?
                WHERE id=? AND status='auto_deferred'
                  AND last_error='official_company_domain_unverified'""",
-            (stamp,stamp,row["id"])).rowcount
+            (stamp,stamp,row["id"]))).rowcount
         if not changed:
             continue
         import services as SV
@@ -930,12 +987,12 @@ def requeue_short_company_name_site_path_recovery(conn, *, limit=3):
             reason="短公司名国家+品牌组合与同域介绍页补查；旧官网不可读不等于"
                    "企业不存在。仅自动补查一次并保留原搜索次数和全部发件门禁；"
                    "第三方目录只能作为待交叉核验线索",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
+def requeue_country_tld_prior_candidate_once(conn,*,limit=2,repository=None):
     """Repair one previously skipped country-code candidate under old ranking.
 
     Runs only after the prior short-name recovery was *tried* and still
@@ -943,9 +1000,10 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
     was never checked by the latest attempt. This is not indefinite retry:
     one audit marker per job, unchanged attempts, no contact/outreach effect.
     """
+    repository=_recovery_repo(conn,repository)
     import prospect_public_source_crawler as PSC
     import prospect_source_identity_resolver as RESOLVER
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_country_tld_prior_candidate_once_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,j.result_json,c.country
            FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -954,7 +1012,7 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND json_valid(j.result_json)
              AND EXISTS(
                  SELECT 1 FROM change_log l
@@ -968,7 +1026,7 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
                    AND l.field='country_tld_prior_candidate_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         try:
@@ -987,7 +1045,7 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
         if not tld:
             continue
         prior=_prior_weak_official_candidates(
-            conn,row["customer_id"],country=row["country"])
+            conn,row["customer_id"],country=row["country"],repository=repository)
         newly_eligible=[
             url for url in prior
             if PSC._host(url).endswith("."+tld)
@@ -996,13 +1054,13 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
         if not newly_eligible:
             continue
         stamp=now_str()
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_country_tld_prior_candidate_once_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='intake_country_tld_prior_retry',updated_at=?
                WHERE id=? AND status='auto_deferred'
                  AND last_error='official_company_domain_unverified'""",
-            (stamp,stamp,row["id"])).rowcount
+            (stamp,stamp,row["id"]))).rowcount
         if not updated:
             continue
         import services as SV
@@ -1014,12 +1072,12 @@ def requeue_country_tld_prior_candidate_once(conn,*,limit=2):
             reason="同国家域名曾进入旧研究但未被新版首页检查；修复域名优先级后"
                    "仅重试一次并保留所有研究次数。第三方来源不作官网证明，"
                    "无真实官网原文不解除人工审批或发件门禁。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_false_korean_trade_day_type_once(conn, *, limit=2):
+def requeue_false_korean_trade_day_type_once(conn, *, limit=2,repository=None):
     """Reclassify a formerly trader-tagged Korean factory from official HTML.
 
     The old generic token "무역" matched "무역의 날" (Trade Day) news and
@@ -1028,8 +1086,9 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2):
     an independently verified customer domain, a done research job with the
     old trader label, and no outbox. No manual company edit or email release.
     """
+    repository=_recovery_repo(conn,repository)
     import lanjing_intake_progress_service as PROGRESS
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_false_korean_trade_day_type_once_0",(INTAKE.HOLD,max(1,min(int(limit),6)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,c.domain,c.profile_md
            FROM crm_intake_research_jobs j JOIN customers c
              ON c.id=j.customer_id
@@ -1041,7 +1100,7 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2):
              AND COALESCE(trim(c.domain),'')<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS (
                  SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id)
              AND NOT EXISTS (
@@ -1051,7 +1110,7 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2):
                    AND l.field='korean_trade_day_type_false_positive_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),6)))
-    ).fetchall()
+    )).fetchall()
     out=[]
     for row in rows:
         evidence=PROGRESS.first_party_report_category(
@@ -1059,13 +1118,13 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2):
         if not str(evidence).startswith("官网列示基础化工产品生产链："):
             continue
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_false_korean_trade_day_type_once_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='korean_trade_day_type_reclassification',
                updated_at=?
                WHERE id=? AND status='done'""",
-            (stamp,stamp,row["id"])).rowcount
+            (stamp,stamp,row["id"]))).rowcount
         if not changed:
             continue
         import services as SV
@@ -1078,16 +1137,17 @@ def requeue_false_korean_trade_day_type_once(conn, *, limit=2):
                    "仅以已采集本公司官网的生产线/多个基础化工产品为恢复依据。"
                    "研究次数原样保留，仅自动重新读取行业类型，不转化为"
                    "添加剂采购需求，也不自动生成或发送邮件。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         out.append(row["customer_id"])
     return out
 
 
-def requeue_periodic_domain_refresh(conn, *, current=None, limit=2):
+def requeue_periodic_domain_refresh(conn, *, current=None, limit=2,repository=None):
     """Evidence-free leads get at most two short, strategy-bounded recrawls."""
+    repository=_recovery_repo(conn,repository)
     current=current or _now()
     stamp=current.strftime("%Y-%m-%d %H:%M:%S")
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_periodic_domain_refresh_0",(stamp,stamp,INTAKE.HOLD,max(1,min(limit,5)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,j.due_at FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='auto_deferred'
@@ -1106,18 +1166,18 @@ def requeue_periodic_domain_refresh(conn, *, current=None, limit=2):
              AND COALESCE(trim(c.domain),'')=''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY j.due_at,j.id LIMIT ?""",
         (stamp,stamp,INTAKE.HOLD,max(1,min(limit,5)))
-    ).fetchall()
+    )).fetchall()
     out=[]
     for row in rows:
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_periodic_domain_refresh_1",(stamp,now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET status='retry',
                due_at=?,last_error='intake_domain_periodic_retry',
                updated_at=? WHERE id=? AND status='auto_deferred'""",
             (stamp,now_str(),row["id"])
-        ).rowcount
+        )).rowcount
         if updated:
             import services as SV
             if row["due_at"]>(
@@ -1127,7 +1187,7 @@ def requeue_periodic_domain_refresh(conn, *, current=None, limit=2):
                     "legacy_domain_cooldown_recovery",
                     "old_14_day_delay","immediate_bounded_refresh",
                     reason="旧14天静默暂缓不再阻断短期复核；仍严格验证官网",
-                    actor="lanjing_intake_research_worker")
+                    actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             SV.log_change(
                 conn,"crm_intake_research_jobs",row["id"],
                 "periodic_official_domain_refresh",
@@ -1135,12 +1195,12 @@ def requeue_periodic_domain_refresh(conn, *, current=None, limit=2):
                 "new_bounded_local_language_search",
                 reason="无官网客户按24h短周期限额复核；新增来源立即唤醒，旧研究次数保留，"
                        "仅第一方公司身份匹配后可进入邮件准备",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             out.append(row["customer_id"])
     return out
 
 
-def requeue_late_enrichment_evidence(conn, *, limit=8):
+def requeue_late_enrichment_evidence(conn, *, limit=8,repository=None):
     """Fresh external evidence immediately defeats a passive research cooldown.
 
     Source additions are *hints* to verify, never first-party approval. Rely
@@ -1148,7 +1208,8 @@ def requeue_late_enrichment_evidence(conn, *, limit=8):
     this means the same event cannot keep triggering paid research on every
     scheduler pass. Only the exact intake technical hold is eligible.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_late_enrichment_evidence_0",(INTAKE.HOLD,max(1,min(limit,25)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,j.status,c.domain
            FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
@@ -1156,7 +1217,7 @@ def requeue_late_enrichment_evidence(conn, *, limit=8):
            WHERE j.status IN ('done','auto_deferred','needs_human','evidence_exhausted')
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND (
                   (j.status IN ('auto_deferred','evidence_exhausted')
                    AND j.last_error='official_company_domain_unverified')
@@ -1186,17 +1247,17 @@ def requeue_late_enrichment_evidence(conn, *, limit=8):
              )
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(limit,25)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_late_enrichment_evidence_1",(stamp,stamp,row["id"],row["status"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='fresh_external_source_evidence',
                    updated_at=? WHERE id=? AND status=?""",
             (stamp,stamp,row["id"],row["status"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1206,18 +1267,19 @@ def requeue_late_enrichment_evidence(conn, *, limit=8):
                 reason="新增独立来源或官网联系页面线索触发即时取证，"
                        "不受静态14/30天等待期限制；仅重新核验，"
                        "不可凭外部Agent线索自动解禁或发送",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_corrected_intake_inputs(conn, *, limit=8):
+def requeue_corrected_intake_inputs(conn, *, limit=8,repository=None):
     """Allow one additional attempt only after auditable new intake evidence.
 
     Source evidence is a separate recovery lane from company-name/country
     correction. Both preserve attempts, customer holds and human approval.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_corrected_intake_inputs_0",(INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,j.last_error,
                   CASE WHEN j.last_error='official_company_domain_unverified'
                     AND EXISTS(SELECT 1 FROM change_log l
@@ -1245,7 +1307,7 @@ def requeue_corrected_intake_inputs(conn, *, limit=8):
                 'official_company_domain_unverified')
              AND i.status='created_hold' AND c.excluded=1
              AND c.status='待背调' AND c.source_primary='Customer Intake'
-             AND c.exclude_reason=? AND IFNULL(c.merged_into,'')=''
+             AND c.exclude_reason=? AND COALESCE(c.merged_into,'')=''
              AND (
                (
                  (COALESCE(TRIM(c.domain),'')<>'')
@@ -1296,18 +1358,18 @@ def requeue_corrected_intake_inputs(conn, *, limit=8):
              )
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),30)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         now=now_str()
         field=str(row["recovery_field"] or "corrected_intake_inputs_recovery")
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_corrected_intake_inputs_1",(now,now,row["id"],row["last_error"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,last_error='new_intake_input_retry',
                    updated_at=?
                WHERE id=? AND status='needs_human' AND last_error=?""",
             (now,now,row["id"],row["last_error"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             is_evidence=field=="source_evidence_recovery"
@@ -1320,27 +1382,28 @@ def requeue_corrected_intake_inputs(conn, *, limit=8):
                         "客户技术暂挂、第一方证明门禁和人工审批" if is_evidence else
                         "客户官网候选或公司身份资料出现实质补充；只追加一次研究，"
                         "保留原尝试次数、技术暂挂、来源核验和邮箱人工审批"),
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_card_country_hint_once(conn, *, limit=5):
+def requeue_card_country_hint_once(conn, *, limit=5,repository=None):
     """Unstick name-only historical cards after the old country_missing stop.
 
     Requeue only a never-sent exact-card-origin customer with an unambiguous
     business ccTLD; do not set country, domain, tz or contact flags here.
     The normal domain resolver must still fetch first-party evidence.
     """
-    rows=conn.execute("""SELECT j.id,j.customer_id,j.attempts
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_card_country_hint_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80)))) if repository else conn.execute("""SELECT j.id,j.customer_id,j.attempts
          FROM crm_intake_research_jobs j
          JOIN customers c ON c.id=j.customer_id
          WHERE j.status='needs_human' AND j.last_error='country_missing'
            AND j.attempts<?
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1355,19 +1418,20 @@ def requeue_card_country_hint_once(conn, *, limit=5):
                WHERE e.customer_id=c.id AND
                  (e.sent_at IS NOT NULL OR e.smtp_message_id IS NOT NULL))
          ORDER BY j.updated_at,j.id LIMIT ?""",
-         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80)))).fetchall()
+         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80))))).fetchall()
     retried=[]
     import services as SV
     for row in rows:
-        hint=_original_card_country_hint(conn,row["customer_id"])
+        hint=_original_card_country_hint(conn,row["customer_id"],repository=repository)
         if not hint:continue
         stamp=now_str()
-        changed=conn.execute("""UPDATE crm_intake_research_jobs
+        changed=(repository.recovery_query("requeue_card_country_hint_once_1",(stamp,CARD_COUNTRY_HINT_RECOVERY_VERSION,stamp,
+                row["id"],MAX_ATTEMPTS)) if repository else conn.execute("""UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,last_error=?,updated_at=?
                WHERE id=? AND status='needs_human'
                  AND last_error='country_missing' AND attempts<?""",
                (stamp,CARD_COUNTRY_HINT_RECOVERY_VERSION,stamp,
-                row["id"],MAX_ATTEMPTS)).rowcount
+                row["id"],MAX_ATTEMPTS))).rowcount
         if not changed:continue
         SV.log_change(conn,"crm_intake_research_jobs",row["id"],
                       "card_country_hint_research_retry",
@@ -1378,29 +1442,30 @@ def requeue_card_country_hint_once(conn, *, limit=5):
                         " suggests a country SEARCH HINT only; only a fetched"
                         " exact company homepage can establish the CRM field;"
                         " no sender, draft, DNC or approvals modified"),
-                      actor="lanjing_intake_research_worker")
+                      actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         retried.append(row["customer_id"])
         if len(retried)>=limit:break
     return retried
 
 
-def requeue_unresearched_country_once(conn, *, limit=5):
+def requeue_unresearched_country_once(conn, *, limit=5,repository=None):
     """Unstick original-card country_missing even without a ccTLD hint.
 
     Old jobs stopped before making a SINGLE search. This is a bounded,
     auditable replay of the *research* lane only, never a license to send
     or change customer status. Original-source identity remains mandatory.
     """
-    rows=conn.execute("""SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_unresearched_country_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80)))) if repository else conn.execute("""SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
          JOIN customers c ON c.id=j.customer_id
          JOIN crm_customer_intake i ON i.id=j.intake_id
          WHERE j.status='needs_human' AND j.last_error='country_missing'
            AND j.attempts < ? AND i.status='created_hold'
-           AND length(trim(ifnull(c.name,'')))>=5
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND length(trim(COALESCE(c.name,'')))>=5
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1417,17 +1482,17 @@ def requeue_unresearched_country_once(conn, *, limit=5):
                       OR e.scheduled_at IS NOT NULL
                       OR e.smtp_message_id IS NOT NULL))
          ORDER BY j.updated_at,j.id LIMIT ?""",
-         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80)))).fetchall()
+         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,80))))).fetchall()
     import services as SV
     recovered=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute("""UPDATE crm_intake_research_jobs
+        changed=(repository.recovery_query("requeue_unresearched_country_once_1",(stamp,stamp,row["id"],MAX_ATTEMPTS)) if repository else conn.execute("""UPDATE crm_intake_research_jobs
              SET status='retry',due_at=?,last_error='countryless_official_research_v1',
                  updated_at=?
              WHERE id=? AND status='needs_human'
                AND last_error='country_missing' AND attempts<?""",
-             (stamp,stamp,row["id"],MAX_ATTEMPTS)).rowcount
+             (stamp,stamp,row["id"],MAX_ATTEMPTS))).rowcount
         if not changed:continue
         SV.log_change(conn,"crm_intake_research_jobs",row["id"],
                       "countryless_official_research_retry",
@@ -1436,28 +1501,29 @@ def requeue_unresearched_country_once(conn, *, limit=5):
                               "blocked all search calls; bounded company-name and "
                               "original-card domain/source lookups now allowed. "
                               "No asserted country, MX, recipient or send grant."),
-                      actor="lanjing_intake_research_worker")
+                      actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
         if len(recovered)>=limit:break
     return recovered
 
 
-def requeue_card_direct_site_once(conn, *, limit=3):
+def requeue_card_direct_site_once(conn, *, limit=3,repository=None):
     """One additional bounded attempt for poisoned text-search-only results.
 
     The previous country-missing run had no website fetch and old searches
     never fetched the EXACT original card mail host. The new path does a
     strict SSRF-guarded first-party site fetch, not another broad search.
     """
-    rows=conn.execute("""SELECT j.id,j.customer_id,j.result_json
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_card_direct_site_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,40)))) if repository else conn.execute("""SELECT j.id,j.customer_id,j.result_json
          FROM crm_intake_research_jobs j
          JOIN customers c ON c.id=j.customer_id
          WHERE j.status='needs_human' AND j.attempts>=?
            AND j.last_error='official_company_domain_unverified'
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1472,11 +1538,11 @@ def requeue_card_direct_site_once(conn, *, limit=3):
                WHERE e.customer_id=c.id
                  AND (e.sent_at IS NOT NULL OR e.smtp_message_id IS NOT NULL))
          ORDER BY j.updated_at,j.id LIMIT ?""",
-         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,40)))).fetchall()
+         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*8,40))))).fetchall()
     retried=[]
     import services as SV
     for row in rows:
-        hint=_original_card_country_hint(conn,row["customer_id"])
+        hint=_original_card_country_hint(conn,row["customer_id"],repository=repository)
         if not hint:continue
         try: payload=json.loads(row["result_json"] or "{}")
         except (TypeError,ValueError):continue
@@ -1491,11 +1557,11 @@ def requeue_card_direct_site_once(conn, *, limit=3):
                    for a in history):
             continue
         stamp=now_str()
-        changed=conn.execute("""UPDATE crm_intake_research_jobs
+        changed=(repository.recovery_query("requeue_card_direct_site_once_1",(stamp,CARD_DIRECT_SITE_RECOVERY_VERSION,stamp,row["id"])) if repository else conn.execute("""UPDATE crm_intake_research_jobs
                 SET status='retry',due_at=?,last_error=?,updated_at=?
                 WHERE id=? AND status='needs_human'
                   AND last_error='official_company_domain_unverified'""",
-                (stamp,CARD_DIRECT_SITE_RECOVERY_VERSION,stamp,row["id"])).rowcount
+                (stamp,CARD_DIRECT_SITE_RECOVERY_VERSION,stamp,row["id"]))).rowcount
         if not changed:continue
         SV.log_change(conn,"crm_intake_research_jobs",row["id"],
                       "card_direct_site_research_retry",
@@ -1506,27 +1572,28 @@ def requeue_card_direct_site_once(conn, *, limit=3):
                         " as an unverified public HTTPS candidate; first-party"
                         " identity confirmation required; existing job attempts"
                         " not reset and no email, SMTP or approval changed"),
-                      actor="lanjing_intake_research_worker")
+                      actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         retried.append(row["customer_id"])
         if len(retried)>=limit:break
     return retried
 
 
-def requeue_card_fakeip_doh_once(conn, *, limit=2):
+def requeue_card_fakeip_doh_once(conn, *, limit=2,repository=None):
     """One safe recovery after an exact card HTTPS fetch hit TUN Fake-IP DNS.
 
     No private subnet is eligible; the resolver now requires two independent
     public DoH answers and pins a globally-routable agreed IP with TLS SNI.
     """
-    rows=conn.execute("""SELECT j.id,j.customer_id,j.result_json
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_card_fakeip_doh_once_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*6,30)))) if repository else conn.execute("""SELECT j.id,j.customer_id,j.result_json
          FROM crm_intake_research_jobs j JOIN customers c
            ON c.id=j.customer_id
          WHERE j.status='needs_human' AND j.attempts>=?
            AND j.last_error='official_company_domain_unverified'
-           AND trim(ifnull(c.country,''))=''
-           AND trim(ifnull(c.domain,''))=''
+           AND trim(COALESCE(c.country,''))=''
+           AND trim(COALESCE(c.domain,''))=''
            AND c.source_primary='Customer Intake'
-           AND ifnull(c.merged_into,'')=''
+           AND COALESCE(c.merged_into,'')=''
            AND ((c.excluded=1 AND c.status='待背调'
                  AND c.exclude_reason=?)
              OR (c.excluded=0 AND c.status='待开发'
@@ -1544,11 +1611,11 @@ def requeue_card_fakeip_doh_once(conn, *, limit=2):
                WHERE e.customer_id=c.id
                  AND (e.sent_at IS NOT NULL OR e.smtp_message_id IS NOT NULL))
          ORDER BY j.updated_at,j.id LIMIT ?""",
-         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*6,30)))).fetchall()
+         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit)*6,30))))).fetchall()
     retried=[]
     import services as SV
     for row in rows:
-        hint=_original_card_country_hint(conn,row["customer_id"])
+        hint=_original_card_country_hint(conn,row["customer_id"],repository=repository)
         if not hint:continue
         try: payload=json.loads(row["result_json"] or "{}")
         except (TypeError,ValueError):continue
@@ -1565,11 +1632,11 @@ def requeue_card_fakeip_doh_once(conn, *, limit=2):
                 for a in history):
             continue
         stamp=now_str()
-        changed=conn.execute("""UPDATE crm_intake_research_jobs
+        changed=(repository.recovery_query("requeue_card_fakeip_doh_once_1",(stamp,CARD_FAKEIP_DOH_RECOVERY_VERSION,stamp,row["id"])) if repository else conn.execute("""UPDATE crm_intake_research_jobs
                 SET status='retry',due_at=?,last_error=?,updated_at=?
                 WHERE id=? AND status='needs_human'
                   AND last_error='official_company_domain_unverified'""",
-                (stamp,CARD_FAKEIP_DOH_RECOVERY_VERSION,stamp,row["id"])).rowcount
+                (stamp,CARD_FAKEIP_DOH_RECOVERY_VERSION,stamp,row["id"]))).rowcount
         if not changed:continue
         SV.log_change(conn,"crm_intake_research_jobs",row["id"],
                       "card_fakeip_doh_research_retry",
@@ -1582,26 +1649,27 @@ def requeue_card_fakeip_doh_once(conn, *, limit=2):
                         " two agreed, global DoH A answers and pinned TLS."
                         " Existing historical attempts, audit, recipient"
                         " and human approval remain unchanged"),
-                      actor="lanjing_intake_research_worker")
+                      actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         retried.append(row["customer_id"])
         if len(retried)>=limit:break
     return retried
 
 
-def requeue_official_403_www_recovery(conn, *, limit=8):
+def requeue_official_403_www_recovery(conn, *, limit=8,repository=None):
     """One bounded second research STRATEGY for intake-only HTTP 403 failures.
 
     Prior failed attempts remain recorded; do not blindly reset the research
     budget, bypass official source checks or override the technical hold.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_403_www_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='needs_human' AND j.attempts>=?
              AND j.last_error LIKE '%403%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                 SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_research_jobs'
@@ -1609,40 +1677,41 @@ def requeue_official_403_www_recovery(conn, *, limit=8):
                   AND l.field='official_www_403_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_403_www_recovery_1",(now_str(),now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET status='retry',due_at=?,
                last_error='official_www_variant_research_retry',updated_at=?
                WHERE id=? AND status='needs_human' AND last_error LIKE '%403%'""",
-            (now_str(),now_str(),row["id"])).rowcount
+            (now_str(),now_str(),row["id"]))).rowcount
         if changed:
             import services as SV
             SV.log_change(conn,"crm_intake_research_jobs",row["id"],
                           "official_www_403_recovery",
                           "blocked_403_after_3_attempts","one_strategy_variant_retry",
                           reason="仅用相同公司官网www变体尝试一次；不解除禁联或技术暂挂",
-                          actor="lanjing_intake_research_worker")
+                          actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_official_sitemap_recovery(conn, *, limit=8):
+def requeue_official_sitemap_recovery(conn, *, limit=8,repository=None):
     """One new strategy revision for formerly exhausted HTTP 403 intakes.
 
     The earlier www recovery is already exhausted. The next Worker run uses
     a bounded official sitemap/robots subpage discovery path. No customer
     unhold, mail, or verified-contact mutation happens in this reconciler.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_sitemap_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='needs_human' AND j.attempts>=?
              AND j.last_error LIKE '%403%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(SELECT 1 FROM change_log l WHERE
                  l.entity='crm_intake_research_jobs' AND l.entity_id=j.id
                  AND l.field='official_www_403_recovery')
@@ -1651,16 +1720,16 @@ def requeue_official_sitemap_recovery(conn, *, limit=8):
                  AND l.field='official_sitemap_403_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_sitemap_recovery_1",(now_str(),now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='official_sitemap_subpage_retry',updated_at=?
                WHERE id=? AND status='needs_human'
                  AND last_error LIKE '%403%'""",
-            (now_str(),now_str(),row["id"])).rowcount
+            (now_str(),now_str(),row["id"]))).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1668,26 +1737,27 @@ def requeue_official_sitemap_recovery(conn, *, limit=8):
                 "official_sitemap_403_recovery",
                 "403_after_www_attempt","bounded_sitemap_subpages_once",
                 reason="官网robots/sitemap发现同域候选页；仅成功抓取HTML可作为证据",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_official_oversize_recovery(conn, *, limit=8):
+def requeue_official_oversize_recovery(conn, *, limit=8,repository=None):
     """Once-only worker recovery for pages rejected by the obsolete 256 KiB cap.
 
     No engineer-initiated research, new source, suppression change, attempt
     reset, promotion or draft is authorized here. Future scheduled CRM workers
     may retry ONE time under the new 1 Mi-character strict fetch ceiling.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_oversize_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='needs_human' AND j.attempts>=?
              AND j.last_error LIKE '%official document exceeds size cap%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                SELECT 1 FROM change_log l
                WHERE l.entity='crm_intake_research_jobs'
@@ -1695,16 +1765,16 @@ def requeue_official_oversize_recovery(conn, *, limit=8):
                  AND l.field='official_oversize_research_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_oversize_recovery_1",(now_str(),OVERSIZE_RESEARCH_RECOVERY_VERSION,now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                  status='retry',due_at=?,last_error=?,updated_at=?
                WHERE id=? AND status='needs_human'
                  AND last_error LIKE '%official document exceeds size cap%'""",
             (now_str(),OVERSIZE_RESEARCH_RECOVERY_VERSION,now_str(),row["id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1713,12 +1783,12 @@ def requeue_official_oversize_recovery(conn, *, limit=8):
                 "old_256k_ceiling_exhausted",OVERSIZE_RESEARCH_RECOVERY_VERSION,
                 reason="仅允许官网原始文档体积上限变更后追加一次受控研究；"
                        "旧尝试次数、真实第一方证据要求、客户技术暂挂及邮件审批均保留",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_official_semantic_extraction_recovery(conn, *, limit=8):
+def requeue_official_semantic_extraction_recovery(conn, *, limit=8,repository=None):
     """Recover once when raising the old size cap already failed.
 
     This is a materially different full-response semantic-HTML strategy:
@@ -1727,14 +1797,15 @@ def requeue_official_semantic_extraction_recovery(conn, *, limit=8):
     earlier one-time oversize recovery are eligible; never reset attempts
     or create a recipient/outbound message from this engineering change.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_semantic_extraction_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            WHERE j.status='needs_human' AND j.attempts>=?
              AND j.last_error LIKE '%official document exceeds size cap%'
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                SELECT 1 FROM change_log l WHERE
                  l.entity='crm_intake_research_jobs'
@@ -1747,16 +1818,16 @@ def requeue_official_semantic_extraction_recovery(conn, *, limit=8):
                  AND l.field='official_semantic_extraction_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),30)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_semantic_extraction_recovery_1",(now_str(),SEMANTIC_EXTRACT_RECOVERY_VERSION,now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                  status='retry',due_at=?,last_error=?,updated_at=?
                WHERE id=? AND status='needs_human'
                  AND last_error LIKE '%official document exceeds size cap%'""",
             (now_str(),SEMANTIC_EXTRACT_RECOVERY_VERSION,now_str(),row["id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1766,19 +1837,20 @@ def requeue_official_semantic_extraction_recovery(conn, *, limit=8):
                 SEMANTIC_EXTRACT_RECOVERY_VERSION,
                 reason="原体积上限提升策略仍失败；改用有界流式完整读取并过滤非可见脚本样式，"
                        "仅增加一次官网研究机会；保留尝试记录、技术禁发和审批门禁",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_exhausted_official_gateway_discovery(conn, *, limit=5):
+def requeue_exhausted_official_gateway_discovery(conn, *, limit=5,repository=None):
     """One distinct sitemap/link expansion for intake with no email hints.
 
     A completed five-page crawl may discover an official company identity but
     miss a public mailbox. New strategy fetches bounded linked/sitemap HTML.
     Never infer addresses or lift contact/customer holds in the reconciler.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_exhausted_official_gateway_discovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(limit,15)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -1792,7 +1864,7 @@ def requeue_exhausted_official_gateway_discovery(conn, *, limit=5):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                 SELECT 1 FROM contacts ct WHERE ct.customer_id=j.customer_id
                   AND ct.email IS NOT NULL AND trim(ct.email)<>'')
@@ -1802,16 +1874,16 @@ def requeue_exhausted_official_gateway_discovery(conn, *, limit=5):
                   AND l.field='exhausted_gateway_sitemap_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(limit,15)))
-    ).fetchall()
+    )).fetchall()
     done=[]
     for row in rows:
         timestamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_exhausted_official_gateway_discovery_1",(timestamp,timestamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET status='retry',
                due_at=?,last_error='intake_gateway_sitemap_retry',updated_at=?
                WHERE id=? AND status='done'""",
             (timestamp,timestamp,row["id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1821,12 +1893,12 @@ def requeue_exhausted_official_gateway_discovery(conn, *, limit=5):
                 "one_bounded_independent_sitemap_channel_discovery",
                 reason="官网已确认但无任何企业邮箱：对官网导航/站点地图执行一次"
                        "不同策略的有限补查；保持MX、禁联和发信审批门禁",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             done.append(row["customer_id"])
     return done
 
 
-def requeue_official_gateway_after_contact_gap(conn, *, limit=8):
+def requeue_official_gateway_after_contact_gap(conn, *, limit=8,repository=None):
     """Once-only, bounded first-party recrawl after a *completed* research job.
 
     A completed homepage/product scan may have found business relevance but
@@ -1835,7 +1907,8 @@ def requeue_official_gateway_after_contact_gap(conn, *, limit=8):
     no-email first-touch error. Do not reset attempt counters, create drafts,
     lift holds, or accept an unverified email submitted by an Agent.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_gateway_after_contact_gap_0",(MAX_ATTEMPTS-1,INTAKE.HOLD,max(1,min(int(limit),20)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -1848,7 +1921,7 @@ def requeue_official_gateway_after_contact_gap(conn, *, limit=8):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS (
                  SELECT 1 FROM contacts ct
                  WHERE ct.customer_id=j.customer_id
@@ -1861,16 +1934,16 @@ def requeue_official_gateway_after_contact_gap(conn, *, limit=8):
                    AND l.field='official_gateway_navigation_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS-1,INTAKE.HOLD,max(1,min(int(limit),20)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_gateway_after_contact_gap_1",(now_str(),"official_gateway_navigation_retry_v1",now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,last_error=?,
                    updated_at=?
                WHERE id=? AND status='done'""",
             (now_str(),"official_gateway_navigation_retry_v1",now_str(),row["id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1880,18 +1953,19 @@ def requeue_official_gateway_after_contact_gap(conn, *, limit=8):
                 "one_bounded_recrawl_product_overview_first",
                 reason="首次官网采集完成但首封缺官方邮箱；仅按公开同域导航重新取证一次，"
                        "原研究次数、联系禁令、MX及人工审批不变",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8):
+def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8,repository=None):
     """One final five-page strategy after the three-page contact retry.
 
     Only independently fetched first-party pages qualify as new evidence.
     Preserve the entire attempt count, contact suppression and draft gates.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_deep_navigation_after_gateway_gap_0",(MAX_ATTEMPTS-1,INTAKE.HOLD,max(1,min(int(limit),20)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -1904,7 +1978,7 @@ def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -1922,15 +1996,15 @@ def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8):
                    AND ct.source LIKE 'Agent官网研究:https://%')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS-1,INTAKE.HOLD,max(1,min(int(limit),20)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_deep_navigation_after_gateway_gap_1",(now_str(),"official_deep_navigation_retry_v1",now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,last_error=?,updated_at=?
                WHERE id=? AND status='done'""",
             (now_str(),"official_deep_navigation_retry_v1",now_str(),row["id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -1940,12 +2014,12 @@ def requeue_official_deep_navigation_after_gateway_gap(conn, *, limit=8):
                 "one_five_page_official_crawl",
                 reason="仅在原有两轮官网取证均缺公开邮箱时受控扩大为5页；"
                        "不重置尝试次数，不覆盖技术禁发/人工审批/联系人证明",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_locale_footer_contact_gap(conn, *, limit=3):
+def requeue_locale_footer_contact_gap(conn, *, limit=3,repository=None):
     """One official localized-homepage crawl after missing a known email hint.
 
     The initial crawl may start on /en/company/about.html and spend the page
@@ -1954,7 +2028,8 @@ def requeue_locale_footer_contact_gap(conn, *, limit=3):
     emails or bypass MX/hard DNC/approval. A one-time audit marker ensures
     that a missing mailbox does not produce an infinite research loop.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_locale_footer_contact_gap_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -1969,7 +2044,7 @@ def requeue_locale_footer_contact_gap(conn, *, limit=3):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (
                SELECT 1 FROM json_each(j.result_json,'$.official_findings') f
                WHERE json_valid(f.value)
@@ -2004,18 +2079,18 @@ def requeue_locale_footer_contact_gap(conn, *, limit=3):
              )
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_locale_footer_contact_gap_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='official_locale_homepage_retry',
                    updated_at=?
                WHERE id=? AND status='done'""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if not changed:
             continue
         import services as SV
@@ -2027,12 +2102,12 @@ def requeue_locale_footer_contact_gap(conn, *, limit=3):
             reason="已有独立公司官网且网页使用多语言路径，但旧爬虫未优先"
                    "核验语言首页公开联系方式。一次性恢复该导航策略，"
                    "不采信外部邮箱本身、不放行MX/禁联/人工审批",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_rendered_locale_footer_gap(conn, *, limit=2):
+def requeue_rendered_locale_footer_gap(conn, *, limit=2,repository=None):
     """One JS-rendered visible-DOM rescue after failed static locale-home crawl.
 
     Only rows that already independently established the company domain, have
@@ -2041,7 +2116,8 @@ def requeue_rendered_locale_footer_gap(conn, *, limit=2):
     outbound status changes; a missing browser causes an audited failed
     strategy instead of unbounded retries.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_rendered_locale_footer_gap_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -2053,7 +2129,7 @@ def requeue_rendered_locale_footer_gap(conn, *, limit=2):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                 SELECT 1 FROM change_log l
                 WHERE l.entity='crm_intake_research_jobs'
@@ -2081,17 +2157,17 @@ def requeue_rendered_locale_footer_gap(conn, *, limit=2):
                   AND verified.email_mx=1)
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))
-    ).fetchall()
+    )).fetchall()
     out=[]
     for row in rows:
         stamp=now_str()
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_rendered_locale_footer_gap_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='official_rendered_footer_retry',
                updated_at=? WHERE id=? AND status='done'""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if not updated:
             continue
         import services as SV
@@ -2103,19 +2179,20 @@ def requeue_rendered_locale_footer_gap(conn, *, limit=2):
             reason="静态英文/本地语言首页未捕获邮件，但与浏览器可见信息"
                    "可能不一致；只使用独立短时浏览器确认实际可见、"
                    "同域官网企业邮箱，不解除历史禁联/MX及人工审批",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         out.append(row["customer_id"])
     return out
 
 
-def requeue_fake_ip_render_recovery(conn, *, limit=2):
+def requeue_fake_ip_render_recovery(conn, *, limit=2,repository=None):
     """One repair attempt for a browser run blocked by VPN Fake-IP DNS.
 
     Grounded exclusively in saved autonomous Worker diagnostics. Do not reset
     the normal research counter, import an unverified address, alter exclusions
     or loop on a real private-IP/DoH failure.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_fake_ip_render_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2128,7 +2205,7 @@ def requeue_fake_ip_render_recovery(conn, *, limit=2):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -2147,17 +2224,17 @@ def requeue_fake_ip_render_recovery(conn, *, limit=2):
                        LIKE '%non-public DNS address%')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),10)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        if not conn.execute(
+        if not (repository.recovery_query("requeue_fake_ip_render_recovery_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='official_fakeip_doh_retry',updated_at=?
                WHERE id=? AND status='done'""",
             (stamp,stamp,row["id"])
-        ).rowcount:
+        )).rowcount:
             continue
         import services as SV
         SV.log_change(
@@ -2168,19 +2245,20 @@ def requeue_fake_ip_render_recovery(conn, *, limit=2):
             reason="本机TUN/代理DNS可能将公网域名映射成198.18/15；"
                    "只允许经双公共DoH证实的真实公网域名继续浏览器核验。"
                    "未知私网IP仍禁用，邮箱/MX/禁联和审批门禁不变",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_browser_startup_timeout_recovery(conn, *, limit=2):
+def requeue_browser_startup_timeout_recovery(conn, *, limit=2,repository=None):
     """One short-lived browser restart after an audited cold-start timeout.
 
     This repairs headless startup timing under launchd, not a failure of
     first-party evidence. The browser retry is strictly once per intake job.
     It does not change source provenance, contact verification, or send gates.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_browser_startup_timeout_recovery_0",(MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),5)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN customers c ON c.id=j.customer_id
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
@@ -2192,7 +2270,7 @@ def requeue_browser_startup_timeout_recovery(conn, *, limit=2):
              AND c.domain IS NOT NULL AND trim(c.domain)<>''
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -2211,18 +2289,18 @@ def requeue_browser_startup_timeout_recovery(conn, *, limit=2):
                        LIKE '%isolated Chromium startup timeout%')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(int(limit),5)))
-    ).fetchall()
+    )).fetchall()
     out=[]
     for row in rows:
         stamp=now_str()
-        updated=conn.execute(
+        updated=(repository.recovery_query("requeue_browser_startup_timeout_recovery_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                status='retry',due_at=?,
                last_error='official_chromium_coldstart_retry',
                updated_at=?
                WHERE id=? AND status='done'""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if not updated:
             continue
         import services as SV
@@ -2234,12 +2312,12 @@ def requeue_browser_startup_timeout_recovery(conn, *, limit=2):
             reason="正式Worker临时Chromium启动超过原5秒限制，"
                    "只重新执行一次提高启动上限后的可见DOM核验；"
                    "不修改邮箱来源、不放行MX/禁联或自动发送",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         out.append(row["customer_id"])
     return out
 
 
-def requeue_official_sector_evidence_gap(conn, *, limit=3):
+def requeue_official_sector_evidence_gap(conn, *, limit=3,repository=None):
     """One category/sector-page recrawl for a proven first-party site.
 
     This specifically repairs a 5-page crawl that spent its category budget
@@ -2248,7 +2326,8 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3):
     crawler now prioritizes sector pages plus precise branded AO grades.
     Neither company/channel proof nor contact verification is bypassed.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_official_sector_evidence_gap_0",(INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -2259,7 +2338,7 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3):
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND COALESCE(trim(c.domain),'')<>''
              AND json_valid(j.result_json)
              AND CAST(json_extract(
@@ -2267,9 +2346,9 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3):
              AND EXISTS(
                  SELECT 1 FROM json_each(
                      j.result_json,'$.official_findings') f
-                 WHERE IFNULL(json_array_length(
+                 WHERE COALESCE(json_array_length(
                          f.value,'$.product_matches'),0)=0
-                   AND IFNULL(json_array_length(
+                   AND COALESCE(json_array_length(
                          f.value,'$.application_keywords'),0)=0)
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
@@ -2278,18 +2357,18 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3):
                    AND l.field='official_sector_catalogue_recovery')
            ORDER BY j.updated_at DESC,j.id LIMIT ?""",
         (INTAKE.HOLD,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_official_sector_evidence_gap_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET
                    status='retry',due_at=?,
                    last_error='official_sector_catalogue_retry',
                    updated_at=?
                WHERE id=? AND status='done'""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if not changed:
             continue
         import services as SV
@@ -2302,21 +2381,22 @@ def requeue_official_sector_evidence_gap(conn, *, limit=3):
                    "新闻/招聘而错过官网行业产品目录；使用新版真实官网"
                    "产品页优先规则与精确品牌AO牌号映射补查一次。"
                    "不推定采购需求、不清除历史研究记录、不开放发信。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_automatic_contact_refresh(conn, *, limit=3, current=None):
+def requeue_automatic_contact_refresh(conn, *, limit=3, current=None,repository=None):
     """Bounded short-horizon first-party recheck, then evidence-exhaustion exit.
 
     No engine-side prospect data is invented. No contact or exclusion is
     released. Previous attempts and every recovery decision stay auditable.
     This is a new monthly evidence-check, not a reset of the initial budget.
     """
+    repository=_recovery_repo(conn,repository)
     current=current or _now()
     stamp=current.strftime("%Y-%m-%d %H:%M:%S")
-    rows=conn.execute(
+    rows=(repository.recovery_query("requeue_automatic_contact_refresh_0",(stamp,stamp,MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(limit,10)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id,t.next_attempt_at FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -2340,34 +2420,34 @@ def requeue_automatic_contact_refresh(conn, *, limit=3, current=None):
                       AS INTEGER)>0
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS (
                  SELECT 1 FROM contacts ct WHERE ct.customer_id=j.customer_id
                  AND ct.email IS NOT NULL AND trim(ct.email)<>''
                  AND ct.source LIKE 'Agent官网研究:https://%')
            ORDER BY t.next_attempt_at,j.id LIMIT ?""",
         (stamp,stamp,MAX_ATTEMPTS,INTAKE.HOLD,max(1,min(limit,10)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_automatic_contact_refresh_1",(stamp,now_str(),row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET status='retry',
                due_at=?,last_error='periodic_official_contact_refresh',
                updated_at=?
                WHERE id=? AND status IN ('done','needs_human')""",
             (stamp,now_str(),row["id"])
-        ).rowcount
+        )).rowcount
         if not changed:
             continue
         scheduled=(current+dt.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-        conn.execute(
+        (repository.recovery_query("requeue_automatic_contact_refresh_2",(scheduled,now_str(),row["customer_id"])) if repository else conn.execute(
             """UPDATE crm_intake_trial_jobs
                SET stage='contact_research_pending',
                    next_attempt_at=?,updated_at=?
                WHERE customer_id=? AND stage='auto_deferred_no_contact'
                  AND last_error='official_contact_missing_or_suppressed'""",
             (scheduled,now_str(),row["customer_id"])
-        )
+        ))
         import services as SV
         if row["next_attempt_at"]>(
                 current+dt.timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"):
@@ -2377,26 +2457,27 @@ def requeue_automatic_contact_refresh(conn, *, limit=3, current=None):
                 "old_30_day_delay","immediate_bounded_source_recheck",
                 reason="已有官网客户不因旧30天排期长期沉默；"
                        "一手证据/MX/禁联及发信审批均保持原样",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         SV.log_change(
             conn,"crm_intake_research_jobs",row["id"],
             "periodic_official_contact_refresh",
             "no_verified_corporate_mailbox","one_monthly_official_recrawl",
             reason="官网邮箱仅按短周期有限复核；新增证据即时重启，历史次数和来源保留，"
                    "不自动解除任何发信禁令，也不批准邮件",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def requeue_imported_mailbox_evidence(conn, *, limit=4):
+def requeue_imported_mailbox_evidence(conn, *, limit=4,repository=None):
     """One immediate official attestation for newly imported company mailboxes.
 
     Evidence-bearing finished research may predate a third-party Agent mailbox
     submission; do not make that fresh clue wait 30 days. This is ONE audited
     additional official crawl, not a reset of the original research budget.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_imported_mailbox_evidence_0",(MAX_ATTEMPTS,INTAKE.HOLD,100)) if repository else conn.execute(
         """SELECT j.id AS job_id,j.customer_id,c.* FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -2410,7 +2491,7 @@ def requeue_imported_mailbox_evidence(conn, *, limit=4):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (
                  SELECT 1 FROM contacts hint
                  WHERE hint.customer_id=j.customer_id
@@ -2426,29 +2507,29 @@ def requeue_imported_mailbox_evidence(conn, *, limit=4):
                    AND l.field='imported_mailbox_evidence_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (MAX_ATTEMPTS,INTAKE.HOLD,100)
-    ).fetchall()
+    )).fetchall()
     done=[]
     for row in rows:
         if len(done)>=max(1,min(int(limit),15)):
             break
         customer=dict(row)
-        if not CONTACT._existing_unverified_company_mailboxes(conn,customer):
+        if not CONTACT._existing_unverified_company_mailboxes(conn,customer,repository=repository):
             continue
-        if conn.execute(
+        if (repository.recovery_query("requeue_imported_mailbox_evidence_1",(row["customer_id"],)) if repository else conn.execute(
             """SELECT 1 FROM contacts ct
                WHERE ct.customer_id=? AND ct.email IS NOT NULL
                  AND ct.source LIKE 'Agent官网研究:https://%'
                  AND ct.verify_result NOT IN ('退信','无MX','语法非法','封禁')
                LIMIT 1""",(row["customer_id"],)
-        ).fetchone():
+        )).fetchone():
             continue
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_imported_mailbox_evidence_2",(stamp,stamp,row["job_id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET status='retry',due_at=?,
                last_error='imported_mailbox_official_confirmation',
                updated_at=? WHERE id=? AND status='done'""",
             (stamp,stamp,row["job_id"])
-        ).rowcount
+        )).rowcount
         if changed:
             import services as SV
             SV.log_change(
@@ -2459,19 +2540,20 @@ def requeue_imported_mailbox_evidence(conn, *, limit=4):
                 reason="外部补充了同域企业邮箱线索；优先自动核验官网实际公示，"
                        "不等30天，不直接解除禁发、不重置历史研究次数，"
                        "找不到则保留自动暂缓",
-                actor="lanjing_intake_research_worker")
+                actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
             done.append(row["customer_id"])
     return done
 
 
-def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3):
+def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3,repository=None):
     """One final sitemap-aware official channel discovery after narrow-page miss.
 
     Only when a new same-domain imported mailbox remained unconfirmed after
     the prior audited targeted run. Never reset attempts, create a draft,
     lift a contact hold, or retry the same strategy indefinitely.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_imported_mailbox_sitemap_recovery_0",(MAX_ATTEMPTS+1,INTAKE.HOLD)) if repository else conn.execute(
         """SELECT j.id AS job_id,j.customer_id,c.* FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -2485,7 +2567,7 @@ def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3):
              AND t.outbox_id IS NULL
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake' AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND EXISTS (SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
                    AND l.entity_id=j.id
@@ -2502,20 +2584,20 @@ def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3):
                    AND ct.verify_result NOT IN ('退信','无MX','语法非法','封禁'))
            ORDER BY j.updated_at,j.id LIMIT 100""",
         (MAX_ATTEMPTS+1,INTAKE.HOLD)
-    ).fetchall()
+    )).fetchall()
     requeued=[]
     for row in rows:
         if len(requeued)>=max(1,min(int(limit),10)):
             break
-        if not CONTACT._existing_unverified_company_mailboxes(conn,dict(row)):
+        if not CONTACT._existing_unverified_company_mailboxes(conn,dict(row),repository=repository):
             continue
         stamp=now_str()
-        if not conn.execute(
+        if not (repository.recovery_query("requeue_imported_mailbox_sitemap_recovery_1",(stamp,stamp,row["job_id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs SET status='retry',due_at=?,
                last_error='imported_mailbox_sitemap_source_verification',
                updated_at=? WHERE id=? AND status='done'""",
             (stamp,stamp,row["job_id"])
-        ).rowcount:
+        )).rowcount:
             continue
         import services as SV
         SV.log_change(
@@ -2526,7 +2608,7 @@ def requeue_imported_mailbox_sitemap_recovery(conn, *, limit=3):
             reason="已知邮箱官网核对仍未成功；改用官网服务链接及站点地图的"
                    "独立HTML证据有限补查，不直接采用外部Agent线索、"
                    "不解除禁联及邮件人工审批",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         requeued.append(row["customer_id"])
     return requeued
 
@@ -2568,7 +2650,8 @@ def _summary_md(result: dict, *, job_id: str, date: str):
     return "\n".join(lines)
 
 
-def _mark_failure(conn, job, reason, *, current):
+def _mark_failure(conn, job, reason, *, current,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
     attempts=int(job["attempts"])
     # Missing essential identity or a confirmed domain collision will not
     # improve by repeating the same provider call with unchanged inputs.
@@ -2590,12 +2673,12 @@ def _mark_failure(conn, job, reason, *, current):
     exhausted_periodic=(
         recoverable_no_domain
         and job.get("last_error")=="intake_domain_periodic_retry"
-        and conn.execute(
+        and (repository.periodic_count(job["id"]) if repository else conn.execute(
             """SELECT COUNT(*) FROM change_log
                WHERE entity='crm_intake_research_jobs' AND entity_id=?
                  AND field='periodic_official_domain_refresh'""",
             (job["id"],)
-        ).fetchone()[0]>=2)
+        ).fetchone()[0])>=2)
     if exhausted_periodic:
         # Exit the active research queue; fresh external source evidence can
         # independently reactivate it. Never poll a failed exact query forever.
@@ -2611,7 +2694,8 @@ def _mark_failure(conn, job, reason, *, current):
         state="retry"
         minutes=RETRY_MINUTES[min(attempts-1,len(RETRY_MINUTES)-1)]
         due=(current+dt.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
+    if repository:repository.fail(job,state,due,str(reason)[:450],now_str())
+    else:conn.execute(
         """UPDATE crm_intake_research_jobs SET status=?,due_at=?,last_error=?,
            updated_at=? WHERE id=? AND status='running'""",
         (state,due,str(reason)[:450],now_str(),job["id"])
@@ -2827,14 +2911,15 @@ def _bounded_research_json(payload: dict, *, max_chars=RESEARCH_JSON_BUDGET) -> 
     })
 
 
-def requeue_invalid_research_json(conn, *, limit=3):
+def requeue_invalid_research_json(conn, *, limit=3,repository=None):
     """Bounded autonomous repair for a completed 15k mid-string JSON truncation.
 
     Rerun the official website crawler only for an intact soft-intake hold,
     a failed first-touch category decision and zero drafted/sent messages.
     Never parse a broken fragment as proof, reset attempts, or change DNC.
     """
-    rows=conn.execute(
+    repository=_recovery_repo(conn,repository)
+    rows=(repository.recovery_query("requeue_invalid_research_json_0",(RESEARCH_JSON_BUDGET-100,INTAKE.HOLD,max(1,min(int(limit),8)))) if repository else conn.execute(
         """SELECT j.id,j.customer_id FROM crm_intake_research_jobs j
            JOIN crm_intake_trial_jobs t ON t.customer_id=j.customer_id
            JOIN customers c ON c.id=j.customer_id
@@ -2847,7 +2932,7 @@ def requeue_invalid_research_json(conn, *, limit=3):
              AND c.excluded=1 AND c.status='待背调'
              AND c.source_primary='Customer Intake'
              AND c.exclude_reason=?
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(
                  SELECT 1 FROM change_log l
                  WHERE l.entity='crm_intake_research_jobs'
@@ -2855,18 +2940,18 @@ def requeue_invalid_research_json(conn, *, limit=3):
                    AND l.field='invalid_research_json_recovery')
            ORDER BY j.updated_at,j.id LIMIT ?""",
         (RESEARCH_JSON_BUDGET-100,INTAKE.HOLD,max(1,min(int(limit),8)))
-    ).fetchall()
+    )).fetchall()
     recovered=[]
     for row in rows:
         stamp=now_str()
-        changed=conn.execute(
+        changed=(repository.recovery_query("requeue_invalid_research_json_1",(stamp,stamp,row["id"])) if repository else conn.execute(
             """UPDATE crm_intake_research_jobs
                SET status='retry',due_at=?,
                    last_error='invalid_research_json_retry',updated_at=?
                WHERE id=? AND status='done'
                  AND COALESCE(json_valid(result_json),0)=0""",
             (stamp,stamp,row["id"])
-        ).rowcount
+        )).rowcount
         if not changed:
             continue
         import services as SV
@@ -2878,14 +2963,14 @@ def requeue_invalid_research_json(conn, *, limit=3):
             reason="旧版研究结果以15000字符硬截断，导致研究成功但"
                    "官网品类证据完全不可解析；新版结构化压缩后自动补查一次。"
                    "保留次数、审计、邮箱MX及人工审批门禁。",
-            actor="lanjing_intake_research_worker")
+            actor="lanjing_intake_research_worker",write_row=repository.recovery_audit if repository else None)
         recovered.append(row["customer_id"])
     return recovered
 
 
-def _persist_domain_resolution(conn, job_id: str, result: dict) -> list[dict]:
+def _persist_domain_resolution(conn, job_id: str, result: dict,*,repository=None) -> list[dict]:
     """Persist only bounded diagnostics; never stores raw provider pages/snippets."""
-    row=conn.execute(
+    row=repository.job_payload(job_id) if repository else conn.execute(
         "SELECT result_json FROM crm_intake_research_jobs WHERE id=?",
         (job_id,),
     ).fetchone()
@@ -2903,17 +2988,18 @@ def _persist_domain_resolution(conn, job_id: str, result: dict) -> list[dict]:
     history.append(_domain_resolution_audit(result))
     history=history[-MAX_ATTEMPTS:]
     payload["domain_resolution_attempts"]=history
-    conn.execute(
+    if repository:repository.save_domain_history(job_id,_bounded_research_json(payload))
+    else:conn.execute(
         "UPDATE crm_intake_research_jobs SET result_json=? WHERE id=?",
         (_bounded_research_json(payload),job_id),
     )
     return history
 
 
-def _shared_source_hints(conn,job_id,cid):
+def _shared_source_hints(conn,job_id,cid,*,repository=None):
     # All incoming URLs are navigation hints only; source allowlist and
     # exact original profile validation happen in the shared collector.
-    row=conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job_id,)).fetchone()
+    row=repository.job_payload(job_id) if repository else conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job_id,)).fetchone()
     try:data=json.loads(row[0] or "{}") if row else {}
     except (ValueError,TypeError):data={}
     urls=[]
@@ -2921,44 +3007,53 @@ def _shared_source_hints(conn,job_id,cid):
         if not isinstance(a,dict):continue
         for x in a.get("secondary_source_candidates") or []:
             if isinstance(x,dict) and isinstance(x.get("url"),str):urls.append(x["url"])
-    for r in conn.execute("SELECT evidence_json FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 6",(cid,)):
+    for r in (repository.shared_hints(cid) if repository else conn.execute("SELECT evidence_json FROM crm_customer_intake WHERE customer_id=? ORDER BY created_at DESC LIMIT 6",(cid,))):
         try:values=json.loads(r[0] or "[]")
         except (ValueError,TypeError):values=[]
         if isinstance(values,list):urls.extend(x for x in values if isinstance(x,str))
     return list(dict.fromkeys(urls))[:12]
 
 
-def _finish_shared_intake(conn,job,customer,result,original_reason,created):
+def _finish_shared_intake(conn,job,customer,result,original_reason,created,*,repository=None):
     import shared_business_evidence as SHARED
     from lanjing_intake_dependency_recovery import business_evidence
-    row=conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job["id"],)).fetchone()
+    row=repository.job_payload(job["id"]) if repository else conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job["id"],)).fetchone()
     try:prior=json.loads(row[0] or "{}") if row else {}
     except (ValueError,TypeError):prior={}
     if not isinstance(prior,dict):prior={}
     has_official=bool(prior.get("official_evidence") and prior.get("official_findings"))
     # An independently verified profile is NOT a successfully read website.
     # Preserve prior source evidence and its original status distinction.
-    ready=bool(SHARED.stored(conn,customer)["ready"])
+    ready=bool(SHARED.stored(conn,customer,repository=repository)["ready"])
     state="done" if ready or has_official else "needs_human"
     reason=None if ready else ("shared_business_evidence_review:"+str(original_reason))[:450]
-    conn.execute("UPDATE crm_intake_research_jobs SET status=?,last_error=?,updated_at=? WHERE id=? AND status='running'",(state,reason,now_str(),job["id"]))
-    ready=business_evidence(conn,customer["id"])["ready"]
-    basis="independent_business_ready" if SHARED.stored(conn,customer)["ready"] else "reused_official_evidence_ready" if ready else str(result.get("reason") or "independent_evidence_incomplete")
-    SHARED.finish(conn,job,customer,ready=ready,reason=basis,official=has_official)
-    conn.commit()
+    if repository:repository.settle_shared(job,state,reason,now_str())
+    else:conn.execute("UPDATE crm_intake_research_jobs SET status=?,last_error=?,updated_at=? WHERE id=? AND status='running'",(state,reason,now_str(),job["id"]))
+    ready=business_evidence(conn,customer["id"],repository=repository)["ready"]
+    basis="independent_business_ready" if SHARED.stored(conn,customer,repository=repository)["ready"] else "reused_official_evidence_ready" if ready else str(result.get("reason") or "independent_evidence_incomplete")
+    SHARED.finish(conn,job,customer,ready=ready,reason=basis,official=has_official,repository=repository)
+    if repository is None:conn.commit()
     return {"ok":True,"action":basis if ready else "business_evidence_review","customer_id":customer["id"],"enqueued":created,"outbound_created":False,"sent":False}
 
 
-def run_once(*, research_fn=None, current=None):
-    if SCOPE.active_company() != "LANJING":
-        return {"ok":True,"action":"wrong_company","outbound_created":False}
-    explicit_current=current is not None
-    current=current or _now()
-    conn=get_conn()
-    job=None
-    created=0
-    domain_resolution_history=[]
-    try:
+def _save_shared_fallback(conn,job,customer,result,original_reason,created,*,repository=None,adopt=False):
+    import shared_business_evidence as SHARED
+    if adopt and SHARED.adopt_domain(conn,customer,result,repository=repository):
+        customer=_valid_customer(conn,job["customer_id"],repository=repository)
+        result={**result,**SHARED.assess(conn,customer,result["sources"],repository=repository)}
+    SHARED.record(conn,customer,result,repository=repository)
+    return _finish_shared_intake(conn,job,customer,result,original_reason,created,repository=repository)
+
+
+def _prepare_due(conn,current,*,repository=None):
+    """Original startup normalization and backlog seed, before recovery strategies."""
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+    stale=(current-dt.timedelta(minutes=60)).strftime("%Y-%m-%d %H:%M:%S")
+    stamp=current.strftime("%Y-%m-%d %H:%M:%S")
+    if repository:
+        repository.recover_stale(MAX_ATTEMPTS,now_str(),stale)
+        repository.normalize_due(stamp,now_str())
+    else:
         # Startup recovery only for abandoned claims. Never retry immediately.
         stale=(current-dt.timedelta(minutes=60)).strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
@@ -2973,18 +3068,144 @@ def run_once(*, research_fn=None, current=None):
         # this would make due_at > captured 'current' and starve every cycle.
         stamp=current.strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
-            """UPDATE crm_intake_research_jobs SET due_at=?,updated_at=?
-               WHERE status='retry' AND due_at > ?
-                 AND due_at >
-                   (SELECT datetime(i.created_at,'+30 minutes')
-                    FROM crm_customer_intake i WHERE i.id=intake_id)
-                 AND (SELECT datetime(i.created_at,'+30 minutes')
-                      FROM crm_customer_intake i WHERE i.id=intake_id)<=?""",
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""UPDATE crm_intake_research_jobs SET due_at=?,updated_at=?
+                   WHERE status='retry' AND due_at > ?
+                     AND due_at >
+                       (SELECT datetime(i.created_at,'+30 minutes')
+                        FROM crm_customer_intake i WHERE i.id=intake_id)
+                     AND (SELECT datetime(i.created_at,'+30 minutes')
+                          FROM crm_customer_intake i WHERE i.id=intake_id)<=?""",
+                pg="""UPDATE crm_intake_research_jobs SET due_at=%s,updated_at=%s
+                   WHERE status='retry' AND due_at > %s
+                     AND due_at >
+                       (SELECT to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS')
+                        FROM crm_customer_intake i WHERE i.id=intake_id)
+                     AND (SELECT to_char(CAST(i.created_at AS timestamp) + interval '30 minutes','YYYY-MM-DD HH24:MI:SS')
+                          FROM crm_customer_intake i WHERE i.id=intake_id)<=%s""",
+            ),
             (stamp,now_str(),stamp,stamp)
         )
-        # Use the same decision-clock timestamp for a newly queued job and
-        # the immediate due-job SELECT; prevent one-second boundary idles.
-        created=enqueue(conn,due_at=current.strftime("%Y-%m-%d %H:%M:%S"))
+    return stamp,enqueue(conn,due_at=stamp,repository=repository)
+
+
+def _select_due(conn,cutoff,*,repository=None):
+    if repository is not None:
+        if repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+        return repository.select_due(cutoff)
+    return conn.execute(
+        """SELECT j.* FROM crm_intake_research_jobs j
+           WHERE j.status IN ('pending','retry') AND j.due_at<=?
+           ORDER BY
+             CASE
+               -- A genuine review draft with no country/local IANA zone
+               -- is a live approval blocker. Finish its independent
+               -- company-identity investigation before repeating old,
+               -- repeatedly failed site lookups.
+               WHEN EXISTS (
+                   SELECT 1 FROM email_outbox e
+                   JOIN customers c ON c.id=e.customer_id
+                   WHERE e.customer_id=j.customer_id
+                     AND e.status IN ('draft','awaiting_approval')
+                     AND e.approved_at IS NULL
+                     AND e.sent_at IS NULL
+                     AND (trim(COALESCE(c.country,''))=''
+                          OR trim(COALESCE(c.tz,''))='')
+               ) THEN 0
+               WHEN j.status='pending' THEN 1
+               WHEN j.last_error='shared_business_recovery_v1' THEN 2
+               ELSE 3
+             END,
+             j.due_at,j.created_at,j.id LIMIT 1""",
+        (cutoff,)
+        ).fetchone()
+
+
+def _claim_due(conn,found,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research connection mismatch")
+    job=dict(found)
+    customer=_valid_customer(conn,job["customer_id"],repository=repository)
+    if not customer:
+        if repository:repository.cancel_claim(job,now_str())
+        else:conn.execute("""UPDATE crm_intake_research_jobs
+            SET status='cancelled',last_error='hold_or_identity_changed',
+                updated_at=? WHERE id=?""",(now_str(),job["id"]))
+        return None
+    stamp=now_str()
+    if repository:repository.claim(job,stamp)
+    else:conn.execute("""UPDATE crm_intake_research_jobs
+        SET status='running',attempts=attempts+1,updated_at=?
+        WHERE id=? AND status IN ('pending','retry')""",(stamp,job["id"]))
+    job["attempts"]+=1
+    if repository:
+        job["updated_at"]=stamp
+        job["customer_snapshot"]=customer
+    return job
+
+
+def _official_failure_reason(result):
+    reason = (result.get("reason") or result.get("status") or "no_official_evidence")
+    if result.get("errors"):
+        evidence_errors=result["errors"]
+        reason += ":"+str(evidence_errors[0])[:210]
+        # Preserve the additional source-specific failure of the
+        # sitemap strategy; no web content is ever counted as proof.
+        if len(evidence_errors)>1:
+            extra="; fallback_errors="+",".join(
+                str(x.get("url") or "").split("/")[-1]+":"+
+                str(x.get("error") or "")[:60]
+                for x in evidence_errors[1:4]
+                if isinstance(x,dict))
+            reason+=extra[:175]
+    return reason
+
+
+def _persist_official_result(conn,job,customer,result,domain_resolution_history,*,current,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Intake research result connection mismatch")
+    report=_summary_md(result,job_id=job["id"],
+                       date=current.strftime("%Y-%m-%d %H:%M"))
+    old=str(customer.get("profile_md") or "").strip()
+    if REPORT_MARKER not in old:
+        if repository:repository.save_profile(job,customer,(old+"\n\n" if old else "")+report,now_str())
+        else:conn.execute("""UPDATE customers SET profile_md=?,updated_at=?
+            WHERE id=? AND excluded=1 AND status='待背调' AND exclude_reason=?""",
+            ((old+"\n\n" if old else "")+report,now_str(),
+             job["customer_id"],INTAKE.HOLD))
+    summary={
+        "status":result.get("status"),
+        "created_contacts":result.get("created_count",0),
+        "imported_mailbox_source_recovered":result.get("official_source_recovered_count",0),
+        "imported_mailbox_attempts":[{
+            "site":attempt.get("site"),
+            **attempt["mailbox_confirmation"],
+        } for attempt in (result.get("attempts") or [])[:3]
+          if attempt.get("mailbox_confirmation")],
+        "official_evidence":len(result.get("official_evidence") or []),
+        "official_findings":(result.get("official_findings") or [])[:3],
+        "domain_resolution_attempts":domain_resolution_history,
+        "research_only":True,"outbound_created":False,
+    }
+    if repository:repository.complete(job,_bounded_research_json(summary),now_str())
+    else:conn.execute("""UPDATE crm_intake_research_jobs SET status='done',
+        last_error=NULL,result_json=?,updated_at=? WHERE id=?""",
+        (_bounded_research_json(summary),now_str(),job["id"]))
+    if repository:repository.wake_trial(job["customer_id"],now_str())
+    else:conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),job["customer_id"]))
+    return summary
+
+
+def run_once(*, research_fn=None, current=None):
+    if SCOPE.active_company() != "LANJING":
+        return {"ok":True,"action":"wrong_company","outbound_created":False}
+    explicit_current=current is not None
+    current=current or _now()
+    conn=get_conn()
+    job=None
+    created=0
+    domain_resolution_history=[]
+    try:
+        stamp,created=_prepare_due(conn,current)
         recovered_country_conflicts=requeue_wrong_country_official_domains(conn)
         recovered_korean_local=requeue_korean_local_registry_strategy(conn)
         recovered_korean_card=requeue_korean_card_context_once(conn)
@@ -3027,32 +3248,7 @@ def run_once(*, research_fn=None, current=None):
         cutoff=(current.strftime("%Y-%m-%d %H:%M:%S")
                 if explicit_current else
                 max(current.strftime("%Y-%m-%d %H:%M:%S"),now_str()))
-        found = conn.execute(
-            """SELECT j.* FROM crm_intake_research_jobs j
-               WHERE j.status IN ('pending','retry') AND j.due_at<=?
-               ORDER BY
-                 CASE
-                   -- A genuine review draft with no country/local IANA zone
-                   -- is a live approval blocker. Finish its independent
-                   -- company-identity investigation before repeating old,
-                   -- repeatedly failed site lookups.
-                   WHEN EXISTS (
-                       SELECT 1 FROM email_outbox e
-                       JOIN customers c ON c.id=e.customer_id
-                       WHERE e.customer_id=j.customer_id
-                         AND e.status IN ('draft','awaiting_approval')
-                         AND e.approved_at IS NULL
-                         AND e.sent_at IS NULL
-                         AND (trim(ifnull(c.country,''))=''
-                              OR trim(ifnull(c.tz,''))='')
-                   ) THEN 0
-                   WHEN j.status='pending' THEN 1
-                   WHEN j.last_error='shared_business_recovery_v1' THEN 2
-                   ELSE 3
-                 END,
-                 j.due_at,j.created_at,j.id LIMIT 1""",
-            (cutoff,)
-        ).fetchone()
+        found = _select_due(conn,cutoff)
         if not found:
             conn.commit()
             return {"ok":True,"action":"idle","enqueued":created,
@@ -3088,19 +3284,11 @@ def run_once(*, research_fn=None, current=None):
                     "recovered_sector_catalogue":len(recovered_sector_catalogue),
                     "recovered_invalid_json":len(recovered_invalid_json),
                     "outbound_created":False,"sent":False}
-        job=dict(found)
-        if not _valid_customer(conn,job["customer_id"]):
-            conn.execute("""UPDATE crm_intake_research_jobs
-                SET status='cancelled',last_error='hold_or_identity_changed',
-                    updated_at=? WHERE id=?""",(now_str(),job["id"]))
-            conn.commit()
+        job=_claim_due(conn,found)
+        conn.commit()
+        if job is None:
             return {"ok":True,"action":"cancelled","enqueued":created,
                     "outbound_created":False,"sent":False}
-        conn.execute("""UPDATE crm_intake_research_jobs
-            SET status='running',attempts=attempts+1,updated_at=?
-            WHERE id=? AND status IN ('pending','retry')""",(now_str(),job["id"]))
-        job["attempts"]+=1
-        conn.commit()
 
         # Name-card/Agent imports often have company+country but no website.
         # Discover an exact-match first-party domain BEFORE invoking the
@@ -3131,16 +3319,8 @@ def run_once(*, research_fn=None, current=None):
                 actor="lanjing_intake_research_worker")
             conn.commit()
             try:
-                domain_result=(
-                    resolve_missing_domain(conn,intake_customer,strategy="korean_card_context")
-                    if job.get("last_error")=="intake_korean_card_context_retry"
-                    else resolve_missing_domain(conn,intake_customer,strategy="alternate")
-                    if job.get("last_error") in (
-                        "intake_domain_alias_retry","intake_domain_periodic_retry",
-                        "intake_korean_local_registry_retry",
-                         "intake_short_name_deep_site_retry",
-                         "intake_country_tld_prior_retry")
-                    else resolve_missing_domain(conn,intake_customer))
+                strategy=original_domain_strategy(job.get("last_error"))
+                domain_result=resolve_missing_domain(conn,intake_customer,**({"strategy":strategy} if strategy else {}))
             except Exception as exc:
                 domain_result={"ok":False,"reason":
                                "official_domain_provider_error:"+type(exc).__name__}
@@ -3153,11 +3333,7 @@ def run_once(*, research_fn=None, current=None):
                 if not current_customer:
                     conn.execute("UPDATE crm_intake_research_jobs SET status='cancelled',last_error='hold_changed_during_research',updated_at=? WHERE id=?",(now_str(),job["id"]))
                     conn.commit();return {"ok":True,"action":"cancelled","sent":False}
-                if SHARED.adopt_domain(conn,current_customer,ext):
-                    current_customer=_valid_customer(conn,job["customer_id"])
-                    ext={**ext,**SHARED.assess(conn,current_customer,ext["sources"])}
-                SHARED.record(conn,current_customer,ext)
-                return _finish_shared_intake(conn,job,current_customer,ext,"domain_unverified",created)
+                return _save_shared_fallback(conn,job,current_customer,ext,"domain_unverified",created,adopt=True)
             if not domain_result.get("ok"):
                 state=_mark_failure(
                     conn,job,str(domain_result.get("reason") or "domain_unverified"),
@@ -3176,27 +3352,10 @@ def run_once(*, research_fn=None, current=None):
             conn,job["customer_id"],research_fn=research_fn,
             allow_official_referral=True,allow_intake_hold=True,
             **({"shared_transport_recovery":True} if shared_recovery else {}),
-            deep_official_channel_recovery=(
-                job.get("last_error")=="intake_gateway_sitemap_retry"),
-            rendered_official_recovery=(
-                job.get("last_error") in (
-                    "official_rendered_footer_retry","official_fakeip_doh_retry",
-                    "official_chromium_coldstart_retry"))
+            **original_official_options(job.get("last_error"))
         )
         if not result.get("ok") or not result.get("official_evidence"):
-            reason = (result.get("reason") or result.get("status") or "no_official_evidence")
-            if result.get("errors"):
-                evidence_errors=result["errors"]
-                reason += ":"+str(evidence_errors[0])[:210]
-                # Preserve the additional source-specific failure of the
-                # sitemap strategy; no web content is ever counted as proof.
-                if len(evidence_errors)>1:
-                    extra="; fallback_errors="+",".join(
-                        str(x.get("url") or "").split("/")[-1]+":"+
-                        str(x.get("error") or "")[:60]
-                        for x in evidence_errors[1:4]
-                        if isinstance(x,dict))
-                    reason+=extra[:175]
+            reason=_official_failure_reason(result)
             if shared_recovery:
                 conn.commit()
                 current_customer=_valid_customer(conn,job["customer_id"])
@@ -3208,8 +3367,7 @@ def run_once(*, research_fn=None, current=None):
                 if not current_customer:
                     conn.execute("UPDATE crm_intake_research_jobs SET status='cancelled',last_error='hold_changed_during_research',updated_at=? WHERE id=?",(now_str(),job["id"]))
                     conn.commit();return {"ok":True,"action":"cancelled","sent":False}
-                SHARED.record(conn,current_customer,ext)
-                return _finish_shared_intake(conn,job,current_customer,ext,reason,created)
+                return _save_shared_fallback(conn,job,current_customer,ext,reason,created)
             if job.get("last_error")=="official_sector_catalogue_retry":
                 prior=conn.execute("SELECT result_json FROM crm_intake_research_jobs WHERE id=?",(job["id"],)).fetchone()
                 try:saved=json.loads(prior[0] or "{}")
@@ -3231,32 +3389,7 @@ def run_once(*, research_fn=None, current=None):
                 (now_str(),job["id"]))
             conn.commit()
             return {"ok":True,"action":"cancelled","sent":False,"outbound_created":False}
-        report=_summary_md(result,job_id=job["id"],
-                           date=current.strftime("%Y-%m-%d %H:%M"))
-        old=str(customer.get("profile_md") or "").strip()
-        if REPORT_MARKER not in old:
-            conn.execute("""UPDATE customers SET profile_md=?,updated_at=?
-                WHERE id=? AND excluded=1 AND status='待背调' AND exclude_reason=?""",
-                ((old+"\n\n" if old else "")+report,now_str(),
-                 job["customer_id"],INTAKE.HOLD))
-        summary={
-            "status":result.get("status"),
-            "created_contacts":result.get("created_count",0),
-            "imported_mailbox_source_recovered":result.get("official_source_recovered_count",0),
-            "imported_mailbox_attempts":[{
-                "site":attempt.get("site"),
-                **attempt["mailbox_confirmation"],
-            } for attempt in (result.get("attempts") or [])[:3]
-              if attempt.get("mailbox_confirmation")],
-            "official_evidence":len(result.get("official_evidence") or []),
-            "official_findings":(result.get("official_findings") or [])[:3],
-            "domain_resolution_attempts":domain_resolution_history,
-            "research_only":True,"outbound_created":False,
-        }
-        conn.execute("""UPDATE crm_intake_research_jobs SET status='done',
-            last_error=NULL,result_json=?,updated_at=? WHERE id=?""",
-            (_bounded_research_json(summary),now_str(),job["id"]))
-        conn.execute("UPDATE crm_intake_trial_jobs SET next_attempt_at=? WHERE customer_id=? AND stage='category_evidence_waiting'",(now_str(),job["customer_id"]))
+        summary=_persist_official_result(conn,job,customer,result,domain_resolution_history,current=current)
         conn.commit()
         if shared_recovery:
             from lanjing_intake_dependency_recovery import business_evidence

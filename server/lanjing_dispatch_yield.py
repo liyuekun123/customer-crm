@@ -27,18 +27,15 @@ def snapshot(conn, *, now=None):
                       WHERE verify_result='通过' AND email_mx=1
                         AND verified_at>=? AND verified_at<=?
                         AND is_do_not_send=0""",(day,end))
+    import database_access as DB_ACCESS
     new_profiles=(count("""SELECT COUNT(DISTINCT customer_id)
                         FROM lanjing_retained_company_page_evidence
                         WHERE observed_at>=? AND observed_at<=?""",(day,end))
-                  if conn.execute("SELECT 1 FROM sqlite_master WHERE "
-                    "type='table' AND name='lanjing_retained_company_page_evidence'"
-                    ).fetchone() else 0)
+                  if DB_ACCESS.table_exists(conn, "lanjing_retained_company_page_evidence") else 0)
     fit_reviews=(count("""SELECT COUNT(DISTINCT customer_id)
                        FROM lanjing_retained_ai_fit_audit
                        WHERE analyzed_at>=? AND analyzed_at<=?""",(day,end))
-                 if conn.execute("SELECT 1 FROM sqlite_master WHERE "
-                     "type='table' AND name='lanjing_retained_ai_fit_audit'"
-                     ).fetchone() else 0)
+                 if DB_ACCESS.table_exists(conn, "lanjing_retained_ai_fit_audit") else 0)
     calls=count("""SELECT COUNT(*) FROM provider_call_audit
                     WHERE started_at>=? AND started_at<=?
                       AND task_name IN ('generate_initial_outreach_v1',

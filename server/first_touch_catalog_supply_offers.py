@@ -62,29 +62,32 @@ def _has_phrase(blob,phrase):
         return bool(re.search(r"(?<![a-z0-9])"+re.escape(key)+r"(?![a-z0-9])",blob))
     return key in blob
 
-def _context(conn,customer_id):
+def _context(conn,customer_id,*,repository=None):
+    read=repository.cursor if repository else conn.execute
     try:
-        cursor=conn.execute(
+        cursor=read(
             "SELECT name,customer_type,notes,profile_md FROM customers WHERE id=?",
             (customer_id,))
         customer=cursor.fetchone() if cursor is not None else None
     except Exception:
+        if repository is not None:raise
         return None
     if not customer:return None
     narrative=" ".join(str(customer[x] or "") for x in (
         "name","customer_type","notes","profile_md")).casefold()[:26000]
     nomination=[]
     try:
-        rows=conn.execute(
+        rows=read(
             "SELECT products_json FROM crm_customer_intake WHERE customer_id=? "
             "ORDER BY created_at DESC LIMIT 8",(customer_id,)).fetchall()
         for row in rows:
             nomination.extend(_json_array(row["products_json"]))
     except Exception:
+        if repository is not None:raise
         pass  # Imported/researched customers may have no intake row.
     first_party=[]
     try:
-        rows=conn.execute(
+        rows=read(
             "SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=? "
             "AND status='done' ORDER BY updated_at DESC LIMIT 2",
             (customer_id,)).fetchall()
@@ -96,15 +99,17 @@ def _context(conn,customer_id):
                         if isinstance(phrase,dict):
                             first_party.append(str(phrase.get("excerpt") or "")[:650])
     except Exception:
+        if repository is not None:raise
         pass  # Research parse/timeout is never a catalog offer blocker.
     return narrative, " ".join(nomination), " ".join(first_party).casefold()[:5500]
 
-def _ranked(conn,customer_id,limit=3):
+def _ranked(conn,customer_id,limit=3,*,repository=None):
+    read=repository.cursor if repository else conn.execute
     import prospect_business_identity as BUSINESS
     # Advisory ranking only; the genuine supplier catalogue remains complete.
-    if BUSINESS.customer_role(conn,customer_id)["equipment_only"]:
+    if BUSINESS.customer_role(conn,customer_id,repository=repository)["equipment_only"]:
         return []
-    context=_context(conn,customer_id)
+    context=_context(conn,customer_id,repository=repository)
     if context is None:return []
     narrative,nominations,official=context
     blob=" ".join((narrative,nominations,official))
@@ -126,13 +131,14 @@ def _ranked(conn,customer_id,limit=3):
     # suggestions even if nobody wrote the English family word "antioxidant".
     # They do not prove actual buyer purchases or verified technical fit.
     try:
-        for item in LBC.allowed_products(conn):
+        for item in LBC.allowed_products(conn,repository=repository):
             code=str(item.get("code") or "").upper()
             family=_family(item.get("category"))
             if family and code and (_has_phrase(nominations,code)
                                      or _has_phrase(narrative,code)):
                 family_scores[family]+=10
     except Exception:
+        if repository is not None:raise
         pass
     # Context absent or solely a generic resin: do not invent a reason to
     # promote one chemical family over another.
@@ -141,17 +147,18 @@ def _ranked(conn,customer_id,limit=3):
     for cue,other in APPLICATION_ALIASES.items():
         if _has_phrase(blob,cue):
             normalized+=" "+" ".join(other)
-    available=LBC.allowed_products(conn)
+    available=LBC.allowed_products(conn,repository=repository)
     valid=LBC._product_index(available)
     if not valid:return []
     snapshot={str(x["code"]).upper():dict(x) for x in available}
     candidates={}
     try:
-        discovery=conn.execute(
+        discovery=read(
             "SELECT product_code,category,application_keywords_json,"
             "buyer_type_keywords_json,negative_keywords_json "
             "FROM discovery_products WHERE is_active=1").fetchall()
     except Exception:
+        if repository is not None:raise
         discovery=[]
     for row in discovery:
         public=str(row["product_code"] or "").upper()
@@ -201,6 +208,6 @@ def _ranked(conn,customer_id,limit=3):
 def offer_codes(conn,customer_id):
     return [x["public_grade"] for x in _ranked(conn,customer_id)]
 
-def provider_options(conn,customer_id,seller_catalog):
+def provider_options(conn,customer_id,seller_catalog,*,repository=None):
     return [{k:v for k,v in x.items() if k!="score"} for x in
-            _ranked(conn,customer_id) if x["code"] in seller_catalog]
+            _ranked(conn,customer_id,repository=repository) if x["code"] in seller_catalog]

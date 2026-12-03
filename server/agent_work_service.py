@@ -1424,8 +1424,10 @@ def _ensure_task(conn, customer_id: str, candidate_id: str, state: str, due: str
 def _ensure_human_gate_task(
     conn, customer_id: str, candidate_id: str, reason: str,
     *, gate_type: str | None = None, gate_source: str = "agent_initial",
-    evidence: dict | None = None,
+    evidence: dict | None = None, repository=None,
 ) -> str:
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("Human gate repository connection mismatch")
     marker = f"agent_source=prospect:{candidate_id}:initial-blocked"
     resolved_type = gate_type or TGS.classify_reason(reason)
     auto_recovery = resolved_type in {
@@ -1437,7 +1439,7 @@ def _ensure_human_gate_task(
         if auto_recovery else
         "Agent停在人工门禁：补齐首触达渠道/时区后重新准备"
     )
-    existing = conn.execute(
+    existing = repository.existing(customer_id, marker) if repository is not None else conn.execute(
         """SELECT id FROM tasks WHERE customer_id=? AND status='open' AND note LIKE ?
            ORDER BY id LIMIT 1""",
         (customer_id, "%" + marker + "%"),
@@ -1445,7 +1447,10 @@ def _ensure_human_gate_task(
     if existing:
         tid = existing["id"]
         if auto_recovery:
-            conn.execute(
+            if repository is not None:
+                repository.reset(tid, action_text, now_str())
+            else:
+                conn.execute(
                 """UPDATE tasks SET action=?,processing_state='idle',updated_at=?
                    WHERE id=? AND status='open'""",
                 (action_text, now_str(), tid),
@@ -1455,7 +1460,7 @@ def _ensure_human_gate_task(
                 conn, task_id=tid, gate_type=resolved_type,
                 gate_source=gate_source,
                 evidence={"candidate_id": candidate_id, "reason": reason, **(evidence or {})},
-                actor="agent",
+                actor="agent", **({"repository":repository} if repository is not None else {}),
             )
         return tid
     due = now_str()
@@ -1469,20 +1474,20 @@ def _ensure_human_gate_task(
         )
     )
     tid = C.add_structured_task(
-        conn, IdGen(conn, "tasks", "TSK"), customer_id,
+        conn, repository if repository is not None else IdGen(conn, "tasks", "TSK"), customer_id,
         action=action_text,
         due_date=due, kind="action", priority="A", note=note, is_send=0,
         task_type="human_review", trigger_type="immediate", trigger_at=due,
         max_attempts=1, requires_approval=True, auto_policy="human_review",
         policy={"requires_approval": True},
-        next_worker_at=due,
+        next_worker_at=due, **({"repository":repository} if repository is not None else {}),
     )
     if resolved_type:
         TGS.upsert_gate(
             conn, task_id=tid, gate_type=resolved_type,
             gate_source=gate_source,
             evidence={"candidate_id": candidate_id, "reason": reason, **(evidence or {})},
-            actor="agent",
+            actor="agent", **({"repository":repository} if repository is not None else {}),
         )
     return tid
 
@@ -2290,7 +2295,7 @@ def _initial_ai_notice_key(candidate_id: str) -> str:
 
 
 def _persist_initial_ai_alert(
-    conn, customer: dict, candidate_id: str, channel: str, ai_result: dict
+    conn, customer: dict, candidate_id: str, channel: str, ai_result: dict, *, repository=None
 ) -> dict:
     failure_kind = str(ai_result.get("failure_kind") or "provider_error")
     blocked = str(ai_result.get("blocked") or "AI 个性化首轮开发失败").strip()
@@ -2323,11 +2328,12 @@ def _persist_initial_ai_alert(
         title=title,
         body=body,
         customer_id=customer.get("id"),
+        **({"repository":repository} if repository is not None else {}),
     )
 
 
-def _resolve_initial_ai_alert(conn, candidate_id: str) -> bool:
-    return NS.resolve_notification(conn, _initial_ai_notice_key(candidate_id))
+def _resolve_initial_ai_alert(conn, candidate_id: str, *, repository=None) -> bool:
+    return NS.resolve_notification(conn, _initial_ai_notice_key(candidate_id),**({"repository":repository} if repository is not None else {}))
 
 
 def _verify_email(conn, contact: dict) -> dict:
@@ -2363,6 +2369,12 @@ def _approval_reserve_check(
         return {"allowed": True, "block_reason": None}
     owner=ABS.owner_for(conn,customer_id) if customer_id and ABS.CONFIG.enabled(conn) else None
     snap = ABS.snapshot(conn,owner_user_id=owner)
+    return _approval_reserve_from_snapshot(snap,channel,approval_limits)
+
+
+def _approval_reserve_from_snapshot(snap,channel,approval_limits):
+    """Original reserve arithmetic, also usable with transactional PG counts."""
+    if not approval_limits:return {"allowed":True,"block_reason":None}
     counts = snap.get("counts") or {}
     # New daily-acquisition plans transmit reserves, not aggregate ceilings.
     if "reserve_total" in approval_limits and snap["scope"]=="accounts_aggregate":
@@ -2388,6 +2400,37 @@ def _approval_reserve_check(
     }
 
 
+def _email_draft_metadata(ai_draft,timing):
+    metadata=ai_draft.get("metadata") or {}
+    schedule_pending=not bool(timing.get("send_at_beijing"))
+    metadata=dict(metadata)
+    if schedule_pending:
+        metadata["send_schedule_pending_timezone"]=True
+        metadata["send_schedule_note"]=str(timing.get("note") or "")[:160]
+    if ai_draft.get("sender_binding"):
+        metadata["sender_binding"]=dict(ai_draft["sender_binding"])
+    return metadata
+
+
+def _canonical_email_copy(authored):
+    body=LBC.ensure_email_signature(authored)
+    return body,LBC.ensure_email_html_signature(body)
+
+
+def _canonical_email_fields(contact,ai_draft,timing,body,html):
+    draft={
+        "to_addr":contact.get("email") or "",
+        "cc":"",
+        "subject":str(ai_draft.get("subject") or "").strip(),
+        "body_text":body,
+        "body_html":html,
+        "attachments_json":"[]",
+        "send_at_beijing":timing["send_at_beijing"],
+    }
+    draft["content_hash"]=EOS.compute_content_hash(draft)
+    return draft
+
+
 from ai_mail_validation_log import audited as _audit_ai_mail
 @_audit_ai_mail("canonical_outbox", persist=True)
 def _create_email_draft(
@@ -2396,8 +2439,13 @@ def _create_email_draft(
     approval_limits: dict | None = None,
     actor: str = "agent",
     reuse_review_id: str | None = None,
+    repository=None,
 ) -> dict:
-    existing = conn.execute(
+    if repository is not None:
+        if repository.conn is not conn or actor!="lanjing_intake_trial_worker" or state!="not_contacted" or reuse_review_id or approval_limits:
+            raise PermissionError("Isolated ordinary Intake draft constructor only")
+        repository.check_trial_draft(customer,contact,task_id,ai_draft)
+    existing = repository.existing_task_draft(task_id) if repository else conn.execute(
         """SELECT * FROM email_outbox WHERE task_id=? AND status NOT IN ('sent','cancelled')
            ORDER BY updated_at DESC LIMIT 1""",
         (task_id,),
@@ -2412,24 +2460,24 @@ def _create_email_draft(
         from lanjing_generic_recipient_review import before_new_cold_draft
         from lanjing_generic_recipient_review import mailbox_kind_for_customer
         candidate_email=str(contact.get("email") or "")
-        if candidate_email and not conn.execute(
+        if candidate_email and not (repository.customer_sent(customer["id"]) if repository else conn.execute(
                 """SELECT 1 FROM email_outbox
                    WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-                   LIMIT 1""",(customer["id"],)).fetchone():
+                   LIMIT 1""",(customer["id"],)).fetchone()):
             owner_authorized_info=(
                 actor=="lanjing_intake_trial_worker"
                 and (ai_draft.get("metadata") or {}).get(
                     "owner_manual_generic_override") is True
                 and mailbox_kind_for_customer(
-                    conn,customer["id"],candidate_email)=="info"
-                and bool(conn.execute(
+                    conn,customer["id"],candidate_email,repository=repository)=="info"
+                and bool(repository.manual_trial(customer["id"]) if repository else conn.execute(
                     """SELECT 1 FROM crm_intake_trial_jobs WHERE customer_id=?
                        AND stage='manual_first_touch_authorized'""",
                     (customer["id"],)).fetchone())
             )
             if not owner_authorized_info:
                 generic_review=before_new_cold_draft(
-                    conn,customer["id"],candidate_email)
+                    conn,customer["id"],candidate_email,repository=repository)
                 if not generic_review["allowed"]:
                     return {"channel":"email","created":False,
                             "blocked":"better_contact_requires_review",
@@ -2457,7 +2505,7 @@ def _create_email_draft(
         # unscoped old Alex prompt before creating any pending mail record.
         import multi_sales_email_policy as PERSONAL_SCOPE
         if PERSONAL_SCOPE.native_employee_drafts_enabled():
-            current_owner=PERSONAL_SCOPE._new_draft_owner(conn,customer["id"])
+            current_owner=PERSONAL_SCOPE._new_draft_owner(conn,customer["id"],repository=repository.identity_store if repository else None)
             expected=ai_draft.get("sender_binding") or {}
             # The unified 4193 cutover makes Alex a native employee too.
             # Reject a missing pre-Provider snapshot BEFORE outbox insertion.
@@ -2474,7 +2522,7 @@ def _create_email_draft(
             if expected:
                 try:
                     now_sender=PERSONAL_SCOPE.ai_sender_context(
-                        conn,customer["id"])
+                        conn,customer["id"],repository=repository.identity_store if repository else None)
                 except Exception:
                     return {"channel":"email","created":False,
                             "blocked":"personal_ai_mailbox_changed"}
@@ -2483,7 +2531,7 @@ def _create_email_draft(
                     for k in ("user_id","mailbox_account_id","signature_hash"))):
                     return {"channel":"email","created":False,
                             "blocked":"personal_ai_mailbox_changed"}
-    lifecycle = CLS.automatic_outreach_guard(conn, customer["id"])
+    lifecycle = CLS.automatic_outreach_guard(conn, customer["id"],repository=repository.lifecycle if repository else None)
     if not lifecycle["allowed"]:
         return {
             "channel": "email",
@@ -2497,17 +2545,16 @@ def _create_email_draft(
     # The local-hours approval and physical dispatch gates still require
     # a verified IANA zone and a fresh valid recipient-local workday slot.
     timing = _safe_send_time(customer, "email")
-    schedule_pending=not bool(timing.get("send_at_beijing"))
 
     # Native multi-employee drafts use the SAME approval cap per customer
     # owner, never a shared global pool where Alex's backlog starves Iris.
     # The customer owner is canonical, not an untrusted web/email actor.
     import multi_sales_email_policy as PERSONAL_APPROVAL
-    budget_owner=(PERSONAL_APPROVAL._new_draft_owner(conn,customer["id"])
+    budget_owner=(PERSONAL_APPROVAL._new_draft_owner(conn,customer["id"],repository=repository.identity_store if repository else None)
                   if PERSONAL_APPROVAL.native_employee_drafts_enabled()
                   else None)
     budget = ABS.check(conn, "email", acquire_write_lock=True,
-                       owner_user_id=budget_owner,customer_id=customer["id"])
+                       owner_user_id=budget_owner,customer_id=customer["id"],repository=repository.approval_store() if repository else None)
     # The owner explicitly requested exactly six known signed no-SMTP
     # failures become new REVIEW drafts. Only these distinct source IDs
     # can have a one-time backlog-limit exception, revalidated inside
@@ -2518,7 +2565,7 @@ def _create_email_draft(
         "owner_requested_deleted_first_touch_source") or "")
     owner_review_exception=False
     deleted_review_exception=False
-    if not budget["allowed"] and actor=="lanjing_intake_trial_worker":
+    if not budget["allowed"] and actor=="lanjing_intake_trial_worker" and repository is None:
         if deleted_review_source:
             import lanjing_deleted_first_touch_recovery as DELETED_REVIEW
             deleted_review_exception=DELETED_REVIEW.owner_requested_review_slot(
@@ -2549,14 +2596,8 @@ def _create_email_draft(
         }
 
     provider = ai_draft.get("provider") or {}
-    metadata = ai_draft.get("metadata") or {}
     # One canonical renderer for first-touch and subsequent AI drafts.  The
-    metadata=dict(metadata)
-    if schedule_pending:
-        metadata["send_schedule_pending_timezone"]=True
-        metadata["send_schedule_note"]=str(timing.get("note") or "")[:160]
-    if ai_draft.get("sender_binding"):
-        metadata["sender_binding"]=dict(ai_draft["sender_binding"])
+    metadata=_email_draft_metadata(ai_draft,timing)
     # previous raw signature concatenation created text/HTML variants with
     # different visible closings when the provider omitted 'Best regards'.
     authored=str(ai_draft.get("body") or "").strip()
@@ -2579,18 +2620,8 @@ def _create_email_draft(
         html=LBC.ensure_email_html_signature(
             authored,personal["signature_text"],personal["signature_html"])
     else:
-        body=LBC.ensure_email_signature(authored)
-        html=LBC.ensure_email_html_signature(body)
-    draft = {
-        "to_addr": contact.get("email") or "",
-        "cc": "",
-        "subject": str(ai_draft.get("subject") or "").strip(),
-        "body_text": body,
-        "body_html": html,
-        "attachments_json": "[]",
-        "send_at_beijing": timing["send_at_beijing"],
-    }
-    draft["content_hash"] = EOS.compute_content_hash(draft)
+        body,html=_canonical_email_copy(authored)
+    draft=_canonical_email_fields(contact,ai_draft,timing,body,html)
     if reuse_review_id:
         # Exact authorized quality test: same EML ID, full old content
         # preserved in immutable change_log, new copy requires fresh review.
@@ -2637,9 +2668,11 @@ def _create_email_draft(
                 "content_hash":updated_hash,
                 "ai_provider":provider.get("mode"),
                 "ai_model":next_values["ai_model"]}
-    eid = IdGen(conn, "email_outbox", "EML").next()
+    eid = repository.allocate_trial_email() if repository else IdGen(conn, "email_outbox", "EML").next()
     now = now_str()
-    conn.execute(
+    if repository:
+        repository.insert_trial_email(eid,customer,contact,task_id,draft,provider,ai_draft,metadata,now)
+    else:conn.execute(
         """INSERT INTO email_outbox(
                id,customer_id,contact_id,task_id,to_addr,cc,subject,body_text,body_html,
                attachments_json,send_at_beijing,status,approval_status,content_hash,created_at,updated_at,
@@ -2657,7 +2690,7 @@ def _create_email_draft(
         ),
     )
     import multi_sales_email_policy as MULTI_EMAIL
-    MULTI_EMAIL.freeze_new_draft(conn, eid)
+    MULTI_EMAIL.freeze_new_draft(conn, eid,repository=repository)
     if deleted_review_exception:
         SV.log_change(
             conn,"email_outbox",eid,
@@ -2679,7 +2712,7 @@ def _create_email_draft(
     SV.log_change(
         conn, "email_outbox", eid, "created", None, "awaiting_approval",
         reason=(ai_draft.get("audit_reason") or f"Agent 从潜客 {candidate_id} 使用真实 AI Provider 基于客户证据个性化生成首触达；未批准、未发送"),
-        actor=actor,
+        actor=actor,write_row=repository.trial_draft_audit if repository else None,
     )
     return {
         "channel": "email", "outbox_id": eid, "created": True, "timing": timing,
@@ -3625,7 +3658,7 @@ def prepare_daily_acquisition_first_touch(
                 conn, customer_id, candidate_id, state, due, "email"
             )
             if task_created:
-                conn.execute("UPDATE tasks SET note=note||char(10)||'v3_legacy_official_route=1' WHERE id=?",(task_id,))
+                conn.execute("UPDATE tasks SET note=note||?\n WHERE id=?",("\nv3_legacy_official_route=1", task_id))
             conn.commit()
 
         out = prepare_existing_first_touch_draft(

@@ -15,10 +15,9 @@ router=APIRouter(prefix="/api/admin/mail-gates",tags=["mail-gates"])
 def list_mail_gates(request:Request,days:int=7,page:int=1,
                     page_size:int=25,search:str=""):
     ADMIN._admin(request)
+    import database_access as DB_ACCESS
     path=SCOPE.selected_db()
-    with closing(SQLITE.read_only(path.resolve(), timeout=5)) as conn:
-        conn.row_factory=sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
+    with closing(DB_ACCESS.open_readonly(path.resolve(), timeout=5, rows=True)) as conn:
         return ADMIN._json_no_store(AUDIT.snapshot(
             conn,days=days,page=page,page_size=page_size,search=search))
 

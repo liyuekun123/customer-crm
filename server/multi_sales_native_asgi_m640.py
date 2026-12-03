@@ -169,7 +169,11 @@ class NativeEmployeeGate:
         if not (RESTRICTED & headers.keys()):
             # No signed identity => existing Alex legacy behavior only.
             return await self.legacy(scope,receive,send)
-        if not RESTRICTED.issubset(headers.keys()):
+        # The legacy endpoint accepts only its original signed protocol.
+        # PG approval extensions belong to the separately verified PG route.
+        if AUTH.PG_IDENTITY_EXTENSIONS & headers.keys():
+            return await _reject(scope,receive,send,401,"Unexpected identity protocol")
+        if not AUTH.LEGACY_IDENTITY_HEADERS.issubset(headers.keys()):
             return await _reject(scope,receive,send,401,"Incomplete signed identity")
         # Only the exact authenticated binary attachment endpoint gets the
         # same 20 MiB budget advertised by its uploader and browser. All

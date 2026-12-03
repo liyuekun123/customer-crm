@@ -62,11 +62,14 @@ class TaskReschedule(BaseModel):
     note:str|None=Field(default=None,max_length=1500)
 
 
-def _active_owner(conn, uid, customer_id):
-    user=conn.execute("SELECT role,status FROM crm_users WHERE id=?",(uid,)).fetchone()
+def _active_owner(conn, uid, customer_id,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Owner connection mismatch")
+    raw=repository.user(uid) if repository else None
+    user=(raw[1],raw[2]) if raw else None
+    if repository is None:user=conn.execute("SELECT role,status FROM crm_users WHERE id=?",(uid,)).fetchone()
     if not user or user[0] not in ("sales","admin") or user[1]!="active":
         raise HTTPException(403,"正式员工身份未激活")
-    row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
+    row=repository.owner(customer_id) if repository else conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
     if not row:
         raise HTTPException(404,"客户不存在")
     if row[0]!=uid:
@@ -123,8 +126,8 @@ def issue_agent_token(database:Path,uid:str,payload:INTAKE.TokenInput):
             raise HTTPException(422,"Token 名称或权限不合法")
         if not 1<=payload.valid_days<=365:
             raise HTTPException(422,"Token 有效期不合法")
-        table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_integration_tokens'").fetchone()
-        if not table:
+        from database_access import table_exists
+        if not table_exists(conn,"crm_integration_tokens"):
             raise HTTPException(503,"客户接入 Token 表尚未初始化")
         raw="ljint_"+secrets.token_urlsafe(36)
         tid="tok_"+secrets.token_hex(10)

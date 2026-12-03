@@ -50,6 +50,26 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
         if conn is not None and conn.in_transaction:
             conn.commit()
         return legacy_provider(legacy_context)
+    def engagement():
+        if conn is not None:
+            import email_engagement_service as ENG
+            return ENG.ai_context(conn,customer["id"],actor=owner)
+        return None
+    return generate_prepared(ctx,legacy_context,legacy_provider=legacy_provider,
+                             engagement=engagement,trace=trace,
+                             before_provider=(lambda: conn.commit() if getattr(conn,"in_transaction",False) else None) if conn is not None else None)
+
+
+def generate_prepared(ctx,legacy_context,*,legacy_provider,engagement,trace=None,before_provider=None):
+    """Original active-mode adapter over an already verified context.
+
+    The caller owns recipient admission, feature mode, evidence preparation
+    and Provider receipt/audit. This function does not open a database or
+    start a transaction. A PG caller can release its read snapshot before
+    invoking the Provider. No fallback to legacy or a template occurs here.
+    """
+    trace=trace if trace is not None else {}
+    trace["three_layer_context_hash"]=ctx.context_hash
     raw_result={}
     def provider(new_payload):
         # Keep the old transport/skill settings temporarily; adopt source
@@ -57,9 +77,8 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
         import ai_writing_input_projection as INPUT
         portable=INPUT.merge_legacy(new_payload,legacy_context,
                                     lane="first_touch")
-        if conn is not None:
-            import email_engagement_service as ENG
-            signals=ENG.ai_context(conn,customer["id"],actor=owner)
+        signals=engagement()
+        if signals is not None:
             if signals["open_signal_count"] or signals["link_interest"]:
                 portable["engagement"]=signals
                 portable["engagement_policy"]=(
@@ -68,8 +87,8 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
         trace["three_layer_model_input_bytes"]=INPUT.json_bytes(portable)
         trace["three_layer_legacy_input_bytes"]=INPUT.json_bytes(
             {**legacy_context,**new_payload})
-        if conn is not None and conn.in_transaction:
-            conn.commit()
+        if before_provider is not None:
+            before_provider()
         generated=legacy_provider(portable)
         if isinstance(generated,dict):raw_result.update(generated)
         return generated
@@ -103,6 +122,13 @@ def generate(conn,customer,contact,legacy_context,*,legacy_provider,
         "risk_flags":list(raw_result.get("risk_flags") or []),
         "research":raw_result.get("research") or {},
         "draft_strategy":raw_result.get("draft_strategy"),
+        # IOAI's original validation consumes these Provider fields. Do not
+        # silently turn a valid confidence into zero after Layer 3 review.
+        "confidence":raw_result.get("confidence"),
+        "summary":raw_result.get("summary"),
+        "personalization_basis":raw_result.get("personalization_basis") or [],
+        "suggested_message":raw_result.get("suggested_message") or "",
+
         "_provider_audit":raw_result.get("_provider_audit"),
         "writing_decision":draft.writing_decision,
         "three_layer_context_hash":ctx.context_hash,

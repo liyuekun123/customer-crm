@@ -41,6 +41,8 @@ import prospect_score_service as PSS
 import services as SV
 import task_rule_policy as TRP
 import task_gate_service as TGS
+import task_claim_repository as CLAIMS
+from task_context_queries import TaskContextReader
 import whatsapp_result_sync as WRS
 import whatsapp_scheduler_client as WSC
 
@@ -607,10 +609,22 @@ def _retire_superseded_cadence_task(
 
 
 def _queue_bucket(conn, task: dict, classification: dict, now: datetime.datetime) -> str:
-    if _has_pending_approval(conn, task["id"]):
+    return queue_bucket_from_evidence(
+        task,classification,now,
+        pending_approval=lambda:_has_pending_approval(conn,task["id"]),
+        current_gate=lambda:TGS.current_gate(conn,task["id"]),
+        capacity_allowed=lambda channel:ABS.check(conn,channel,customer_id=task["customer_id"]).get("allowed"),
+        bounce_ready=lambda:_bounce_recovery_resume_evidence(conn,task).get("ready"),
+    )
+
+
+def queue_bucket_from_evidence(task,classification,now,*,pending_approval,current_gate,
+                               capacity_allowed,bounce_ready):
+    """Shared queue policy; dependencies remain lazy and backend-specific."""
+    if pending_approval():
         return "awaiting_approval"
 
-    recovery_gate = TGS.current_gate(conn, task["id"])
+    recovery_gate = current_gate()
     recovery_state = str(((recovery_gate or {}).get("recovery") or {}).get("state") or "")
     dedicated_gate_recovery = bool(
         recovery_gate
@@ -649,7 +663,7 @@ def _queue_bucket(conn, task: dict, classification: dict, now: datetime.datetime
         channel = str(policy.get("channel") or "email").lower()
         if channel not in {"email", "whatsapp"}:
             channel = "email"
-        if not ABS.check(conn, channel,customer_id=task["customer_id"]).get("allowed"):
+        if not capacity_allowed(channel):
             return "auto_future"
     if state == "deferred":
         release_at = _dt(task.get("next_worker_at"))
@@ -660,8 +674,7 @@ def _queue_bucket(conn, task: dict, classification: dict, now: datetime.datetime
     if state == "needs_human":
         task_type = str(classification.get("inferred_task_type") or "")
         if task_type == "bounce_recovery":
-            resume = _bounce_recovery_resume_evidence(conn, task)
-            if not resume.get("ready"):
+            if not bounce_ready():
                 return "needs_human"
         elif not (
             task_type == "linkedin_manual"
@@ -717,27 +730,8 @@ def _would_action(task_type: str) -> str:
 
 
 def _load_open_tasks(conn) -> list[dict]:
-    rows = conn.execute(
-        """SELECT t.*,c.name AS customer_name,c.status AS customer_status,
-                  c.domain AS customer_domain,c.profile_md AS customer_profile_md,
-                  c.notes AS customer_notes,c.last_touch_at,c.first_touch_at,
-                  c.updated_at AS customer_updated_at
-           FROM tasks t
-           JOIN customers c ON c.id=t.customer_id
-           WHERE t.status='open'
-             AND IFNULL(t.task_type,'')<>'lanjing_pool_research'
-             AND IFNULL(t.task_type,'')<>'prospect_post_promotion_v3'
-             AND IFNULL(t.task_type,'')<>'lanjing_development_activate'
-             AND IFNULL(t.task_type,'')<>'lanjing_development_followup'
-             AND NOT (t.task_type='first_touch'
-                 AND IFNULL(t.note,'') LIKE '洛可历史有效回复/转介优先开发%'
-                 AND EXISTS (
-                 SELECT 1 FROM email_outbox eo WHERE eo.task_id=t.id
-                   AND eo.status IN ('draft','awaiting_approval','approved','scheduled','sending')
-                 ))
-           ORDER BY CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
-                    t.due_date,t.priority,t.id"""
-    ).fetchall()
+    from task_queue_queries import OPEN_TASKS_SQLITE
+    rows = conn.execute(OPEN_TASKS_SQLITE).fetchall()
     out = []
     for row in rows:
         task = dict(row)
@@ -1621,56 +1615,24 @@ def _reliable_sent_event(event: dict | None) -> bool:
     return bool(explicit and not ambiguous)
 
 
-def load_task_context(conn, task_id: str) -> dict:
+def load_task_context(conn, task_id: str, *, reader=None) -> dict:
     """Load the complete deterministic fact context required before any copy generation."""
-    task = _one(
-        conn,
-        """SELECT t.*,c.name AS customer_name,c.status AS customer_status,
-                  c.excluded AS customer_excluded,c.exclude_reason,
-                  c.first_touch_at,c.last_touch_at,c.updated_at AS customer_updated_at
-           FROM tasks t JOIN customers c ON c.id=t.customer_id
-           WHERE t.id=?""",
-        (task_id,),
-    )
+    reader=reader if reader is not None else TaskContextReader(conn,dialect="sqlite")
+    if reader.conn is not conn:raise ValueError("Context reader connection mismatch")
+    task = reader.one("task", (task_id,))
     if not task:
         raise KeyError(f"task not found: {task_id}")
     cid = task["customer_id"]
     task_opportunity_id = str(task.get("opportunity_id") or "").strip() or None
 
-    contacts = _many(
-        conn,
-        """SELECT * FROM contacts WHERE customer_id=?
-           ORDER BY is_primary DESC,is_fallback DESC,id""",
-        (cid,),
-    )
-    timeline = _many(
-        conn,
-        """SELECT * FROM events WHERE customer_id=?
-           ORDER BY COALESCE(occurred_at_bj,created_at) DESC,id DESC LIMIT 50""",
-        (cid,),
-    )
-    latest_outbound_event = _one(
-        conn,
-        """SELECT * FROM events WHERE customer_id=? AND direction IN ('out','outbound')
-           ORDER BY COALESCE(occurred_at_bj,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    latest_reply_event = _one(
-        conn,
-        """SELECT * FROM events
-           WHERE customer_id=? AND direction IN ('in','inbound')
-             AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-             AND IFNULL(occurred_at_bj,'')<>''
-           ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
+    contacts = reader.many("contacts", (cid,))
+    timeline = reader.many("timeline", (cid,))
+    latest_outbound_event = reader.one("outbound_event", (cid,))
+    latest_reply_event = reader.one("reply_event", (cid,))
     refs = _source_refs(task)
     source_task = None
     if refs["source_task_id"]:
-        source_task = _one(
-            conn, "SELECT * FROM tasks WHERE id=? AND customer_id=?",
-            (refs["source_task_id"], cid),
-        )
+        source_task = reader.one("source_task", (refs['source_task_id'], cid))
     anchor_event_ids = []
     for value in (
         task.get("sent_event_id"),
@@ -1684,11 +1646,7 @@ def load_task_context(conn, task_id: str) -> dict:
             anchor_event_ids.append(value)
     anchor_events = []
     for event_id in anchor_event_ids:
-        event = _one(
-            conn,
-            "SELECT * FROM events WHERE id=? AND customer_id=?",
-            (event_id, cid),
-        )
+        event = reader.one("anchor_event", (event_id, cid))
         if event:
             anchor_events.append(event)
     reliable_anchor_events = [x for x in anchor_events if _reliable_sent_event(x)]
@@ -1698,164 +1656,40 @@ def load_task_context(conn, task_id: str) -> dict:
     if refs["source_task_id"]:
         anchor_task_ids.append(refs["source_task_id"])
     for anchor_task_id in anchor_task_ids:
-        anchor_email_outbox = _one(
-            conn,
-            """SELECT * FROM email_outbox
-               WHERE customer_id=? AND task_id=?
-                 AND (sent_at IS NOT NULL OR status IN ('sent','sent_archive_failed'))
-               ORDER BY COALESCE(sent_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-            (cid, anchor_task_id),
-        )
+        anchor_email_outbox = reader.one("anchor_task_email", (cid, anchor_task_id))
         if anchor_email_outbox:
             break
     if not anchor_email_outbox and anchor_event_ids:
-        placeholders = ",".join("?" for _ in anchor_event_ids)
-        anchor_email_outbox = _one(
-            conn,
-            f"""SELECT * FROM email_outbox
-                WHERE customer_id=? AND crm_event_id IN ({placeholders})
-                  AND (sent_at IS NOT NULL OR status IN ('sent','sent_archive_failed'))
-                ORDER BY COALESCE(sent_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-            (cid, *anchor_event_ids),
-        )
-    latest_sent_email = _one(
-        conn,
-        """SELECT * FROM email_outbox
-           WHERE customer_id=? AND (sent_at IS NOT NULL OR status IN ('sent','sent_archive_failed'))
-           ORDER BY COALESCE(sent_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    latest_inbound_email = _one(
-        conn,
-        """SELECT * FROM email_inbound
-           WHERE customer_id=? AND kind='reply' AND match_status='applied'
-           ORDER BY COALESCE(received_at_bj,updated_at,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    latest_sent_whatsapp = _one(
-        conn,
-        """SELECT * FROM whatsapp_outbox
-           WHERE customer_id=?
-             AND (status='sent' OR extension_status='sent' OR executed_at IS NOT NULL)
-           ORDER BY COALESCE(executed_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    latest_inbound_whatsapp = _one(
-        conn,
-        """SELECT * FROM whatsapp_inbound
-           WHERE customer_id=? AND direction='inbound' AND match_status='applied'
-           ORDER BY COALESCE(timestamp_text,created_at,updated_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    latest_bounce = _one(
-        conn,
-        """SELECT * FROM email_bounces
-           WHERE customer_id=? AND match_status IN ('applied','contact_only')
-           ORDER BY COALESCE(bounced_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
+        anchor_email_outbox = reader.one("anchor_event_email", (cid, anchor_event_ids))
+    latest_sent_email = reader.one("sent_email", (cid,))
+    latest_inbound_email = reader.one("inbound_email", (cid,))
+    latest_sent_whatsapp = reader.one("sent_whatsapp", (cid,))
+    latest_inbound_whatsapp = reader.one("inbound_whatsapp", (cid,))
+    latest_bounce = reader.one("latest_bounce", (cid,))
     historical_bounced_emails = [
         str(r["bounce_addr"] or "").strip().lower()
-        for r in conn.execute(
-            """SELECT DISTINCT bounce_addr FROM events
-               WHERE customer_id=? AND TRIM(IFNULL(bounce_addr,''))<>''""",
-            (cid,),
-        ).fetchall()
+        for r in reader.execute("bounce_addresses", (cid,)).fetchall()
         if str(r["bounce_addr"] or "").strip()
     ]
     task_bounce = None
     if task.get("event_id"):
-        task_bounce = _one(
-            conn,
-            """SELECT * FROM email_bounces
-               WHERE event_id=? AND customer_id=?
-                 AND match_status IN ('applied','contact_only')
-               ORDER BY COALESCE(bounced_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-            (task.get("event_id"), cid),
-        )
+        task_bounce = reader.one("task_bounce", (task.get('event_id'), cid))
     if task_opportunity_id:
-        active_email_outbox = _many(
-            conn,
-            """SELECT e.* FROM email_outbox e
-               WHERE e.customer_id=?
-                 AND e.status NOT IN ('sent','sent_archive_failed','cancelled','failed')
-                 AND (e.task_id IS NULL OR e.task_id IN (
-                   SELECT id FROM tasks WHERE opportunity_id IS NULL OR opportunity_id=?
-                 ))
-               ORDER BY COALESCE(e.updated_at,e.created_at) DESC,e.id DESC""",
-            (cid, task_opportunity_id),
-        )
-        active_whatsapp_outbox = _many(
-            conn,
-            """SELECT w.* FROM whatsapp_outbox w
-               WHERE w.customer_id=? AND w.status NOT IN ('sent','cancelled','failed')
-                 AND COALESCE(w.extension_status,'')<>'sent'
-                 AND (w.task_id IS NULL OR w.task_id IN (
-                   SELECT id FROM tasks WHERE opportunity_id IS NULL OR opportunity_id=?
-                 ))
-               ORDER BY COALESCE(w.updated_at,w.created_at) DESC,w.id DESC""",
-            (cid, task_opportunity_id),
-        )
-        open_tasks = _many(
-            conn,
-            """SELECT * FROM tasks WHERE customer_id=? AND status='open'
-                 AND (opportunity_id IS NULL OR opportunity_id=?)
-               ORDER BY COALESCE(due_date,'9999-12-31'),id""",
-            (cid, task_opportunity_id),
-        )
+        active_email_outbox = reader.many("opportunity_email", (cid, task_opportunity_id))
+        active_whatsapp_outbox = reader.many("opportunity_whatsapp", (cid, task_opportunity_id))
+        open_tasks = reader.many("opportunity_tasks", (cid, task_opportunity_id))
     else:
-        active_email_outbox = _many(
-            conn,
-            """SELECT * FROM email_outbox
-               WHERE customer_id=? AND status NOT IN ('sent','sent_archive_failed','cancelled','failed')
-               ORDER BY COALESCE(updated_at,created_at) DESC,id DESC""",
-            (cid,),
-        )
-        active_whatsapp_outbox = _many(
-            conn,
-            """SELECT * FROM whatsapp_outbox
-               WHERE customer_id=? AND status NOT IN ('sent','cancelled','failed')
-                 AND COALESCE(extension_status,'')<>'sent'
-               ORDER BY COALESCE(updated_at,created_at) DESC,id DESC""",
-            (cid,),
-        )
-        open_tasks = _many(
-            conn,
-            """SELECT * FROM tasks WHERE customer_id=? AND status='open'
-               ORDER BY COALESCE(due_date,'9999-12-31'),id""",
-            (cid,),
-        )
-    latest_email_ai = _one(
-        conn,
-        """SELECT * FROM email_reply_analysis WHERE customer_id=?
-           ORDER BY COALESCE(analyzed_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    latest_whatsapp_ai = _one(
-        conn,
-        """SELECT * FROM whatsapp_reply_assist WHERE customer_id=?
-           ORDER BY COALESCE(analyzed_at,updated_at,created_at) DESC,id DESC LIMIT 1""",
-        (cid,),
-    )
-    email_attempts = conn.execute(
-        """SELECT COUNT(*) FROM email_outbox
-           WHERE customer_id=? AND (sent_at IS NOT NULL OR status IN ('sent','sent_archive_failed'))""",
-        (cid,),
-    ).fetchone()[0]
-    whatsapp_attempts = conn.execute(
-        """SELECT COUNT(*) FROM whatsapp_outbox
-           WHERE customer_id=?
-             AND (status='sent' OR extension_status='sent' OR executed_at IS NOT NULL)""",
-        (cid,),
-    ).fetchone()[0]
+        active_email_outbox = reader.many("active_email", (cid,))
+        active_whatsapp_outbox = reader.many("active_whatsapp", (cid,))
+        open_tasks = reader.many("open_tasks", (cid,))
+    latest_email_ai = reader.one("email_ai", (cid,))
+    latest_whatsapp_ai = reader.one("whatsapp_ai", (cid,))
+    email_attempts = reader.execute("email_attempts", (cid,)).fetchone()[0]
+    whatsapp_attempts = reader.execute("whatsapp_attempts", (cid,)).fetchone()[0]
     task_created_raw = str(task.get("created_at") or "").strip()
 
     if task_opportunity_id:
-        task_opportunity = _one(
-            conn,
-            "SELECT * FROM sales_opportunities WHERE id=? AND customer_id=?",
-            (task_opportunity_id, cid),
-        )
+        task_opportunity = reader.one("opportunity", (task_opportunity_id, cid))
         active_opportunities = (
             [task_opportunity]
             if task_opportunity and task_opportunity.get("stage") not in {"won", "lost"}
@@ -1863,31 +1697,13 @@ def load_task_context(conn, task_id: str) -> dict:
         )
         source_candidate_id = str((task_opportunity or {}).get("source_candidate_id") or "").strip()
         linked_prospect_candidates = (
-            _many(
-                conn,
-                """SELECT * FROM prospect_candidates
-                   WHERE id=? AND crm_customer_id=?
-                   ORDER BY COALESCE(updated_at,created_at) DESC,id DESC""",
-                (source_candidate_id, cid),
-            )
+            reader.many("linked_candidate", (source_candidate_id, cid))
             if source_candidate_id else []
         )
     else:
         task_opportunity = None
-        active_opportunities = _many(
-            conn,
-            """SELECT * FROM sales_opportunities
-               WHERE customer_id=? AND stage NOT IN ('won','lost')
-               ORDER BY COALESCE(updated_at,created_at) DESC,id DESC""",
-            (cid,),
-        )
-        linked_prospect_candidates = _many(
-            conn,
-            """SELECT * FROM prospect_candidates
-               WHERE crm_customer_id=?
-               ORDER BY COALESCE(updated_at,created_at) DESC,id DESC""",
-            (cid,),
-        )
+        active_opportunities = reader.many("active_opportunities", (cid,))
+        linked_prospect_candidates = reader.many("linked_candidates", (cid,))
     source_candidate_ids = {
         str(x.get("id")) for x in linked_prospect_candidates if x.get("id")
     }
@@ -1898,48 +1714,15 @@ def load_task_context(conn, task_id: str) -> dict:
     )
     recent_source_evidence = []
     if source_candidate_ids and task_created_raw:
-        placeholders = ",".join("?" for _ in source_candidate_ids)
-        recent_source_evidence = _many(
-            conn,
-            f"""SELECT * FROM prospect_evidence
-                WHERE candidate_id IN ({placeholders})
-                  AND IFNULL(created_at,'')>=?
-                ORDER BY created_at DESC,id DESC""",
-            (*sorted(source_candidate_ids), task_created_raw),
-        )
+        recent_source_evidence = reader.many("source_evidence", (sorted(source_candidate_ids), task_created_raw))
     recent_user_changes = []
     user_change_baseline = task_created_raw
     if task_created_raw:
-        baseline_row = _one(
-            conn,
-            """SELECT MAX(changed_at) AS changed_at
-               FROM change_log
-               WHERE entity='tasks' AND entity_id=?
-                 AND lower(IFNULL(actor,'')) IN ('web','user','human')
-                 AND (
-                   field IN (
-                     'action','note','due_date','priority','kind','is_send',
-                     'task_type','auto_policy','policy_json','requires_approval',
-                     'max_attempts'
-                   )
-                   OR (
-                     field='status'
-                     AND lower(trim(IFNULL(new_value,'')))='open'
-                   )
-                 )""",
-            (task["id"],),
-        )
+        baseline_row = reader.one("user_baseline", (task['id'],))
         candidate_baseline = str((baseline_row or {}).get("changed_at") or "").strip()
         if candidate_baseline and candidate_baseline > user_change_baseline:
             user_change_baseline = candidate_baseline
-        human_rows = _many(
-            conn,
-            """SELECT * FROM change_log
-               WHERE IFNULL(changed_at,'')>?
-                 AND lower(IFNULL(actor,'')) IN ('web','user','human')
-               ORDER BY changed_at DESC,id DESC LIMIT 200""",
-            (user_change_baseline,),
-        )
+        human_rows = reader.many("user_changes", (user_change_baseline,))
         contact_ids = {str(x.get("id")) for x in contacts if x.get("id")}
         opportunity_ids = {
             str(x.get("id")) for x in active_opportunities if x.get("id")
@@ -1980,6 +1763,8 @@ def load_task_context(conn, task_id: str) -> dict:
         # P1-04 fact loading must remain read-only and local. Queue/Shadow/Safe-Write
         # never hits the shared quote-history network endpoint; price lookup belongs
         # to the later explicit commercial Draft step.
+        if reader.dialect!="sqlite":
+            raise NotImplementedError("PostgreSQL commercial assessment is not adapted")
         commercial_assessment = OCS.assess(
             conn, task_opportunity_id, fetch_quote_history=False
         )
@@ -3334,7 +3119,7 @@ def task_work_overview(
             """SELECT COUNT(DISTINCT entity_id)
                FROM change_log
                WHERE actor='task_worker' AND entity='tasks'
-                 AND substr(IFNULL(changed_at,''),1,10)=?""",
+                 AND substr(COALESCE(changed_at,''),1,10)=?""",
             (today,),
         ).fetchone()[0]
         auto_paused = conn.execute(
@@ -3342,7 +3127,7 @@ def task_work_overview(
                FROM change_log
                WHERE actor='task_worker' AND entity='customers'
                  AND field='status' AND new_value='暂停'
-                 AND substr(IFNULL(changed_at,''),1,10)=?""",
+                 AND substr(COALESCE(changed_at,''),1,10)=?""",
             (today,),
         ).fetchone()[0]
 
@@ -3389,33 +3174,8 @@ def claim_task(
     lease_s = (current + datetime.timedelta(seconds=max(60, lease_seconds))).strftime(
         "%Y-%m-%d %H:%M:%S"
     )
-    cur = conn.execute(
-        """UPDATE tasks
-           SET claimed_by=?,claimed_at=?,lease_until=?,last_run_id=?,
-               processing_state='claimed',last_worker_at=?,updated_at=?
-           WHERE id=? AND status='open'
-             AND processing_state<>'awaiting_approval'
-             AND processing_state<>'loop_frozen'
-             AND processing_state<>'provider_paused'
-             AND processing_state<>'prospect_draft_running'
-             AND (?=1 OR processing_state<>'needs_human')
-             AND (
-               processing_state<>'deferred'
-               OR (
-                 NULLIF(next_worker_at,'') IS NOT NULL
-                 AND next_worker_at<=?
-               )
-             )
-             AND (
-               lease_until IS NULL OR lease_until='' OR lease_until<=?
-               OR claimed_by=?
-             )""",
-        (
-            worker_id, current_s, lease_s, run_id,
-            current_s, current_s, task_id, int(bool(allow_needs_human_recovery)),
-            current_s, current_s, worker_id,
-        ),
-    )
+    cur = CLAIMS.CLAIM.execute(conn,worker=worker_id,stamp=current_s,lease=lease_s,run=run_id,
+        id=task_id,human=int(bool(allow_needs_human_recovery)))
     return cur.rowcount == 1
 
 
@@ -3424,13 +3184,7 @@ def release_task(
     state: str = "idle", now: datetime.datetime | None = None,
 ) -> bool:
     current_s = _now(now).strftime("%Y-%m-%d %H:%M:%S")
-    cur = conn.execute(
-        """UPDATE tasks
-           SET claimed_by=NULL,claimed_at=NULL,lease_until=NULL,last_run_id=?,
-               processing_state=?,last_worker_at=?,updated_at=?
-           WHERE id=? AND claimed_by=?""",
-        (run_id, state, current_s, current_s, task_id, worker_id),
-    )
+    cur = CLAIMS.RELEASE.execute(conn,run=run_id,state=state,stamp=current_s,id=task_id,worker=worker_id)
     return cur.rowcount == 1
 
 
@@ -3723,23 +3477,12 @@ def _existing_low_frequency_task(conn, customer_id: str, source_task_id: str):
     ).fetchone()
 
 
-def _safe_move_to_low_frequency(
-    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
-    now: datetime.datetime | None = None,
-) -> dict:
+def low_frequency_block_reason(context,facts,active_opportunity):
     task = context["task"]
     if not _explicit_low_frequency_requested(task):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "low_frequency_not_explicit_in_task",
-        }
+        return "low_frequency_not_explicit_in_task"
     if _explicit_pause_requested(task):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "explicit_pause_takes_precedence",
-        }
+        return "explicit_pause_takes_precedence"
     if any((
         facts.get("reply_exists"),
         facts.get("bounce_exists"),
@@ -3750,26 +3493,34 @@ def _safe_move_to_low_frequency(
         facts.get("awaiting_approval"),
         _new_timeline_event_since_task(context),
     )):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "new_customer_evidence_exists",
-        }
+        return "new_customer_evidence_exists"
     customer_status = str((context.get("customer") or {}).get("status") or "")
-    active_opportunity = conn.execute(
-        """SELECT 1 FROM sales_opportunities
-           WHERE customer_id=? AND closed_at IS NULL LIMIT 1""",
-        (task["customer_id"],),
-    ).fetchone()
     if (
         customer_status in {"无效联系人", "不再开发"}
         or (customer_status in {"样品/报价中", "已回复"} and active_opportunity)
     ):
-        return {
-            "executed": False,
-            "action": "low_frequency_deferred",
-            "reason": "customer_status_requires_other_workflow",
-        }
+        return "customer_status_requires_other_workflow"
+    return None
+
+
+LOW_FREQUENCY_ACTION="低频复核：仅检查新回复、新采购/项目证据或新联系人；无新增价值则继续安静等待"
+LOW_FREQUENCY_POLICY={
+    "on_reply":"analyze_reply","after_max_attempts":"low_frequency",
+    "channel":"any","allow_channel_switch":False,"requires_approval":False,
+}
+
+
+def _safe_move_to_low_frequency(
+    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
+    now: datetime.datetime | None = None,
+) -> dict:
+    task=context["task"]
+    active_opportunity=conn.execute(
+        "SELECT 1 FROM sales_opportunities WHERE customer_id=? AND closed_at IS NULL LIMIT 1",
+        (task["customer_id"],)).fetchone()
+    reason=low_frequency_block_reason(context,facts,active_opportunity)
+    if reason:
+        return {"executed":False,"action":"low_frequency_deferred","reason":reason}
 
     existing = _existing_low_frequency_task(
         conn, task["customer_id"], task["id"]
@@ -3787,18 +3538,12 @@ def _safe_move_to_low_frequency(
         )
         new_task_id = C.add_structured_task(
             conn, IdGen(conn, "tasks", "TSK"), task["customer_id"],
-            action="低频复核：仅检查新回复、新采购/项目证据或新联系人；无新增价值则继续安静等待",
+            action=LOW_FREQUENCY_ACTION,
             due_date=due, kind="waiting", priority="C", note=low_note,
             is_send=0, task_type="low_frequency_review",
             trigger_type="due_at", trigger_at=due,
             requires_approval=False, auto_policy="low_frequency",
-            policy={
-                "on_reply": "analyze_reply",
-                "after_max_attempts": "low_frequency",
-                "channel": "any",
-                "allow_channel_switch": False,
-                "requires_approval": False,
-            },
+            policy=LOW_FREQUENCY_POLICY,
             source_task_id=task["id"], source_event_id=task.get("event_id"),
             next_worker_at=due,
         )
@@ -3833,17 +3578,11 @@ def _new_timeline_event_since_task(context: dict) -> bool:
     return False
 
 
-def _safe_pause_customer_and_close_task(
-    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
-) -> dict:
+def pause_block_reason(context,facts):
     task = context["task"]
     customer = context["customer"]
     if not _explicit_pause_requested(task):
-        return {
-            "executed": False,
-            "action": "pause_deferred",
-            "reason": "pause_not_explicit_in_task",
-        }
+        return "pause_not_explicit_in_task"
     if any((
         facts.get("reply_exists"),
         facts.get("bounce_exists"),
@@ -3854,18 +3593,22 @@ def _safe_pause_customer_and_close_task(
         facts.get("awaiting_approval"),
         _new_timeline_event_since_task(context),
     )):
-        return {
-            "executed": False,
-            "action": "pause_deferred",
-            "reason": "new_customer_evidence_exists",
-        }
+        return "new_customer_evidence_exists"
     old_status = str(customer.get("status") or "")
     if old_status not in _PAUSABLE_CUSTOMER_STATUSES:
-        return {
-            "executed": False,
-            "action": "pause_deferred",
-            "reason": f"customer_status_not_pausable:{old_status}",
-        }
+        return f"customer_status_not_pausable:{old_status}"
+    return None
+
+
+def _safe_pause_customer_and_close_task(
+    conn, *, context: dict, facts: dict, worker_id: str, run_id: str,
+) -> dict:
+    task=context["task"]
+    customer=context["customer"]
+    reason=pause_block_reason(context,facts)
+    if reason:
+        return {"executed":False,"action":"pause_deferred","reason":reason}
+    old_status=str(customer.get("status") or "")
 
     now = now_str()
     cur = conn.execute(
@@ -4092,7 +3835,7 @@ def _prior_transport_candidates(conn, task: dict) -> list[tuple[str, dict]]:
     wants_wa = bool(re.search(r"whatsapp|\bwa\b", text, re.I))
     email_rows = [dict(r) for r in conn.execute(
         """SELECT * FROM email_outbox
-           WHERE customer_id=? AND IFNULL(created_at,'')<=?
+           WHERE customer_id=? AND COALESCE(created_at,'')<=?
              AND status IN ('sent','sent_archive_failed','failed','sending','scheduled')
            ORDER BY COALESCE(sent_at,send_at_beijing,updated_at,created_at) DESC,id DESC
            LIMIT 3""",
@@ -4100,7 +3843,7 @@ def _prior_transport_candidates(conn, task: dict) -> list[tuple[str, dict]]:
     ).fetchall()]
     wa_rows = [dict(r) for r in conn.execute(
         """SELECT * FROM whatsapp_outbox
-           WHERE customer_id=? AND IFNULL(created_at,'')<=?
+           WHERE customer_id=? AND COALESCE(created_at,'')<=?
              AND status IN ('sent','failed','sending','scheduled','awaiting_confirmation')
            ORDER BY COALESCE(executed_at,send_at_beijing,updated_at,created_at) DESC,id DESC
            LIMIT 3""",
@@ -4822,10 +4565,8 @@ def _internal_review_email_note(evidence: dict) -> str:
     )
 
 
-def _safe_internal_review(
-    conn, *, context: dict, worker_id: str, run_id: str,
-) -> dict:
-    task = context["task"]
+def internal_review_requirements(task):
+    """Preserve the existing internal review handler's dependency decisions."""
     text = _task_text(task)
     wants_email_history = bool(re.search(
         r"邮件|邮箱|email|mail|收发证据|收发记录|邮件年份|往来记录|历史邮件",
@@ -4837,6 +4578,14 @@ def _safe_internal_review(
         text,
         re.I,
     ))
+    return wants_email_history,wants_contact_research
+
+
+def _safe_internal_review(
+    conn, *, context: dict, worker_id: str, run_id: str,
+) -> dict:
+    task = context["task"]
+    wants_email_history,wants_contact_research=internal_review_requirements(task)
 
     evidence = None
     current_task = task
@@ -5317,15 +5066,17 @@ def _bounce_recovery_evidence_fingerprint(
 
 
 def _bounce_recovery_resume_evidence(conn, task: dict) -> dict:
-    bounce = _task_bounce(conn, task)
+    return bounce_resume_from_evidence(
+        _task_bounce(conn,task),
+        lambda bounce:EBS.select_accepted_fallback_email(conn,str(task.get("customer_id") or ""),
+            str(bounce.get("recipient") or ""),preferred_contact_id=str(bounce.get("fallback_contact_id") or "") or None),
+        lambda:EBS.select_accepted_whatsapp_candidate(conn,str(task.get("customer_id") or "")))
+
+
+def bounce_resume_from_evidence(bounce,email_for,whatsapp_for):
     if not bounce:
         return {"ready": False, "reason": "missing_bounce_record"}
-    email = EBS.select_accepted_fallback_email(
-        conn,
-        str(task.get("customer_id") or ""),
-        str(bounce.get("recipient") or ""),
-        preferred_contact_id=str(bounce.get("fallback_contact_id") or "") or None,
-    )
+    email = email_for(bounce)
     if email.get("contact"):
         return {
             "ready": True,
@@ -5333,9 +5084,7 @@ def _bounce_recovery_resume_evidence(conn, task: dict) -> dict:
             "contact_id": email["contact"].get("id"),
             "rule": email.get("rule"),
         }
-    wa = EBS.select_accepted_whatsapp_candidate(
-        conn, str(task.get("customer_id") or "")
-    )
+    wa = whatsapp_for()
     if wa.get("contact"):
         return {
             "ready": True,

@@ -53,15 +53,32 @@ def source_state(conn, source_id, country, *, as_of=None, exclude_run_id=None):
     now=as_of or dt.datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
     if now.tzinfo: now=now.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
     start=(now-dt.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+    from database_access import sql_for
     history=[]
     # exact source identity and country, not source snapshot totals
-    for rid,ended,raw in conn.execute("""SELECT id,completed_at,progress_json FROM discovery_runs
-        WHERE created_by='daily_acquisition' AND status='completed'
-        AND completed_at>=? AND completed_at<=?
-        AND json_valid(country_scope) AND json_valid(progress_json)
-        AND EXISTS (SELECT 1 FROM json_each(country_scope) WHERE lower(trim(value))=lower(trim(?)))
-        AND EXISTS (SELECT 1 FROM json_each(progress_json,'$.source_pilot_stats') WHERE key=?)
-        ORDER BY completed_at DESC,id DESC""",(start,now.strftime("%Y-%m-%d %H:%M:%S"),country,source_id)):
+    for rid,ended,raw in conn.execute(
+        sql_for(
+            conn,
+            sqlite="""SELECT id,completed_at,progress_json FROM discovery_runs
+                WHERE created_by='daily_acquisition' AND status='completed'
+                AND completed_at>=? AND completed_at<=?
+                AND json_valid(country_scope) AND json_valid(progress_json)
+                AND EXISTS (SELECT 1 FROM json_each(country_scope) WHERE lower(trim(value))=lower(trim(?)))
+                AND EXISTS (SELECT 1 FROM json_each(progress_json,'$.source_pilot_stats') WHERE key=?)
+                ORDER BY completed_at DESC,id DESC""",
+            pg="""SELECT id,completed_at,progress_json FROM discovery_runs
+                WHERE created_by='daily_acquisition' AND status='completed'
+                AND completed_at>=%s AND completed_at<=%s
+                AND pg_input_is_valid(country_scope,'jsonb')
+                AND pg_input_is_valid(progress_json,'jsonb')
+                AND jsonb_typeof(country_scope::jsonb)='array'
+                AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(country_scope::jsonb) v WHERE lower(trim(v))=lower(trim(%s)))
+                AND jsonb_typeof(progress_json::jsonb->'source_pilot_stats')='object'
+                AND jsonb_exists(progress_json::jsonb->'source_pilot_stats',%s)
+                ORDER BY completed_at DESC,id DESC""",
+        ),
+        (start,now.strftime("%Y-%m-%d %H:%M:%S"),country,source_id),
+    ):
         if rid==exclude_run_id: continue
         b=(_obj(raw).get("source_pilot_stats") or {}).get(source_id)
         if not isinstance(b,dict) or b.get("lifecycle_skipped"): continue

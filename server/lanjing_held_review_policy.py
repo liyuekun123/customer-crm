@@ -30,7 +30,7 @@ def manual_resume_allowed(conn: sqlite3.Connection, email_id: str,*,repository=N
     if recipient_replacement_active(conn,email_id,repository=store):return False
     import sales_recipient_policy as PURPOSE
     mail=store.outbox(email_id)
-    if mail and PURPOSE.errors(conn,dict(mail)):return False
+    if mail and PURPOSE.errors(conn,dict(mail),repository=store):return False
     from qev_delivery_policy import invalid_addresses
     if store.available("crm_qev_verifications"):
         row=store.outbox(email_id)
@@ -83,10 +83,8 @@ def record_manual_resume(conn: sqlite3.Connection, email_id: str,
     Only the exact matching in-progress preference-review ledger can change.
     The original email remains unapproved and unscheduled.
     """
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='lanjing_generic_draft_reviews'"
-    ).fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn, "lanjing_generic_draft_reviews"):
         return
     conn.execute(
         """UPDATE lanjing_generic_draft_reviews

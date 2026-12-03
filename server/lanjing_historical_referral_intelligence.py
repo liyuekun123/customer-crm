@@ -250,7 +250,7 @@ def stage_reply_correspondents(conn, customer: dict, history: dict,
         if conn.execute(
             """SELECT 1 FROM contacts c JOIN customers x ON x.id=c.customer_id
                WHERE lower(c.email)=? AND c.customer_id<>?
-                 AND IFNULL(x.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(x.merged_into,'')='' LIMIT 1""",
             (addr,customer["id"]),
         ).fetchone():
             continue
@@ -355,7 +355,7 @@ def recipient_block(history:dict, *, company_domain:str, to_addr:str) -> str|Non
     return None
 
 
-def relationship_routes(conn, customer:dict, history:dict) -> dict:
+def relationship_routes(conn, customer:dict, history:dict, *, repository=None) -> dict:
     """Consolidate *both* companies' contact intelligence before outreach.
 
     A historical contact is a verification candidate, never current mail
@@ -370,7 +370,7 @@ def relationship_routes(conn, customer:dict, history:dict) -> dict:
         # enumeration after autonomous backfill. Safety-sensitive contact
         # flags are checked against current rows by DIRECTORY.load().
         import lanjing_unified_contact_directory as DIRECTORY
-        snapshot=DIRECTORY.load(conn,cid)
+        snapshot=DIRECTORY.load(conn,cid,repository=repository)
         if snapshot is not None:
             ranked=[]
             for r in snapshot["contacts"]:
@@ -437,9 +437,9 @@ def relationship_routes(conn, customer:dict, history:dict) -> dict:
                     item.get("legacy_contact_id") or "")],
             })
     if conn is not None and cid:
-        for item in conn.execute(
+        for item in (repository.directory_contacts(cid) if repository is not None else conn.execute(
                 "SELECT * FROM contacts WHERE customer_id=? ORDER BY id",
-                (cid,)):
+                (cid,))):
             c=dict(item)
             addr=str(c.get("email") or "").strip().lower()
             if (not _EMAIL.fullmatch(addr) or
@@ -492,7 +492,7 @@ def relationship_routes(conn, customer:dict, history:dict) -> dict:
 
 
 def relationship_first_touch_block(conn,customer:dict,history:dict,
-                                   address:str) -> str|None:
+                                   address:str,*,repository=None) -> str|None:
     """All retained first-touch paths use the same contact-choice preflight."""
     recipient=str(address or "").strip().lower()
     # An actual named inbound correspondent who passed the independent
@@ -504,11 +504,11 @@ def relationship_first_touch_block(conn,customer:dict,history:dict,
     replied_emails={r["email"] for r in replied}
     if replied_emails:
         if recipient in replied_emails:
-            contact=conn.execute(
+            contact=(repository.directory_recipient(customer.get("id"),recipient) if repository is not None else conn.execute(
                 """SELECT * FROM contacts WHERE customer_id=?
                    AND lower(trim(email))=? LIMIT 1""",
                 (customer.get("id"),recipient),
-            ).fetchone()
+            ).fetchone())
             c=dict(contact) if contact else {}
             if (c.get("verify_result")=="通过"
                     and c.get("email_mx")==1
@@ -528,7 +528,7 @@ def relationship_first_touch_block(conn,customer:dict,history:dict,
                 return ("洛可历史已有真实回复的具名业务联系人，"
                         "应优先利用其单独邮箱和现有业务需求；"
                         "禁止自动向公共/研发邮箱重新询问联系人。")
-    routes=relationship_routes(conn,customer,history)
+    routes=relationship_routes(conn,customer,history,repository=repository)
     best=routes["best"]
     if best and best["ready"]:
         # Another genuinely verified active Lanjing purchasing colleague is
@@ -578,7 +578,7 @@ def stage_explicit_referral_candidates(conn,customer:dict,history:dict,*,limit=4
         conflict=conn.execute(
             """SELECT 1 FROM contacts t JOIN customers c ON c.id=t.customer_id
                WHERE lower(trim(t.email))=? AND t.customer_id<>?
-                 AND IFNULL(c.merged_into,'')='' LIMIT 1""",
+                 AND COALESCE(c.merged_into,'')='' LIMIT 1""",
             (email,customer["id"])).fetchone()
         if conflict:continue
         flagged=bool(info.get("historically_restricted"))

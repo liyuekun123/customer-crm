@@ -27,12 +27,21 @@ def capture(conn: sqlite3.Connection, user_id: str) -> dict:
              AND e.status IN ('scheduled','sending','delivery_unconfirmed')""",
         (user_id,),
     ).fetchall()]
+    from database_access import sql_for
     for d in rows:
         conn.execute(
-            """INSERT OR IGNORE INTO email_suspended_outbox_reviews(
-                 email_id,owner_user_id,mailbox_account_id,
-                 original_job_id,original_status)
-               VALUES(?,?,?,?,?)""",
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO email_suspended_outbox_reviews(
+                     email_id,owner_user_id,mailbox_account_id,
+                     original_job_id,original_status)
+                   VALUES(?,?,?,?,?)""",
+                pg="""INSERT INTO email_suspended_outbox_reviews(
+                     email_id,owner_user_id,mailbox_account_id,
+                     original_job_id,original_status)
+                   VALUES(%s,%s,%s,%s,%s)
+                   ON CONFLICT (email_id) DO NOTHING""",
+            ),
             (d["id"],user_id,d["mailbox_account_id"],
              d["email_mcp_msgid"],d["status"]),
         )
@@ -54,7 +63,7 @@ def listing(conn: sqlite3.Connection, *, actor_user_id: str,
            FROM email_suspended_outbox_reviews r
            JOIN email_outbox e ON e.id=r.email_id
            LEFT JOIN channel_accounts c ON c.id=r.mailbox_account_id
-           WHERE (? IS NULL OR r.owner_user_id=?)
+           WHERE (CAST(? AS TEXT) IS NULL OR r.owner_user_id=?)
            ORDER BY r.created_at DESC,r.email_id""",
         (owner_user_id,owner_user_id),
     ).fetchall()

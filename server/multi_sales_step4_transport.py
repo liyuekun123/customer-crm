@@ -53,7 +53,7 @@ def same_beijing_instant(remote,approved)->bool:
         return False
 
 
-def selected(conn:sqlite3.Connection,actor:str,email_id:str)->bool:
+def selected(conn:sqlite3.Connection,actor:str,email_id:str,*,repository=None)->bool:
     """Read-only feature selection; never auto-upgrade historical Iris jobs."""
     # A matching port alone does not prove the old Iris-only 4193 writer was
     # retired. Stage5 must complete the unique-writer cutover first.
@@ -61,7 +61,8 @@ def selected(conn:sqlite3.Connection,actor:str,email_id:str)->bool:
             (os.environ.get('LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED')!='1'
              and os.environ.get('CRM_TEST_MODE')!='1')):
         return False
-    row=conn.execute('''SELECT e.mailbox_account_id,p.transport_key
+    if repository is not None and repository.conn is not conn:raise ValueError("Receipt connection mismatch")
+    row=repository.transport_profile(actor,email_id) if repository else conn.execute('''SELECT e.mailbox_account_id,p.transport_key
         FROM email_outbox e JOIN mailbox_transport_profiles p
           ON p.mailbox_account_id=e.mailbox_account_id
         WHERE e.id=? AND e.sales_owner_user_id=?''',
@@ -69,22 +70,24 @@ def selected(conn:sqlite3.Connection,actor:str,email_id:str)->bool:
     return bool(row and row['transport_key']==ENDPOINT)
 
 
-def _context(conn,actor,email_id,operation,payload=None):
-    if not selected(conn,actor,email_id):
+def _context(conn,actor,email_id,operation,payload=None,*,repository=None):
+    if repository is not None and (repository.conn is not conn or operation!="receipt"):
+        raise Step4TransportDenied("Receipt-only evidence port required")
+    if not selected(conn,actor,email_id,repository=repository):
         raise Step4TransportDenied('Unified account mail client is not commissioned')
-    row=conn.execute('''SELECT * FROM email_outbox
+    row=repository.owned_mail(actor,email_id) if repository else conn.execute('''SELECT * FROM email_outbox
         WHERE id=? AND sales_owner_user_id=?''',
         (email_id,actor)).fetchone()
     if not row:raise Step4TransportDenied('Personal email unavailable')
     current=dict(row)
-    customer=conn.execute('''SELECT * FROM customers
+    customer=repository.owned_customer(actor,current.get('customer_id')) if repository else conn.execute('''SELECT * FROM customers
         WHERE id=? AND owner_user_id=? AND merged_into IS NULL''',
         (current.get('customer_id'),actor)).fetchone()
     import email_country_policy_exception as COUNTRY_PREF
     if not customer or (customer['excluded'] and not COUNTRY_PREF.eligibility(dict(customer))):
         raise Step4TransportDenied('Customer is no longer assigned to this sender')
     try:
-        source=HUB._mailbox(conn,actor,current['mailbox_account_id'])
+        source=HUB._mailbox(conn,actor,current['mailbox_account_id'],repository=repository.identity_store if repository else None)
         if (source['transport_key']!=ENDPOINT
                 or not source['email'].endswith('@lanjingchemical.com')):
             raise Step4TransportDenied('Account origin unavailable')
@@ -93,7 +96,7 @@ def _context(conn,actor,email_id,operation,payload=None):
         checked={'identity':identity,'actor':actor,'email_id':email_id,
                  'operation':operation}
         if payload is not None:checked['payload']=payload
-        CONTROL.authorize_current(conn,identity,checked)
+        CONTROL.authorize_current(conn,identity,checked,repository=repository)
         return identity,current,checked
     except (HUB.MailHubRegistryError,HUB.MailHubAuthError,
             CONTROL.ControlAuthError,KeyError,TypeError) as exc:
@@ -131,8 +134,12 @@ def _request(identity,operation,email_id,payload,*,transport=None,key=None):
     return res.status_code,data
 
 
-def receipt(conn,actor,email_id,*,transport=None,key=None):
-    identity,row,_=_context(conn,actor,email_id,'receipt')
+def receipt(conn,actor,email_id,*,transport=None,key=None,repository=None):
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryDraftPort
+        if (type(repository) is not RecoveryDraftPort or os.environ.get('CRM_TEST_MODE')!='1' or type(transport) is not httpx.MockTransport or key is None):
+            raise Step4TransportDenied('Isolated signed receipt fixture required')
+    identity,row,_=_context(conn,actor,email_id,'receipt',repository=repository)
     code,data=_request(identity,'receipt',email_id,{},
                        transport=transport,key=key)
     if code==404 and data.get('status')=='not_found':

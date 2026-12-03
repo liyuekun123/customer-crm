@@ -375,8 +375,26 @@ def create_app(
     user_password_resolver: Optional[Callable[[str], str]] = None,
     email_login: bool = False,
     legacy_alex_session_migrate: bool = False,
+    isolated_pg_approval: bool = False,
+    pg_identity=None,
 ) -> FastAPI:
     """Create the gateway app."""
+    # Explicit in-process rehearsal only. Never mount a PG write route beside
+    # the real SQLite upstream or enable this with an environment flag.
+    if isolated_pg_approval and (
+        os.environ.get("CRM_TEST_MODE") != "1" or multi_user is not True
+        or not isinstance(upstream_transport, httpx.ASGITransport)
+        or not session_secret or not password or not user_password_resolver
+        or legacy_alex_session_migrate
+    ):
+        raise RuntimeError("Isolated PG approval gateway requires synthetic dependencies")
+    if isolated_pg_approval:
+        from postgres_gateway_identity import IdentityRepository,IdentityUnavailable
+        if (not isinstance(pg_identity,IdentityRepository) or users_db_path is not None
+                or getattr(upstream_transport.app.state,"private_pg_root",None)!=pg_identity.pool.root):
+            raise RuntimeError("Isolated PG approval gateway requires matching native identity repository")
+    elif pg_identity is not None:
+        raise RuntimeError("PG identity is rehearsal-only")
     username = (username or os.environ.get("CRM_GATEWAY_USERNAME") or DEFAULT_USERNAME).strip()
     if not username or ":" in username:
         raise RuntimeError("CRM gateway username must be non-empty and cannot contain ':'")
@@ -391,7 +409,7 @@ def create_app(
     if not password:
         raise RuntimeError("CRM gateway password cannot be empty")
     multi_user = SALES_AUTH.enabled() if multi_user is None else bool(multi_user)
-    if multi_user:
+    if multi_user and not isolated_pg_approval:
         users_db_path = users_db_path or os.environ.get("CRM_DB")
         if not users_db_path:
             raise RuntimeError("Multi-user gateway requires explicit CRM_DB")
@@ -401,6 +419,16 @@ def create_app(
     password_resolver = user_password_resolver or (
         lambda selected_username: _keychain_password(selected_username, service, allow_explicit=False)
     )
+
+    def lookup_identity(**kwargs):
+        if isolated_pg_approval:
+            return pg_identity.lookup(**kwargs)
+        return SALES_AUTH.lookup_user(users_db_path,**kwargs)
+
+    def lookup_alias(login):
+        if isolated_pg_approval:
+            return pg_identity.alex_alias(login)
+        return SALES_AUTH.lookup_alex_login_alias(users_db_path,login)
 
     def _session_person(token: Optional[str], *, now: int | None = None):
         if not multi_user:
@@ -425,7 +453,7 @@ def create_app(
             # without requiring the Alex operator to login again.
             return admin,int(time.time())+60
         uid, version, expiry = parsed
-        person = SALES_AUTH.lookup_user(users_db_path, user_id=uid)
+        person = lookup_identity(user_id=uid)
         if not person or person["status"] != "active" or person["session_version"] != version:
             return None
         return person, expiry
@@ -510,6 +538,12 @@ def create_app(
         lifespan=_lifespan,
     )
 
+    if isolated_pg_approval:
+        @app.exception_handler(IdentityUnavailable)
+        async def identity_unavailable(request,exc):
+            return Response("CRM identity temporarily unavailable",status_code=503,
+                            headers={"Cache-Control":"no-store"})
+
     @app.get("/_auth/login")
     async def login_page(request: Request):
         next_path = _safe_next(request.query_params.get("next"))
@@ -540,11 +574,11 @@ def create_app(
             # Preserve existing full-email and Alex usernames. A short employee
             # prefix is resolved only to the matching *registered* company user.
             lookup_name = supplied_user.lower() if "@" in supplied_user else supplied_user
-            person = SALES_AUTH.lookup_user(users_db_path, username=lookup_name)
+            person = lookup_identity(username=lookup_name)
             if not person:
-                person = SALES_AUTH.lookup_alex_login_alias(users_db_path, supplied_user)
+                person = lookup_alias(supplied_user)
             if (not person and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", supplied_user)):
-                candidate = SALES_AUTH.lookup_user(users_db_path,
+                candidate = lookup_identity(
                     username=supplied_user.lower()+"@lanjingchemical.com")
                 if candidate and candidate["role"] == "sales":
                     person = candidate
@@ -589,6 +623,17 @@ def create_app(
 
     @app.middleware("http")
     async def admin_mailbox_session_guard(request:Request, call_next):
+        if isolated_pg_approval:
+            path=request.url.path
+            if path not in ("/_auth/login","/_auth/logout") and not (
+                request.method=="POST" and re.fullmatch(r"/api/email-outbox/[^/]+/approve",path)
+            ):
+                return Response(status_code=404,headers={"Cache-Control":"no-store"})
+            if request.headers.get("authorization"):
+                return Response(status_code=403,headers={"Cache-Control":"no-store"})
+            origin=request.headers.get("origin","")
+            if request.method=="POST" and origin and origin!=str(request.base_url).rstrip("/"):
+                return Response(status_code=403,headers={"Cache-Control":"no-store"})
         is_admin_mail=request.url.path.startswith("/api/admin/employee-mailboxes")
         is_self_mail=request.url.path.startswith("/api/my/employee-mailbox")
         is_login_pwd=request.url.path.startswith("/api/login-password")
@@ -784,6 +829,13 @@ def create_app(
         if request.url.query:
             target += "?" + request.url.query
 
+        if isolated_pg_approval:
+            if request.method != "POST" or not re.fullmatch(r"api/email-outbox/[^/]+/approve",path):
+                return Response(status_code=404,headers={"Cache-Control":"no-store"})
+            if is_external_intake or is_external_engagement or account_api_token:
+                return Response(status_code=403,headers={"Cache-Control":"no-store"})
+            headers.pop("cookie",None)
+
         try:
             is_long_ai_request = (
                 request.method == "POST"
@@ -812,14 +864,16 @@ def create_app(
             # ConnectError/ConnectTimeout happens before transmission and
             # can safely retry once across a brief backend restart.
             retry_reads = request.method in {"GET", "HEAD"}
-            attempts = 2 if retry_reads or request.method == "POST" else 1
+            attempts = 1 if isolated_pg_approval else (2 if retry_reads or request.method == "POST" else 1)
             for attempt in range(attempts):
                 try:
                     # Session validation time is not the transport signing time.
                     # Sign immediately before EVERY attempt, including a safe retry.
                     if signed_forward:
-                        headers.update(SALES_AUTH.make_headers(
-                            request.method,target,payload,person["id"],session_secret))
+                        signer = SALES_AUTH.make_nonce_headers if isolated_pg_approval else SALES_AUTH.make_headers
+                        headers.update(signer(
+                            request.method,target,payload,person["id"],session_secret,
+                            **({"session_version":person["session_version"]} if isolated_pg_approval else {})))
                     upstream_response = await client.request(
                         request.method,
                         target,

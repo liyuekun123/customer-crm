@@ -129,9 +129,8 @@ def classify(row,page):
 
 
 def _exists(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qg10_source_checks'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"qg10_source_checks")
 
 
 def queue(conn,*,as_of=None):

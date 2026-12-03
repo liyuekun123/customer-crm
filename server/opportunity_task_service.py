@@ -157,7 +157,7 @@ def _preferred_communication_channel(
 ) -> dict[str, Any]:
     email_row = conn.execute(
         """SELECT * FROM contacts WHERE customer_id=?
-           AND TRIM(IFNULL(email,''))<>'' AND COALESCE(is_do_not_send,0)=0
+           AND TRIM(COALESCE(email,''))<>'' AND COALESCE(is_do_not_send,0)=0
            ORDER BY is_primary DESC,is_fallback DESC,id""",
         (customer_id,),
     ).fetchall()

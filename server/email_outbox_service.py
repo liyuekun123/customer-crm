@@ -77,7 +77,7 @@ def has_unresolved_quote_price(body_text: Any, body_html: Any = None) -> bool:
     return bool(_UNRESOLVED_QUOTE_PRICE_RE.search(text))
 
 
-def signature_payload_consistent(row: Mapping[str, Any], conn=None) -> bool:
+def signature_payload_consistent(row: Mapping[str, Any], conn=None,*,identity_repository=None) -> bool:
     """Match both MIME alternatives against this draft's legitimate signature.
 
     When a connection is provided, never trust stale worker module globals.
@@ -91,7 +91,7 @@ def signature_payload_consistent(row: Mapping[str, Any], conn=None) -> bool:
         if row.get("mailbox_account_id"):
             import multi_sales_mailbox as MAILBOX
             try:
-                personal = MAILBOX.signature_snapshot(conn, row["mailbox_account_id"])
+                personal = MAILBOX.signature_snapshot(conn, row["mailbox_account_id"],**({"repository":identity_repository} if identity_repository is not None else {}))
             except MAILBOX.MailboxIdentityError:
                 return False
             signature_text, signature_html = (
@@ -142,7 +142,7 @@ def signature_payload_consistent(row: Mapping[str, Any], conn=None) -> bool:
     return False
 
 
-def outbound_closing_errors(row: Mapping[str, Any], conn=None) -> list[str]:
+def outbound_closing_errors(row: Mapping[str, Any], conn=None,*,identity_repository=None) -> list[str]:
     """Ensure OUR sign-off appears in both MIME alternatives, not a quote.
 
     For replies, the quoted customer's own 'Best regards' must never count.
@@ -174,7 +174,8 @@ def outbound_closing_errors(row: Mapping[str, Any], conn=None) -> list[str]:
             return ["缺少本人邮箱签名核验数据库连接"]
         import multi_sales_mailbox as PERSONAL_MAIL
         try:
-            personal=PERSONAL_MAIL.signature_snapshot(conn,row["mailbox_account_id"])
+            personal=(PERSONAL_MAIL.signature_snapshot(conn,row["mailbox_account_id"],repository=identity_repository)
+                      if identity_repository is not None else PERSONAL_MAIL.signature_snapshot(conn,row["mailbox_account_id"]))
             signature=personal["signature_text"].strip()
             html_signature=personal["signature_html"].strip()
         except PERSONAL_MAIL.MailboxIdentityError:
@@ -363,7 +364,7 @@ def _verified_user_editor_origin(conn, row: Mapping[str, Any],*,repository=None)
         return False
 
 
-def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None) -> list[str]:
+def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None,*,repository=None) -> list[str]:
     """Legacy function name retained for compatibility; NO origin requirement.
 
     Manually written, revised, old-template and imported drafts are all
@@ -376,20 +377,20 @@ def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None) -> list[str]:
     if str(row.get("ai_provider") or "").strip().casefold() in ("codex","http"):
         import first_touch_evidence_brief as GRADE_EVIDENCE
         import first_touch_business_quality as BUSINESS_SCOPE
-        return (GRADE_EVIDENCE.approval_grade_errors(conn,row)+
+        return (GRADE_EVIDENCE.approval_grade_errors(conn,row,repository=repository)+
                 BUSINESS_SCOPE.draft_errors(conn,row))
     return []
 
 
 
 
-def task_purpose_errors(conn, row: Mapping[str, Any]) -> list[str]:
+def task_purpose_errors(conn, row: Mapping[str, Any], *, repository=None) -> list[str]:
     """No first-contact AI copy may be approved as a quotation follow-up."""
     if LBC.PUBLIC_BRAND != "lanjing" or not row.get("task_id"):
         return []
-    task=conn.execute(
-        "SELECT task_type,customer_id FROM tasks WHERE id=?",
-        (row["task_id"],)).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    task=store.purpose_task(row["task_id"])
     if not task or task["customer_id"]!=row.get("customer_id"):
         return ["邮件关联待办缺失或客户不匹配"]
     if (task["task_type"]=="opportunity_follow_quote_sample"
@@ -401,7 +402,7 @@ def task_purpose_errors(conn, row: Mapping[str, Any]) -> list[str]:
         # The generic and Lanjing engines may both have sent earlier stages.
         # This common approval/dispatch gate uses real SMTP sends, not labels.
         import lanjing_development_followup_service as LJ_CADENCE
-        return LJ_CADENCE.stage_validation_errors(conn, row)
+        return LJ_CADENCE.stage_validation_errors(conn, row,repository=store)
     return []
 
 

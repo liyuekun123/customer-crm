@@ -44,9 +44,8 @@ PROBE_DDL="""CREATE TABLE IF NOT EXISTS prospect_provider_page_probes(
 
 
 def _exists(conn,name):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-    ).fetchone())
+    from database_access import table_exists
+    return table_exists(conn,name)
 
 
 def _host(value):

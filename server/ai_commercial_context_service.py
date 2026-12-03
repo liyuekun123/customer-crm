@@ -64,15 +64,18 @@ def _dedupe_evidence(items):
 def build(conn,customer_id:str, *, contact_id:str|None=None,
           owner_user_id:str, stage:str="first_touch",channel:str="email",
           as_of:str, policy_version:str="commercial-conversion-positioning-v6",
-          catalogue_limit:int=300)->C.CommercialContextV1:
+          catalogue_limit:int=300,repository=None)->C.CommercialContextV1:
     if not owner_user_id:raise ValueError("owner identity is required")
     import ai_evidence_provenance as SOURCES
-    customer=_one(conn,"SELECT * FROM customers WHERE id=?",(customer_id,))
+    if repository is not None and repository.conn is not conn:raise ValueError("Context connection mismatch")
+    rows=repository.rows if repository else lambda sql,args=():_rows(conn,sql,args)
+    one=lambda sql,args=():next(iter(rows(sql,args)),None)
+    customer=one("SELECT * FROM customers WHERE id=?",(customer_id,))
     if not customer:raise ValueError("unknown customer")
     actual_owner=str(customer.get("owner_user_id") or "").strip()
     if not actual_owner or actual_owner!=owner_user_id:
         raise PermissionError("customer has no verified assignment to actor")
-    contacts=_rows(conn,"SELECT * FROM contacts WHERE customer_id=? "
+    contacts=rows("SELECT * FROM contacts WHERE customer_id=? "
                         "ORDER BY id LIMIT 30",(customer_id,))
     contacts.sort(key=lambda r:(not bool(r.get("is_primary")),str(r.get("id"))))
     # An absent explicit contact ID never silently upgrades a generic
@@ -80,7 +83,7 @@ def build(conn,customer_id:str, *, contact_id:str|None=None,
     recipient=next((r for r in contacts if r["id"]==contact_id),None) if contact_id else None
     if contact_id and not recipient:raise ValueError("contact not linked to customer")
     recipient=recipient or {}
-    intake=_rows(conn,"SELECT * FROM crm_customer_intake WHERE customer_id=? "
+    intake=rows("SELECT * FROM crm_customer_intake WHERE customer_id=? "
                       "ORDER BY created_at DESC LIMIT 20",(customer_id,))
     # Do not use an external Agent intake attached to the WRONG legal
     # company/domain, nor contact-only patches masquerading as buyer facts.
@@ -89,32 +92,32 @@ def build(conn,customer_id:str, *, contact_id:str|None=None,
         and x.get("status") not in ("contact_added","contact_updated",
                                     "contact_merged")]
     intake=intake[:10]
-    card=_rows(conn,"SELECT * FROM crm_card_application_evidence WHERE customer_id=? "
+    card=rows("SELECT * FROM crm_card_application_evidence WHERE customer_id=? "
                     "ORDER BY confirmed_at DESC LIMIT 25",(customer_id,))
-    sent=_rows(conn,"SELECT id,contact_id,to_addr,subject,body_text,sent_at,"
+    sent=[] if repository else rows("SELECT id,contact_id,to_addr,subject,body_text,sent_at,"
                     "smtp_message_id,in_reply_to,references_json FROM email_outbox "
                     "WHERE customer_id=? AND sent_at IS NOT NULL "
                     "ORDER BY sent_at DESC LIMIT 8",
                (customer_id,))
-    inbound=_rows(conn,"SELECT * FROM email_inbound "
+    inbound=[] if repository else rows("SELECT * FROM email_inbound "
                        "WHERE customer_id=? AND match_status IN ('matched','applied') "
                        "ORDER BY received_at_bj DESC LIMIT 8",(customer_id,))
     # In a real employee schema, never borrow mail from another person's
     # mailbox. Recover only independently proven legacy Alex 4192 history.
     scoped=MAIL_HISTORY.scoped_history(
         conn,customer_id,owner_user_id,
-        MAIL_HISTORY.owner_account(conn,customer_id,owner_user_id))
+        MAIL_HISTORY.owner_account(conn,customer_id,owner_user_id,repository=repository),repository=repository)
     if scoped is not None:
         sent=[{k:s.get(k) for k in (
             "id","contact_id","to_addr","subject","body_text","sent_at",
             "smtp_message_id","in_reply_to","references_json")}
             for s in scoped["sent"][:8]]
         inbound=scoped["inbound"][:8]
-    opps=_rows(conn,"SELECT id,stage,application,product_codes_json,demand_summary,"
+    opps=rows("SELECT id,stage,application,product_codes_json,demand_summary,"
                      "commercial_context,updated_at FROM sales_opportunities "
                      "WHERE customer_id=? ORDER BY updated_at DESC LIMIT 6",
                (customer_id,))
-    quotes=_rows(conn,"SELECT id,product_code,qty,price,currency,term,incoterm,"
+    quotes=rows("SELECT id,product_code,qty,price,currency,term,incoterm,"
                        "valid_until,created_at FROM quotes WHERE customer_id=? "
                        "ORDER BY created_at DESC LIMIT 8",(customer_id,))
     if scoped is not None:
@@ -124,13 +127,13 @@ def build(conn,customer_id:str, *, contact_id:str|None=None,
                      if s.get("crm_event_id")]
         if sent_events:
             markers=",".join("?" for _ in sent_events)
-            verified_quote_ids={r[0] for r in conn.execute(
+            verified_quote_ids=repository.quote_ids(customer_id,sent_events) if repository else {r[0] for r in conn.execute(
                 "SELECT id FROM quotes WHERE customer_id=? AND event_id IN ("
                 +markers+")",(customer_id,*sent_events))}
             quotes=[q for q in quotes if q["id"] in verified_quote_ids]
         else:
             quotes=[]
-    official_jobs=_rows(conn,
+    official_jobs=rows(
        "SELECT id,result_json,updated_at FROM crm_intake_research_jobs "
        "WHERE customer_id=? AND status='done' "
        "ORDER BY updated_at DESC LIMIT 2",(customer_id,))
@@ -138,7 +141,7 @@ def build(conn,customer_id:str, *, contact_id:str|None=None,
     # Resolve canonical grade and established aliases ONCE. In particular,
     # BP-12 owns UV-531; its discovery row can legitimately be UV-531 even
     # when the canonical product row is BP-12.
-    catalogue=MASTER.load(conn,limit=int(catalogue_limit))
+    catalogue=MASTER.load(conn,limit=int(catalogue_limit),repository=repository)
     evidence=[
         _claim("crm_company_identity",customer.get("name"),"hypothesis",
                "crm_customer",_ref("customers",customer),"","internal_record",
@@ -240,8 +243,9 @@ def build(conn,customer_id:str, *, contact_id:str|None=None,
     try:
         import first_touch_catalog_supply_offers as SUGGEST
         available={x["code"]:x for x in catalogue}
-        candidates=SUGGEST.provider_options(conn,customer_id,available)
-    except Exception:pass
+        candidates=SUGGEST.provider_options(conn,customer_id,available,repository=repository)
+    except Exception:
+        if repository is not None:raise
     # Preserve tentative imported SKU ideas only as supplier OFFER OPTIONS,
     # with explicit low-confidence origin. An externally suggested grade is
     # never proof of a buyer order, demand or grade-specific technical fit.
@@ -251,9 +255,9 @@ def build(conn,customer_id:str, *, contact_id:str|None=None,
                           str(x.get("code") or "").upper()) for x in candidates}
     if customer.get("source_primary")=="Prospect Discovery" and customer.get("source_ref"):
         import prospect_product_readiness_v3 as PRODUCT_V3
-        prospect=_one(conn,"SELECT * FROM prospect_candidates WHERE id=? AND crm_customer_id=?",(customer["source_ref"],customer_id))
+        prospect=one("SELECT * FROM prospect_candidates WHERE id=? AND crm_customer_id=?",(customer["source_ref"],customer_id))
         if prospect and PRODUCT_V3.host(customer.get("domain")) and PRODUCT_V3.host(customer.get("domain"))==PRODUCT_V3.host(prospect.get("domain") or prospect.get("website")):
-            decision=PRODUCT_V3.offer_context(conn,prospect)
+            decision=PRODUCT_V3.offer_context(conn,prospect,repository=repository.score if repository else None,catalogue_repository=repository)
             for item in decision["official_grade_evidence"]:
                 evidence.append(_claim("official_product_listing_not_purchase",item["product_code"],"buyer_fact","same_domain_original_page","prospect_evidence:"+str(item["evidence_id"]),verified="official_listing_only",subject_entity_id=customer_id,source_url=item["source_url"]))
             for item in [x for x in decision["ranking"] if x["score"]>0][:12]:

@@ -19,20 +19,40 @@ NEW = "官网生产/应用场景与澜晶供应的助剂类别存在潜在应用
 
 
 def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
+    import database_access as DB_ACCESS
     generated = [dict(r) for r in conn.execute(
-        """SELECT id,candidate_id,source_url,raw_text,metadata_json
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT id,candidate_id,source_url,raw_text,metadata_json
            FROM prospect_evidence
            WHERE evidence_type='purchase_signal'
              AND provenance='hq03:purchase:v1'
              AND (instr(raw_text,?)>0 OR instr(metadata_json,?)>0)
-           ORDER BY id""", (OLD, OLD))]
+           ORDER BY id""",
+            pg="""SELECT id,candidate_id,source_url,raw_text,metadata_json
+           FROM prospect_evidence
+           WHERE evidence_type='purchase_signal'
+             AND provenance='hq03:purchase:v1'
+             AND (pg_catalog.strpos(COALESCE(raw_text,''),?)>0
+                  OR pg_catalog.strpos(COALESCE(metadata_json,''),?)>0)
+           ORDER BY id""",
+        ), (OLD, OLD))]
     profiles = [dict(r) for r in conn.execute(
-        """SELECT c.id,c.source_ref,c.profile_md
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT c.id,c.source_ref,c.profile_md
            FROM customers c JOIN prospect_candidates p
              ON p.id=c.source_ref AND p.crm_customer_id=c.id
            WHERE c.source_primary='Prospect Discovery'
              AND instr(c.profile_md,?)>0
-           ORDER BY c.id""", (OLD,))]
+           ORDER BY c.id""",
+            pg="""SELECT c.id,c.source_ref,c.profile_md
+           FROM customers c JOIN prospect_candidates p
+             ON p.id=c.source_ref AND p.crm_customer_id=c.id
+           WHERE c.source_primary='Prospect Discovery'
+             AND pg_catalog.strpos(COALESCE(c.profile_md,''),?)>0
+           ORDER BY c.id""",
+        ), (OLD,))]
     result = {
         "mode": "apply" if apply else "dry_run",
         "generated_p1_evidence": len(generated),

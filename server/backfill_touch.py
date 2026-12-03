@@ -16,11 +16,11 @@ from services import COUNTRY_TZ
 
 OUT_SQL = """
   (SELECT MIN(e.occurred_at_bj) FROM events e
-     WHERE e.customer_id=c.id AND e.direction='out' AND IFNULL(e.occurred_at_bj,'')<>'') out_first,
+     WHERE e.customer_id=c.id AND e.direction='out' AND COALESCE(e.occurred_at_bj,'')<>'') out_first,
   (SELECT MIN(e.occurred_at_bj) FROM events e
-     WHERE e.customer_id=c.id AND IFNULL(e.occurred_at_bj,'')<>'') any_first,
+     WHERE e.customer_id=c.id AND COALESCE(e.occurred_at_bj,'')<>'') any_first,
   (SELECT MAX(e.occurred_at_bj) FROM events e
-     WHERE e.customer_id=c.id AND IFNULL(e.occurred_at_bj,'')<>'') any_last
+     WHERE e.customer_id=c.id AND COALESCE(e.occurred_at_bj,'')<>'') any_last
 """
 
 
@@ -83,8 +83,8 @@ def main():
         conn.execute("UPDATE customers SET tz=? WHERE id=?", (z, cid))
     conn.commit()
 
-    n1 = conn.execute("SELECT COUNT(*) FROM customers WHERE IFNULL(first_touch_at,'')<>''").fetchone()[0]
-    n2 = conn.execute("SELECT COUNT(*) FROM customers WHERE IFNULL(tz,'')<>''").fetchone()[0]
+    n1 = conn.execute("SELECT COUNT(*) FROM customers WHERE COALESCE(first_touch_at,'')<>''").fetchone()[0]
+    n2 = conn.execute("SELECT COUNT(*) FROM customers WHERE COALESCE(tz,'')<>''").fetchone()[0]
     conn.close()
     print()
     print(f"已落库：first_touch_at 有值 {n1} 家 · tz 有值 {n2} 家")

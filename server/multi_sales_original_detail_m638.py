@@ -44,9 +44,9 @@ def mail_for_customer(conn,uid,cid,*,active_only=True):
         d["schedule_available"]=False
         d["personal_email"]=bool(d.get("mailbox_account_id"))
         if d["personal_email"]:
+            import database_access as DB_ACCESS
             release=PERSONAL_RELEASE.inspect(conn,uid,d["mailbox_account_id"])
-            has_handoffs=bool(conn.execute("""SELECT 1 FROM sqlite_master
-                WHERE type='table' AND name='personal_email_handoff_intents'""").fetchone())
+            has_handoffs=DB_ACCESS.table_exists(conn,"personal_email_handoff_intents")
             intent=(conn.execute("""SELECT state FROM personal_email_handoff_intents
                 WHERE email_id=? AND sales_owner_user_id=?""",(d["id"],uid)).fetchone()
                 if has_handoffs else None)

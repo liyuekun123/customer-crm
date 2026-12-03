@@ -5,8 +5,8 @@ import sqlite3
 from pathlib import Path
 import provider_efficiency_guard as G
 
-def report(conn, since):
-    rows=G.audit_rows(conn,since=since)
+def report(conn, since, *, repository=None):
+    rows=G.audit_rows(conn,since=since,repository=repository)
     changed=[{k:r[k] for k in ("id","customer_id","task_name","started_at","raw_status","status","receipt_source","receipt_id")} for r in rows if r["raw_status"]!=r["status"]]
     return {"read_only":True,"since":since,"summary":G.audit_counts(rows),"classification_changes":changed,
             "counter_repair":"not inferred; exact before/after and task-level evidence required"}

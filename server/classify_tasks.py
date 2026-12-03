@@ -50,7 +50,7 @@ def classify(action: str) -> str:
 def main():
     apply = "--apply" in sys.argv
     conn = get_conn()
-    rows = conn.execute("SELECT id, action, IFNULL(kind,'') kind FROM tasks").fetchall()
+    rows = conn.execute("SELECT id, action, COALESCE(kind,'') kind FROM tasks").fetchall()
 
     changes = [(r["id"], r["kind"], classify(r["action"]), r["action"] or "")
                for r in rows]

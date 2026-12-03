@@ -36,7 +36,7 @@ def snapshot(conn:sqlite3.Connection,*,as_of:str | None=None,
            WHERE e.status='cancelled' AND e.approval_status='revoked'
              AND e.task_id IS NOT NULL
              AND (t.task_type='no_reply_followup' OR t.id IS NULL)
-             AND (? IS NULL OR c.owner_user_id=?)
+             AND (CAST(? AS TEXT) IS NULL OR c.owner_user_id=?)
              AND NOT EXISTS (
                  SELECT 1 FROM email_outbox newer
                  WHERE newer.task_id=e.task_id

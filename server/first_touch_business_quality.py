@@ -10,9 +10,9 @@ import re
 
 VERSION = "lanjing-first-touch-business-scope-v2"
 
-def brief(conn, customer):
+def brief(conn, customer,*,repository=None):
     import prospect_business_identity as BUSINESS
-    identity=BUSINESS.customer_role(conn,customer.get("id"),customer)
+    identity=BUSINESS.customer_role(conn,customer.get("id"),customer,repository=repository)
     name=str(customer.get("name") or "").strip()
     parent,sep,unit=name.partition(" - ")
     scoped=bool(sep and unit.strip())
@@ -46,7 +46,8 @@ def brief(conn, customer):
         focus="relevant polymer processing (application unverified)"
     # Detect group-wide keywords: never attribute to an unverified unit.
     evidence_urls=[]
-    research=conn.execute("""SELECT result_json FROM crm_intake_research_jobs
+    read=repository.cursor if repository else conn.execute
+    research=read("""SELECT result_json FROM crm_intake_research_jobs
         WHERE customer_id=? AND status='done'
         ORDER BY updated_at DESC,id DESC LIMIT 1""",
         (customer.get("id"),)).fetchone()

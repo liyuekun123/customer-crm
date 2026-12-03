@@ -157,14 +157,14 @@ def _has_real_reply_after(conn, customer_id: str, anchor_at: str | None,
             """SELECT 1 FROM email_inbound
                WHERE customer_id=? AND mailbox_account_id=?
                  AND kind='reply' AND match_status='applied'
-                 AND IFNULL(received_at_bj,'')>?
+                 AND COALESCE(received_at_bj,'')>?
                LIMIT 1""",
             (customer_id, mailbox_account_id, anchor_at),
         ).fetchone())
     event = conn.execute(
         """SELECT 1 FROM events
            WHERE customer_id=? AND direction='in' AND event_type='客户回复'
-             AND IFNULL(occurred_at_bj,'')>?
+             AND COALESCE(occurred_at_bj,'')>?
            LIMIT 1""",
         (customer_id, anchor_at),
     ).fetchone()
@@ -173,7 +173,7 @@ def _has_real_reply_after(conn, customer_id: str, anchor_at: str | None,
     inbound = conn.execute(
         """SELECT 1 FROM email_inbound
            WHERE customer_id=? AND kind='reply' AND match_status='applied'
-             AND IFNULL(received_at_bj,'')>?
+             AND COALESCE(received_at_bj,'')>?
            LIMIT 1""",
         (customer_id, anchor_at),
     ).fetchone()
@@ -185,7 +185,7 @@ def _sendable_contacts(conn, customer_id: str) -> list[dict[str, Any]]:
     rows = [
         dict(r) for r in conn.execute(
             """SELECT * FROM contacts
-               WHERE customer_id=? AND TRIM(IFNULL(email,''))<>''
+               WHERE customer_id=? AND TRIM(COALESCE(email,''))<>''
                ORDER BY is_primary DESC,is_fallback DESC,id""",
             (customer_id,),
         )
@@ -199,7 +199,7 @@ def _sendable_contacts(conn, customer_id: str) -> list[dict[str, Any]]:
                 or email_status in {"bounce", "delivery_issue"}):
             continue
         if conn.execute(
-            "SELECT 1 FROM events WHERE lower(IFNULL(bounce_addr,''))=? LIMIT 1",
+            "SELECT 1 FROM events WHERE lower(COALESCE(bounce_addr,''))=? LIMIT 1",
             (email,),
         ).fetchone():
             continue
@@ -214,7 +214,7 @@ def _pick_contact(conn, customer_id: str, *, preserve_sent_thread=False) -> tupl
     if preserve_sent_thread:
         previous = conn.execute("""SELECT contact_id,to_addr FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND trim(ifnull(smtp_message_id,''))<>''
+             AND trim(COALESCE(smtp_message_id,''))<>''
            ORDER BY sent_at DESC,id DESC LIMIT 1""",(customer_id,)).fetchone()
         if previous:
             import sales_recipient_policy as SALES_ROUTE
@@ -511,11 +511,11 @@ def _linked_outbound_thread_parent(
     prior = conn.execute(
         """SELECT * FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND TRIM(IFNULL(smtp_message_id,''))<>''
+             AND TRIM(COALESCE(smtp_message_id,''))<>''
              """+account_sql+"""
              AND (
                   (?<>'' AND contact_id=?)
-                  OR (?<>'' AND LOWER(TRIM(IFNULL(to_addr,'')))=LOWER(TRIM(?)))
+                  OR (?<>'' AND LOWER(TRIM(COALESCE(to_addr,'')))=LOWER(TRIM(?)))
              )
            ORDER BY COALESCE(sent_at,updated_at) DESC,id DESC LIMIT 1""",
         (
@@ -1080,10 +1080,10 @@ def _block_reason(conn, task: dict[str, Any], customer: dict[str, Any],
     if _is_no_reply_followup_task(task):
         sent_to = conn.execute("""SELECT contact_id,to_addr FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed')
-             AND trim(ifnull(smtp_message_id,''))<>''
+             AND trim(COALESCE(smtp_message_id,''))<>''
            ORDER BY sent_at DESC,id DESC LIMIT 1""",(task["customer_id"],)).fetchone()
         if sent_to:
-            sql += " AND (contact_id=? OR lower(trim(ifnull(to_addr,'')))=?)"
+            sql += " AND (contact_id=? OR lower(trim(COALESCE(to_addr,'')))=?)"
             args.extend([sent_to['contact_id'],str(sent_to['to_addr'] or '').strip().lower()])
     if ignore_outbox_id:
         sql += " AND id<>?"

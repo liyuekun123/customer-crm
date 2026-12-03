@@ -996,6 +996,20 @@ class GenericMailboxReviewTests(unittest.TestCase):
         generation are injected synthetic dependencies.
         """
         import lanjing_verified_research_outreach_service as COPY
+        import provider_product_identity as IDENTITY
+        import tempfile
+        from pathlib import Path
+        # The production technical registry is deliberately not copied into
+        # isolated worktrees. This test checks history context, not grades.
+        fixture=tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        registry=Path(fixture.name)/"provider_product_identity.json"
+        registry.write_text('{"records":[]}',encoding="utf-8")
+        identity_path=mock.patch.object(IDENTITY,"PATH",registry)
+        identity_path.start()
+        IDENTITY._load.cache_clear()
+        self.addCleanup(identity_path.stop)
+        self.addCleanup(IDENTITY._load.cache_clear)
         self.add_review_draft(recipient="sales@polymer.example")
         self.conn.execute(
             """INSERT INTO email_outbox(

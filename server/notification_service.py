@@ -24,12 +24,15 @@ def upsert_notification(
     customer_id: str | None = None,
     outbox_id: str | None = None,
     bounce_id: str | None = None,
+    repository=None,
 ) -> dict[str, Any]:
     """Create or re-alert one logical notification.
 
     A repeated occurrence reopens the same notification and increments occurrence_count
     instead of creating noisy duplicates.
     """
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     key = str(dedupe_key or "").strip()
     if not key:
         raise ValueError("notification dedupe_key is required")
@@ -37,16 +40,9 @@ def upsert_notification(
     severity = policy["severity"]
     if policy["action"] == "suppress":
         now = now_str()
-        existing = conn.execute(
-            "SELECT * FROM crm_notifications WHERE dedupe_key=?", (key,)
-        ).fetchone()
+        existing = repo.query("notice_get",*(key,)).fetchone()
         if existing and not int(existing["is_resolved"] or 0):
-            conn.execute(
-                """UPDATE crm_notifications
-                   SET is_resolved=1,resolved_at=?,updated_at=?
-                   WHERE dedupe_key=?""",
-                (now, now, key),
-            )
+            repo.query("notice_suppress",*(now, now, key))
         return {
             "id": existing["id"] if existing else None,
             "dedupe_key": key,
@@ -57,55 +53,29 @@ def upsert_notification(
             "alert_policy": policy,
         }
     now = now_str()
-    existing = conn.execute(
-        "SELECT * FROM crm_notifications WHERE dedupe_key=?", (key,)
-    ).fetchone()
+    existing = repo.query("notice_get",*(key,)).fetchone()
     if existing:
-        conn.execute(
-            """UPDATE crm_notifications
-               SET kind=?, severity=?, title=?, body=?,
-                   customer_id=COALESCE(?, customer_id),
-                   outbox_id=COALESCE(?, outbox_id),
-                   bounce_id=COALESCE(?, bounce_id),
-                   is_read=0, read_at=NULL,
-                   is_resolved=0, resolved_at=NULL,
-                   occurrence_count=occurrence_count+1,
-                   last_occurred_at=?, updated_at=?
-               WHERE dedupe_key=?""",
-            (
+        repo.query("notice_update",*(
                 kind, severity, title, body,
                 customer_id, outbox_id, bounce_id,
                 now, now, key,
-            ),
-        )
+            ))
     else:
-        conn.execute(
-            """INSERT INTO crm_notifications
-               (id,kind,severity,title,body,customer_id,outbox_id,bounce_id,dedupe_key,
-                is_read,read_at,is_resolved,resolved_at,occurrence_count,
-                last_occurred_at,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,0,NULL,0,NULL,1,?,?,?)""",
-            (
+        repo.query("notice_insert",*(
                 _notification_id(key), kind, severity, title, body,
                 customer_id, outbox_id, bounce_id, key,
                 now, now, now,
-            ),
-        )
-    row = conn.execute(
-        "SELECT * FROM crm_notifications WHERE dedupe_key=?", (key,)
-    ).fetchone()
+            ))
+    row = repo.query("notice_get",*(key,)).fetchone()
     return dict(row)
 
 
-def resolve_notification(conn, dedupe_key: str) -> bool:
+def resolve_notification(conn, dedupe_key: str, *, repository=None) -> bool:
     """Mark an active issue as recovered while preserving it for audit."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     now = now_str()
-    cur = conn.execute(
-        """UPDATE crm_notifications
-           SET is_resolved=1, resolved_at=?, updated_at=?
-           WHERE dedupe_key=? AND is_resolved=0""",
-        (now, now, dedupe_key),
-    )
+    cur = repo.query("notice_resolve",*(now, now, dedupe_key))
     return bool(cur.rowcount)
 
 

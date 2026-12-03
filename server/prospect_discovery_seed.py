@@ -100,12 +100,22 @@ def sync_catalog_products(conn, now: str) -> int:
                     (json.dumps(merged,ensure_ascii=False),now,alias_row["product_code"]),
                 )
             continue
+        from database_access import sql_for
         cur=conn.execute(
-            """INSERT OR IGNORE INTO discovery_products
-               (product_code,category,exact_keywords_json,generic_keywords_json,
-                application_keywords_json,buyer_type_keywords_json,negative_keywords_json,
-                is_active,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,1,?,?)""",
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO discovery_products
+                   (product_code,category,exact_keywords_json,generic_keywords_json,
+                    application_keywords_json,buyer_type_keywords_json,negative_keywords_json,
+                    is_active,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,1,?,?)""",
+                pg="""INSERT INTO discovery_products
+                   (product_code,category,exact_keywords_json,generic_keywords_json,
+                    application_keywords_json,buyer_type_keywords_json,negative_keywords_json,
+                    is_active,created_at,updated_at)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,1,%s,%s)
+                   ON CONFLICT (product_code) DO NOTHING""",
+            ),
             (p["product_code"],p["category"],json.dumps(p["exact"],ensure_ascii=False),
              json.dumps(p["generic"],ensure_ascii=False),json.dumps(p["applications"],ensure_ascii=False),
              json.dumps(p["buyer_types"],ensure_ascii=False),json.dumps(p["negative"],ensure_ascii=False),now,now),
@@ -147,14 +157,24 @@ MVP_PRODUCTS = (
 
 def seed_mvp_products(conn, now: str) -> int:
     """Insert missing MVP product profiles and return the inserted row count."""
+    from database_access import sql_for
     inserted = 0
     for p in MVP_PRODUCTS:
         cur = conn.execute(
-            """INSERT OR IGNORE INTO discovery_products
-               (product_code,category,exact_keywords_json,generic_keywords_json,
-                application_keywords_json,buyer_type_keywords_json,negative_keywords_json,
-                is_active,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,1,?,?)""",
+            sql_for(
+                conn,
+                sqlite="""INSERT OR IGNORE INTO discovery_products
+                   (product_code,category,exact_keywords_json,generic_keywords_json,
+                    application_keywords_json,buyer_type_keywords_json,negative_keywords_json,
+                    is_active,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,1,?,?)""",
+                pg="""INSERT INTO discovery_products
+                   (product_code,category,exact_keywords_json,generic_keywords_json,
+                    application_keywords_json,buyer_type_keywords_json,negative_keywords_json,
+                    is_active,created_at,updated_at)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,1,%s,%s)
+                   ON CONFLICT (product_code) DO NOTHING""",
+            ),
             (
                 p["product_code"],
                 p["category"],

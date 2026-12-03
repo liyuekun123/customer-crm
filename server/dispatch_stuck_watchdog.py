@@ -50,7 +50,7 @@ def _candidate_rows(
            WHERE e.status='sending'
              AND e.sent_at IS NULL
              AND e.crm_event_id IS NULL
-             AND lower(trim(IFNULL(e.smtp_status,'')))<>'sent'
+             AND lower(trim(COALESCE(e.smtp_status,'')))<>'sent'
            ORDER BY e.updated_at,e.id"""
     ):
         item = dict(row)
@@ -74,7 +74,7 @@ def _candidate_rows(
            WHERE w.status='sending'
              AND w.executed_at IS NULL
              AND w.sent_event_id IS NULL
-             AND lower(trim(IFNULL(w.extension_status,'')))<>'sent'
+             AND lower(trim(COALESCE(w.extension_status,'')))<>'sent'
            ORDER BY w.updated_at,w.id"""
     ):
         item = dict(row)

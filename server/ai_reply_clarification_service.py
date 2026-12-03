@@ -27,11 +27,9 @@ def source_hash(inbound: dict) -> str:
     return hashlib.sha256("\u241f".join(fields).encode()).hexdigest()
 
 
-def latest(conn, inbound_id: str) -> dict | None:
-    row=conn.execute(
-        "SELECT * FROM ai_reply_clarifications WHERE inbound_id=? "
-        "ORDER BY round DESC LIMIT 1",(inbound_id,)
-    ).fetchone()
+def latest(conn, inbound_id: str,*,repository=None) -> dict | None:
+    from approval_evidence_repository import EvidenceRepository
+    row=(repository or EvidenceRepository(conn)).latest_clarification(inbound_id)
     if not row:return None
     data=dict(row)
     data["questions"]=json.loads(data.pop("questions_json"))
@@ -254,10 +252,10 @@ def answer(conn, question_id: str, answers: list[dict], *, actor="web") -> dict:
     return latest(conn,record["inbound_id"])
 
 
-def approval_errors(conn, row: dict) -> list[str]:
+def approval_errors(conn, row: dict,*,repository=None) -> list[str]:
     inbound_id=str(row.get("reply_to_inbound_id") or "").strip()
     if not inbound_id:return []
-    item=latest(conn,inbound_id)
+    item=latest(conn,inbound_id,repository=repository)
     if item and item["state"] in {"pending","answered","resuming","manual_review"}:
         # These are *material* blocking questions, not routine follow-up
         # suggestions. General business questions never create this state.

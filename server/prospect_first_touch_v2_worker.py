@@ -37,7 +37,7 @@ def quarantine_stale(conn, *, older_than_minutes: int = 20) -> dict:
     rows=conn.execute(
         """SELECT id FROM tasks WHERE task_type='first_touch'
              AND processing_state='prospect_draft_running'
-             AND status='open' AND COALESCE(note,'') NOT LIKE 'agent_source=prospect:%:initial' || char(10) || '%' AND updated_at<? LIMIT 15""",(cutoff,)).fetchall()
+             AND status='open' AND COALESCE(note,'') NOT LIKE ? AND updated_at<? LIMIT 15""",("agent_source=prospect:%:initial\n%",cutoff)).fetchall()
     for row in rows:
         conn.execute(
             """UPDATE tasks SET processing_state='needs_human',
@@ -79,7 +79,7 @@ def preview(conn, *, owner_user_id: str, limit: int = 3) -> dict:
              AND ct.task_type=? AND ct.customer_id=r.customer_id
              AND ct.status='done' AND ct.processing_state='contact_review'
              AND c.owner_user_id=? AND c.source_primary='Prospect Discovery'
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND NOT EXISTS(SELECT 1 FROM tasks t
                WHERE t.source_task_id=r.id AND t.task_type='first_touch'
                  AND NOT (t.status='open' AND t.processing_state='prospect_quota_wait'))
@@ -236,7 +236,7 @@ def run_batch(*, owner_user_id: str, limit: int = 1, copy_fn=None, mailbox_scope
                         raise ScopeRevoked('provider_sender_scope_changed')
                 current=dict(conn.execute('SELECT * FROM contacts WHERE id=?',
                                           (contact['id'],)).fetchone())
-                current_customer=conn.execute("SELECT * FROM customers WHERE id=? AND owner_user_id=? AND excluded=0 AND IFNULL(merged_into,'')=''",(item['customer_id'],owner_user_id)).fetchone()
+                current_customer=conn.execute("SELECT * FROM customers WHERE id=? AND owner_user_id=? AND excluded=0 AND COALESCE(merged_into,'')=''",(item['customer_id'],owner_user_id)).fetchone()
                 review=conn.execute("SELECT note FROM tasks WHERE id=? AND customer_id=? AND status='done'",(item['review_id'],item['customer_id'])).fetchone()
                 if not current_customer or not review:raise ValueError('owner_or_review_changed_during_provider')
                 if FT.communication(conn,item['customer_id']) or FT.outboxes(conn,item['customer_id']) or len(FT.tasks(conn,item['customer_id']))!=1 or not FT.CLS.automatic_outreach_guard(conn,item['customer_id'])['allowed']:raise ValueError('communication_or_initial_work_changed_during_provider')

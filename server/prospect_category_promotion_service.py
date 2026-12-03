@@ -51,14 +51,13 @@ def eligible_contact(contact: dict, domain: str) -> bool:
     return bool(contact.get("is_gateway") or PURPOSE.effective_prospect_role(contact) in VALID_ROLES)
 
 
-def evaluate(conn, candidate: dict, guard: dict, *, now: str) -> dict:
+def evaluate(conn, candidate: dict, guard: dict, *, now: str,repository=None) -> dict:
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     cid = candidate["id"]
     reasons: list[str] = []
-    shadow = PCFS.read_shadow(conn, cid)
-    accepted = [dict(row) for row in conn.execute(
-        "SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted'",
-        (cid,),
-    )]
+    shadow = PCFS.read_shadow(conn, cid,repository=repo)
+    accepted = [dict(row) for row in repo.rows("accepted",cid)]
     contacts = [row for row in accepted if eligible_contact(row, candidate.get("domain") or candidate.get("website"))]
     excluded = [row["id"] for row in accepted if row["id"] not in {c["id"] for c in contacts}]
     if CRS.active_company() != "LANJING":
@@ -82,10 +81,7 @@ def evaluate(conn, candidate: dict, guard: dict, *, now: str) -> dict:
         ):
             reasons.append("影子来源与当前官网不一致或证据边界无效")
         try:
-            recorded = conn.execute(
-                "SELECT reviewed_at FROM prospect_category_fit_shadow WHERE candidate_id=?",
-                (cid,),
-            ).fetchone()
+            recorded = repo.row("shadow_date",cid)
             stamp = datetime.datetime.fromisoformat(recorded["reviewed_at"])
             now_dt = datetime.datetime.fromisoformat(str(now)[:19])
             if stamp > now_dt + datetime.timedelta(minutes=10) or (now_dt - stamp).days > AUDIT_MAX_AGE_DAYS:
@@ -116,9 +112,7 @@ def evaluate(conn, candidate: dict, guard: dict, *, now: str) -> dict:
         reasons.append("审核状态不允许类别晋升")
     if not contacts:
         reasons.append("缺少独立 accepted 且域名一致的官网邮箱转介/业务联系人")
-    grade = conn.execute(
-        "SELECT grade FROM prospect_quality_scores WHERE candidate_id=?", (cid,),
-    ).fetchone()
+    grade = repo.row("quality_grade",cid)
     if not grade or grade["grade"] != "B":
         reasons.append("仅限当前经审核的 V3 B 级固定样本")
     # Review requests are immutable by hash: changes to evidence invalidate old confirmations.

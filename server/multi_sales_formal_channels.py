@@ -299,12 +299,14 @@ def disconnect_email_bridge(database,uid):
              OR approval_status='approved') LIMIT 1""",(e[0],)).fetchone()
         if jobs:
             raise HTTPException(409,"存在已批准或排程邮件，请先完成发送队列核查")
+        import database_access as DB_ACCESS
+        audit_order=DB_ACCESS.sql_for(conn,sqlite="ORDER BY created_at DESC,rowid DESC LIMIT 1",pg="ORDER BY created_at DESC NULLS LAST,id DESC LIMIT 1")
         if e[5]=="unconfigured" and not e[6]:
-            last=conn.execute("""SELECT event_type FROM crm_sales_onboarding_audit
+            last=conn.execute(f"""SELECT event_type FROM crm_sales_onboarding_audit
                 WHERE subject_user_id=? AND mailbox_account_id=?
                   AND event_type IN ('self_service_inbound_bridge_reconnect_requested',
                     'self_service_inbound_bridge_disconnected')
-                ORDER BY created_at DESC,rowid DESC LIMIT 1""",(uid,e[0])).fetchone()
+                {audit_order}""",(uid,e[0])).fetchone()
             if not last or last[0]!="self_service_inbound_bridge_reconnect_requested":
                 return {"ok":True,"changed":False,"inbound_ready":False,
                         "outbound_approved":False}
@@ -339,12 +341,14 @@ def request_email_reconnect(database,uid):
                  approval_status='approved') LIMIT 1""",(e[0],)).fetchone()
         if pending:
             raise HTTPException(409,"存在已批准或排程邮件，禁止重新配置")
-        last=conn.execute("""SELECT event_type FROM crm_sales_onboarding_audit
+        import database_access as DB_ACCESS
+        audit_order=DB_ACCESS.sql_for(conn,sqlite="ORDER BY created_at DESC,rowid DESC LIMIT 1",pg="ORDER BY created_at DESC NULLS LAST,id DESC LIMIT 1")
+        last=conn.execute(f"""SELECT event_type FROM crm_sales_onboarding_audit
             WHERE subject_user_id=? AND mailbox_account_id=?
               AND event_type IN ('self_service_inbound_bridge_disconnected',
                  'self_service_inbound_bridge_reconnect_requested',
                  'self_service_inbound_bridge_verified')
-            ORDER BY created_at DESC,rowid DESC LIMIT 1""",(uid,e[0])).fetchone()
+            {audit_order}""",(uid,e[0])).fetchone()
         if not last or last[0]=="self_service_inbound_bridge_verified":
             raise HTTPException(409,"当前邮箱没有可恢复的断开记录")
         if last[0]=="self_service_inbound_bridge_reconnect_requested":

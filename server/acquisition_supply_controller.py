@@ -86,14 +86,26 @@ def source_health(conn, snapshot: dict, *, as_of: datetime.datetime | None = Non
         )
     }
     attempts: dict[str, list[dict]] = {sid: [] for sid in registry}
+    import database_access as DB_ACCESS
     rows = conn.execute(
-        """SELECT id,status,started_at,completed_at,progress_json
-           FROM discovery_runs
-           WHERE status='completed' AND json_valid(progress_json)
-             AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL
-             AND COALESCE(completed_at,started_at)>=?
-             AND COALESCE(completed_at,started_at)<=?
-           ORDER BY COALESCE(completed_at,started_at) DESC,id DESC""",
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT id,status,started_at,completed_at,progress_json
+               FROM discovery_runs
+               WHERE status='completed' AND json_valid(progress_json)
+                 AND json_type(progress_json,'$.source_pilot_stats') IS NOT NULL
+                 AND COALESCE(completed_at,started_at)>=?
+                 AND COALESCE(completed_at,started_at)<=?
+               ORDER BY COALESCE(completed_at,started_at) DESC,id DESC""",
+            pg="""SELECT id,status,started_at,completed_at,progress_json
+               FROM discovery_runs
+               WHERE status='completed' AND pg_input_is_valid(progress_json,'jsonb')
+                 AND jsonb_typeof(progress_json::jsonb)='object'
+                 AND (progress_json::jsonb->'source_pilot_stats') IS NOT NULL
+                 AND COALESCE(completed_at,started_at)>=?
+                 AND COALESCE(completed_at,started_at)<=?
+               ORDER BY COALESCE(completed_at,started_at) DESC,id DESC""",
+        ),
         ((current_naive-datetime.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S"),
          current_naive.strftime("%Y-%m-%d %H:%M:%S"))
     ).fetchall()

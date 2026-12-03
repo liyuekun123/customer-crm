@@ -83,7 +83,8 @@ def qev_snapshot(conn,customer,contact):
     reason=verdict.get("reason") or "qev_uncertain"
     audit=None
     retryable=False
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_api_audit'").fetchone():
+    import database_access as DB_ACCESS
+    if DB_ACCESS.table_exists(conn, "crm_qev_api_audit"):
         policy=Q.attempt_policy(conn,addr,row)
         audit=policy['has_attempt'];retryable=policy['retryable']
     if state["status"]=="historical_reachable":reason="historical_reachability_requires_review"
@@ -153,6 +154,20 @@ def begin_immediate(conn,*,retries=1,sleep=time.sleep):
         except sqlite3.OperationalError as exc:
             if conn.in_transaction or i>=retries or not any(x in str(exc).lower() for x in ("database is locked","database table is locked","database is busy")):raise
             sleep(.25*(i+1))
+
+
+from contextlib import contextmanager
+
+@contextmanager
+def worker_write_transaction(conn):
+    """Original SQLite Worker write boundary; retry only the failed BEGIN."""
+    begin_immediate(conn)
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 def repeat_incidents(conn,*,root=None,now=None,threshold=6):
     """Recent genuine attempts, not nested log rows. One stable incident key."""

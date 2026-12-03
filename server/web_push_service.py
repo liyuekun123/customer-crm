@@ -247,7 +247,7 @@ def _active_sources(conn) -> dict[str, dict[str, Any]]:
            FROM tasks t
            LEFT JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open'
-             AND IFNULL(t.note,'') LIKE '【系统高风险异常待处理】%'
+             AND COALESCE(t.note,'') LIKE '【系统高风险异常待处理】%'
            ORDER BY t.updated_at,t.id"""
     ):
         d = dict(row)
@@ -391,10 +391,11 @@ def _queue_deliveries(conn) -> int:
                 continue
             did = _delivery_id(state["source_key"], int(state["activation_no"]), sub["id"])
             cur = conn.execute(
-                """INSERT OR IGNORE INTO web_push_deliveries
+                """INSERT INTO web_push_deliveries
                    (id,source_key,activation_no,subscription_id,status,attempts,
                     next_attempt_at,last_error,created_at,updated_at,sent_at)
-                   VALUES (?,?,?,?, 'pending',0,NULL,NULL,?,?,NULL)""",
+                   VALUES (?,?,?,?, 'pending',0,NULL,NULL,?,?,NULL)
+                   ON CONFLICT(id) DO NOTHING""",
                 (
                     did,
                     state["source_key"],
@@ -603,7 +604,7 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
                JOIN web_push_alert_state a ON a.source_key=d.source_key
               WHERE s.enabled=1
                 AND d.status IN ('pending','retry')
-                AND (? IS NULL OR d.source_key=?)
+                AND (CAST(? AS TEXT) IS NULL OR d.source_key=?)
                 AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?)
               ORDER BY a.priority ASC,d.created_at ASC
               LIMIT ?""",

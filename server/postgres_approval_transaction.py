@@ -1,0 +1,147 @@
+"""Isolated native PG human approval transaction.
+
+Only the private rehearsal pool and a trusted internal service actor may use
+this entry. No HTTP endpoint, employee SQL login, handoff, SMTP, retry or
+production database selector. All fixture evidence writers share a database
+fence. Historical signature rebinding and tracking repair share the same explicit
+human approval transaction and rollback boundary.
+"""
+from fastapi import HTTPException
+from approval_evidence_repository import EvidenceRepository
+from mailbox_identity_repository import IdentityRepository
+from types import SimpleNamespace
+import email_outbox_service as EOS
+import multi_sales_mailbox as MAIL
+import multi_sales_original_approval_m634 as REVIEW
+import multi_sales_personal_writer_m651 as WRITER
+import multi_sales_attachment_receipt_m643 as FILES
+import lanjing_held_review_policy as HELD
+import email_engagement_service as ENG
+import multi_sales_legacy_approval_restore as LEGACY
+from db import now_str
+
+_FIELDS=("email_id","mailbox_account_id","sales_owner_user_id","approved_by_user_id",
+         "approved_content_hash","approval_timestamp","manifest_json","manifest_hash")
+
+class Registry(IdentityRepository):
+    full_registry=True
+
+class Store(EvidenceRepository):
+    def __init__(self,conn):
+        super().__init__(conn,dialect="postgresql",transactional=True)
+        self.identity=Registry(conn,dialect="postgresql")
+
+    def mine(self,uid,eid):
+        row=self.outbox(eid)
+        if not row or row["sales_owner_user_id"]!=uid or not row["mailbox_account_id"]:
+            raise HTTPException(404,"本人邮件不存在")
+        data=dict(row)
+        user=self.identity.user(uid)
+        owner=self.identity.owner(data["customer_id"])
+        if not user or user[1] not in ("sales","admin") or user[2]!="active" or not owner or owner[0]!=uid:
+            raise HTTPException(403,"邮件负责人已变化")
+        try:
+            MAIL.bound_employee_identity_mailbox(self.conn,uid,data.get("mailbox_account_id"),repository=self.identity)
+        except MAIL.MailboxIdentityError as exc:
+            raise HTTPException(403,"邮箱身份不可用") from exc
+        return data
+
+    def has_handoff(self,eid):
+        return any(self.conn.execute("SELECT 1 FROM "+t+" WHERE email_id=%s",(eid,)).fetchone()
+                   for t in ("personal_email_handoff_intents","personal_email_immediate_intents"))
+
+    def receipt(self,eid):
+        return self.conn.execute("SELECT * FROM personal_email_attachment_receipts WHERE email_id=%s",(eid,)).fetchone()
+    def insert_receipt(self,values):
+        changed=self.conn.execute("SELECT freeze_approval_receipt(%s::uuid,%s,%s,%s,%s)",
+            (self.authorization,values[2],values[0],values[6],values[7])).fetchone()[0]
+        return SimpleNamespace(rowcount=int(changed))
+    def archive_receipt(self,values,stamp):
+        self.conn.execute("SELECT archive_approval_receipt(%s::uuid,%s,%s)",(self.authorization,values[2],values[0]))
+    def archived_receipt(self,eid,digest,stamp):
+        return self.conn.execute("""SELECT mailbox_account_id,sales_owner_user_id,approved_by_user_id,manifest_json,manifest_hash
+          FROM personal_email_attachment_receipt_history WHERE email_id=%s AND approved_content_hash=%s AND approval_timestamp=%s""",(eid,digest,stamp)).fetchone()
+    def remove_receipt(self,eid):
+        return int(self.conn.execute("SELECT remove_archived_approval_receipt(%s::uuid,%s,%s)",
+            (self.authorization,self.approval_actor,eid)).fetchone()[0])
+
+    def legacy_signature(self):
+        return self.conn.execute("SELECT signature_text,signature_html,show_logo FROM email_signature_settings WHERE company_id='LANJING'").fetchone()
+    def create_legacy_signature(self,account,payload,uid,stamp):
+        return int(self.conn.execute("SELECT initialize_approval_legacy_signature(%s::uuid,%s,%s,%s,%s,%s,%s,%s)",
+            (self.authorization,uid,self.approval_email_id,account,payload["text"],payload["html"],payload["show_logo"],stamp)).fetchone()[0])
+    def bind_legacy_signature(self,row,uid,old,after,digest,stamp):
+        return int(self.conn.execute("SELECT rebind_human_approval(%s::uuid,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (self.authorization,uid,row["id"],row["mailbox_account_id"],old,
+             after["sender_identity_hash"],after["signature_snapshot_hash"],digest,stamp)).fetchone()[0])
+
+    def rebind_tracking(self,row,old,new,uid):
+        if not self.conn.execute("SELECT rebind_approval_tracking(%s::uuid,%s,%s,%s,%s)",
+          (self.authorization,uid,row["id"],old,new)).fetchone()[0]:
+            raise ENG.EngagementError("Tracking schedule snapshot changed concurrently")
+
+
+def approve(pool,uid,eid,payload,*,authorization,knowledge,health_reader):
+    """Trusted authenticated actor, not a client-supplied approved_by field."""
+    WRITER._gate()
+    WRITER._hash(payload.expected_content_hash)
+    if payload.approved_by not in (None,uid):
+        raise HTTPException(409,"不能代其他员工审批")
+    with pool.transaction() as conn:
+        store=Store(conn)
+        row=store.mine(uid,eid)
+        if store.has_handoff(eid) or row["status"] not in ("draft","awaiting_approval") or row.get("approval_status")=="approved" or any(row.get(k) for k in (
+            "approved_at","approved_content_hash","review_held_at","sent_at","email_mcp_msgid","smtp_message_id","crm_event_id","scheduled_at","transport_job_account_id")):
+            raise HTTPException(409,"邮件不在首次本人审批状态")
+        digest=EOS.compute_content_hash(row)
+        if row.get("content_hash")!=digest or payload.expected_content_hash!=digest:
+            raise HTTPException(409,"邮件已变化，请刷新预览")
+        if not authorization or not conn.execute(
+            "SELECT bind_human_approval(%s::uuid,%s,%s,%s)",
+            (authorization,uid,eid,digest)).fetchone()[0]:
+            raise HTTPException(403,"缺少有效的本人审批授权")
+        store.authorization=authorization
+        store.approval_email_id=eid
+        store.approval_actor=uid
+        try:
+            rebound=LEGACY.bind_in_approval(conn,uid,row,digest,repository=store,health_reader=health_reader)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        if rebound:
+            row=rebound;digest=EOS.compute_content_hash(row)
+        ENG.repair_verified_schedule_edit(conn,row,uid,repository=store)
+        checks=REVIEW.inspect_row(conn,uid,row,digest,repository=store,
+            identity_repository=store.identity,knowledge=knowledge,health_reader=health_reader)
+        if not checks["business_checks_passed"] or checks["blocking_reasons"] or not checks["approval_enabled"]:
+            raise HTTPException(409,"；".join(checks["blocking_reasons"][:8]) or "本人审批尚未开放")
+        stamp=now_str()
+        if not conn.execute("SELECT apply_human_approval(%s::uuid,%s,%s,%s,%s,%s)",
+            (authorization,uid,eid,row["mailbox_account_id"],digest,stamp)).fetchone()[0]:
+            raise HTTPException(409,"邮件审批状态已被并发修改")
+        current=store.mine(uid,eid)
+        archived=FILES.archive_superseded_receipt(conn,current,uid,repository=store)
+        receipt=None
+        if FILES._attachments(current):
+            receipt=FILES.freeze_after_human_approval(conn,current,uid,repository=store)
+            FILES.verify_at_dispatch(conn,current,repository=store)
+        return {"ok":True,"email_id":eid,"approved_content_hash":digest,
+                "attachment_receipt":receipt,"previous_attachment_receipt_archived":archived,
+                "remote_queued":False,"email_sent":False}
+
+
+def change_review_hold(pool,uid,eid,*,held):
+    with pool.transaction() as conn:
+        store=Store(conn)
+        row=store.mine(uid,eid)
+        if row["status"] not in ("draft","awaiting_approval") or row.get("approval_status")=="approved" or store.has_handoff(eid):
+            raise HTTPException(409,"只有本人未批准的待审核邮件可以挂起或恢复")
+        old=row.get("review_held_at")
+        if bool(old)==held:
+            return {"ok":True,"changed":0,"item":row}
+        if not held and not HELD.manual_resume_allowed(conn,eid,repository=store):
+            raise HTTPException(409,"业务安全挂起不能直接恢复旧稿")
+        stamp=now_str()
+        if not conn.execute("SELECT change_approval_review_hold(%s,%s,%s,%s)",
+                            (uid,eid,held,stamp)).fetchone()[0]:
+            raise HTTPException(409,"邮件状态已改变或不能恢复")
+        return {"ok":True,"changed":1,"item":store.mine(uid,eid)}

@@ -28,6 +28,45 @@ def _row(conn, sql: str, args=()) -> dict[str, Any] | None:
     return dict(hit) if hit else None
 
 
+def outbox_recovery_rule(notice, load):
+    """Shared deterministic rule; load(channel, id, delivery) supplies evidence."""
+    kind=str(notice.get("kind") or "")
+    key=str(notice.get("dedupe_key") or "")
+    if kind=="stale_reply_draft":
+        match=re.match(r"^stale-reply-draft:(Email|WhatsApp):([^:]+):",key)
+        if match:
+            channel,oid=match.groups()
+            yes,no="stale_draft_cancelled","stale_draft_not_confirmed_cancelled"
+        elif key.startswith("wa-stale-cancel-failed:"):
+            channel,oid="WhatsApp",key.split(":",1)[1]
+            yes,no="wa_cancel_confirmed","wa_cancel_still_unconfirmed"
+        else:return None
+    elif kind=="whatsapp_cancel_failed" and key.startswith("wa-manual-cancel-failed:"):
+        channel,oid="WhatsApp",key.split(":",1)[1]
+        yes,no="wa_manual_cancel_confirmed","wa_manual_cancel_still_failed"
+    elif kind=="email_delivery":
+        channel,oid="Email",str(notice.get("outbox_id") or "")
+        yes,no="email_delivery_state_confirmed","email_delivery_issue_still_active"
+    else:return None
+    delivery=kind=="email_delivery"
+    row=load(channel,oid,delivery)
+    if delivery:
+        recovered=bool(row and int(row.get("needs_attention") or 0)==0
+            and str(row.get("delivery_status") or "") not in {"partial_smtp_refusal","partial_bounce","bounced"}
+            and str(row.get("status") or "") in {"sent","sent_archive_failed","cancelled"})
+    else:
+        recovered=bool(row and row.get("status")=="cancelled" and int(row.get("needs_attention") or 0)==0)
+    return {"notification_id":notice.get("id"),"kind":kind,"dedupe_key":key,
+            "should_resolve":recovered,"reason":yes if recovered else no,"evidence":row or {}}
+
+
+def _load_outbox_recovery(conn,channel,oid,delivery):
+    table="email_outbox" if channel=="Email" else "whatsapp_outbox"
+    fields="id,status,needs_attention,updated_at"
+    if delivery:fields+=",delivery_status,smtp_status,archive_status,crm_event_id,sent_at"
+    return _row(conn,f"SELECT {fields} FROM {table} WHERE id=?",(oid,))
+
+
 def _task_recovery_outbox(
     conn, bounce_id: str, fallback_contact_id: str | None,
 ) -> dict[str, Any] | None:
@@ -252,75 +291,11 @@ def evaluate_notification(conn, notice: dict[str, Any]) -> dict[str, Any]:
         return result
 
     if kind == "stale_reply_draft":
-        m = re.match(r"^stale-reply-draft:(Email|WhatsApp):([^:]+):", key)
-        if m:
-            channel, outbox_id = m.groups()
-            table = "email_outbox" if channel == "Email" else "whatsapp_outbox"
-            row = _row(
-                conn, f"SELECT id,status,needs_attention,updated_at FROM {table} WHERE id=?",
-                (outbox_id,),
-            )
-            resolved = bool(row and row.get("status") == "cancelled" and int(row.get("needs_attention") or 0) == 0)
-            result.update(
-                should_resolve=resolved,
-                reason="stale_draft_cancelled" if resolved else "stale_draft_not_confirmed_cancelled",
-                evidence=row or {},
-            )
-            return result
-        if key.startswith("wa-stale-cancel-failed:"):
-            outbox_id = key.split(":", 1)[1]
-            row = _row(
-                conn,
-                "SELECT id,status,needs_attention,updated_at FROM whatsapp_outbox WHERE id=?",
-                (outbox_id,),
-            )
-            resolved = bool(row and row.get("status") == "cancelled" and int(row.get("needs_attention") or 0) == 0)
-            result.update(
-                should_resolve=resolved,
-                reason="wa_cancel_confirmed" if resolved else "wa_cancel_still_unconfirmed",
-                evidence=row or {},
-            )
-            return result
-
-    if kind == "whatsapp_cancel_failed" and key.startswith("wa-manual-cancel-failed:"):
-        outbox_id = key.split(":", 1)[1]
-        row = _row(
-            conn,
-            "SELECT id,status,needs_attention,updated_at FROM whatsapp_outbox WHERE id=?",
-            (outbox_id,),
-        )
-        resolved = bool(row and row.get("status") == "cancelled" and int(row.get("needs_attention") or 0) == 0)
-        result.update(
-            should_resolve=resolved,
-            reason="wa_manual_cancel_confirmed" if resolved else "wa_manual_cancel_still_failed",
-            evidence=row or {},
-        )
-        return result
-
-    if kind == "email_delivery":
-        outbox_id = str(notice.get("outbox_id") or "")
-        row = _row(
-            conn,
-            """SELECT id,status,needs_attention,delivery_status,smtp_status,archive_status,
-                      crm_event_id,sent_at,updated_at
-               FROM email_outbox WHERE id=?""",
-            (outbox_id,),
-        )
-        unresolved_delivery = {
-            "partial_smtp_refusal", "partial_bounce", "bounced",
-        }
-        recovered = bool(
-            row
-            and int(row.get("needs_attention") or 0) == 0
-            and str(row.get("delivery_status") or "") not in unresolved_delivery
-            and str(row.get("status") or "") in {"sent", "sent_archive_failed", "cancelled"}
-        )
-        result.update(
-            should_resolve=recovered,
-            reason="email_delivery_state_confirmed" if recovered else "email_delivery_issue_still_active",
-            evidence=row or {},
-        )
-        return result
+        shared=outbox_recovery_rule(notice,lambda *args:_load_outbox_recovery(conn,*args))
+        if shared is not None:return shared
+    if kind in {"whatsapp_cancel_failed","email_delivery"}:
+        shared=outbox_recovery_rule(notice,lambda *args:_load_outbox_recovery(conn,*args))
+        if shared is not None:return shared
 
     # WhatsApp unmatched/ambiguous identity is not persisted as crm_notifications.
     # Its Attention Center visibility is derived directly from whatsapp_inbound

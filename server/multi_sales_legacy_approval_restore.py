@@ -23,7 +23,7 @@ ACCOUNT='mail_alex_lanjing'
 ADDRESS='alex@lanjingchemical.com'
 
 
-def _snapshot_payload(conn,uid,row):
+def _snapshot_payload(conn,uid,row,*,repository=None):
     if (uid!=OWNER or row.get('sales_owner_user_id')!=uid
             or row.get('mailbox_account_id')!=ACCOUNT
             or row.get('status') not in ('draft','awaiting_approval')
@@ -38,7 +38,7 @@ def _snapshot_payload(conn,uid,row):
         return None
     threaded=bool(row.get('in_reply_to')
         or row.get('references_json') not in (None,'','[]'))
-    if threaded and not SENT_PARENT.exact_parent(conn,row):
+    if threaded and not SENT_PARENT.exact_parent(conn,row,repository=repository):
         return None
     try:
         metadata=json.loads(row.get('ai_metadata_json') or '{}')
@@ -59,7 +59,7 @@ def _snapshot_payload(conn,uid,row):
     if EOS.compute_content_hash(generic)!=migration['approved_content_hash']:
         return None
     try:
-        account=MAIL.bound_employee_identity_mailbox(conn,uid,ACCOUNT)
+        account=MAIL.bound_employee_identity_mailbox(conn,uid,ACCOUNT,repository=repository.identity if repository else None)
     except MAIL.MailboxIdentityError:
         return None
     if (account['address_normalized']!=ADDRESS or
@@ -67,12 +67,17 @@ def _snapshot_payload(conn,uid,row):
             or not account['enabled']
             or account['verification_status']!='verified'):
         return None
-    signature=conn.execute('''SELECT signature_text,signature_html,show_logo
-       FROM email_account_signatures WHERE account_id=?''',(ACCOUNT,)).fetchone()
-    existing=signature is not None
-    if not signature:
+    if repository:
+        signature=repository.identity.signature(ACCOUNT)
+        existing=signature is not None
+        if not signature:signature=repository.legacy_signature()
+    else:
         signature=conn.execute('''SELECT signature_text,signature_html,show_logo
-           FROM email_signature_settings WHERE company_id='LANJING' ''').fetchone()
+           FROM email_account_signatures WHERE account_id=?''',(ACCOUNT,)).fetchone()
+        existing=signature is not None
+        if not signature:
+            signature=conn.execute('''SELECT signature_text,signature_html,show_logo
+               FROM email_signature_settings WHERE company_id='LANJING' ''').fetchone()
     if not signature:
         return None
     text=str(signature['signature_text'] or '').strip()
@@ -94,11 +99,11 @@ def _snapshot_payload(conn,uid,row):
             'sender_hash':MAIL.sender_snapshot_hash(account)}
 
 
-def eligible(conn:sqlite3.Connection,uid:str,row:dict,*,release=None)->bool:
+def eligible(conn:sqlite3.Connection,uid:str,row:dict,*,release=None,repository=None,health_reader=None)->bool:
     """Safe, read-only, message-specific UI projection; no side effects."""
     release=release if release is not None else RELEASE.inspect(
-        conn,uid,row.get('mailbox_account_id'))
-    return bool(_snapshot_payload(conn,uid,row)
+        conn,uid,row.get('mailbox_account_id'),repository=repository.identity if repository else None,health_reader=health_reader)
+    return bool(_snapshot_payload(conn,uid,row,repository=repository)
         and release['mailbox_identity_ready']
         and release['dispatch_adapter_ready']
         and release['release_flags']['approval']
@@ -109,37 +114,43 @@ def eligible(conn:sqlite3.Connection,uid:str,row:dict,*,release=None)->bool:
 
 
 def bind_in_approval(conn:sqlite3.Connection,uid:str,row:dict,
-                     expected_digest:str)->dict|None:
+                     expected_digest:str,*,repository=None,health_reader=None)->dict|None:
     """No return of a physically queued or human-approved draft."""
-    if not eligible(conn,uid,row) or expected_digest!=row['content_hash']:
+    if not eligible(conn,uid,row,repository=repository,health_reader=health_reader) or expected_digest!=row['content_hash']:
         return None
-    payload=_snapshot_payload(conn,uid,row)
+    payload=_snapshot_payload(conn,uid,row,repository=repository)
     if payload is None:
         return None
     stamp=now_str()
     if not payload['existing_signature']:
-        changed=conn.execute('''INSERT OR IGNORE INTO email_account_signatures
-            (account_id,signature_text,signature_html,show_logo,version,
-             updated_by_user_id,updated_at) VALUES (?,?,?,?,?,?,?)''',
-            (ACCOUNT,payload['text'],payload['html'],payload['show_logo'],1,
-             uid,stamp)).rowcount
+        if repository:
+            changed=repository.create_legacy_signature(ACCOUNT,payload,uid,stamp)
+        else:
+            changed=conn.execute('''INSERT OR IGNORE INTO email_account_signatures
+                (account_id,signature_text,signature_html,show_logo,version,
+                 updated_by_user_id,updated_at) VALUES (?,?,?,?,?,?,?)''',
+                (ACCOUNT,payload['text'],payload['html'],payload['show_logo'],1,
+                 uid,stamp)).rowcount
         if changed!=1:
             raise ValueError('Concurrent personal signature created; refresh')
-    actual=MAIL.signature_snapshot(conn,ACCOUNT)
+    actual=MAIL.signature_snapshot(conn,ACCOUNT,repository=repository.identity if repository else None)
     after={**row,'sender_identity_hash':payload['sender_hash'],
            'signature_snapshot_hash':actual['snapshot_hash']}
     digest=EOS.compute_content_hash(after)
-    updated=conn.execute('''UPDATE email_outbox
-        SET sender_identity_hash=?,signature_snapshot_hash=?,
-            content_hash=?,updated_at=?
-        WHERE id=? AND mailbox_account_id=? AND sales_owner_user_id=?
-          AND content_hash=? AND approval_status!='approved'
-          AND sender_identity_hash IS NULL AND signature_snapshot_hash IS NULL
-          AND approved_content_hash IS NULL AND approved_at IS NULL
-          AND scheduled_at IS NULL AND email_mcp_msgid IS NULL
-          AND smtp_message_id IS NULL AND sent_at IS NULL''',
-        (payload['sender_hash'],actual['snapshot_hash'],digest,stamp,
-         row['id'],ACCOUNT,uid,expected_digest)).rowcount
+    if repository:
+        updated=repository.bind_legacy_signature(row,uid,expected_digest,after,digest,stamp)
+    else:
+        updated=conn.execute('''UPDATE email_outbox
+            SET sender_identity_hash=?,signature_snapshot_hash=?,
+                content_hash=?,updated_at=?
+            WHERE id=? AND mailbox_account_id=? AND sales_owner_user_id=?
+              AND content_hash=? AND approval_status!='approved'
+              AND sender_identity_hash IS NULL AND signature_snapshot_hash IS NULL
+              AND approved_content_hash IS NULL AND approved_at IS NULL
+              AND scheduled_at IS NULL AND email_mcp_msgid IS NULL
+              AND smtp_message_id IS NULL AND sent_at IS NULL''',
+            (payload['sender_hash'],actual['snapshot_hash'],digest,stamp,
+             row['id'],ACCOUNT,uid,expected_digest)).rowcount
     if updated!=1:
         raise ValueError('Concurrent migrated draft changed; refresh')
     return {**after,'content_hash':digest}

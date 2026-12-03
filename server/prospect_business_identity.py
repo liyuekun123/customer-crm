@@ -110,10 +110,11 @@ def classify_pages(pages):
     }
 
 
-def customer_role(conn, customer_id, customer=None):
+def customer_role(conn, customer_id, customer=None,*,repository=None):
     """Conservatively interpret previously saved same-company evidence."""
+    read=repository.cursor if repository else conn.execute
     if customer is None:
-        cursor = conn.execute(
+        cursor = read(
             "SELECT * FROM customers WHERE id=?", (customer_id,)
         )
         row = cursor.fetchone() if cursor is not None else None
@@ -127,7 +128,7 @@ def customer_role(conn, customer_id, customer=None):
     own_text = " ".join(str(customer.get(k) or "") for k in (
         "name", "notes", "profile_md", "customer_type"
     ))
-    cursor = conn.execute(
+    cursor = read(
         """SELECT result_json FROM crm_intake_research_jobs
            WHERE customer_id=? AND status='done'
            ORDER BY updated_at DESC,id DESC LIMIT 1""",

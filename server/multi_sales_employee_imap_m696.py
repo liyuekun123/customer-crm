@@ -70,12 +70,14 @@ def check_owner(database:Path,user_id:str,account_id:str,port:int) -> dict:
         # Once explicitly disconnected, the service may not keep reading
         # merely because launchd restarted it. A fresh service install must
         # be the only path to a new startup.
-        last=conn.execute("""SELECT event_type FROM crm_sales_onboarding_audit
+        import database_access as DB_ACCESS
+        order_tail=DB_ACCESS.sql_for(conn,sqlite="ORDER BY created_at DESC,rowid DESC LIMIT 1",pg="ORDER BY created_at DESC NULLS LAST,id DESC LIMIT 1")
+        last=conn.execute(f"""SELECT event_type FROM crm_sales_onboarding_audit
             WHERE subject_user_id=? AND mailbox_account_id=?
               AND event_type IN ('self_service_inbound_bridge_verified',
                                  'self_service_inbound_bridge_disconnected',
                                  'self_service_inbound_bridge_reconnect_requested')
-            ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+            {order_tail}""",
             (user_id,account_id)).fetchone()
         if (last and last[0]=="self_service_inbound_bridge_disconnected"
                 and x["transport_status"]!="ready"):

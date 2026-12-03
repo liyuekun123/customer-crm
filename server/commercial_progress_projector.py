@@ -249,13 +249,13 @@ def _active(conn, cid: str) -> list[dict[str, Any]]:
 def _bound_opportunity(conn, event_id: str, cid: str) -> str | None:
     checks = [
         ("""SELECT t.opportunity_id FROM email_outbox e JOIN tasks t ON t.id=e.task_id
-            WHERE e.crm_event_id=? AND e.customer_id=? AND IFNULL(t.opportunity_id,'')<>''
+            WHERE e.crm_event_id=? AND e.customer_id=? AND COALESCE(t.opportunity_id,'')<>''
             ORDER BY e.updated_at DESC LIMIT 1""", (event_id, cid)),
         ("""SELECT opportunity_id FROM tasks
-            WHERE sent_event_id=? AND customer_id=? AND IFNULL(opportunity_id,'')<>''
+            WHERE sent_event_id=? AND customer_id=? AND COALESCE(opportunity_id,'')<>''
             ORDER BY updated_at DESC LIMIT 1""", (event_id, cid)),
         ("""SELECT t.opportunity_id FROM whatsapp_outbox w JOIN tasks t ON t.id=w.task_id
-            WHERE w.sent_event_id=? AND w.customer_id=? AND IFNULL(t.opportunity_id,'')<>''
+            WHERE w.sent_event_id=? AND w.customer_id=? AND COALESCE(t.opportunity_id,'')<>''
             ORDER BY w.updated_at DESC LIMIT 1""", (event_id, cid)),
     ]
     for sql, args in checks:
@@ -372,9 +372,9 @@ def project_event(conn, event_id: str, *, actor: str = "commercial_projector") -
         if not old and event.get("occurred_at_bj"):
             old = conn.execute(
                 """SELECT * FROM quotes
-                   WHERE customer_id=? AND IFNULL(event_id,'')=''
+                   WHERE customer_id=? AND COALESCE(event_id,'')=''
                      AND product_code=? AND ABS(COALESCE(price,0)-?)<0.000001
-                     AND substr(IFNULL(created_at,''),1,10)=substr(?,1,10)
+                     AND substr(COALESCE(created_at,''),1,10)=substr(?,1,10)
                    ORDER BY id LIMIT 1""",
                 (cid, quote["product_code"], quote["price"], event["occurred_at_bj"]),
             ).fetchone()
@@ -507,7 +507,7 @@ def _sent_binding(conn, task: dict) -> dict | None:
     email = conn.execute(
         """SELECT id,crm_event_id,sent_at FROM email_outbox
            WHERE task_id=? AND status IN ('sent','sent_archive_failed')
-             AND IFNULL(crm_event_id,'')<>''
+             AND COALESCE(crm_event_id,'')<>''
            ORDER BY sent_at DESC,updated_at DESC LIMIT 1""",
         (task["id"],),
     ).fetchone()
@@ -519,7 +519,7 @@ def _sent_binding(conn, task: dict) -> dict | None:
 
     wa = conn.execute(
         """SELECT id,sent_event_id,executed_at,send_at_beijing FROM whatsapp_outbox
-           WHERE task_id=? AND status='sent' AND IFNULL(sent_event_id,'')<>''
+           WHERE task_id=? AND status='sent' AND COALESCE(sent_event_id,'')<>''
            ORDER BY COALESCE(executed_at,send_at_beijing) DESC,updated_at DESC LIMIT 1""",
         (task["id"],),
     ).fetchone()
@@ -623,7 +623,7 @@ def run_once(conn=None, *, limit: int = 500, actor: str = "commercial_projector"
     try:
         for row in conn.execute(
             """SELECT id FROM customers
-               WHERE status='样品/报价中' AND excluded=0 AND IFNULL(merged_into,'')=''
+               WHERE status='样品/报价中' AND excluded=0 AND COALESCE(merged_into,'')=''
                ORDER BY updated_at DESC LIMIT ?""", (cap,)):
             result["customers_checked"] += 1
             try:
@@ -637,18 +637,26 @@ def run_once(conn=None, *, limit: int = 500, actor: str = "commercial_projector"
         # Recheck old no-evidence scans only if they resemble a unit quote.
         # This recovers v2 table offers and v3 quantity-qualified offers
         # without continuously scanning ordinary correspondence.
-        events = conn.execute(
-            """SELECT e.id FROM events e
-               LEFT JOIN commercial_projection_facts f
-                 ON f.source_kind='event_scan' AND f.source_id=e.id AND f.fact_key=?
-               WHERE e.direction='out' AND (
-                   f.id IS NULL OR (
-                        f.status='no_evidence'
+        import database_access as DB_ACCESS
+        recheck_pred = DB_ACCESS.sql_for(
+            conn,
+            sqlite="""f.status='no_evidence'
                         AND COALESCE(json_extract(f.payload_json,'$.parser_version'),'')<>?
                         AND instr(COALESCE(e.body,''),'/')>0
                         AND (instr(upper(COALESCE(e.body,'')),'USD')>0
-                             OR instr(COALESCE(e.body,''),char(36))>0)
-                   )
+                             OR instr(COALESCE(e.body,''),char(36))>0)""",
+            pg="""f.status='no_evidence'
+                        AND COALESCE(CASE WHEN pg_input_is_valid(f.payload_json,'jsonb') THEN f.payload_json::jsonb->>'parser_version' ELSE NULL END,'')<>?
+                        AND strpos(COALESCE(e.body,''),'/')>0
+                        AND (strpos(upper(COALESCE(e.body,'')),'USD')>0
+                             OR strpos(COALESCE(e.body,''),chr(36))>0)""",
+        )
+        events = conn.execute(
+            f"""SELECT e.id FROM events e
+               LEFT JOIN commercial_projection_facts f
+                 ON f.source_kind='event_scan' AND f.source_id=e.id AND f.fact_key=?
+               WHERE e.direction='out' AND (
+                   f.id IS NULL OR ({recheck_pred})
                )
                ORDER BY COALESCE(e.occurred_at_bj,e.created_at),e.id LIMIT ?""",
             (VERSION, QUOTE_PARSER_VERSION, cap),

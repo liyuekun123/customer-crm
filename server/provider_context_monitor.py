@@ -110,22 +110,15 @@ def measure(task_name,context,manifests,*,actual_input_bytes,
     return report
 
 
-def aggregate(conn,*,since,limit=12):
-    exists=conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='provider_prompt_context_audit'").fetchone()
+def aggregate(conn,*,since,limit=12,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    exists=repo.available("provider_prompt_context_audit")
     if not exists:
         return {"monitored_calls":0,"task_summaries":[],
                 "warning_counts":{},"recent_warnings":[],
                 "status":"awaiting_first_monitored_provider_call"}
-    rows=[dict(x) for x in conn.execute(
-        """SELECT p.id,p.task_name,p.started_at,p.status,
-                  m.input_bytes,m.skill_bytes,m.context_bytes,
-                  m.context_metrics_json
-             FROM provider_call_audit p
-             JOIN provider_prompt_context_audit m ON m.audit_id=p.id
-            WHERE p.started_at>=? ORDER BY p.started_at DESC LIMIT 1200""",
-        (since,))]
+    rows=[dict(x) for x in repo.context_rows(since)]
     by_task={}
     warn={}
     samples=[]

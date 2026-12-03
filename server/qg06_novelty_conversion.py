@@ -51,14 +51,27 @@ def recent_executed(conn, *, country, product_codes, as_of=None):
     seen={}
     stats={"checked_runs":0,"executed_queries":0,"same_scope_runs":0,
            "duplicates":0,"results":0,"new_candidates":0}
+    import database_access as DB_ACCESS
     for r in conn.execute(
-        """SELECT id,status,started_at,product_scope,country_scope,
-                  queries_json,progress_json,funnel_stats_json,found_companies,
-                  new_candidates FROM discovery_runs
-           WHERE created_by IN ('daily_acquisition','lookalike_pilot') AND status='completed'
-             AND started_at>=? AND started_at<=?
-             AND EXISTS(SELECT 1 FROM json_each(country_scope) WHERE lower(trim(value))=lower(trim(?)))
-           ORDER BY started_at DESC,id DESC LIMIT ?""",
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT id,status,started_at,product_scope,country_scope,
+                      queries_json,progress_json,funnel_stats_json,found_companies,
+                      new_candidates FROM discovery_runs
+               WHERE created_by IN ('daily_acquisition','lookalike_pilot') AND status='completed'
+                 AND started_at>=? AND started_at<=?
+                 AND EXISTS(SELECT 1 FROM json_each(country_scope) WHERE lower(trim(value))=lower(trim(?)))
+               ORDER BY started_at DESC,id DESC LIMIT ?""",
+            pg="""SELECT id,status,started_at,product_scope,country_scope,
+                      queries_json,progress_json,funnel_stats_json,found_companies,
+                      new_candidates FROM discovery_runs
+               WHERE created_by IN ('daily_acquisition','lookalike_pilot') AND status='completed'
+                 AND started_at>=? AND started_at<=?
+                 AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(
+                     CASE WHEN pg_input_is_valid(country_scope,'jsonb') AND jsonb_typeof(country_scope::jsonb)='array'
+                          THEN country_scope::jsonb ELSE '[]'::jsonb END) AS v WHERE lower(trim(v))=lower(trim(?)))
+               ORDER BY started_at DESC,id DESC LIMIT ?""",
+        ),
         (since,now.strftime("%Y-%m-%d %H:%M:%S"),country,MAX_HISTORY_RUNS),
     ):
         stats["checked_runs"]+=1

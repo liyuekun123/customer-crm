@@ -79,10 +79,10 @@ def fixtures(s):
         s.execute("UPDATE whatsapp_outbox SET sales_owner_user_id=? WHERE id=?",(owner,ident))
     s.commit()
 
-def setup(admin,s):
+def setup(admin,s,*,source_path=None):
     from psycopg import sql
     from psycopg.types.json import Jsonb
-    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True)
+    report=verify_shape(admin,extended=True,schema=SCHEMA,keep=True,source_path=source_path)
     passwords={r:secrets.token_urlsafe(32) for r in ROLES}
     with admin.transaction():
         admin.execute("SET LOCAL search_path TO p3_budget,pg_catalog")
@@ -172,10 +172,191 @@ def change(s,config,mode,caps):
         actual=PostgresApprovalRepository(p).update_config("fixture-admin",mode,caps,stamp=last)
         assert actual==expected,(actual,expected)
 
-def run(root,admin,s,bin_dir):
-    report,passwords=setup(admin,s);authenticate(root,bin_dir)
+def run(root,admin,s,bin_dir,*,source_path=None):
+    report,passwords=setup(admin,s,source_path=source_path);authenticate(root,bin_dir)
     with RuntimePool(root,WORKER,passwords[WORKER],max_size=4,max_waiting=16) as pool, RuntimePool(root,ADMIN,passwords[ADMIN],max_size=2) as config:
+        # Exercise the connection/lock contract only using the existing
+        # internal test role. No Provider access or new grants.
+        worker_session_checks=0
+        with pool.procurement_worker_session() as lease:
+            assert lease is not None;worker_session_checks+=1
+            with lease.transaction() as p:
+                pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+                assert p.execute("SHOW transaction_isolation").fetchone()[0]=="read committed";worker_session_checks+=1
+                try:
+                    with lease.transaction():pass
+                except RuntimeError:worker_session_checks+=1
+                else:raise AssertionError("Nested worker transaction accepted")
+            assert admin.execute("SELECT state FROM pg_stat_activity WHERE pid=%s",(pid,)).fetchone()[0]=="idle";worker_session_checks+=1
+            with pool.procurement_worker_session() as other:
+                assert other is None;worker_session_checks+=1
+            with lease.transaction(read_only=True) as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;worker_session_checks+=1
+                assert p.execute("SHOW transaction_read_only").fetchone()[0]=="on";worker_session_checks+=1
+                assert p.execute("SHOW transaction_isolation").fetchone()[0]=="repeatable read";worker_session_checks+=1
+            try:
+                with lease.transaction():raise ValueError("fixture rollback")
+            except ValueError:worker_session_checks+=1
+            with pool.procurement_worker_session() as other:
+                assert other is None;worker_session_checks+=1
+        try:
+            with lease.transaction():pass
+        except RuntimeError:worker_session_checks+=1
+        else:raise AssertionError("Released worker session reused")
+        try:
+            with pool.procurement_worker_session() as other:
+                assert other is not None;worker_session_checks+=1
+                raise ValueError("fixture exit")
+        except ValueError:pass
+        with pool.procurement_worker_session() as other:
+            assert other is not None;worker_session_checks+=1
+        from postgres_runtime_pool import PROCUREMENT_WORKER_LOCK
+        assert admin.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",(PROCUREMENT_WORKER_LOCK,)).fetchone()[0]==0;worker_session_checks+=1
+        import psycopg
+        with pool.procurement_worker_session() as lost:
+            assert lost is not None
+            with lost.transaction() as p:
+                lost_pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+            assert admin.execute("SELECT pg_terminate_backend(%s,5000)",(lost_pid,)).fetchone()[0]
+            # Connection loss in a transaction gap must never borrow a
+            # replacement connection for this same logical Worker run.
+            try:
+                with lost.transaction():raise AssertionError("Lost session executed work")
+            except psycopg.OperationalError:worker_session_checks+=1
+            else:raise AssertionError("Lost session accepted a transaction")
+            try:
+                with lost.transaction():raise AssertionError("Lost session executed work again")
+            except RuntimeError:worker_session_checks+=1
+            else:raise AssertionError("Lost session was reused")
+        with pool.procurement_worker_session() as next_run:
+            assert next_run is not None
+            with next_run.transaction() as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]!=lost_pid
+            worker_session_checks+=1
+        # The general multi-transaction lease shares the procurement
+        # transaction contract, without introducing a session-wide lock.
+        from postgres_runtime_pool import OutcomeUnknown
+        from qev_repository import QEVRepository,QEV_ADMISSION_LOCK
+        generic_session_checks=0
+        with pool.worker_session() as lease:
+            with lease.transaction() as p:
+                pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+                assert p.execute("SHOW transaction_isolation").fetchone()[0]=="read committed";generic_session_checks+=1
+                QEVRepository(p,dialect="postgresql").admission_lock()
+                with pool.worker_session() as other:
+                    with other.transaction() as q:
+                        assert q.execute("SELECT pg_backend_pid()").fetchone()[0]!=pid;generic_session_checks+=1
+                        assert not q.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];generic_session_checks+=1
+                try:
+                    with lease.transaction():pass
+                except RuntimeError:generic_session_checks+=1
+                else:raise AssertionError("Nested generic worker transaction accepted")
+            assert admin.execute("SELECT state FROM pg_stat_activity WHERE pid=%s",(pid,)).fetchone()[0]=="idle";generic_session_checks+=1
+            with pool.worker_session() as other:
+                with other.transaction() as q:
+                    assert q.execute("SELECT pg_try_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,)).fetchone()[0];generic_session_checks+=1
+            with lease.transaction(read_only=True) as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;generic_session_checks+=1
+                assert tuple(p.execute("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')").fetchone())==("repeatable read","on");generic_session_checks+=1
+            try:
+                with lease.transaction():raise ValueError("fixture rollback")
+            except ValueError:generic_session_checks+=1
+            with lease.transaction() as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;generic_session_checks+=1
+            # Terminate before commit to trigger the existing unknown-commit
+            # classifier; the lease cannot continue on any backend.
+            try:
+                with lease.transaction() as p:
+                    assert admin.execute("SELECT pg_terminate_backend(%s,5000)",(pid,)).fetchone()[0]
+            except OutcomeUnknown:generic_session_checks+=1
+            else:raise AssertionError("Lost commit did not fail closed")
+            try:
+                with lease.transaction():pass
+            except RuntimeError:generic_session_checks+=1
+            else:raise AssertionError("Invalid worker lease reused")
+        try:
+            with lease.transaction():pass
+        except RuntimeError:generic_session_checks+=1
+        else:raise AssertionError("Released worker lease reused")
+        with pool.worker_session() as lease:
+            with lease.transaction() as p:
+                assert p.execute("SELECT pg_backend_pid()").fetchone()[0]!=pid;generic_session_checks+=1
+        print(json.dumps({"generic_worker_session_checks":generic_session_checks}),flush=True)
+        from postgres_runtime_pool import PROCUREMENT_BUDGET_LOCK
+        budget_lock_checks=0
+        with pool.worker_session() as lease:
+            with lease.transaction(read_only=True) as p:
+                assert not PostgresApprovalRepository(p).configured();budget_lock_checks+=1
+            with C.procurement_lock(p,"u1",session=lease) as acquired:
+                assert acquired;budget_lock_checks+=1
+                assert admin.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0]==0;budget_lock_checks+=1
+            try:
+                with C.procurement_lock(p,"u1"):pass
+            except RuntimeError:budget_lock_checks+=1
+            else:raise AssertionError("PG budget lock silently fell back")
+        # Toggle only the synthetic config fixture; restore before parity.
+        with admin.transaction():
+            admin.execute("UPDATE p3_budget.approval_runtime_config SET configured=true WHERE id=1")
+        try:
+            with pool.worker_session() as lease, pool.worker_session() as competitor:
+                with lease.transaction() as p:
+                    pid=p.execute("SELECT pg_backend_pid()").fetchone()[0]
+                with competitor.transaction() as q:pass
+                with C.procurement_lock(p,"u1",session=lease) as acquired:
+                    assert acquired;budget_lock_checks+=1
+                    with C.procurement_lock(q,"u2",session=competitor) as other:
+                        assert not other;budget_lock_checks+=1
+                    with lease.transaction(read_only=True) as same:
+                        assert same.execute("SELECT pg_backend_pid()").fetchone()[0]==pid;budget_lock_checks+=1
+                    try:
+                        with C.procurement_lock(p,"u1",session=lease):pass
+                    except RuntimeError:budget_lock_checks+=1
+                    else:raise AssertionError("Nested budget lock accepted")
+                    try:
+                        with C.procurement_lock(q,"u1",session=lease):pass
+                    except RuntimeError:budget_lock_checks+=1
+                    else:raise AssertionError("Wrong connection accepted")
+                with C.procurement_lock(q,"u2",session=competitor) as acquired:
+                    assert acquired;budget_lock_checks+=1
+                    try:
+                        with competitor.transaction():raise ValueError("fixture rollback")
+                    except ValueError:pass
+                    with C.procurement_lock(p,"u1",session=lease) as other:
+                        assert not other;budget_lock_checks+=1
+                try:
+                    with C.procurement_lock(p,"u1",session=lease) as acquired:
+                        assert acquired
+                        raise ValueError("fixture exit")
+                except ValueError:budget_lock_checks+=1
+                with C.procurement_lock(q,"u2",session=competitor) as acquired:
+                    assert acquired;budget_lock_checks+=1
+            assert admin.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=%s",(PROCUREMENT_BUDGET_LOCK,)).fetchone()[0]==0;budget_lock_checks+=1
+        finally:
+            with admin.transaction():
+                admin.execute("UPDATE p3_budget.approval_runtime_config SET configured=false WHERE id=1")
+        print(json.dumps({"procurement_shared_budget_lock_checks":budget_lock_checks}),flush=True)
+        import lanjing_procurement_contact_research_service as RESEARCH
+        import prospect_research_continuity as CONT
+        procurement_config_checks=0
+        prospect_config_checks=0
+        from postgres_worker_preflight import missing_prerequisites
+        with pool.transaction(read_only=True) as p:
+            missing=missing_prerequisites(p,"procurement")
+            assert not any(x[0]=="approval_runtime_config" for x in missing)
+            assert ("provider_call_audit","SELECT","task_name") in missing
+            assert ("crm_procurement_research","UPDATE","status") in missing
+            print(json.dumps({"procurement_worker_missing_prerequisites":missing}),flush=True)
+        with pool.transaction() as p:
+            try:missing_prerequisites(p,"procurement")
+            except RuntimeError:pass
+            else:raise AssertionError("Read-write preflight accepted")
+        with pool.transaction(read_only=True) as p:
+            assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
+            procurement_config_checks+=1
+            assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
+            prospect_config_checks+=1
         comparisons=parity(s,pool)
+        selection_capacity_checks=0
         with RuntimePool(root,WORKER,passwords[WORKER],max_size=1) as one:
             with one.transaction() as p:
                 repo=PostgresApprovalRepository(p)
@@ -194,8 +375,41 @@ def run(root,admin,s,bin_dir):
             modes={"email":em,"whatsapp":wa,"procurement_daily":"per_account","prospect_daily":"company"}
             change(s,config,modes,CAPS)
             comparisons+=parity(s,pool)
+            with pool.transaction(read_only=True) as p:
+                assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
+                procurement_config_checks+=1
+                assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
+                prospect_config_checks+=1
+                owners=["u2","u1","missing-owner"]
+                store=PostgresApprovalRepository(p)
+                assert RESEARCH._selection_capacity_owners(p,owners,post_enabled=True,repository=store)==RESEARCH._selection_capacity_owners(s,owners,post_enabled=True);selection_capacity_checks+=1
+                assert RESEARCH._selection_capacity_owners(p,owners,post_enabled=False,repository=store)==[];selection_capacity_checks+=1
         change(s,config,"company",{**CAPS,"email":0})
         comparisons+=parity(s,pool)
+        with pool.transaction(read_only=True) as p:
+            assert RESEARCH._procurement_budget_config(p,store=PostgresApprovalRepository(p))==RESEARCH._procurement_budget_config(s)
+            procurement_config_checks+=1
+            assert CONT._budget_config(p,store=PostgresApprovalRepository(p))==CONT._budget_config(s)
+            prospect_config_checks+=1
+            assert RESEARCH._selection_capacity_owners(p,["u1","u2"],post_enabled=True,repository=PostgresApprovalRepository(p))==[];selection_capacity_checks+=1
+        print(json.dumps({"selection_capacity_checks":selection_capacity_checks}),flush=True)
+        with pool.transaction() as p:
+            r=PostgresApprovalRepository(p)
+            try:RESEARCH._procurement_budget_config(p,store=r)
+            except RuntimeError:procurement_config_checks+=1
+            else:raise AssertionError("Unlocked configuration read")
+            r.lock()
+            assert RESEARCH._procurement_budget_config(p,store=r)==RESEARCH._procurement_budget_config(s)
+            procurement_config_checks+=1
+        # The existing approval role is deliberately not authorized to read
+        # Provider audit rows. Do not extend its grants for this rehearsal.
+        from provider_audit_repository import ProviderAuditRepository
+        import psycopg
+        try:
+            with pool.transaction(read_only=True) as p:
+                RESEARCH._provider_research_budget(p,STAMP,repository=ProviderAuditRepository(p,dialect="postgresql"))
+        except psycopg.errors.InsufficientPrivilege:procurement_config_checks+=1
+        else:raise AssertionError("Provider audit permissions unexpectedly expanded")
         change(s,config,"per_account",{**CAPS,"email":30,"whatsapp":30})
         for stmt,cid,eid,channel in ((D.FOLLOWUP,"a","fixture-followup","email"),(D.REPLY,"a","fixture-reply","email"),(D.WHATSAPP,"b","fixture-wa","whatsapp")):
             fields=row_fields(stmt,eid,cid)
@@ -295,17 +509,18 @@ def run(root,admin,s,bin_dir):
         except ValueError:pass
         with config.transaction(read_only=True) as p:assert PostgresApprovalRepository(p).config()==before
         print(json.dumps(dict(mapped_tables=report["ordinary_tables"],full_response_comparisons=comparisons,
+            procurement_config_checks=procurement_config_checks,prospect_config_checks=prospect_config_checks,worker_session_checks=worker_session_checks,
             draft_insert_contracts=3,hold_cas_cases=4,concurrent_attempts=24,admitted=5,cap_rejections=19,
             personal_attempts=24,personal_admitted=expected,personal_final_each=cap,draft_rollback=True,
             config_lock_serialized=True,config_history_rollback=True,permissions_denied=denials,resume_fail_closed=True,stale_transaction_lock_refused=True,production_rows=0)),flush=True)
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--bin",type=Path,required=True);ap.add_argument("--schema-source",type=Path);a=ap.parse_args()
     if not __debug__:ap.error("assertions required")
     with cluster(a.bin) as root,closing(PG.connect(root)) as admin:
         with tempfile.TemporaryDirectory(prefix="budget-fixture-",dir=root) as tmp,patch.dict(os.environ,{"CRM_NATIVE_EMPLOYEE_ROUTING":"0","CRM_ACTIVE_COMPANY":"FIXTURE","CRM_DB":str(Path(tmp)/"db.sqlite")}):
             with closing(db.get_conn(str(Path(tmp)/"db.sqlite"))) as s:
                 db.init_db(s);fixtures(s)
-                run(root,admin,s,a.bin)
+                run(root,admin,s,a.bin,source_path=a.schema_source)
 
 if __name__=="__main__":main()

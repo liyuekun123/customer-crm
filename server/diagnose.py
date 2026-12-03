@@ -38,11 +38,11 @@ hdr("1. 客户表字段填充率（分母 %d）" % TOT)
 for f in ("norm_name", "domain", "aliases", "country", "region", "customer_type",
           "size_match", "priority", "score", "status", "source_primary", "sources",
           "notes", "profile_md", "first_touch_at", "last_touch_at"):
-    n = one("SELECT COUNT(*) FROM customers WHERE excluded=0 AND IFNULL(%s,'')<>''" % f)
+    n = one("SELECT COUNT(*) FROM customers WHERE excluded=0 AND COALESCE(%s,'')<>''" % f)
     print("  %-16s %4d/%d   缺 %d" % (f, n, TOT, TOT - n))
 
 hdr("2. status 是否符合 SOP §10 受控词表")
-st = q("SELECT IFNULL(status,'') s, COUNT(*) n FROM customers WHERE excluded=0 GROUP BY s")
+st = q("SELECT COALESCE(status,'') s, COUNT(*) n FROM customers WHERE excluded=0 GROUP BY s")
 ok = sum(r["n"] for r in st if r["s"] in SOP_STATUS)
 emp = sum(r["n"] for r in st if r["s"] == "")
 bad = sum(r["n"] for r in st if r["s"] and r["s"] not in SOP_STATUS)
@@ -53,19 +53,19 @@ for r in [r for r in st if r["s"] and r["s"] not in SOP_STATUS][:6]:
 
 hdr("3. 联系人可发送性（分母 %d）" % CN)
 for f in ("email", "whatsapp", "phone", "email_status", "verified_at", "role_class", "level"):
-    n = one("SELECT COUNT(*) FROM contacts WHERE IFNULL(%s,'')<>''" % f)
+    n = one("SELECT COUNT(*) FROM contacts WHERE COALESCE(%s,'')<>''" % f)
     print("  %-16s %4d/%d" % (f, n, CN))
 print("  is_primary=1        ", one("SELECT COUNT(*) FROM contacts WHERE is_primary=1"))
 print("  is_do_not_send=1    ", one("SELECT COUNT(*) FROM contacts WHERE is_do_not_send=1"))
 print("  客户无任何联系人    ", one("SELECT COUNT(*) FROM customers c WHERE c.excluded=0 AND NOT EXISTS (SELECT 1 FROM contacts k WHERE k.customer_id=c.id)"))
-print("  客户无任何邮箱      ", one("SELECT COUNT(*) FROM customers c WHERE c.excluded=0 AND NOT EXISTS (SELECT 1 FROM contacts k WHERE k.customer_id=c.id AND IFNULL(k.email,'')<>'')"))
+print("  客户无任何邮箱      ", one("SELECT COUNT(*) FROM customers c WHERE c.excluded=0 AND NOT EXISTS (SELECT 1 FROM contacts k WHERE k.customer_id=c.id AND COALESCE(k.email,'')<>'')"))
 
 hdr("4. 事件质量（分母 %d）" % TE)
 for label, cond in [("contact_id 为空", "contact_id IS NULL"),
-                    ("occurred_at_local 空", "IFNULL(occurred_at_local,'')=''"),
-                    ("tz 空", "IFNULL(tz,'')=''"),
-                    ("attachments 有值", "IFNULL(attachments,'')<>''"),
-                    ("related_products 有值", "IFNULL(related_products,'')<>''")]:
+                    ("occurred_at_local 空", "COALESCE(occurred_at_local,'')=''"),
+                    ("tz 空", "COALESCE(tz,'')=''"),
+                    ("attachments 有值", "COALESCE(attachments,'')<>''"),
+                    ("related_products 有值", "COALESCE(related_products,'')<>''")]:
     print("  %-24s %4d" % (label, one("SELECT COUNT(*) FROM events WHERE " + cond)))
 print("  渠道/方向分布：")
 for r in q("SELECT channel, direction, COUNT(*) n FROM events GROUP BY channel, direction ORDER BY n DESC"):
@@ -75,9 +75,9 @@ hdr("5. 待办闭环")
 d = datetime.date.today().isoformat()
 print("  open %d · done %d" % (one("SELECT COUNT(*) FROM tasks WHERE status='open'"),
                                one("SELECT COUNT(*) FROM tasks WHERE status='done'")))
-print("  open 无 due_date:", one("SELECT COUNT(*) FROM tasks WHERE status='open' AND IFNULL(due_date,'')=''"))
-print("  open 已逾期(<=%s): %d" % (d, one("SELECT COUNT(*) FROM tasks WHERE status='open' AND IFNULL(due_date,'')<>'' AND due_date<=?", (d + " 23:59",))))
-print("  action 长度>60（更像描述而非动作）:", one("SELECT COUNT(*) FROM tasks WHERE status='open' AND LENGTH(IFNULL(action,''))>60"))
+print("  open 无 due_date:", one("SELECT COUNT(*) FROM tasks WHERE status='open' AND COALESCE(due_date,'')=''"))
+print("  open 已逾期(<=%s): %d" % (d, one("SELECT COUNT(*) FROM tasks WHERE status='open' AND COALESCE(due_date,'')<>'' AND due_date<=?", (d + " 23:59",))))
+print("  action 长度>60（更像描述而非动作）:", one("SELECT COUNT(*) FROM tasks WHERE status='open' AND LENGTH(COALESCE(action,''))>60"))
 
 hdr("6. 结构化表是否在用")
 for t in ("quotes", "products", "imports"):

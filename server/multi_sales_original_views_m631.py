@@ -51,7 +51,7 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
          c.excluded AS customer_excluded,c.merged_into AS customer_merged_into,
          ct.name AS contact_name,ct.email AS contact_email,
          ct.is_do_not_send AS contact_do_not_send,
-         """+DB_ACCESS.LATEST_APPROVAL_ANALYSIS_SQL+""",
+         """+DB_ACCESS.latest_approval_analysis_sql(conn)+""",
          t.action AS task_action,t.status AS task_status,
          (SELECT l.reason FROM change_log l
           WHERE l.entity='email_outbox' AND l.entity_id=e.id
@@ -502,8 +502,15 @@ def _mark_notifications(conn,uid,notice_id:str|None):
 
 def mark_notifications(db_path,uid,notice_id:str|None=None):
     # Transaction validates the exact current scope and mutates only receipts.
-    with closing(SQLITE.open_connection(db_path,mode="rw",timeout=10)) as conn, conn:
-        conn.row_factory=sqlite3.Row
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        import db as CRM_DB
+        opener=CRM_DB.get_conn()
+    else:
+        opener=SQLITE.open_connection(db_path,mode="rw",timeout=10)
+    with closing(opener) as conn, conn:
+        if selected_engine()!="postgresql":
+            conn.row_factory=sqlite3.Row
         SQLITE.begin_write(conn)
         outcome=_mark_notifications(conn,uid,notice_id)
         conn.commit()
@@ -586,12 +593,12 @@ def prospect_summaries(conn,uid,*,limit:int=200,ids:str="",q:str="",
 HUMAN_ACTION_WHERE = """t.status='open' AND t.is_send=0
        AND EXISTS (SELECT 1 FROM customers active_customer
            WHERE active_customer.id=t.customer_id
-             AND IFNULL(active_customer.status,'') NOT IN ('不再开发','无效联系人','终止开发')
-             AND IFNULL(active_customer.excluded,0)=0
-             AND IFNULL(active_customer.merged_into,'')='')
+             AND COALESCE(active_customer.status,'') NOT IN ('不再开发','无效联系人','终止开发')
+             AND COALESCE(active_customer.excluded,0)=0
+             AND COALESCE(active_customer.merged_into,'')='')
        AND t.kind='action'
-       AND IFNULL(t.note,'') NOT LIKE '【客户新回复待处理】%'
-       AND IFNULL(t.processing_state,'') NOT IN (
+       AND COALESCE(t.note,'') NOT LIKE '【客户新回复待处理】%'
+       AND COALESCE(t.processing_state,'') NOT IN (
            'research_paused_no_new_evidence','research_retry',
            'contact_verify_cooldown','loop_frozen',
            'awaiting_email_approval','awaiting_scheduled_send',
@@ -711,7 +718,7 @@ def _real_reply_tasks(conn,uid,*,limit:int=250):
           AND (t.assigned_user_id IS NULL OR t.assigned_user_id=?)
           AND t.status='open' AND t.kind='action' AND t.is_send=0
           AND t.note LIKE '【客户新回复待处理】%'
-          AND IFNULL(t.processing_state,'') NOT IN
+          AND COALESCE(t.processing_state,'') NOT IN
               ('loop_frozen','claimed','awaiting_approval')
           AND e.direction='in'
           AND ((e.channel='email' AND e.event_type='客户回复'

@@ -37,7 +37,7 @@ def bounds(now=None):
 
 
 # The same eligibility predicate serves preview and write-time revalidation.
-_FILTER = """
+_FILTER_SQLITE = """
     FROM worker_orchestrator_steps s
     JOIN worker_orchestrator_runs r ON r.id=s.run_id
     WHERE s.id>? AND s.step_name IN (?,?)
@@ -58,6 +58,33 @@ _FILTER = """
                                 (f.status='failed' OR coalesce(f.error,'')<>''))
                AND r.finished_at<? AND s.finished_at<?))
 """
+_FILTER_PG = """
+    FROM worker_orchestrator_steps s
+    JOIN worker_orchestrator_runs r ON r.id=s.run_id
+    WHERE s.id>? AND s.step_name IN (?,?)
+      AND s.status IN ('completed','failed','skipped')
+      AND r.status IN ('completed','failed')
+      AND length(r.finished_at)=19 AND r.finished_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$' AND pg_input_is_valid(r.finished_at,'timestamp')
+      AND length(s.finished_at)=19 AND s.finished_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$' AND pg_input_is_valid(s.finished_at,'timestamp')
+      AND octet_length(COALESCE(s.result_json,''))>=?
+      AND (CASE WHEN pg_input_is_valid(s.result_json,'jsonb') AND jsonb_typeof(s.result_json::jsonb)='object'
+                THEN coalesce(s.result_json::jsonb->>'_step_storage_format','')
+                ELSE 'invalid' END) NOT IN (?, 'invalid')
+      AND ( (r.finished_at<? AND s.finished_at<?)
+           OR (r.status='completed' AND coalesce(r.error,'')=''
+               AND coalesce(r.stopped_after,'')='' AND s.status='completed'
+               AND coalesce(s.error,'')=''
+               AND NOT EXISTS(SELECT 1 FROM worker_orchestrator_steps f
+                              WHERE f.run_id=r.id AND
+                                (f.status='failed' OR coalesce(f.error,'')<>''))
+               AND r.finished_at<? AND s.finished_at<?))
+"""
+_FILTER = _FILTER_SQLITE
+
+
+def _filter_for(conn):
+    import database_access as DB_ACCESS
+    return DB_ACCESS.sql_for(conn, sqlite=_FILTER_SQLITE, pg=_FILTER_PG)
 
 
 def _params(now, after_id):
@@ -68,32 +95,53 @@ def _params(now, after_id):
 
 def eligible(conn, *, now=None, after_id="", limit=BATCH):
     return conn.execute(
-        "SELECT s.id,s.run_id,s.step_name,s.result_json " + _FILTER +
+        "SELECT s.id,s.run_id,s.step_name,s.result_json " + _filter_for(conn) +
         " ORDER BY s.id LIMIT ?", (*_params(now,after_id),max(1,min(BATCH,int(limit))))).fetchall()
 
 
 def report(conn, *, now=None):
+    import database_access as DB_ACCESS
     now = now or datetime.now(TZ)
     result = {"normal_hot_days":NORMAL_DAYS,"exception_hot_days":EXCEPTION_DAYS,
               "eligible":0,"stored_bytes":0,"by_step":{},"mode":"read_only",
               "source_deletion":False,"automatic_apply":False}
+    size_expr = DB_ACCESS.sql_for(
+        conn,
+        sqlite="sum(length(CAST(s.result_json AS BLOB)))",
+        pg="sum(octet_length(COALESCE(s.result_json,'')))",
+    )
     for name, n, size in conn.execute(
-        "SELECT s.step_name,count(*),sum(length(CAST(s.result_json AS BLOB))) " +
-        _FILTER + " GROUP BY s.step_name", _params(now,"")):
+        f"SELECT s.step_name,count(*),{size_expr} " +
+        _filter_for(conn) + " GROUP BY s.step_name", _params(now,"")):
         result["eligible"] += n
-        result["stored_bytes"] += size
-        result["by_step"][name] = {"rows":n,"stored_bytes":size}
-    result["cold_refs"] = conn.execute("""
-        SELECT count(*) FROM worker_orchestrator_steps
-        WHERE step_name IN (?,?) AND CASE WHEN json_valid(result_json)
-        THEN json_extract(result_json,'$._step_storage_format')=? ELSE 0 END
-        """, (*sorted(cold.NAMES),cold.FORMAT)).fetchone()[0]
+        result["stored_bytes"] += int(size or 0)
+        result["by_step"][name] = {"rows":n,"stored_bytes":int(size or 0)}
+    result["cold_refs"] = conn.execute(
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""
+                SELECT count(*) FROM worker_orchestrator_steps
+                WHERE step_name IN (?,?) AND CASE WHEN json_valid(result_json)
+                THEN json_extract(result_json,'$._step_storage_format')=? ELSE 0 END
+            """,
+            pg="""
+                SELECT count(*) FROM worker_orchestrator_steps
+                WHERE step_name IN (?,?) AND CASE WHEN pg_input_is_valid(result_json,'jsonb') AND jsonb_typeof(result_json::jsonb)='object'
+                THEN (result_json::jsonb->>'_step_storage_format')=? ELSE FALSE END
+            """,
+        ),
+        (*sorted(cold.NAMES),cold.FORMAT),
+    ).fetchone()[0]
     return result
 
 
 def open_preview_connection():
     # Resolve the current instance at call time; never create a DB or refresh
     # business configuration merely to compute maintenance metrics.
+    from database_engine_config import selected_engine
+    import database_access as DB_ACCESS
+    if selected_engine() == "postgresql":
+        return DB_ACCESS.open_readonly(timeout=1, rows=True)
     import db
     path=Path(db.DB_PATH).resolve(strict=True)
     db._assert_safe_db_path(str(path))
@@ -122,13 +170,16 @@ class DailyPreview:
                 conn.execute("PRAGMA busy_timeout=1000")
                 conn.execute("PRAGMA query_only=ON")
                 deadline = self.clock() + self.timeout
-                conn.set_progress_handler(lambda: int(self.clock() >= deadline), 10000)
+                has_progress = hasattr(conn, "set_progress_handler")
+                if has_progress:
+                    conn.set_progress_handler(lambda: int(self.clock() >= deadline), 10000)
                 try:
                     result = report(conn)
                     self.failures = 0
                     return result
                 finally:
-                    conn.set_progress_handler(None,0)
+                    if has_progress:
+                        conn.set_progress_handler(None,0)
         except (sqlite3.Error, ValueError, OSError, RuntimeError) as exc:
             # Distinguish transient SQLite busy/interrupt from broken schema,
             # missing archive or an unexpected error. Only the former get

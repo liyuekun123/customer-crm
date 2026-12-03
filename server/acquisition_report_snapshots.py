@@ -90,11 +90,12 @@ def _signals(conn):
     # Hash actual stored inputs (including same-second changes and deletes);
     # do not hash volatile audit/usage counts unrelated to qualification.
     h = hashlib.sha256()
+    import database_access as DB_ACCESS
     for table in ("prospect_candidates", "prospect_evidence", "prospect_contacts",
                   "prospect_product_matches", "prospect_scores",
                   "prospect_quality_scores", "discovery_products",
                   "crm_prospect_research_snapshots", "prospect_category_fit_shadow"):
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        if not DB_ACCESS.table_exists(conn, table):
             continue
         h.update(table.encode())
         for row in conn.execute("SELECT * FROM " + table + " ORDER BY 1"):
@@ -204,8 +205,12 @@ def refresh_one(path, *, root=None, now=None, compute=_compute):
         except BlockingIOError:
             return {"skipped":"busy"}
         now=now or dt.datetime.now(TZ)
-        with SQLITE.report_read_only(), closing(SQLITE.read_only(path,timeout=3,rows=True)) as conn:
-            conn.execute("BEGIN")
+        from contextlib import nullcontext
+        from database_engine_config import selected_engine
+        import database_access as DB_ACCESS
+        ro_ctx = nullcontext() if selected_engine() == "postgresql" else SQLITE.report_read_only()
+        with ro_ctx, closing(DB_ACCESS.open_readonly(path,timeout=3,rows=True)) as conn:
+            conn.execute("BEGIN" if DB_ACCESS.db_dialect(conn) != "postgresql" else "BEGIN READ ONLY")
             signals=_signals(conn)
             olds={key:_read(root,key) for key in POLICIES}
             pending=[k for k,old in olds.items() if _due(old,k,signals,now)]

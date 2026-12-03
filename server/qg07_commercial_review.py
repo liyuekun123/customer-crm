@@ -37,9 +37,8 @@ def _host(text):
 
 
 def _latest(conn,cid):
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qg07_commercial_reviews'"
-    ).fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn,"qg07_commercial_reviews"):
         return None
     r=conn.execute(
         """SELECT id,decision,review_hash,note,created_at,actor FROM qg07_commercial_reviews
@@ -152,16 +151,17 @@ def record(conn,cid,*,decision,review_hash,note,actor="web_human",at=None):
         raise ValueError("已暂停、拒绝或已入库潜客不可在此重新授权")
     if decision not in check["allowed_decisions"]:
         raise ValueError("缺少必需官方证据，不能判定为值得开展类别研究")
+    import database_access as DB_ACCESS
+    has_tbl=DB_ACCESS.table_exists(conn,"qg07_commercial_reviews")
     existing=conn.execute(
         "SELECT id FROM qg07_commercial_reviews WHERE candidate_id=? AND decision=? AND review_hash=?",
         (cid,decision,review_hash),
-    ).fetchone() if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qg07_commercial_reviews'"
-    ).fetchone() else None
+    ).fetchone() if has_tbl else None
     if existing:
         return {"ok":True,"id":existing["id"],"created":False,"idempotent":True,
                 "promoted":False,"draft_created":False,"email_sent":False}
-    conn.execute(DDL)
+    if not has_tbl:
+        conn.execute(DDL)
     rid="QG07-"+str(uuid.uuid4())
     stamp=at or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(

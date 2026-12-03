@@ -1748,29 +1748,91 @@ def _published_rianox_ao_aliases(text: str) -> dict[str,str]:
     return aliases
 
 
+def aggregate_product_matches(products, pages, combined):
+    """Existing website product aggregation, independent of database engine."""
+    matches: list[dict] = []
+    product_keywords: set[str] = set()
+    application_keywords: set[str] = set()
+    # Exact branded grade aliases for the *matching layer* only.
+    # Source pages remain untouched and include the literal named product.
+    rianox_aliases=[
+        _published_rianox_ao_aliases(page.get("text") or "")
+        for page in pages
+    ]
+    for product in products:
+        for term in PDS._json_list(product, "application_keywords_json"):
+            if _application_keyword_found(term,combined):
+                application_keywords.add(term)
+        evidence_hits: list[dict] = []
+        best = None
+        rank = {"negative": 5, "strong": 4, "medium": 3, "weak": 2}
+        for page,aliases in zip(pages,rianox_aliases):
+            code=str(product.get("product_code") or "").strip().upper()
+            brand_term=aliases.get(code)
+            # The generic matcher recognizes AO-1010, not RIANOX 1010.
+            # Add an exact AO key only when the corresponding branded grade
+            # is literally present on this same first-party source page.
+            match_text=(page["text"] + (" "+code if brand_term else ""))
+            m=PDS.match_product(product,match_text)
+            if not m:
+                continue
+            matched_terms=([brand_term] if brand_term and
+                           not _application_keyword_found(code,page["text"])
+                           else list(m.matched_terms))
+            evidence_hits.append({
+                "source_url": page["url"],
+                "page_type": page["page_type"],
+                "match_type": m.match_type,
+                "reason": (f"first-party branded grade {brand_term} "
+                           f"maps to generic antioxidant {code}; not purchase proof"
+                           if brand_term else m.reason),
+                "matched_terms": matched_terms,
+                **({"published_grade_alias":brand_term,
+                    "generic_grade_key":code} if brand_term else {}),
+            })
+            product_keywords.update(matched_terms)
+            if best is None or rank.get(m.match_type, 0) > rank.get(best.match_type, 0):
+                best = m
+        if best:
+            matches.append({
+                "product_code": best.product_code,
+                "match_type": best.match_type,
+                "match_score": best.match_score,
+                "reason": best.reason,
+                "evidence_count": len(evidence_hits),
+                "evidence": evidence_hits,
+            })
+
+    return matches, product_keywords, application_keywords
+
+
 def research_website(website: str, products: list[dict], *, fetcher=None,
                      max_pages: int = DEFAULT_MAX_PAGES,
                      rescue_403: bool = False,
                      exact_official_hint: bool = False,
                      recovery_transport: bool = False,
-                     research_focus: str = "", prior_page_urls=()) -> dict:
+                     research_focus: str = "", prior_page_urls=(),recovery_fetcher=None) -> dict:
     from shared_business_transport import enabled as shared_enabled, fetch as shared_fetch, error_class
-    shared = fetcher is None and shared_enabled()
+    if recovery_fetcher is not None and fetcher is None:
+        raise ValueError("Both isolated transport functions required")
+    shared = (fetcher is None or recovery_fetcher is not None) and shared_enabled()
+    standard_fetch=fetcher or _default_fetch
+    pinned_fetch=recovery_fetcher or shared_fetch
     pinned = bool(recovery_transport)
     fallback_used = False
     def shared_strategy(url):
         nonlocal pinned,fallback_used
-        if pinned:return shared_fetch(url)
-        try:return _default_fetch(url)
+        if pinned:return pinned_fetch(url)
+        try:return standard_fetch(url)
         except Exception as original:
             if fallback_used or not url.startswith("https://") or error_class(original) not in {"tls","certificate","timeout","dns"}:raise
             fallback_used=True
-            try:body=shared_fetch(url)
+            try:body=pinned_fetch(url)
             except Exception as fallback:
                 raise ValueError("standard transport "+error_class(original)+"; pinned recovery: "+str(fallback)[:240]) from fallback
             pinned=True
             return body
-    fetch = fetcher or (shared_strategy if shared else _default_fetch)
+    fetch = shared_strategy if shared else standard_fetch
     cap = max(1, min(int(max_pages), MAX_PAGES))
     home = _canonical_home(website)
     if shared and recovery_transport and home.startswith("http://"):home="https://"+home[7:]
@@ -1895,58 +1957,7 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
         if linkedin:
             break
 
-    matches: list[dict] = []
-    product_keywords: set[str] = set()
-    application_keywords: set[str] = set()
-    # Exact branded grade aliases for the *matching layer* only.
-    # Source pages remain untouched and include the literal named product.
-    rianox_aliases=[
-        _published_rianox_ao_aliases(page.get("text") or "")
-        for page in pages
-    ]
-    for product in products:
-        for term in PDS._json_list(product, "application_keywords_json"):
-            if _application_keyword_found(term,combined):
-                application_keywords.add(term)
-        evidence_hits: list[dict] = []
-        best = None
-        rank = {"negative": 5, "strong": 4, "medium": 3, "weak": 2}
-        for page,aliases in zip(pages,rianox_aliases):
-            code=str(product.get("product_code") or "").strip().upper()
-            brand_term=aliases.get(code)
-            # The generic matcher recognizes AO-1010, not RIANOX 1010.
-            # Add an exact AO key only when the corresponding branded grade
-            # is literally present on this same first-party source page.
-            match_text=(page["text"] + (" "+code if brand_term else ""))
-            m=PDS.match_product(product,match_text)
-            if not m:
-                continue
-            matched_terms=([brand_term] if brand_term and
-                           not _application_keyword_found(code,page["text"])
-                           else list(m.matched_terms))
-            evidence_hits.append({
-                "source_url": page["url"],
-                "page_type": page["page_type"],
-                "match_type": m.match_type,
-                "reason": (f"first-party branded grade {brand_term} "
-                           f"maps to generic antioxidant {code}; not purchase proof"
-                           if brand_term else m.reason),
-                "matched_terms": matched_terms,
-                **({"published_grade_alias":brand_term,
-                    "generic_grade_key":code} if brand_term else {}),
-            })
-            product_keywords.update(matched_terms)
-            if best is None or rank.get(m.match_type, 0) > rank.get(best.match_type, 0):
-                best = m
-        if best:
-            matches.append({
-                "product_code": best.product_code,
-                "match_type": best.match_type,
-                "match_score": best.match_score,
-                "reason": best.reason,
-                "evidence_count": len(evidence_hits),
-                "evidence": evidence_hits,
-            })
+    matches, product_keywords, application_keywords = aggregate_product_matches(products,pages,combined)
 
     if company_type == BUSINESS.EQUIPMENT_TYPE:
         # Machine applications are not buyer-side additive requirements.

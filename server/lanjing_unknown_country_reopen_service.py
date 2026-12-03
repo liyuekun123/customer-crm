@@ -19,7 +19,7 @@ def plan(conn):
     rows=[dict(x) for x in conn.execute(
        """SELECT id,name,country,status,excluded,exclude_reason,lifecycle_state,
           lifecycle_source,merged_into FROM customers
-          WHERE excluded=1 AND IFNULL(merged_into,'')='' ORDER BY id""")]
+          WHERE excluded=1 AND COALESCE(merged_into,'')='' ORDER BY id""")]
     entries=[]
     for row in rows:
         if row["exclude_reason"]!=MIGRATION_REASON or row["status"]!="待人工审核":continue
@@ -52,7 +52,7 @@ def apply(conn,*,actor="owner_manual_explicit_instruction"):
                    status=?,lifecycle_state=?,lifecycle_source=?,
                    lifecycle_updated_at=?,updated_at=?
                    WHERE id=? AND excluded=1 AND status='待人工审核'
-                     AND exclude_reason=? AND IFNULL(merged_into,'')='' """,
+                     AND exclude_reason=? AND COALESCE(merged_into,'')='' """,
                 (new_status,"research" if new_status=="待背调" else "prospect",
                  VERSION,now,now,cid,MIGRATION_REASON),
             )

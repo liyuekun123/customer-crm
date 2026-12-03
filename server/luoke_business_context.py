@@ -386,13 +386,12 @@ def _aliases(value: Any) -> list[str]:
     return [x.strip() for x in re.split(r"[,，;；/]+", str(value or "")) if x.strip()]
 
 
-def allowed_products(conn) -> list[dict[str, Any]]:
+def allowed_products(conn,*,repository=None) -> list[dict[str, Any]]:
     """Full sellable pool: CRM product catalog + explicit exceptions if absent."""
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw in conn.execute(
-        "SELECT code,name,cas,category,applications,aliases,source FROM products ORDER BY category,code"
-    ):
+    from approval_evidence_repository import EvidenceRepository
+    for raw in (repository or EvidenceRepository(conn)).product_rows():
         row = dict(raw)
         code = str(row.get("code") or "").strip()
         if not code:
@@ -487,9 +486,11 @@ def skill_status() -> dict[str, dict[str, Any]]:
     out = {}
     for key, raw in SKILL_PATHS.items():
         path = Path(raw)
+        from postgres_writer_source_versions import pinned_source
+        pinned,content=pinned_source(path)
         out[key] = {
             "path": raw,
-            "readable": path.is_file() and os.access(path, os.R_OK),
+            "readable": content is not None if pinned else path.is_file() and os.access(path, os.R_OK),
         }
     return out
 
@@ -504,8 +505,8 @@ def require_codex_skills(*, technical: bool = False) -> None:
         raise RuntimeError("required Luoke Codex skill(s) unavailable: " + ", ".join(missing))
 
 
-def provider_context(conn, *, technical: bool = False) -> dict[str, Any]:
-    products = allowed_products(conn)
+def provider_context(conn, *, technical: bool = False, repository=None) -> dict[str, Any]:
+    products = allowed_products(conn,**({"repository":repository} if repository is not None else {}))
     exceptions = [
         {
             "code": p.get("code"),

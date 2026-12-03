@@ -86,7 +86,7 @@ def _history_bounce_customers(conn):
         for row in conn.execute(
              """SELECT l.lanjing_customer_id,l.legacy_customer_id FROM lanjing_history_links l
                 JOIN customers c ON c.id=l.lanjing_customer_id
-                WHERE c.excluded=0 AND IFNULL(c.merged_into,'')='' """):
+                WHERE c.excluded=0 AND COALESCE(c.merged_into,'')='' """):
             if row["legacy_customer_id"] in ids:result.add(row["lanjing_customer_id"])
     except Exception:
         pass  # no additional contact action when historical knowledge is unavailable
@@ -95,7 +95,7 @@ def _history_bounce_customers(conn):
 def candidates(conn):
     rows=[dict(r) for r in conn.execute(
       """SELECT id,name,country,domain,status,excluded,merged_into,customer_type
-         FROM customers WHERE IFNULL(merged_into,'')='' ORDER BY id""")]
+         FROM customers WHERE COALESCE(merged_into,'')='' ORDER BY id""")]
     recorded_bounced=set(
       r["customer_id"] for r in conn.execute(
         """SELECT DISTINCT customer_id FROM contacts WHERE customer_id IS NOT NULL AND
@@ -108,7 +108,7 @@ def candidates(conn):
     dormant=set()
     for r in conn.execute(
         """SELECT c.id FROM customers c
-           WHERE c.excluded=0 AND IFNULL(c.merged_into,'')=''
+           WHERE c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND c.status='待开发'
              AND NOT EXISTS(SELECT 1 FROM tasks t
                             WHERE t.customer_id=c.id AND t.status='open')
@@ -125,8 +125,9 @@ def candidates(conn):
            ORDER BY c.id"""
     ):
         dormant.add(r["id"])
+    import database_access as DB_ACCESS
     cross_domain=set()
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lanjing_legacy_contact_sync_audit'").fetchone():
+    if DB_ACCESS.table_exists(conn,"lanjing_legacy_contact_sync_audit"):
         cross_domain={x[0] for x in conn.execute("SELECT DISTINCT customer_id FROM lanjing_legacy_contact_sync_audit WHERE outcome='review_cross_domain'")}
     result=[]
     for c in rows:
@@ -158,8 +159,7 @@ def candidates(conn):
                   "SELECT 1 FROM email_outbox WHERE customer_id=? AND status IN "
                   "('sent','scheduled','awaiting_approval','delivery_unconfirmed') LIMIT 1",
                   (cid,)).fetchone()
-                and not (conn.execute("SELECT 1 FROM sqlite_master "
-                      "WHERE type='table' AND name='lanjing_retained_product_evidence'").fetchone()
+                and not (DB_ACCESS.table_exists(conn,"lanjing_retained_product_evidence")
                       and conn.execute("SELECT 1 FROM lanjing_retained_product_evidence "
                           "WHERE customer_id=? LIMIT 1",(cid,)).fetchone())):
             result.append((c,PRODUCT,
@@ -190,7 +190,7 @@ def plan(conn,*,apply=False,limit=MAX_TASKS_PER_PLAN):
 def supply_snapshot(conn) -> dict:
     """Read-only cohort counters for false-idle and contact quality audits."""
     base=("FROM customers c WHERE c.excluded=0 "
-          "AND IFNULL(c.merged_into,'')='' AND c.status='待开发'")
+          "AND COALESCE(c.merged_into,'')='' AND c.status='待开发'")
     unassigned=(" AND NOT EXISTS(SELECT 1 FROM tasks t "
                 "WHERE t.customer_id=c.id AND t.status='open')")
     safe_contact=("SELECT 1 FROM contacts ct WHERE ct.customer_id=c.id "
@@ -199,14 +199,20 @@ def supply_snapshot(conn) -> dict:
     scalar=lambda sql:conn.execute(sql).fetchone()[0]
     public_mail=(" AND EXISTS(SELECT 1 FROM contacts ct "
                  "WHERE ct.customer_id=c.id AND "
-                 "(lower(ct.email) GLOB 'info@*' "
-                 "OR lower(ct.email) GLOB 'sales@*' "
-                 "OR lower(ct.email) GLOB 'contact@*' "
-                 "OR lower(ct.email) GLOB 'purchas*@*' "
-                 "OR lower(ct.email) GLOB 'sourcing@*'))")
+                 "(lower(ct.email) LIKE 'info@%' "
+                 "OR lower(ct.email) LIKE 'sales@%' "
+                 "OR lower(ct.email) LIKE 'contact@%' "
+                 "OR lower(ct.email) LIKE 'purchas%@%' "
+                 "OR lower(ct.email) LIKE 'sourcing@%'))")
     grounded_buyer=(" AND EXISTS(SELECT 1 FROM lanjing_retained_ai_fit_audit a "
                     "WHERE a.customer_id=c.id AND a.decision='relevant_buyer' "
                     "AND a.provider_status='grounded' AND a.model_confidence>=0.8)")
+    import database_access as DB_ACCESS
+    now_local = DB_ACCESS.sql_for(
+        conn,
+        sqlite="datetime('now','localtime')",
+        pg="to_char(now() AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')",
+    )
     return {
         "open_waiting_development":scalar("SELECT COUNT(*) "+base),
         "with_published_or_historical_gateway":scalar(
@@ -218,8 +224,7 @@ def supply_snapshot(conn) -> dict:
             " AND NOT EXISTS("+safe_contact+")"),
         "ai_grounded_buyer_candidate":(
             scalar("SELECT COUNT(*) "+base+grounded_buyer)
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name="
-                            "'lanjing_retained_ai_fit_audit'").fetchone() else 0),
+            if DB_ACCESS.table_exists(conn,"lanjing_retained_ai_fit_audit") else 0),
         "research_exhausted_human_review":scalar(
             "SELECT COUNT(DISTINCT customer_id) FROM tasks "
             "WHERE task_type='lanjing_existing_contact_replacement' "
@@ -228,7 +233,7 @@ def supply_snapshot(conn) -> dict:
             "SELECT COUNT(DISTINCT t.customer_id) FROM tasks t "
             "JOIN contacts ct ON ct.customer_id=t.customer_id "
             "WHERE t.task_type='lanjing_existing_contact_replacement' "
-            "AND t.status='open' AND t.due_date<=datetime('now','localtime') "
+            "AND t.status='open' AND t.due_date<="+now_local+" "
             "AND ct.source LIKE 'Agent官网研究:%' AND "
             "ct.verify_result='待核验' AND ct.is_do_not_send IN (0,1) "
             "AND ct.verify_note='"+CR.PENDING_VERIFY_NOTE+"'"),
@@ -257,8 +262,7 @@ def supply_snapshot(conn) -> dict:
         "worker_executed_today":TASK_SCHEDULER.used_today(conn,now_str()),
         "product_evidence_count":(
             scalar("SELECT COUNT(*) FROM lanjing_retained_product_evidence")
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                            "AND name='lanjing_retained_product_evidence'").fetchone()
+            if DB_ACCESS.table_exists(conn,"lanjing_retained_product_evidence")
             else 0),
         "outbound_created":False,
     }
@@ -377,7 +381,7 @@ def repair_false_contact_completion(conn, *,apply=False,limit=30):
            WHERE t.task_type=? AND t.status='done' AND
                  t.processing_state='research_evidence_ready' AND t.is_send=0
              AND t.note LIKE '%Worker公开证据：%'
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
              AND NOT EXISTS (
                SELECT 1 FROM contacts ct WHERE ct.customer_id=t.customer_id
@@ -410,13 +414,13 @@ def _verify_staged_contact_for_recovery(conn,task):
            AND is_do_not_send IN (0,1) AND verify_note=?
            ORDER BY CASE
               WHEN role_class IN ('采购','R&D','老板') THEN 0
-              WHEN lower(email) GLOB 'purchas*@*' OR
-                   lower(email) GLOB 'sourcing@*' OR
-                   lower(email) GLOB 'procurement@*' THEN 1
-              WHEN lower(email) GLOB 'info@*' OR
-                   lower(email) GLOB 'contact@*' OR
-                   lower(email) GLOB 'office@*' THEN 2
-              WHEN lower(email) GLOB 'sales@*' THEN 3
+              WHEN lower(email) LIKE 'purchas%@%' OR
+                   lower(email) LIKE 'sourcing@%' OR
+                   lower(email) LIKE 'procurement@%' THEN 1
+              WHEN lower(email) LIKE 'info@%' OR
+                   lower(email) LIKE 'contact@%' OR
+                   lower(email) LIKE 'office@%' THEN 2
+              WHEN lower(email) LIKE 'sales@%' THEN 3
               ELSE 4 END,id LIMIT 3""",
         (task["customer_id"],CR.SOURCE_PREFIX+":%",CR.PENDING_VERIFY_NOTE)))
     if not pending:
@@ -461,7 +465,7 @@ def auto_verify_stalled_official_mailboxes(conn, *, limit=3,owner_user_id=None):
              AND t.processing_state IN ('needs_human','contact_verify_cooldown')
              AND (t.next_worker_at IS NULL OR t.next_worker_at<=?)
              AND c.status='待开发' AND c.excluded=0
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
              AND ct.source LIKE ?
              AND ((ct.verify_result='待核验' AND ct.is_do_not_send IN (0,1)
                    AND ct.verify_note=?)
@@ -647,15 +651,15 @@ def _source_fingerprint(conn,customer_id):
     contacts=conn.execute("""SELECT email,name,role,role_class,source,
                                     verify_result,verified_at,email_mx,is_do_not_send
          FROM contacts WHERE customer_id=? ORDER BY id""",(customer_id,)).fetchall()
+    import database_access as DB_ACCESS
     evidence=[]
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name="
-                    "'lanjing_retained_product_evidence'").fetchone():
-        cols={x[1] for x in conn.execute(
-            "PRAGMA table_info(lanjing_retained_product_evidence)")}
+    if DB_ACCESS.table_exists(conn,"lanjing_retained_product_evidence"):
+        cols=DB_ACCESS.table_columns(conn,"lanjing_retained_product_evidence")
         if "customer_id" in cols:
+            order_col=DB_ACCESS.sql_for(conn,sqlite="rowid",pg="id")
             evidence=[tuple(x) for x in conn.execute(
-                "SELECT * FROM lanjing_retained_product_evidence "
-                "WHERE customer_id=? ORDER BY rowid",(customer_id,))]
+                f"SELECT * FROM lanjing_retained_product_evidence "
+                f"WHERE customer_id=? ORDER BY {order_col}",(customer_id,))]
     text=json.dumps({"company":tuple(customer) if customer else None,
         "contacts":[tuple(x) for x in contacts],"product_evidence":evidence},
         sort_keys=True,ensure_ascii=False,default=str)
@@ -677,7 +681,7 @@ def auto_pause_exhausted_contact_research(conn, *, owner_user_id=None, limit=12)
            WHERE t.task_type=? AND t.status='open'
              AND t.processing_state='needs_human'
              AND t.attempt_index>=3 AND t.requires_approval=0
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
            """+owner_filter+"""
            ORDER BY t.updated_at,t.id LIMIT ?""",
         (CONTACT,*((owner_user_id,) if owner_user_id else ()),
@@ -727,7 +731,7 @@ def resume_paused_on_source_change(conn,*,limit=60,owner_user_id=None):
            JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open' AND t.task_type IN (?,?)
              AND t.processing_state='research_paused_no_new_evidence'
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
            """+owner_filter+"""
            ORDER BY t.id LIMIT ?""",
@@ -783,9 +787,9 @@ def resume_paused_on_periodic_due(conn,*,limit=5,owner_user_id=None,now=None):
         WHERE t.status='open' AND t.task_type IN (?,?)
           AND t.processing_state='research_paused_no_new_evidence'
           AND t.attempt_index>=3 AND t.due_date<=?
-          AND IFNULL(t.worker_state,'')<>'needs_human'
-          AND IFNULL(t.claimed_by,'')=''
-          AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+          AND COALESCE(t.worker_state,'')<>'needs_human'
+          AND COALESCE(t.claimed_by,'')=''
+          AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
           AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
         """+owner_filter+""" ORDER BY t.due_date,t.id LIMIT ?""",
         (*TYPES,stamp,*((owner_user_id,owner_user_id) if owner_user_id else ()),quota*3)).fetchall()
@@ -810,8 +814,8 @@ def resume_paused_on_periodic_due(conn,*,limit=5,owner_user_id=None,now=None):
             WHERE id=? AND status='open'
               AND processing_state='research_paused_no_new_evidence'
               AND attempt_index>=3 AND due_date<=?
-              AND IFNULL(worker_state,'')<>'needs_human'
-              AND IFNULL(claimed_by,'')=''""",
+              AND COALESCE(worker_state,'')<>'needs_human'
+              AND COALESCE(claimed_by,'')=''""",
             (stamp,stamp,"\n30天低频重新核验新的官网/采购/产品一手来源；"
                          "本轮最多再研究一次，无新证据继续低频等待。",
              task["id"],stamp))
@@ -840,7 +844,7 @@ def _recover_new_contact_evidence(conn):
            JOIN customers c ON c.id=t.customer_id
            WHERE t.task_type=? AND t.status='open'
              AND t.processing_state='needs_human'
-             AND c.excluded=0 AND IFNULL(c.merged_into,'')=''
+             AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
              AND c.status NOT IN ('暂停','停止联系','不再开发','无效联系人','终止开发','排除','禁联')
              AND (c.updated_at>t.last_worker_at
                 OR EXISTS(SELECT 1 FROM contacts ct

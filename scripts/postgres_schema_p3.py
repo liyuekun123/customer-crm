@@ -8,9 +8,93 @@ import re
 from collections import Counter
 
 TOKENS=re.compile(r"'(?:[^']|'')*'|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?|<>|>=|<=|!=|[(),=<>]")
-WORDS={"AND","OR","NOT","NULL","IS","IN","BETWEEN","LENGTH","TRIM"}
+WORDS={"AND","OR","NOT","NULL","IS","IN","BETWEEN","LENGTH","TRIM","COALESCE"}
 ASCII_UPPER="ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 ASCII_LOWER=ASCII_UPPER.lower()
+
+
+def _split_top_level_csv(raw):
+    parts=[];buf=[];depth=0;in_quote=False;i=0
+    while i<len(raw):
+        ch=raw[i]
+        if in_quote:
+            buf.append(ch)
+            if ch=="'":
+                if i+1<len(raw) and raw[i+1]=="'":
+                    buf.append("'");i+=2;continue
+                in_quote=False
+        else:
+            if ch=="'":in_quote=True;buf.append(ch)
+            elif ch=="(":depth+=1;buf.append(ch)
+            elif ch==")":depth-=1;buf.append(ch)
+            elif ch=="," and depth==0:
+                parts.append("".join(buf).strip());buf=[];i+=1;continue
+            else:buf.append(ch)
+        i+=1
+    if buf:parts.append("".join(buf).strip())
+    return parts
+
+
+def _index_key_expressions(ddl):
+    m=re.search(r"\bON\b\s+(?:\"[^\"]+\"|[A-Za-z_][A-Za-z_0-9]*)\s*\(",ddl or "",re.I)
+    if not m:return []
+    pos=m.end();start=pos;depth=1
+    while pos<len(ddl) and depth:
+        if ddl[pos]=="'":
+            q=re.match(r"'(?:[^']|'')*'",ddl[pos:])
+            if not q:raise ValueError("Unclosed literal in index DDL")
+            pos+=len(q[0]);continue
+        if ddl[pos]=="(":depth+=1
+        elif ddl[pos]==")":depth-=1
+        pos+=1
+    if depth:raise ValueError("Unclosed index key list")
+    return _split_top_level_csv(ddl[start:pos-1])
+
+
+def _ensure_json_has_key_fn(c,schema):
+    from psycopg import sql
+    c.execute(sql.SQL("""CREATE OR REPLACE FUNCTION {}.p3_json_has_key(raw text, key_name text)
+        RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$
+        BEGIN
+            IF raw IS NULL THEN RETURN FALSE; END IF;
+            RETURN jsonb_typeof(raw::jsonb) = 'object' AND (raw::jsonb ? key_name);
+        EXCEPTION WHEN invalid_text_representation THEN
+            RETURN FALSE;
+        END $$""").format(sql.Identifier(schema)))
+
+
+def _partial_predicate(c,schema,raw,columns):
+    from psycopg import sql
+    m_json=re.fullmatch(
+        r"\s*json_valid\(\s*([A-Za-z_][A-Za-z_0-9]*)\s*\)\s+AND\s+json_type\(\s*([A-Za-z_][A-Za-z_0-9]*)\s*,\s*'\$\.([A-Za-z_][A-Za-z_0-9]*)'\s*\)\s+IS\s+NOT\s+NULL\s*",
+        raw,re.I)
+    if m_json and m_json[1]==m_json[2] and m_json[1] in columns:
+        _ensure_json_has_key_fn(c,schema)
+        return sql.SQL("{}.p3_json_has_key({}, {})").format(
+            sql.Identifier(schema),sql.Identifier(m_json[1]),sql.Literal(m_json[3]))
+    # Translate allowlisted instr(col, 'lit') > 0 -> pg_catalog.strpos(col, 'lit') > 0
+    instr_pat=re.compile(r"\binstr\(\s*([A-Za-z_][A-Za-z_0-9]*)\s*,\s*('(?:[^']|'')*')\s*\)",re.I)
+    if instr_pat.search(raw):
+        parts=[];pos=0
+        while pos<len(raw):
+            if raw[pos].isspace():pos+=1;continue
+            mi=instr_pat.match(raw,pos)
+            if mi:
+                col=mi[1]
+                if col not in columns:raise ValueError("Unsupported instr column")
+                lit=mi[2][1:-1].replace("''","'")
+                parts.append(sql.SQL("pg_catalog.strpos({},{})").format(sql.Identifier(col),sql.Literal(lit)))
+                pos=mi.end();continue
+            m=TOKENS.match(raw,pos)
+            if not m:raise ValueError("Unsupported expression token")
+            value=m[0];pos=m.end()
+            if value.startswith("'"):parts.append(sql.Literal(value[1:-1].replace("''","'")))
+            elif value in columns:parts.append(sql.Identifier(value))
+            elif value.upper() in WORDS:parts.append(sql.SQL(value.upper()))
+            elif re.fullmatch(r"-?\d+(?:\.\d+)?|<>|>=|<=|!=|[(),=<>]",value):parts.append(sql.SQL(value))
+            else:raise ValueError("Unsupported expression identifier")
+        return sql.SQL(" ").join(parts)
+    return expression(raw,columns)
 
 
 def expression(raw,columns):
@@ -77,10 +161,19 @@ def install_remaining(c,schema,data,details):
             counts["utc_text_defaults"]+=1
     for table,index,unique,keys,partial,ddl in details["special_indexes"]:
         columns={x["name"] for x in data[table]}
+        raw_exprs=_index_key_expressions(ddl) if any(col is None for col,_,_ in keys) else []
         terms=[]
-        for col,desc,coll in keys:
-            if col not in columns:raise ValueError("Unsupported index expression")
-            term=sql.Identifier(col)
+        for idx_pos,(col,desc,coll) in enumerate(keys):
+            if col is None:
+                if idx_pos>=len(raw_exprs):raise ValueError("Unsupported index expression")
+                expr_text=re.sub(r"\s+(?:ASC|DESC)\s*$","",raw_exprs[idx_pos],flags=re.I).strip()
+                m_coal=re.fullmatch(r"COALESCE\(\s*([A-Za-z_][A-Za-z_0-9]*)\s*,\s*([A-Za-z_][A-Za-z_0-9]*)\s*\)",expr_text,re.I)
+                if not m_coal or m_coal[1] not in columns or m_coal[2] not in columns:
+                    raise ValueError("Unsupported index expression")
+                term=sql.SQL("COALESCE({},{})").format(sql.Identifier(m_coal[1]),sql.Identifier(m_coal[2]))
+            elif col not in columns:raise ValueError("Unsupported index expression")
+            else:
+                term=sql.Identifier(col)
             if coll.upper()=="NOCASE":
                 term=sql.SQL("translate({}, {}, {})").format(term,sql.Literal(ASCII_UPPER),sql.Literal(ASCII_LOWER))
                 counts["ascii_nocase_keys"]+=1
@@ -91,9 +184,19 @@ def install_remaining(c,schema,data,details):
         if partial:
             m=re.search(r"\bWHERE\b(.*)$",ddl or "",re.I|re.S)
             if not m:raise ValueError("Missing partial predicate")
-            suffix=sql.SQL(" WHERE ")+expression(m[1],columns)
+            suffix=sql.SQL(" WHERE ")+_partial_predicate(c,schema,m[1],columns)
         c.execute(sql.SQL("CREATE {}INDEX {} ON {} ({}){}").format(sql.SQL("UNIQUE " if unique else ""),name("p3idx_",table,index),obj(table),sql.SQL(",").join(terms),suffix))
         counts["special_indexes"]+=1
+    # Keep the ordinary PK for FK/identity shape, plus SQLite's original
+    # ASCII case-insensitive uniqueness. Do not use locale-dependent lower().
+    for table,column in details.get("nocase_primary_keys",[]):
+        pk=[x for x in data[table] if x["pk"]]
+        if len(pk)!=1 or pk[0]["name"]!=column or pk[0]["type"]!="text":
+            raise ValueError("Unsupported NOCASE primary key")
+        c.execute(sql.SQL("CREATE UNIQUE INDEX {} ON {} (translate({}, {}, {}))").format(
+            name("p3pk_nocase_",table,column),obj(table),sql.Identifier(column),
+            sql.Literal(ASCII_UPPER),sql.Literal(ASCII_LOWER)))
+        counts["nocase_primary_keys"]+=1
     actual=c.execute("""SELECT count(*) FROM pg_constraint WHERE contype='c'
         AND convalidated AND connamespace=(SELECT oid FROM pg_namespace WHERE nspname=%s)""",(schema,)).fetchone()[0]
     assert actual==counts["check_constraints"]

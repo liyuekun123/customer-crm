@@ -154,15 +154,13 @@ def _bounded_product_url_order(conn,candidate,search_hits):
 
 
 def _table_exists(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_category_enrichment_runs'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"prospect_category_enrichment_runs")
 
 
 def _repair_exists(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_category_source_repairs'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"prospect_category_source_repairs")
 
 
 def _recent_budget(conn,candidate_id,recent):
@@ -536,9 +534,7 @@ def report(conn):
     day=dt.datetime.now(TZ).strftime("%Y-%m-%d")
     repairs=list(conn.execute(
         "SELECT status,new_official_pages,created_at FROM prospect_category_source_repairs"
-    )) if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prospect_category_source_repairs'"
-    ).fetchone() else []
+    )) if _repair_exists(conn) else []
     eligible=_eligible(conn)
     return {
         "today_attempts":sum(str(x["created_at"]).startswith(day) for x in runs),

@@ -131,9 +131,8 @@ def request(conn,owner,customer_id,*,contact_id=None):
 
 
 def snapshot(conn,customer_id):
-    if not conn.execute("""SELECT 1 FROM sqlite_master
-              WHERE type='table' AND name='crm_manual_buyer_research'"""
-              ).fetchone():return None
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn,"crm_manual_buyer_research"):return None
     row=conn.execute(
         """SELECT requested_by,contact_id,requested_at,last_requested_at,
                   previous_research_attempts,research_call_limit,

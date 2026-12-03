@@ -399,7 +399,7 @@ def select_official_general_email_candidate(
         _email(r["bounce_addr"])
         for r in conn.execute(
             """SELECT DISTINCT bounce_addr FROM events
-               WHERE customer_id=? AND TRIM(IFNULL(bounce_addr,''))<>''""",
+               WHERE customer_id=? AND TRIM(COALESCE(bounce_addr,''))<>''""",
             (customer_id,),
         ).fetchall()
         if _email(r["bounce_addr"])
@@ -492,7 +492,7 @@ def select_official_business_email_candidate(
         _email(r["bounce_addr"])
         for r in conn.execute(
             """SELECT DISTINCT bounce_addr FROM events
-               WHERE customer_id=? AND TRIM(IFNULL(bounce_addr,''))<>''""",
+               WHERE customer_id=? AND TRIM(COALESCE(bounce_addr,''))<>''""",
             (customer_id,),
         ).fetchall()
         if _email(r["bounce_addr"])
@@ -516,18 +516,38 @@ def _accepted_whatsapp_evidence(
     customer_id: str,
     contact: dict[str, Any],
 ) -> dict[str, Any] | None:
+    def load(kind):
+        if kind=="inbound":
+            return conn.execute(
+                """SELECT id,phone_e164,event_id FROM whatsapp_inbound
+                   WHERE customer_id=? AND contact_id=? AND match_status='imported'
+                   ORDER BY updated_at DESC,id DESC""",
+                (customer_id,contact.get("id"))).fetchall()
+        if kind=="sent":
+            return conn.execute(
+                """SELECT id,phone_e164,sent_event_id FROM whatsapp_outbox
+                   WHERE customer_id=? AND contact_id=? AND status='sent'
+                   ORDER BY COALESCE(executed_at,updated_at,created_at) DESC,id DESC""",
+                (customer_id,contact.get("id"))).fetchall()
+        if kind=="lookup":
+            return conn.execute(
+                """SELECT pc.id,pc.candidate_id,pc.whatsapp,pc.wa_lookup_status,
+                          pc.wa_checked_at,pc.wa_lookup_source
+                   FROM prospect_contacts pc JOIN prospect_candidates p ON p.id=pc.candidate_id
+                   WHERE p.crm_customer_id=? AND pc.wa_lookup_status='registered'""",
+                (customer_id,)).fetchall()
+        raise ValueError("Unknown WhatsApp evidence")
+    return accepted_whatsapp_evidence_from_rows(contact,load)
+
+
+def accepted_whatsapp_evidence_from_rows(contact,load):
     digits = _phone_digits(contact.get("whatsapp"))
     if not 7 <= len(digits) <= 15:
         return None
 
     # Strongest evidence: a real imported inbound message bound to this exact
     # CRM contact and the exact stored WhatsApp number.
-    for row in conn.execute(
-        """SELECT id,phone_e164,event_id FROM whatsapp_inbound
-           WHERE customer_id=? AND contact_id=? AND match_status='imported'
-           ORDER BY updated_at DESC,id DESC""",
-        (customer_id, contact.get("id")),
-    ).fetchall():
+    for row in load("inbound"):
         if _phone_digits(row["phone_e164"]) == digits:
             return {
                 "kind": "imported_inbound",
@@ -537,12 +557,7 @@ def _accepted_whatsapp_evidence(
 
     # A confirmed sent record is also real channel evidence; draft/approved/
     # scheduled/failed states do not count.
-    for row in conn.execute(
-        """SELECT id,phone_e164,sent_event_id FROM whatsapp_outbox
-           WHERE customer_id=? AND contact_id=? AND status='sent'
-           ORDER BY COALESCE(executed_at,updated_at,created_at) DESC,id DESC""",
-        (customer_id, contact.get("id")),
-    ).fetchall():
+    for row in load("sent"):
         if _phone_digits(row["phone_e164"]) == digits:
             return {
                 "kind": "confirmed_sent",
@@ -555,14 +570,7 @@ def _accepted_whatsapp_evidence(
     # provenance marker when present; otherwise require an exact number match.
     notes = str(contact.get("notes") or "")
     marker = re.search(r"Prospect\s+(\S+)\s+/\s+contact\s+(\S+)", notes)
-    rows = conn.execute(
-        """SELECT pc.id,pc.candidate_id,pc.whatsapp,pc.wa_lookup_status,
-                  pc.wa_checked_at,pc.wa_lookup_source
-           FROM prospect_contacts pc
-           JOIN prospect_candidates p ON p.id=pc.candidate_id
-           WHERE p.crm_customer_id=? AND pc.wa_lookup_status='registered'""",
-        (customer_id,),
-    ).fetchall()
+    rows = load("lookup")
     matches = []
     for row in rows:
         if _phone_digits(row["whatsapp"]) != digits:
@@ -592,21 +600,23 @@ def select_accepted_whatsapp_candidate(
     This function never performs a number lookup and never converts phone ->
     WhatsApp. It consumes existing evidence only.
     """
+    rows=conn.execute(
+        """SELECT * FROM contacts
+           WHERE customer_id=? AND TRIM(COALESCE(whatsapp,''))<>''""",
+        (customer_id,),
+    ).fetchall()
+    return select_accepted_whatsapp_from_contacts(rows,lambda contact:_accepted_whatsapp_evidence(
+        conn,customer_id=customer_id,contact=contact))
+
+
+def select_accepted_whatsapp_from_contacts(contacts,evidence_for):
     role_rank = {"采购": 0, "R&D": 1, "老板": 2}
     candidates: list[dict[str, Any]] = []
-    for raw in conn.execute(
-        """SELECT * FROM contacts
-           WHERE customer_id=? AND TRIM(IFNULL(whatsapp,''))<>''""",
-        (customer_id,),
-    ).fetchall():
+    for raw in contacts:
         contact = dict(raw)
         if bool(contact.get("is_do_not_send")):
             continue
-        evidence = _accepted_whatsapp_evidence(
-            conn,
-            customer_id=customer_id,
-            contact=contact,
-        )
+        evidence = evidence_for(contact)
         if not evidence:
             continue
         contact["_wa_evidence"] = evidence
@@ -673,7 +683,7 @@ def _find_outbound(conn, item: dict[str, Any]) -> dict[str, Any]:
         rows = [
             dict(r) for r in conn.execute(
                 """SELECT * FROM email_outbox
-                   WHERE IFNULL(smtp_message_id,'')<>''
+                   WHERE COALESCE(smtp_message_id,'')<>''
                      AND status IN ('sent','sent_archive_failed')
                    ORDER BY sent_at DESC, id DESC"""
             )
@@ -691,7 +701,7 @@ def _find_outbound(conn, item: dict[str, Any]) -> dict[str, Any]:
                    FROM events e
                    LEFT JOIN contacts ct ON ct.id=e.contact_id
                    WHERE e.channel='email' AND e.direction='out'
-                     AND IFNULL(e.message_id,'')<>''"""
+                     AND COALESCE(e.message_id,'')<>''"""
             )
             if _mid(r["message_id"]) == original_mid and _email(r["contact_email"]) == recipient
         ]
@@ -751,7 +761,7 @@ def _mark_contacts(conn, customer_id: str, recipient: str, *, preferred_id: str 
     rows = [
         dict(r) for r in conn.execute(
             """SELECT * FROM contacts
-               WHERE customer_id=? AND lower(IFNULL(email,''))=?
+               WHERE customer_id=? AND lower(COALESCE(email,''))=?
                ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END, id""",
             (customer_id, recipient, preferred_id or ""),
         )
@@ -796,7 +806,7 @@ def _mark_delivery_review(conn, customer_id: str, recipient: str, *,
     """
     rows=[dict(r) for r in conn.execute(
         """SELECT * FROM contacts WHERE customer_id=?
-           AND lower(IFNULL(email,''))=? ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,id""",
+           AND lower(COALESCE(email,''))=? ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,id""",
         (customer_id,recipient,preferred_id or ""))]
     for contact in rows:
         if contact.get('is_do_not_send'):
@@ -880,7 +890,7 @@ def select_accepted_fallback_email(
         _email(r["bounce_addr"])
         for r in conn.execute(
             """SELECT DISTINCT bounce_addr FROM events
-               WHERE customer_id=? AND TRIM(IFNULL(bounce_addr,''))<>''""",
+               WHERE customer_id=? AND TRIM(COALESCE(bounce_addr,''))<>''""",
             (customer_id,),
         ).fetchall()
         if _email(r["bounce_addr"])
@@ -903,7 +913,7 @@ def _create_event(conn, *, customer_id: str, contact_id: str | None,
         previous = [
             dict(r) for r in conn.execute(
                 """SELECT id,message_id FROM events
-                   WHERE customer_id=? AND event_type='退信' AND lower(IFNULL(bounce_addr,''))=?""",
+                   WHERE customer_id=? AND event_type='退信' AND lower(COALESCE(bounce_addr,''))=?""",
                 (customer_id, recipient),
             )
             if _mid(r["message_id"]) == _mid(original_mid)
@@ -914,7 +924,7 @@ def _create_event(conn, *, customer_id: str, contact_id: str | None,
         previous = conn.execute(
             """SELECT id FROM events
                WHERE customer_id=? AND event_type='退信'
-                 AND lower(IFNULL(bounce_addr,''))=? AND occurred_at_bj=?
+                 AND lower(COALESCE(bounce_addr,''))=? AND occurred_at_bj=?
                ORDER BY id LIMIT 1""",
             (customer_id, recipient, when),
         ).fetchone()
@@ -1266,10 +1276,8 @@ UNPARSED_FINAL_CLASSES = frozenset({
 
 
 def unparsed_finalization_schema_ready(conn) -> bool:
-    cols = {
-        str(r["name"])
-        for r in conn.execute("PRAGMA table_info(email_bounce_unparsed)")
-    }
+    from database_access import table_columns
+    cols = table_columns(conn, "email_bounce_unparsed")
     return {
         "final_classification",
         "final_rule_version",
@@ -1657,7 +1665,7 @@ def ingest_unparsed_bounce(conn, item: dict[str, Any]) -> dict[str, Any]:
         rows = [
             dict(r) for r in conn.execute(
                 """SELECT * FROM email_outbox
-                   WHERE IFNULL(smtp_message_id,'')<>''
+                   WHERE COALESCE(smtp_message_id,'')<>''
                      AND status IN ('sent','sent_archive_failed')
                    ORDER BY sent_at DESC,id DESC"""
             )
@@ -1787,12 +1795,22 @@ def ingest_bounce(conn, item: dict[str, Any]) -> dict[str, Any]:
                 if uid:
                     outbox=match["outbox"]
                     m=re.search(r"\b4[0-9]{2}\b",str(item.get("diagnostic") or ""))
+                    from database_access import sql_for
                     stored_row=conn.execute(
-                        """INSERT OR IGNORE INTO email_temporary_delivery_failures
-                           (id,recipient,status_code,smtp_reply_code,occurred_at,
-                            outbox_id,mailbox_account_id,imap_folder,
-                            imap_uidvalidity,imap_uid,created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        sql_for(
+                            conn,
+                            sqlite="""INSERT OR IGNORE INTO email_temporary_delivery_failures
+                               (id,recipient,status_code,smtp_reply_code,occurred_at,
+                                outbox_id,mailbox_account_id,imap_folder,
+                                imap_uidvalidity,imap_uid,created_at)
+                               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                            pg="""INSERT INTO email_temporary_delivery_failures
+                               (id,recipient,status_code,smtp_reply_code,occurred_at,
+                                outbox_id,mailbox_account_id,imap_folder,
+                                imap_uidvalidity,imap_uid,created_at)
+                               VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                               ON CONFLICT DO NOTHING""",
+                        ),
                         (_bounce_id(folder,validity,uid,recipient),recipient,
                          str(item.get("status_code") or (re.search(r"\b4\.\d+\.\d+\b",str(item.get("diagnostic") or ""))[0] if re.search(r"\b4\.\d+\.\d+\b",str(item.get("diagnostic") or "")) else ""))[:20],
                          m.group(0) if m else None,

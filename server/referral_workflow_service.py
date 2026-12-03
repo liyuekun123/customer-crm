@@ -57,7 +57,7 @@ def _company_domain(customer: dict[str, Any], conn) -> str:
         except Exception:
             pass
     rows = conn.execute(
-        "SELECT email FROM contacts WHERE customer_id=? AND TRIM(IFNULL(email,''))<>''",
+        "SELECT email FROM contacts WHERE customer_id=? AND TRIM(COALESCE(email,''))<>''",
         (customer["id"],),
     ).fetchall()
     domains = []
@@ -176,7 +176,7 @@ def _create_or_update_contact(conn, customer: dict[str, Any], source_contact_id:
                               confidence: float, evidence_note: str, phone_e164: str = "",
                               phone_is_whatsapp: bool = True) -> tuple[dict[str, Any], bool]:
     existing = conn.execute(
-        "SELECT * FROM contacts WHERE customer_id=? AND lower(IFNULL(email,''))=? LIMIT 1",
+        "SELECT * FROM contacts WHERE customer_id=? AND lower(COALESCE(email,''))=? LIMIT 1",
         (customer["id"], email_addr),
     ).fetchone()
     verification = EC.check(email_addr, check_mx=True)
@@ -601,14 +601,14 @@ def _wa_referral_contact(conn, detection: dict[str, Any], *, registered: bool) -
     )
     if contact:
         conn.execute(
-            """UPDATE contacts SET name=CASE WHEN IFNULL(name,'')='' THEN ? ELSE name END,
-               role=CASE WHEN IFNULL(role,'')='' OR role='Referred contact' THEN ? ELSE role END,
-               role_class=CASE WHEN IFNULL(role_class,'') IN ('','unknown') THEN ? ELSE role_class END,
+            """UPDATE contacts SET name=CASE WHEN COALESCE(name,'')='' THEN ? ELSE name END,
+               role=CASE WHEN COALESCE(role,'')='' OR role='Referred contact' THEN ? ELSE role END,
+               role_class=CASE WHEN COALESCE(role_class,'') IN ('','unknown') THEN ? ELSE role_class END,
                phone=COALESCE(NULLIF(phone,''),?),
                whatsapp=CASE WHEN ? THEN ? ELSE whatsapp END,
                source=COALESCE(NULLIF(source,''),'customer_referral_auto:whatsapp'),
-               notes=TRIM(COALESCE(notes,'') || char(10) || ?) WHERE id=?""",
-            (name or None, role, role_class, phone, 1 if registered else 0, phone, note, contact["id"]),
+               notes=TRIM(COALESCE(notes,'') || ?) WHERE id=?""",
+            (name or None, role, role_class, phone, 1 if registered else 0, phone, "\n" + note, contact["id"]),
         )
         return dict(conn.execute("SELECT * FROM contacts WHERE id=?", (contact["id"],)).fetchone())
     cid = IdGen(conn, "contacts", "CON").next()
@@ -789,7 +789,7 @@ def sync_phone_only_referrals(limit: int = 20) -> dict[str, Any]:
     try:
         rows = [dict(r) for r in conn.execute(
             """SELECT * FROM referral_detection
-               WHERE source_channel='whatsapp' AND IFNULL(referred_phone,'')<>''
+               WHERE source_channel='whatsapp' AND COALESCE(referred_phone,'')<>''
                  AND status IN ('needs_review','wa_lookup_pending','wa_lookup_retry')
                ORDER BY updated_at,id LIMIT ?""",
             (max(1, min(int(limit or 20), 100)),),
@@ -916,7 +916,7 @@ def process_customer_referral(
     if referred_email:
         target_det = conn.execute(
             """SELECT * FROM referral_detection
-               WHERE customer_id=? AND lower(IFNULL(referred_email,''))=?
+               WHERE customer_id=? AND lower(COALESCE(referred_email,''))=?
                  AND status IN ('auto_applied_draft','auto_applied_no_draft','approval_cap_reached','backfilled_sent')
                ORDER BY created_at DESC,id DESC LIMIT 1""",
             (customer_id,referred_email),
@@ -924,7 +924,7 @@ def process_customer_referral(
     elif referred_phone:
         target_det = conn.execute(
             """SELECT * FROM referral_detection
-               WHERE customer_id=? AND IFNULL(referred_phone,'')=?
+               WHERE customer_id=? AND COALESCE(referred_phone,'')=?
                  AND status IN ('auto_applied_draft','auto_applied_no_draft','approval_cap_reached','backfilled_sent')
                ORDER BY created_at DESC,id DESC LIMIT 1""",
             (customer_id,referred_phone),

@@ -50,9 +50,8 @@ ELIGIBLE_OUTCOMES={"relevant_no_verified_contact","identity_unresolved_low_frequ
 
 
 def _table(conn):
-    return bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qg13_held_research_runs'"
-    ).fetchone())
+    import database_access as DB_ACCESS
+    return DB_ACCESS.table_exists(conn,"qg13_held_research_runs")
 
 
 def _host(url):
@@ -194,7 +193,8 @@ def _new_material_evidence(conn,candidate,*,since,as_of=None):
 
 def _ensure_schema(conn):
     """Add snapshot columns to existing installations without rewriting business rows."""
-    columns={str(r["name"]) for r in conn.execute("PRAGMA table_info(qg13_held_research_runs)")}
+    import database_access as DB_ACCESS
+    columns=DB_ACCESS.table_columns(conn,"qg13_held_research_runs")
     if "candidate_state_hash" not in columns:
         conn.execute("ALTER TABLE qg13_held_research_runs ADD COLUMN candidate_state_hash TEXT NOT NULL DEFAULT ''")
     if "material_evidence_keys_json" not in columns:

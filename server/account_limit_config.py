@@ -10,14 +10,23 @@ import fcntl
 import json
 import os
 import tempfile
+import sqlite3
 
 KEYS=("email","whatsapp","procurement_daily","prospect_daily")
 MODES=("company","per_account")
 PROCUREMENT_OWNER=contextvars.ContextVar("procurement_budget_owner",default=None)
 
 def path(conn):
+    explicit=os.environ.get("CRM_ACCOUNT_LIMITS_FILE")
+    if explicit:
+        return Path(explicit).expanduser().resolve()
     file=DB_ACCESS.main_database_path(conn)
-    return file.parent/"crm_account_limits.json" if file else None
+    if file:
+        return file.parent/"crm_account_limits.json"
+    if DB_ACCESS.db_dialect(conn)=="postgresql" and os.environ.get("CRM_TEST_MODE")!="1":
+        import db as CRM_DB
+        return Path(CRM_DB.DB_PATH).resolve().parent/"crm_account_limits.json"
+    return None
 
 def defaults():
     return {"email":max(1,int(os.getenv("CRM_EMAIL_PENDING_APPROVAL_CAP","10"))),
@@ -61,15 +70,21 @@ def validate(value):
             raise ValueError("限额必须是0至10000的整数")
     return dict(value)
 
-def accounts(conn):
-    return [dict(r) for r in conn.execute("SELECT id,display_name,role,status FROM crm_users WHERE status='active' ORDER BY role,display_name,id")]
+def accounts(conn,*,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    return [dict(r) for r in repo.active_accounts()]
 
-def active_owner(conn,owner):
+def active_owner(conn,owner,*,repository=None):
     if not owner:return False
-    return bool(conn.execute("SELECT 1 FROM crm_users WHERE id=? AND status='active'",(owner,)).fetchone())
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    return bool(repo.active_owner(owner))
 
-def owner_for_customer(conn,cid):
-    row=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(cid,)).fetchone()
+def owner_for_customer(conn,cid,*,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    row=repo.owner_for_customer(cid)
     return row[0] if row else None
 
 def per_account(conn,key=None):
@@ -118,8 +133,14 @@ def update(conn,actor,mode,values):
 
 
 @contextlib.contextmanager
-def procurement_lock(conn,owner):
+def procurement_lock(conn,owner,*,session=None):
     """Serialize procurement admission across scope switches and processes."""
+    if session is not None:
+        with session.procurement_budget_lock(conn) as acquired:
+            yield acquired
+        return
+    if not isinstance(conn,sqlite3.Connection):
+        raise RuntimeError("PostgreSQL procurement lock requires an explicit worker session")
     p=path(conn)
     if not enabled(conn) or not p:
         yield True

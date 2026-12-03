@@ -95,12 +95,17 @@ def _followup_stuck(conn, now: dt.datetime) -> dict:
         return {"count": 0, "opened": False,
                 "resolved": NS.resolve_notification(conn, FOLLOWUP_KEY)}
     reasons = Counter()
+    import database_access as DB_ACCESS
+    audit_order = DB_ACCESS.sql_for(
+        conn, sqlite="ORDER BY changed_at DESC,rowid DESC LIMIT 1",
+        pg="ORDER BY changed_at DESC,id DESC LIMIT 1",
+    )
     for row in rows:
         audit = conn.execute(
-            """SELECT evidence_json,reason FROM change_log
+            f"""SELECT evidence_json,reason FROM change_log
                WHERE entity='tasks' AND entity_id=?
                  AND actor='lanjing_followup_draft_worker'
-               ORDER BY changed_at DESC,rowid DESC LIMIT 1""", (row["id"],)
+               {audit_order}""", (row["id"],)
         ).fetchone()
         if audit:
             import json
@@ -175,9 +180,8 @@ def _provider_failure_burst(conn, now: dt.datetime) -> dict:
 def _ai_zero_yield(conn, now: dt.datetime) -> dict:
     # Some installations have not reached the first Provider copy attempt.
     # The table is lazily created by the Provider efficiency guard.
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_copy_yield'"
-    ).fetchone():
+    import database_access as DB_ACCESS
+    if not DB_ACCESS.table_exists(conn, "provider_copy_yield"):
         return {"affected_customers": 0, "chronic": 0,
                 "opened": False, "resolved": False}
     cutoff = _fmt(now - dt.timedelta(minutes=COPY_WINDOW_MINUTES))

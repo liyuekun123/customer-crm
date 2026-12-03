@@ -14,7 +14,8 @@ def addresses(row):
     return list(dict.fromkeys(a.lower() for _,a in getaddresses([str(row.get("to_addr") or "")]) if a))
 
 def available(conn):
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crm_qev_verifications'").fetchone())
+    from database_access import table_exists
+    return table_exists(conn,"crm_qev_verifications")
 
 def errors(conn,row,*,require_missing=False,repository=None):
     from approval_evidence_repository import EvidenceRepository
@@ -23,10 +24,12 @@ def errors(conn,row,*,require_missing=False,repository=None):
     if not store.available("crm_qev_verifications"):
         return ["QEV 核验数据不可用"] if require_missing or Q.required() else []
     from sales_recipient_policy import actual_reply
-    from lanjing_internal_delivery_selftest import is_selftest
-    if is_selftest(row):
-        if store.dialect=="postgresql":return ["PG owner-test evidence not ported"]
-        return []
+    import lanjing_internal_delivery_selftest as SELFTEST
+    owner_test=SELFTEST.is_selftest(row)
+    if owner_test:
+        if store.dialect=="sqlite":return []
+        evidence=SELFTEST.evidence_errors(row,store)
+        if evidence:return evidence
     # Once QEV is commissioned (at least one paid audit), missing cached
     # proof is not an exception for the separate 4193 process, which does
     # not carry the QEV API key or CRM's AI-writing environment switch.
@@ -40,7 +43,7 @@ def errors(conn,row,*,require_missing=False,repository=None):
         wait=cooldown(conn,addr,repository=store)
         if wait:
             issues.append("临时投递失败，复核前暂停触达："+addr+"；最早 "+wait["until"]);continue
-        if not raw and not require_missing:continue
+        if not raw and (not require_missing or owner_test):continue
         a=Q.assess_cached(conn,raw,addr,customer_id=row.get("customer_id"),contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None,repository=store)
         if not a["allowed"]:issues.append("QEV 收件人待复核："+addr+" ("+str(a["reason"])+")")
     # A real temporary SMTP/DSN failure remains independent of QEV.
@@ -73,8 +76,9 @@ def hold_unapproved(conn,only_id=None):
             ids.append(e["id"])
     return ids
 
-def recovery_hold(conn,email_id):
-    r=conn.execute("SELECT actor,reason FROM change_log WHERE entity='email_outbox' AND entity_id=? AND field='review_held_at' ORDER BY id DESC LIMIT 1",(email_id,)).fetchone()
+def recovery_hold(conn,email_id,*,repository=None):
+    if repository is not None and repository.conn is not conn:raise ValueError("Recovery hold connection mismatch")
+    r=repository.hold_audit(email_id) if repository else conn.execute("SELECT actor,reason FROM change_log WHERE entity='email_outbox' AND entity_id=? AND field='review_held_at' ORDER BY id DESC LIMIT 1",(email_id,)).fetchone()
     return bool(r and r[0]=="qev_delivery_policy" and str(r[1]).startswith("QEV 确认无效邮箱"))
 
 def reconcile_pending(database):
@@ -97,33 +101,23 @@ def reconcile_pending(database):
         except Exception as exc:result[id]=type(exc).__name__
     return {"held":held,"cancel_results":result,"sent":False}
 
-def outcome_stats(conn):
+def outcome_stats(conn,*,repository=None):
     """Temporal proof only: unique legacy attempt or immutable per-call result.
     SMTP accepted without DSN is not proof of final delivery."""
     from collections import Counter
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     stats=Counter()
-    if not available(conn):return {}
-    for r in conn.execute("""SELECT e.id,e.to_addr,e.sent_at,e.delivery_status,e.last_bounce_at,
-        CASE WHEN p.audit_id IS NOT NULL THEN p.provider_verdict
-             WHEN (SELECT count(*) FROM crm_qev_api_audit a WHERE a.email=v.email)=1
-                  AND v.checked_at<=e.sent_at AND a.result=v.status THEN v.verdict
-             ELSE NULL END verdict
-        FROM email_outbox e JOIN crm_qev_verifications v ON lower(trim(e.to_addr))=v.email
-        JOIN crm_qev_api_audit a ON a.id=(SELECT b.id FROM crm_qev_api_audit b
-            LEFT JOIN crm_qev_api_evidence p2 ON p2.audit_id=b.id
-            WHERE b.email=v.email AND b.requested_at<=e.sent_at
-              AND (p2.completed_at IS NULL OR p2.completed_at<=e.sent_at)
-            ORDER BY b.requested_at DESC,b.id DESC LIMIT 1)
-        LEFT JOIN crm_qev_api_evidence p ON p.audit_id=a.id
-        WHERE e.sent_at IS NOT NULL"""):
+    if "crm_qev_verifications" not in {r[0] for r in repo.query("badge_tables")}:return {}
+    for r in repo.query("delivery_outcomes",*()):
         if r["verdict"] not in ("valid","invalid","unknown"):
             stats["unresolved_at_send"]+=1;continue
         prefix=r["verdict"]
         stats[prefix+"_sent"]+=1
-        from temporary_delivery_policy import category,available as temp_available
+        from temporary_delivery_policy import category
         from email_bounce_service import proven_missing_mailbox
-        temp=conn.execute("SELECT status_code FROM email_temporary_delivery_failures WHERE outbox_id=? AND recipient=lower(trim(?)) ORDER BY occurred_at DESC LIMIT 1",(r["id"],r["to_addr"])).fetchone() if temp_available(conn) else None
-        permanent=conn.execute("SELECT status_code,diagnostic,action FROM email_bounces WHERE outbox_id=? AND lower(trim(recipient))=lower(trim(?)) AND match_status='applied' ORDER BY bounced_at DESC LIMIT 1",(r["id"],r["to_addr"])).fetchone()
+        temp=repo.query("delivery_temporary",*(r["id"],r["to_addr"])).fetchone() if "email_temporary_delivery_failures" in {r[0] for r in repo.query("tables")} else None
+        permanent=repo.query("delivery_permanent",*(r["id"],r["to_addr"])).fetchone()
         if permanent:
             b=dict(permanent)
             cat="recipient_not_found" if proven_missing_mailbox(b) else category(b["status_code"],b["diagnostic"])

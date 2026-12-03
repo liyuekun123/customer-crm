@@ -25,40 +25,41 @@ from lanjing_country_only_policy import country_blocked, VERSION as COUNTRY_ONLY
 _EMAIL = re.compile(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+")
 
 
-def _scope(conn):
-    filename = conn.execute("PRAGMA database_list").fetchone()[2]
+def _scope(conn,*,repository=None):
+    filename = conn.execute("PRAGMA database_list").fetchone()[2] if repository is None or repository.dialect=="sqlite" else None
     if filename and Path(filename).name in {"luoke_crm.db", "customer_knowledge.db"}:
         raise WorkspaceError("历史库禁止用于澜晶草稿工作流")
     if LBC.PUBLIC_BRAND != "lanjing":
         raise WorkspaceError("此工作流只适用于澜晶运行身份")
     try:
-        row = conn.execute(
-            "SELECT sender_email FROM lanjing_company_configuration WHERE company_id='LANJING'"
-        ).fetchone()
+        from approval_evidence_repository import EvidenceRepository
+        row=(repository or EvidenceRepository(conn)).company_sender()
     except Exception as exc:
         raise WorkspaceError("澜晶公司作用域不可验证") from exc
     if not row or row[0] != "alex@lanjingchemical.com":
         raise WorkspaceError("澜晶公司作用域或发件身份不符")
 
 
-def _facts(conn, customer_id, recipient="", *, require_link=True):
-    _scope(conn)
-    row = conn.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
+def _facts(conn, customer_id, recipient="", *, require_link=True,repository=None,knowledge=None):
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if store.dialect=="postgresql" and knowledge is None:
+        raise WorkspaceError("PG隔离历史档案未提供")
+    knowledge=knowledge or KNOWLEDGE
+    _scope(conn,repository=store)
+    row=store.history_customer(customer_id)
     if not row:
         raise WorkspaceError("澜晶客户不存在")
     customer = dict(row)
-    customer["owner_country_release_approved"] = has_owner_release(conn, customer_id)
-    link = conn.execute(
-        "SELECT legacy_customer_id FROM lanjing_history_links WHERE lanjing_customer_id=?",
-        (customer_id,),
-    ).fetchone()
+    customer["owner_country_release_approved"] = has_owner_release(conn, customer_id,repository=store)
+    link=store.history_link(customer_id)
     if not link and require_link:
         raise WorkspaceError("此入口需要已确认的历史客户关联；新潜客请使用原潜客流程")
     try:
         if not link:
             # New Prospect accounts still need a fresh suppression lookup. No
             # historical match is valid; an ambiguous match is never ignored.
-            match = KNOWLEDGE.search_companies(customer.get("domain") or customer["name"])
+            match = knowledge.search_companies(customer.get("domain") or customer["name"])
             if not match["matches"]:
                 return customer, {"restrictions": [], "historical_only": {}, "evidence": [], "contacts": []}
             if not match.get("identity_verified_candidate"):
@@ -68,7 +69,7 @@ def _facts(conn, customer_id, recipient="", *, require_link=True):
             legacy_id = link[0]
         # Historical decisions must see the FULL supported timeline, not a
         # short recent window that silently drops an older buyer referral.
-        history = KNOWLEDGE.history(legacy_id, contact_email=recipient,
+        history = knowledge.history(legacy_id, contact_email=recipient,
                                     max_evidence=120)
     except (KNOWLEDGE.KnowledgeQueryError, OSError, sqlite3.Error) as exc:
         if not link and not require_link:
@@ -148,28 +149,16 @@ def _contact_errors(contact, *, require_verification=True):
     return []
 
 
-def _has_touch(conn, customer_id):
-    return bool(conn.execute(
-        "SELECT 1 FROM events WHERE customer_id=? AND direction IN ('out','outbound') LIMIT 1",
-        (customer_id,),
-    ).fetchone() or conn.execute(
-        "SELECT 1 FROM email_outbox WHERE customer_id=? AND "
-        "(sent_at IS NOT NULL OR smtp_message_id IS NOT NULL OR status IN ('sent','sent_archive_failed')) LIMIT 1",
-        (customer_id,),
-    ).fetchone() or conn.execute(
-        "SELECT 1 FROM whatsapp_outbox WHERE customer_id=? AND "
-        "(sent_event_id IS NOT NULL OR extension_status='sent' OR status='sent') LIMIT 1", (customer_id,),
-    ).fetchone())
+def _has_touch(conn, customer_id,*,repository=None):
+    from approval_evidence_repository import EvidenceRepository
+    return (repository or EvidenceRepository(conn)).has_touch(customer_id)
 
 
-def _has_customer_inbound(conn, customer_id):
-    return bool(conn.execute(
-        "SELECT 1 FROM email_inbound WHERE customer_id=? AND match_status='applied' AND kind='reply' LIMIT 1",
-        (customer_id,),
-    ).fetchone() or conn.execute(
-        "SELECT 1 FROM events WHERE customer_id=? AND direction='in' AND event_type='客户回复' LIMIT 1",
-        (customer_id,),
-    ).fetchone())
+def _has_customer_inbound(conn, customer_id,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    return bool(repo.query("recovery_inbound_reply",customer_id).fetchone()
+        or repo.query("recovery_inbound_event",customer_id).fetchone())
 
 
 def _active_draft(conn, customer_id):
@@ -464,7 +453,7 @@ def copy_errors(subject, body):
             else [])
 
 
-def _inbound_reply_address(conn, row):
+def _inbound_reply_address(conn, row,*,repository=None):
     """Permit relaxed first-touch copy/MX checks only for a proven inbound reply."""
     from email.utils import getaddresses
 
@@ -479,14 +468,13 @@ def _inbound_reply_address(conn, row):
     if not isinstance(projection, dict):
         return None
     source_id = metadata.get("source_inbound_id") or projection.get("source_inbound_id")
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
     if source_id:
-        sources = conn.execute("SELECT * FROM email_inbound WHERE id=?", (source_id,)).fetchall()
+        source=store.inbound_parent(source_id)
+        sources=[source] if source else []
     else:
-        sources = conn.execute(
-            "SELECT * FROM email_inbound WHERE customer_id=? AND lower(trim(from_addr))=? "
-            "AND kind='reply' AND match_status='applied'",
-            (row.get("customer_id"), to_addrs[0]),
-        ).fetchall()
+        sources=store.inbound_replies(row.get("customer_id"),to_addrs[0])
     for source in sources:
         source = dict(source)
         if (source.get("customer_id") == row.get("customer_id")
@@ -498,7 +486,7 @@ def _inbound_reply_address(conn, row):
     return None
 
 
-def _verified_inbound_reply_thread(conn, row):
+def _verified_inbound_reply_thread(conn, row,*,repository=None):
     """Confirm immutable inbound message/thread provenance, not recipient identity.
 
     Manual reviewer may redirect To or add CC; address list isn't proof of
@@ -509,10 +497,8 @@ def _verified_inbound_reply_thread(conn, row):
     mid=str(row.get("in_reply_to") or "").strip().strip("<>").lower()
     if not inbound_id or not mid or not row.get("customer_id"):
         return False
-    source=conn.execute(
-        "SELECT customer_id,contact_id,kind,match_status,from_addr,message_id "
-        "FROM email_inbound WHERE id=?",(inbound_id,)
-    ).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    source=(repository or EvidenceRepository(conn)).inbound_parent(inbound_id)
     if not source:
         return False
     source=dict(source)
@@ -526,7 +512,7 @@ def _verified_inbound_reply_thread(conn, row):
     )
 
 
-def _original_reply_cc_addresses(conn, row, inbound_reply_address):
+def _original_reply_cc_addresses(conn, row, inbound_reply_address,*,repository=None):
     """Recognize original CCs only when the inbound reply/thread is verified.
 
     Customer's copied purchasing colleague is not a new cold prospect.
@@ -535,11 +521,8 @@ def _original_reply_cc_addresses(conn, row, inbound_reply_address):
     if not inbound_reply_address or not row.get("reply_to_inbound_id"):
         return set()
     from email.utils import getaddresses
-    source=conn.execute(
-        "SELECT customer_id,contact_id,kind,match_status,from_addr,message_id,cc_json "
-        "FROM email_inbound WHERE id=?",
-        (row["reply_to_inbound_id"],)
-    ).fetchone()
+    from approval_evidence_repository import EvidenceRepository
+    source=(repository or EvidenceRepository(conn)).inbound_parent(row["reply_to_inbound_id"])
     if not source:
         return set()
     source=dict(source)
@@ -617,24 +600,26 @@ def verified_personal_transition(conn, row, history=None) -> bool:
 
 
 def approval_errors(conn, row, *, confirmed_country_exception=False,
-                    enforce_history_available=False):
+                    enforce_history_available=False,repository=None,knowledge=None):
     """Fresh history and recipient checks on BOTH approval and dispatch paths."""
     if LBC.PUBLIC_BRAND != "lanjing":
         return []
     try:
+        from approval_evidence_repository import EvidenceRepository
+        store=repository or EvidenceRepository(conn)
         import email_outbox_service as EOS
         recipients = EOS.recipient_addresses(row)
-        is_verified_reply = _verified_inbound_reply_thread(conn, row)
+        is_verified_reply = _verified_inbound_reply_thread(conn, row,repository=store)
         # A genuine same-recipient outbound follow-up is not a new cold
         # introduction. The archived, SMTP-accepted parent must match this
         # customer, contact, recipient, sender, thread and quoted content.
         # This proof waives only a repeat MX/verification prerequisite; it
         # cannot waive a known bad address or an explicit do-not-send hold.
         import multi_sales_sent_parent_proof as SENT_PARENT
-        sent_parent = SENT_PARENT.exact_parent(conn, dict(row))
+        sent_parent = SENT_PARENT.exact_parent(conn, dict(row),repository=store)
         manually_selected = _manual_recipient_addresses(row)
-        inbound_reply_address = _inbound_reply_address(conn, row)
-        original_reply_cc = _original_reply_cc_addresses(conn, row, inbound_reply_address)
+        inbound_reply_address = _inbound_reply_address(conn, row,repository=store)
+        original_reply_cc = _original_reply_cc_addresses(conn, row, inbound_reply_address,repository=store)
         # Trust a buyer CC that was already included in the exact archived,
         # SMTP-accepted parent. Additional CCs still need human selection.
         from email.utils import getaddresses
@@ -643,7 +628,7 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
             for _,addr in getaddresses([str(sent_parent.get("cc") or "")])
             if _EMAIL.fullmatch(addr.strip().casefold())
         } if sent_parent else set()
-        customer, history = _facts(conn, row.get("customer_id"), require_link=False)
+        customer, history = _facts(conn, row.get("customer_id"), require_link=False,repository=store,knowledge=knowledge)
         if enforce_history_available and history.get("history_lookup_unavailable"):
             errors=["历史禁联证据暂不可用；草稿可审，但发送前必须恢复核验"]
         else:
@@ -654,16 +639,18 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
         # default country_exception=False. No independent stop is waived.
         country_exception = COUNTRY_EXCEPTION.eligibility(customer)
         import manual_owner_intake_exclusion as OWNER_INTAKE
-        owner_manual_intake=OWNER_INTAKE.permitted(conn,dict(row),customer)
+        owner_manual_intake=OWNER_INTAKE.permitted(conn,dict(row),customer,repository=store)
         # An exact owner-controlled internal delivery test is not a Chinese
         # sales prospect. Exempt only the country market preference; all
         # explicit suppressions, mailbox checks and human approval remain.
         import lanjing_internal_delivery_selftest as SELFTEST
         owner_selftest=SELFTEST.is_selftest(row)
+        if owner_selftest:
+            errors.extend(SELFTEST.evidence_errors(row,store))
         import sales_recipient_policy as SALES_ROUTE
-        errors.extend(SALES_ROUTE.errors(conn,row))
+        errors.extend(SALES_ROUTE.errors(conn,row,repository=store))
         import qev_delivery_policy as QEV_DELIVERY
-        errors.extend(QEV_DELIVERY.errors(conn,row))
+        errors.extend(QEV_DELIVERY.errors(conn,row,repository=store))
         errors.extend(_restriction_errors(
             customer, history, country_exception=country_exception,
             owner_manual_intake=owner_manual_intake,
@@ -678,7 +665,7 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
             if not _EMAIL.fullmatch(address):
                 errors.append("收件/抄送邮箱格式无效：" + address)
                 continue
-            _, recipient_history = _facts(conn, row.get("customer_id"), address, require_link=False)
+            _, recipient_history = _facts(conn, row.get("customer_id"), address, require_link=False,repository=store,knowledge=knowledge)
             if enforce_history_available and recipient_history.get("history_lookup_unavailable"):
                 errors.append("收件人历史禁联核验暂不可用；不得发送")
             errors.extend(_restriction_errors(
@@ -689,8 +676,11 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
             if address.endswith("@lanjingchemical.com"):
                 # The company CC is not an external lead requiring verified MX.
                 continue
-            contact = conn.execute("SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=?",
-                                   (row.get("customer_id"), address)).fetchone()
+            matches=store.recipient_contacts(row.get("customer_id"),address)
+            if store.dialect=="postgresql" and len(matches)>1:
+                errors.append("收件人对应多个联系人，需核实")
+                continue
+            contact=matches[0] if matches else None
             if address.endswith("@luokechem.com"):
                 errors.append("澜晶审批禁止旧洛可抄送或收件身份")
             is_proven_outbound_followup = bool(
@@ -717,7 +707,7 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
         authored_html = str(row.get("body_html") or "").split("<blockquote", 1)[0]
         transition_allowed=verified_personal_transition(conn,row,history)
         copy_risks=LBC.validate_customer_facing_text(authored + "\n" + authored_html,
-            task_allowed_products=LBC.allowed_products(conn), sellable_products=LBC.allowed_products(conn),
+            task_allowed_products=LBC.allowed_products(conn,repository=store), sellable_products=LBC.allowed_products(conn,repository=store),
             allow_verified_personal_transition=transition_allowed)
         if ("legacy_luoke_brand_in_lanjing_copy" in copy_risks
                 and not transition_allowed
@@ -733,10 +723,10 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
         # not a cold first-touch. Require exact task/event/contact/manual
         # evidence; ordinary outreach still needs the full China introduction.
         import lanjing_web_form_reply_evidence as WEB_REPLY
-        proven_form_response=WEB_REPLY.verified_manual_form_response(conn,row)
+        proven_form_response=WEB_REPLY.verified_manual_form_response(conn,row,repository=store)
         import lanjing_internal_delivery_selftest as SELFTEST
         if (not SELFTEST.is_selftest(row) and not is_verified_reply and not inbound_reply_address
-                and not proven_form_response and not _has_touch(conn,row.get("customer_id"))):
+                and not proven_form_response and not _has_touch(conn,row.get("customer_id"),repository=store)):
             errors.extend(copy_errors(str(row.get("subject") or ""), authored))
             if row.get("in_reply_to") or json.loads(row.get("references_json") or "[]"):
                 errors.append("澜晶首次开发不得引用洛可旧线程")

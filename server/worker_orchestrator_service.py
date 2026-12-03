@@ -20,6 +20,8 @@ from typing import Any, Callable
 
 from db import IdGen, get_conn, now_str
 import orchestrator_log_codec as LOG_CODEC
+import orchestrator_checkpoint_repository as CHECKPOINTS
+from orchestrator_priority_policy import prospect_priority
 import sqlite_connection_policy as SQLITE
 import orchestrator_log_lifecycle as LOG_LIFECYCLE
 import approval_budget_service as ABS
@@ -1827,8 +1829,10 @@ def _step_prospect_worker(limit: int) -> dict:
     approval_count = int(approval_budget["counts"]["total"])
     slots = int(approval_budget["remaining"]["total"])
 
-    if provider_retry > 0:
-        if slots <= 0:
+    priority_action,selected_limit,_=prospect_priority(provider_retry=provider_retry,slots=slots,
+        limit=max(1,min(int(limit or DEFAULT_LIMIT),20)))
+    if priority_action in ("provider_cap","provider_retry"):
+        if priority_action=="provider_cap":
             return {
                 "ok": True,
                 "action": "paused_provider_retry_approval_cap",
@@ -1839,11 +1843,6 @@ def _step_prospect_worker(limit: int) -> dict:
                 "approval_cap": approval_budget["caps"]["total"],
                 "approval_budget": approval_budget,
             }
-        selected_limit = min(
-            max(1, min(int(limit or DEFAULT_LIMIT), 20)),
-            provider_retry,
-            slots,
-        )
         out = _provider_isolated(
             "prospect_provider_retry",
             lambda: AWS.process_batch(selected_limit, provider_only=True),
@@ -1865,7 +1864,10 @@ def _step_prospect_worker(limit: int) -> dict:
         limit=1000,
     )
     due_gate_count = len(CONV.gate_candidates(gate))
-    if due_gate_count > 0:
+    priority_action,_,priority_lane=prospect_priority(provider_retry=0,slots=slots,
+        limit=max(1,min(int(limit or DEFAULT_LIMIT),20)),due_gate_count=due_gate_count,
+        controller_enabled=DAILY_ACQ_STATE.CONTROLLER_ENABLED,contacts=int(counts.get("contacts") or 0))
+    if priority_action=="existing_gate":
         return {
             "ok": True,
             "action": "deferred_for_existing_customer_gate",
@@ -1875,7 +1877,7 @@ def _step_prospect_worker(limit: int) -> dict:
             "reason": "existing_customer_gate_recovery_precedes_new_prospect_research",
         }
 
-    if DAILY_ACQ_STATE.CONTROLLER_ENABLED:
+    if priority_action=="daily_acquisition":
         return {
             "ok": True,
             "action": "deferred_new_prospect_to_daily_acquisition",
@@ -1899,11 +1901,7 @@ def _step_prospect_worker(limit: int) -> dict:
     )
     return {
         **out,
-        "priority_lane": (
-            "P2"
-            if int(counts.get("contacts") or 0) > 0
-            else "P3"
-        ),
+        "priority_lane": priority_lane,
         "priority_policy": PRIORITY_VERSION,
     }
 
@@ -2230,13 +2228,7 @@ def _create_run(conn, *, limit: int, requested_by: str) -> tuple[str, str | None
     ).next()
     now = now_str()
     try:
-        conn.execute(
-            """INSERT INTO worker_orchestrator_runs(
-                 id,mode,status,requested_limit,requested_by,started_at,
-                 completed_steps,result_json,created_at,updated_at
-               ) VALUES(?,'execute','running',?,?,?,0,'{}',?,?)""",
-            (run_id, limit, requested_by, now, now, now),
-        )
+        CHECKPOINTS.CREATE_RUN.execute(conn,id=run_id,limit=limit,actor=requested_by,stamp=now)
         conn.commit()
     except sqlite3.IntegrityError as exc:
         conn.rollback()
@@ -2249,13 +2241,7 @@ def _create_run(conn, *, limit: int, requested_by: str) -> tuple[str, str | None
 def _step_start(conn, run_id: str, index: int, name: str) -> str:
     sid = f"{run_id}:{index:02d}"
     now = now_str()
-    conn.execute(
-        """INSERT INTO worker_orchestrator_steps(
-             id,run_id,step_index,step_name,status,started_at,
-             result_json,created_at,updated_at
-           ) VALUES(?,?,?,?,'running',?,'{}',?,?)""",
-        (sid, run_id, index, name, now, now, now),
-    )
+    CHECKPOINTS.START.execute(conn,id=sid,run=run_id,idx=index,name=name,stamp=now)
     conn.commit()
     return sid
 
@@ -2273,20 +2259,8 @@ def _step_finish(
     raw_result = _json(result or {})
     if step:
         raw_result = LOG_CODEC.encode_step(step[0], raw_result)
-    conn.execute(
-        """UPDATE worker_orchestrator_steps
-           SET status=?,finished_at=?,duration_ms=?,result_json=?,error=?,updated_at=?
-           WHERE id=?""",
-        (
-            status_value,
-            now_str(),
-            int(duration_ms),
-            raw_result,
-            error,
-            now_str(),
-            sid,
-        ),
-    )
+    CHECKPOINTS.FINISH.execute(conn,status=status_value,finished=now_str(),duration=int(duration_ms),
+        result=raw_result,error=error,updated=now_str(),id=sid)
     conn.commit()
 
 
@@ -2298,13 +2272,7 @@ def _insert_skipped(
         if index < start_index:
             continue
         sid = f"{run_id}:{index:02d}"
-        conn.execute(
-            """INSERT OR IGNORE INTO worker_orchestrator_steps(
-                 id,run_id,step_index,step_name,status,finished_at,
-                 result_json,error,created_at,updated_at
-               ) VALUES(?,?,?,?,'skipped',?,'{}',?,?,?)""",
-            (sid, run_id, index, name, now, reason, now, now),
-        )
+        CHECKPOINTS.SKIP.execute(conn,id=sid,run=run_id,idx=index,name=name,stamp=now,reason=reason)
     conn.commit()
 
 

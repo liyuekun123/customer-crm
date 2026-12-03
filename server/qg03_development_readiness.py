@@ -30,9 +30,9 @@ def host(text):
     except ValueError:return ""
 
 
-def evidence_profile(conn, cid, company_domain):
+def evidence_profile(conn, cid, company_domain, *, repository=None):
     import prospect_product_readiness_v3 as PRODUCT
-    return PRODUCT.grade_profile(conn,{"id":cid,"domain":company_domain})
+    return PRODUCT.grade_profile(conn,{"id":cid,"domain":company_domain},repository=repository)
 
 
 def candidate(conn, row):

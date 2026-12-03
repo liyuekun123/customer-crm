@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
+import secrets
 import sqlite3
 import sqlite_connection_policy as SQLITE
 from contextlib import closing
@@ -21,7 +23,11 @@ from urllib.parse import urlsplit
 HDR_USER = "x-crm-signed-user"
 HDR_TIME = "x-crm-auth-timestamp"
 HDR_MAC = "x-crm-auth-signature"
-TRUST_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC})
+HDR_NONCE = "x-crm-auth-nonce"
+HDR_SESSION_VERSION = "x-crm-auth-session-version"
+LEGACY_IDENTITY_HEADERS = frozenset({HDR_USER, HDR_TIME, HDR_MAC})
+PG_IDENTITY_EXTENSIONS = frozenset({HDR_NONCE, HDR_SESSION_VERSION})
+TRUST_HEADERS = LEGACY_IDENTITY_HEADERS | PG_IDENTITY_EXTENSIONS
 MAX_SKEW_SECONDS = 45
 
 
@@ -96,16 +102,62 @@ def verify_headers(method: str, target: str, body: bytes, headers,
     return user_id
 
 
+def make_nonce_headers(method: str, target: str, body: bytes, user_id: str,
+                       secret: str, *, timestamp: int | None = None,
+                       nonce: str | None = None, session_version: int | None = None) -> dict[str, str]:
+    """Versioned assertion for isolated PG approval only; legacy stays unchanged."""
+    nonce = secrets.token_hex(16) if nonce is None else nonce
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        raise IdentityAssertionError("Invalid assertion nonce")
+    headers = make_headers(method, target, body, user_id, secret, timestamp=timestamp)
+    msg = b"crm-approval-v2\n" + _canonical(
+        method, target, user_id, int(headers[HDR_TIME]), body) + b"\n" + nonce.encode("ascii")
+    if session_version is not None:
+        if type(session_version) is not int or not 0<=session_version<=9223372036854775807:
+            raise IdentityAssertionError("Invalid session version")
+        headers[HDR_SESSION_VERSION]=str(session_version)
+        msg=b"crm-approval-session-v3\n"+msg+b"\n"+str(session_version).encode("ascii")
+    headers[HDR_NONCE] = nonce
+    headers[HDR_MAC] = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return headers
+
+
+def verify_nonce_headers(method: str, target: str, body: bytes, headers,
+                         secret: str, *, now: int | None = None, require_session: bool = False) -> str:
+    user_id = str(headers.get(HDR_USER, "")).strip()
+    signature = str(headers.get(HDR_MAC, "")).strip()
+    nonce = headers.get(HDR_NONCE, "")
+    if not user_id or len(user_id) > 128 or not re.fullmatch(r"[0-9a-f]{64}", signature):
+        raise IdentityAssertionError("Missing or malformed identity assertion")
+    try:
+        ts = int(headers.get(HDR_TIME, ""))
+    except (TypeError, ValueError) as exc:
+        raise IdentityAssertionError("Invalid identity timestamp") from exc
+    if abs(int(time.time() if now is None else now) - ts) > MAX_SKEW_SECONDS:
+        raise IdentityAssertionError("Stale identity assertion")
+    version=headers.get(HDR_SESSION_VERSION)
+    if version is not None and not re.fullmatch(r"0|[1-9][0-9]{0,18}",str(version)):
+        raise IdentityAssertionError("Invalid session version")
+    if require_session and version is None:
+        raise IdentityAssertionError("Missing session version")
+    expected = make_nonce_headers(method, target, body, user_id, secret,
+                                  timestamp=ts, nonce=nonce,session_version=int(version) if version is not None else None)[HDR_MAC]
+    if not hmac.compare_digest(expected, signature):
+        raise IdentityAssertionError("Identity assertion does not match request")
+    return user_id
+
+
 def lookup_user(db_path: str, *, user_id: str | None = None,
                 username: str | None = None) -> dict | None:
     """Read-only, never mutates the CRM business database."""
     if bool(user_id) == bool(username):
         raise ValueError("Exactly one user identifier required")
+    from database_engine_config import selected_engine
+    import database_access as DB_ACCESS
     p = Path(db_path).expanduser().resolve()
-    if not p.is_file():
+    if selected_engine() != "postgresql" and not p.is_file():
         return None
-    with closing(SQLITE.read_only(p, timeout=8)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(DB_ACCESS.open_readonly(p, timeout=8, rows=True)) as conn:
         if user_id:
             row = conn.execute(
                 "SELECT id,username,display_name,role,status,session_version FROM crm_users WHERE id=?",
@@ -127,11 +179,13 @@ def lookup_alex_login_alias(db_path: str, login: str) -> dict | None:
     """
     if login.strip().casefold() not in {"alex", "alex@lanjingchemical.com"}:
         return None
+    from database_engine_config import selected_engine
+    import database_access as DB_ACCESS
     p = Path(db_path).expanduser().resolve()
-    if not p.is_file():
+    if selected_engine() != "postgresql" and not p.is_file():
         return None
     try:
-        with closing(SQLITE.read_only(p, timeout=8)) as conn:
+        with closing(DB_ACCESS.open_readonly(p, timeout=8)) as conn:
             rows = conn.execute(
                 """SELECT DISTINCT b.user_id FROM user_channel_bindings b
                    JOIN channel_accounts a ON a.id=b.account_id
@@ -170,9 +224,9 @@ def scoped_sales_login(db_path: str, person: dict) -> bool:
             username.count("@")!=1 or username.startswith("@")):
         return False
     try:
+        import database_access as DB_ACCESS
         db=Path(db_path).expanduser().resolve()
-        with closing(SQLITE.read_only(db, timeout=8)) as conn:
-            conn.execute("PRAGMA query_only=ON")
+        with closing(DB_ACCESS.open_readonly(db, timeout=8)) as conn:
             owners=conn.execute("""
                 SELECT b.user_id FROM channel_accounts a
                 JOIN user_channel_bindings b ON b.account_id=a.id

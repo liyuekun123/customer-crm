@@ -16,31 +16,33 @@ VERSION="prospect-first-touch-v3"
 MARKER=re.compile(r"^agent_source=prospect:([^:\n]+):initial\s*$",re.M)
 AUTO_ACTORS={"agent","daily_acquisition","worker"}
 WAIT_STATES={"prospect_quota_wait","needs_human","loop_frozen","prospect_draft_running","awaiting_approval","awaiting_email_approval","awaiting_whatsapp_approval","provider_paused"}
-def inbound(conn,cid):
-    return bool(conn.execute("""SELECT 1 FROM email_inbound WHERE customer_id=?
-        AND kind='reply' AND match_status IN ('matched','applied') LIMIT 1""",(cid,)).fetchone()
-        or conn.execute("""SELECT 1 FROM events WHERE customer_id=? AND direction IN ('in','inbound')
-        AND event_type IN ('客户回复','reply','inbound_reply','email_reply','whatsapp_reply') LIMIT 1""",(cid,)).fetchone())
+def inbound(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return bool(repo._lookup("post_inbound",*(cid,)).fetchone()
+        or repo._lookup("post_inbound_events",*(cid,)).fetchone())
 
-def communication(conn,cid):
-    return inbound(conn,cid) or bool(conn.execute("""SELECT 1 FROM events WHERE customer_id=?
-        AND direction IN ('out','outbound','in','inbound') AND channel IN ('email','whatsapp','linkedin','phone')
-        AND COALESCE(event_type,'')<>'准备' LIMIT 1""",(cid,)).fetchone())
+def communication(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return inbound(conn,cid,repository=repo) or bool(repo._lookup("post_communication",*(cid,)).fetchone())
 
-def tasks(conn,cid):
-    return [dict(x) for x in conn.execute("""SELECT * FROM tasks WHERE customer_id=?
-        AND (COALESCE(task_type,inferred_task_type)='first_touch'
-          OR note LIKE 'agent_source=prospect:%:initial' || char(10) || '%')
-        ORDER BY id""",(cid,))]
+def tasks(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return [dict(x) for x in repo._lookup("post_existing_tasks",*(cid,))]
 
-def outboxes(conn,cid):
+def outboxes(conn,cid,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
     return [(channel,dict(row)) for channel,table in (("email","email_outbox"),("whatsapp","whatsapp_outbox"))
-            for row in conn.execute(f"SELECT * FROM {table} WHERE customer_id=? ORDER BY id",(cid,))]
+            for row in repo._lookup("post_"+table,cid)]
 
-def routes(conn,cid):
+def routes(conn,cid,*,repository=None):
     """Actual CRM email recipients, not just old candidate scores or MX."""
-    return sorted([dict(x) for x in conn.execute("""SELECT * FROM contacts WHERE customer_id=?
-        AND COALESCE(TRIM(email),'')<>''""",(cid,)) if PURPOSE.cold_referral_eligible(dict(x))
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return sorted([dict(x) for x in repo._lookup("post_routes",*(cid,)) if PURPOSE.cold_referral_eligible(dict(x))
         and not x["is_do_not_send"] and x["email_mx"]!=0],key=PURPOSE.priority)
 
 def official_research_route(candidate,contact):
@@ -72,15 +74,20 @@ def v2_review_required(cid):
     import prospect_research_v2_worker as B
     return B._enabled() and B.cohort_allows(cid)
 
-def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False):
-    c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
+def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False,repository=None):
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort
+        if type(repository) not in (RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort) or repository.conn is not conn or allow_recovery or allow_claimed:
+            raise PermissionError("Isolated ordinary first-touch state required")
+    repo=repository.procurement if repository else None
+    c=repository.first_touch_customer(cid) if repository else conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
     if not c:return {"state":"missing_customer","eligible":False}
     if c["excluded"] or c["merged_into"]:return {"state":"excluded_or_merged","eligible":False}
-    if inbound(conn,cid):return {"state":"reply_received","eligible":False}
-    boxes=outboxes(conn,cid)
+    if inbound(conn,cid,repository=repo):return {"state":"reply_received","eligible":False}
+    boxes=outboxes(conn,cid,repository=repo)
     if any(x.get("sent_at") or x.get("status") in {"sent","sent_archive_failed"} for _,x in boxes):
         return {"state":"sent","eligible":False}
-    if communication(conn,cid):return {"state":"existing_communication","eligible":False}
+    if communication(conn,cid,repository=repo):return {"state":"existing_communication","eligible":False}
     if boxes:
         if len(boxes)>1:return {"state":"multiple_outbox_history","eligible":False}
         channel,row=boxes[0];status=row["status"]
@@ -89,20 +96,20 @@ def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False):
         elif status in {"failed","cancelled","rejected"}:label="outbox_terminal_review"
         else:label="outbox_review"
         return {"state":label,"eligible":False,"outbox_id":row["id"],"channel":channel,"outbox_status":status}
-    guard=CLS.automatic_outreach_guard(conn,cid)
+    guard=CLS.automatic_outreach_guard(conn,cid,repository=repository.lifecycle if repository else None)
     if not guard["allowed"]:return {"state":"lifecycle_blocked","eligible":False,"reason":guard["blocked"]}
-    if PRODUCT.research_only_admission(conn,cid) or v2_review_required(cid):
+    if PRODUCT.research_only_admission(conn,cid,repository=repository) or v2_review_required(cid):
         return {"state":"research_or_human_review_required","eligible":False}
     import prospect_post_promotion_v3 as POST
-    if POST.enabled() and not POST.evidence(conn,cid)["ready"]:
+    if POST.enabled() and not POST.evidence(conn,cid,repository=repo)["ready"]:
         return {"state":"business_evidence_review","eligible":False}
     import prospect_procurement_first_v3 as PROCUREMENT_STAGE
     if PROCUREMENT_STAGE.enabled():
-        procurement=PROCUREMENT_STAGE.assessment(conn,cid)
+        procurement=PROCUREMENT_STAGE.assessment(conn,cid,repository=repo,evidence=repository.identity if repository else None)
         if procurement["scoped"] and not procurement["ready"]:
             return {"state":"procurement_research_wait","eligible":False,
                     "procurement_state":procurement["state"],"next_due_at":procurement.get("next_due_at")}
-    ts=tasks(conn,cid)
+    ts=tasks(conn,cid,repository=repo)
     if len(ts)>1:return {"state":"duplicate_initial_tasks","eligible":False}
     if ts:
         t=ts[0]
@@ -114,7 +121,9 @@ def state(conn,cid,*,task_id=None,allow_recovery=False,allow_claimed=False):
             return {"state":"leased","eligible":False,"task_id":t["id"]}
         if t["processing_state"]=="deferred" and str(t["next_worker_at"] or "")>now_str():
             return {"state":"retry_scheduled","eligible":False,"task_id":t["id"]}
-        gate=GATE.current_gate(conn,t["id"])
+        if repository and repository.open_task_gate(t["id"]):
+            return {"state":"gate_recovery","eligible":False,"task_id":t["id"]}
+        gate=None if repository else GATE.current_gate(conn,t["id"])
         if gate:
             recovery=GATE.recovery_state(gate)
             # Existing recovery worker owns all unresolved gates.
@@ -130,49 +139,68 @@ def claim(conn,cid,tid,*,allow_recovery=False,allow_claimed=False):
         result=state(conn,cid,task_id=tid,allow_recovery=allow_recovery,allow_claimed=allow_claimed)
         if not result["eligible"] or result["state"]!="task_ready":
             conn.rollback();return result
-        changed=conn.execute("""UPDATE tasks SET processing_state='prospect_draft_running',updated_at=?
-            WHERE id=? AND customer_id=? AND status='open' AND is_send=1""",(now_str(),tid,cid)).rowcount
+        changed=claim_transition(conn,cid,tid)
         conn.commit()
         return {"state":"claimed","eligible":bool(changed)}
     except Exception:
         conn.rollback();raise
 
-def recheck_claim(conn,customer,contact,tid,*,channel="email"):
+def claim_transition(conn,cid,tid,*,repository=None,token=None,snapshot=None):
+    """Original running-state transition; caller owns admission transaction."""
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryClaimPort
+        if type(repository) is not RecoveryClaimPort or repository.conn is not conn or not token:
+            raise PermissionError("Explicit ordinary claim transaction required")
+        return repository.claim_first_touch(cid,tid,token,now_str(),snapshot)
+    return conn.execute("""UPDATE tasks SET processing_state='prospect_draft_running',updated_at=?
+        WHERE id=? AND customer_id=? AND status='open' AND is_send=1""",(now_str(),tid,cid)).rowcount
+
+
+def recheck_claim(conn,customer,contact,tid,*,channel="email",repository=None):
     """Caller holds write lock; no stale recipient/owner, reply or duplicate."""
     cid=customer["id"]
-    t=conn.execute("SELECT * FROM tasks WHERE id=? AND customer_id=?",(tid,cid)).fetchone()
-    c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
-    r=conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(contact["id"],cid)).fetchone()
+    if repository is not None:
+        from postgres_recovery_draft_preflight import RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort
+        if type(repository) not in (RecoveryDraftPort,RecoveryClaimPort,RecoverySwapPort) or repository.conn is not conn or channel!="email":
+            raise PermissionError("Ordinary claimed task repository required")
+    repo=repository.procurement if repository else None
+    t=repository._read("SELECT id,status,processing_state FROM tasks WHERE id=%s AND customer_id=%s",tid,cid).fetchone() if repository else conn.execute("SELECT * FROM tasks WHERE id=? AND customer_id=?",(tid,cid)).fetchone()
+    c=repository.first_touch_customer(cid) if repository else conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
+    r=repository.writing_contact({"customer_id":cid,"selected_contact_id":contact["id"]}) if repository else conn.execute("SELECT * FROM contacts WHERE id=? AND customer_id=?",(contact["id"],cid)).fetchone()
     if not t or t["status"]!="open" or t["processing_state"]!="prospect_draft_running":return "claim_changed"
     if not c or c["owner_user_id"]!=customer.get("owner_user_id") or c["excluded"] or c["merged_into"]:return "owner_or_customer_changed"
-    if inbound(conn,cid):return "reply_received"
-    if communication(conn,cid) or outboxes(conn,cid) or len(tasks(conn,cid))!=1:return "existing_communication_or_initial_work"
-    if not CLS.automatic_outreach_guard(conn,cid)["allowed"]:return "lifecycle_changed"
+    if inbound(conn,cid,repository=repo):return "reply_received"
+    if communication(conn,cid,repository=repo) or outboxes(conn,cid,repository=repo) or len(tasks(conn,cid,repository=repo))!=1:return "existing_communication_or_initial_work"
+    if not CLS.automatic_outreach_guard(conn,cid,repository=repository.lifecycle if repository else None)["allowed"]:return "lifecycle_changed"
     if not r or (channel=="email" and (r["email"]!=contact.get("email") or r["email_mx"]!=1 or r["verify_result"]!="通过")) or (channel=="whatsapp" and r["whatsapp"]!=contact.get("whatsapp")) or r["is_do_not_send"] or not PURPOSE.cold_referral_eligible(dict(r)):
         return "recipient_changed_or_suppressed"
     if channel=="email":
         import prospect_procurement_first_v3 as PROCUREMENT_STAGE
-        if not PROCUREMENT_STAGE.admission(conn,cid,dict(r))["allowed"]:
+        if not PROCUREMENT_STAGE.admission(conn,cid,dict(r),**({"repository":repo,"evidence":repository.identity} if repository else {}))["allowed"]:
             return "procurement_recipient_changed"
     return None
 
 def finish(conn,tid,*,state,reason=None):
     # Preserve original marker and source; a terminal claim cannot be replayed.
-    conn.execute("""UPDATE tasks SET processing_state=?,updated_at=?,
-        note=COALESCE(note,'') || CASE WHEN ? IS NULL THEN '' ELSE char(10)||'v3_first_touch_result='||? END
+    import database_access as DB_ACCESS
+    nl=DB_ACCESS.sql_for(conn,sqlite="char(10)",pg="chr(10)")
+    conn.execute(f"""UPDATE tasks SET processing_state=?,updated_at=?,
+        note=COALESCE(note,'') || CASE WHEN CAST(? AS TEXT) IS NULL THEN '' ELSE {nl}||'v3_first_touch_result='||CAST(? AS TEXT) END
         WHERE id=? AND status='open' AND processing_state='prospect_draft_running'""",
         (state,now_str(),reason,reason,tid))
 
-def promote_next_action(conn,cid,candidate,task_id,*,actor,category_mode,research_only):
+def promote_next_action(conn,cid,candidate,task_id,*,actor,category_mode,research_only,repository=None):
     """Atomic conversion of the just-created research task, not a second task."""
     if actor not in AUTO_ACTORS or category_mode or research_only or v2_review_required(cid):return "research"
     import prospect_post_promotion_v3 as POST
-    if POST.enabled() and not POST.evidence(conn,cid)["ready"]:return "research"
+    if POST.enabled() and not POST.evidence(conn,cid,repository=repository)["ready"]:return "research"
     import prospect_procurement_first_v3 as PROCUREMENT_STAGE
     if PROCUREMENT_STAGE.enabled():
-        a=PROCUREMENT_STAGE.assessment(conn,cid)
+        a=PROCUREMENT_STAGE.assessment(conn,cid,repository=repository)
         if a["scoped"] and not a["ready"]:return "research"
-    if not routes(conn,cid):return "research"
+    if not routes(conn,cid,repository=repository):return "research"
+    if repository is not None and getattr(repository,"index",False) and not getattr(conn,"_is_pg_compat",False):
+        raise NotImplementedError("PostgreSQL first-touch preparation lifecycle not yet integrated")
     c=conn.execute("SELECT * FROM customers WHERE id=?",(cid,)).fetchone()
     if not c or c["excluded"] or c["merged_into"] or communication(conn,cid) or outboxes(conn,cid) or tasks(conn,cid):return "research"
     if not CLS.automatic_outreach_guard(conn,cid)["allowed"]:return "research"
@@ -199,17 +227,19 @@ def retire_stale(conn,*,limit=20):
     Quarantine uncertain claims, retain source notes and audit.
     """
     cutoff=(dt.datetime.fromisoformat(now_str())-dt.timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+    import database_access as DB_ACCESS
+    nl=DB_ACCESS.sql_for(conn,sqlite="char(10)",pg="chr(10)")
     rows=[dict(x) for x in conn.execute("""SELECT * FROM tasks WHERE status='open'
-        AND note LIKE 'agent_source=prospect:%:initial' || char(10) || '%'
-        ORDER BY updated_at,id""")]
+        AND note LIKE ?
+        ORDER BY updated_at,id""",("agent_source=prospect:%:initial\n%",))]
     n=0
     for t in rows:
         if n>=limit:break
         cid=t["customer_id"]
         if inbound(conn,cid) and not outboxes(conn,cid):
             GATE.resolve_gate(conn,t["id"],reason="Verified inbound reply supersedes cold first touch",actor="daily_acquisition")
-            conn.execute("""UPDATE tasks SET status='closed',processing_state='done',is_send=0,claimed_by=NULL,claimed_at=NULL,lease_until=NULL,next_worker_at=NULL,
-                done_at=?,updated_at=?,note=note||char(10)||'v3_first_touch_result=reply_received'
+            conn.execute(f"""UPDATE tasks SET status='closed',processing_state='done',is_send=0,claimed_by=NULL,claimed_at=NULL,lease_until=NULL,next_worker_at=NULL,
+                done_at=?,updated_at=?,note=note||{nl}||'v3_first_touch_result=reply_received'
                 WHERE id=? AND status='open'""",(now_str(),now_str(),t["id"]));n+=1
         elif t["processing_state"]=="prospect_draft_running" and str(t["updated_at"] or "")<cutoff and not outboxes(conn,cid):
             finish(conn,t["id"],state="needs_human",reason="provider_result_uncertain_after_timeout");n+=1

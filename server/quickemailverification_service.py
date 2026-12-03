@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import database_access as DB_ACCESS
+
 VERSION = "qev-bounded-technical-retry-v5"
 ENDPOINT = "https://api.quickemailverification.com/v1/verify"
 KEY_ENV = "CRM_QEV_API_KEY"
@@ -47,18 +49,18 @@ def _retry_due(reason, stamp):
     return t.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def attempt_policy(conn, email, row=None):
+def attempt_policy(conn, email, row=None, *, repository=None):
     """Immutable attempts determine eligibility, not mutable cache counters.
 
     Only completed, explicitly transient failures may be retried. A lost
     in-flight response or a real mailbox verdict never becomes a new call.
     Quota rejection has its own daily wait, not a technical failure strike.
     """
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     if row is None:
-        row=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(email,)).fetchone()
-    attempts=conn.execute("""SELECT a.result,a.reason,a.requested_at,a.status_code,
-        e.provider_verdict,e.technical_error,e.completed_at FROM crm_qev_api_audit a
-        LEFT JOIN crm_qev_api_evidence e ON e.audit_id=a.id WHERE a.email=? ORDER BY a.id""",(email,)).fetchall()
+        row=repo.query("verification",*(email,)).fetchone()
+    attempts=repo.query("attempts",*(email,)).fetchall()
     if not attempts:return {"has_attempt":False,"retryable":False,"due":None,"technical_attempts":0}
     technical=sum(a['reason'] in TRANSIENT_REASONS for a in attempts)
     retryable=bool(row and row['verdict'] is None and row['status'] in ('retry','queued','mx_checking','mx_retry')
@@ -70,38 +72,32 @@ def attempt_policy(conn, email, row=None):
     return {"has_attempt":True,"retryable":retryable,"due":due,"technical_attempts":technical}
 
 
-def _provider_pause(conn, stamp):
+def _provider_pause(conn, stamp, *, repository=None):
     # A concurrent successful request cannot erase another request's explicit
     # quota/rate-limit response. Keep the longest active provider pause.
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     pauses=[]
     for reason in ('http_402','http_429'):
-        last=conn.execute("""SELECT a.requested_at,e.completed_at FROM crm_qev_api_audit a
-            LEFT JOIN crm_qev_api_evidence e ON e.audit_id=a.id
-            WHERE a.result='retry' AND a.reason=? ORDER BY a.id DESC LIMIT 1""",(reason,)).fetchone()
+        last=repo.query("pause",*(reason,)).fetchone()
         if last:
             due=_retry_due(reason,last['completed_at'] or last['requested_at'])
             if due>stamp:pauses.append(due)
     return max(pauses) if pauses else None
 
 
-def _current_retry_relevant(conn, addr):
+def _current_retry_relevant(conn, addr, *, repository=None):
     # In production, legacy retry revival must still refer to an active exact
     # recipient. Bare isolated verification fixtures have no CRM tables.
-    tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    tables={r[0] for r in repo.query("tables")}
     if not {'contacts','customers'}<=tables:return True
-    contact=conn.execute("""SELECT 1 FROM contacts co JOIN customers c ON c.id=co.customer_id
-        WHERE lower(trim(co.email))=? AND COALESCE(co.is_do_not_send,0)=0
-        AND COALESCE(co.verify_result,'') NOT IN ('\u9000\u4fe1','\u5c01\u7981','\u65e0MX','\u8bed\u6cd5\u975e\u6cd5') AND COALESCE(c.merged_into,'')=''
-        AND COALESCE(c.excluded,0)=0 LIMIT 1""",(addr,)).fetchone()
+    contact=repo.query("active_contact",*(addr,)).fetchone()
     if contact:return True
     if 'crm_intake_trial_jobs' in tables:
         from customer_intake import HOLD
-        if conn.execute("""SELECT 1 FROM crm_intake_trial_jobs j JOIN contacts co ON co.id=j.contact_id
-            JOIN customers c ON c.id=j.customer_id AND c.id=co.customer_id
-            WHERE lower(trim(co.email))=? AND COALESCE(co.is_do_not_send,0)=0
-            AND COALESCE(co.verify_result,'') NOT IN ('\u9000\u4fe1','\u5c01\u7981','\u65e0MX','\u8bed\u6cd5\u975e\u6cd5')
-            AND c.exclude_reason=? AND COALESCE(c.merged_into,'')='' AND j.outbox_id IS NULL
-            AND (j.stage IN ('qev_wait','qev_evidence_review') OR (j.stage IN ('needs_human','retry') AND j.last_error LIKE 'copy_generation:qev_%')) LIMIT 1""",(addr,HOLD)).fetchone():return True
+        if repo.query("intake_contact",*(addr,HOLD)).fetchone():return True
     return False
 
 
@@ -145,6 +141,8 @@ def required():
 
 
 def ensure_schema(conn):
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS crm_qev_verifications(
         email TEXT PRIMARY KEY COLLATE NOCASE,
         status TEXT NOT NULL,
@@ -226,13 +224,28 @@ def _mx_lookup(email):
     return "error",0
 
 
-def _mx_before_api(conn,email,*,resolver=None):
+def _mx_before_api(conn,email,*,resolver=None,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("QEV MX repository connection mismatch")
+    return _mx_phase(email,resolver=resolver,
+        read_cache=lambda domain,stamp:repo.query("mx_cache",domain,stamp).fetchone(),
+        save_observation=lambda cache,audit:_persist_mx_observation(repo,cache,audit))
+
+
+def _persist_mx_observation(repo,cache,audit):
+    if cache is not None:
+        repo.query("mx_save",*cache)
+    repo.query("mx_audit",*audit)
+
+
+def _mx_phase(email,*,resolver,read_cache,save_observation):
+    """Original MX decision; backend callbacks own database phase boundaries."""
     domain=email.rsplit("@",1)[-1]
     now=_now()
     stamp=now.strftime("%Y-%m-%d %H:%M:%S")
-    cached=conn.execute(
-        """SELECT mx_status,record_count FROM crm_qev_mx_domains
-           WHERE domain=? AND valid_until>?""",(domain,stamp)).fetchone()
+    cached=read_cache(domain,stamp)
+    cache=None
     if cached:
         state,count=cached["mx_status"],int(cached["record_count"])
         source="cached"
@@ -255,20 +268,27 @@ def _mx_before_api(conn,email,*,resolver=None):
              timedelta(hours=6) if state=="none" else
              timedelta(minutes=15))
         expiry=(now+ttl).strftime("%Y-%m-%d %H:%M:%S")
-        conn.execute("""INSERT INTO crm_qev_mx_domains
-            (domain,mx_status,record_count,checked_at,valid_until)
-            VALUES(?,?,?,?,?)
-            ON CONFLICT(domain) DO UPDATE SET
-              mx_status=excluded.mx_status,
-              record_count=excluded.record_count,
-              checked_at=excluded.checked_at,
-              valid_until=excluded.valid_until""",
-            (domain,state,count,stamp,expiry))
-    conn.execute("""INSERT INTO crm_qev_mx_audit
-        (email,domain,checked_at,mx_status,source,provider_skipped)
-        VALUES(?,?,?,?,?,?)""",
-        (email,domain,stamp,state,source,int(state!="ok")))
-    return state
+        cache=(domain,state,count,stamp,expiry)
+    saved=save_observation(cache,(email,domain,stamp,state,source,int(state!="ok")))
+    return "superseded" if saved is False else state
+
+
+def _mx_session_phase(session,email,*,resolver=None,claim_stamp=None):
+    """Explicit isolated worker lease; DNS runs between short transactions."""
+    from qev_repository import QEVRepository
+    def read_cache(domain,stamp):
+        with session.transaction(read_only=True) as conn:
+            row=QEVRepository(conn,dialect="postgresql").query("mx_cache",domain,stamp).fetchone()
+            return dict(row) if row else None
+    def save_observation(cache,audit):
+        with session.transaction() as conn:
+            repo=QEVRepository(conn,dialect="postgresql")
+            if claim_stamp is not None:
+                repo.admission_lock()
+                if not repo.current_mx_claim(email,claim_stamp):return False
+            _persist_mx_observation(repo,cache,audit)
+            return True
+    return _mx_phase(email,resolver=resolver,read_cache=read_cache,save_observation=save_observation)
 
 
 def _bool(value):
@@ -303,8 +323,6 @@ def _contact_evidence(conn,email,customer_id=None,contact_id=None,*,repository=N
     if c.get("verify_result")!="通过" or c.get("email_mx")!=1 or not c.get("verified_at"):
         return c,"contact_technical_verification_pending"
     source=str(c.get("source") or "")
-    if store.dialect=="postgresql" and source.startswith(("Customer Intake business card:","External Agent API:")):
-        return c,"card_evidence_not_ported"
     notes=str(c.get("notes") or "")
     verify=str(c.get("verify_note") or "")
     if source.startswith(("Agent官网研究:","Prospect Discovery / company_")):
@@ -359,21 +377,14 @@ def historical_reachability(conn,email,*,customer_id=None,repository=None):
         return None
 
 
-def _mark_historical(conn,addr,proof):
+def _mark_historical(conn,addr,proof,*,repository=None):
     # Preserve paid result and immutable audit; the historic status is only
     # used for a never-paid address. No fabricated safe_to_send/verdict.
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute("""INSERT INTO crm_qev_verifications(email,status,reason,checked_at,updated_at)
-        VALUES(?,'historical_reachable',?,?,?)
-        ON CONFLICT(email) DO UPDATE SET status='historical_reachable',
-        reason=excluded.reason,checked_at=excluded.checked_at,next_due_at=NULL,
-        updated_at=excluded.updated_at
-        WHERE crm_qev_verifications.verdict IS NULL
-        AND crm_qev_verifications.status<>'verifying'
-        AND NOT EXISTS(SELECT 1 FROM crm_qev_api_audit WHERE email=excluded.email)
-        AND (crm_qev_verifications.status<>'historical_reachable'
-             OR IFNULL(crm_qev_verifications.reason,'')<>excluded.reason)""",
-        (addr,proof["evidence"]+":"+proof["evidence_id"],proof["checked_at"],now))
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("QEV repository connection mismatch")
+    repo.query("mark_historical",addr,proof["evidence"]+":"+proof["evidence_id"],proof["checked_at"],now)
 
 
 def contrary_delivery_evidence(conn,row,email,*,customer_id=None,repository=None):
@@ -450,30 +461,72 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
     if wait:return {"allowed":False,"provider_called":False,**wait}
     ensure_schema(conn)
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
-    row=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",
-                     (addr,)).fetchone()
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
+    import qev_durable_intents as INTENTS
+    return _gate_after_cooldown(conn,addr,customer_id=customer_id,contact_id=contact_id,now=now,
+        repo=repo,evidence=None,remember=lambda:INTENTS.remember(conn,addr,customer_id,contact_id))
+
+
+def _gate_after_cooldown(conn,addr,*,customer_id,contact_id,now,repo,evidence,remember):
+    """Original decision and writes; caller owns cooldown, transaction and intent path."""
+    if repo.conn is not conn or (evidence is not None and evidence.conn is not conn):
+        raise ValueError("QEV gate repository connection mismatch")
+    row=repo.query("verification",addr).fetchone()
+    result,history_to_store=_gate_existing_decision(conn,addr,row,customer_id=customer_id,contact_id=contact_id,now=now,repository=evidence)
+    if result is not None:
+        if history_to_store:
+            remember()
+            _mark_historical(conn,addr,history_to_store,repository=repo)
+        return result
+    policy=attempt_policy(conn,addr,row,repository=repo)
+    result=_gate_pending_decision(row,policy,now)
+    if result is not None:return result
+    # This intent survives a rollback of the caller's draft transaction.
+    # The independent worker revalidates the contact before materializing it.
+    remember()
+    if row:
+        repo.query("gate_queue_existing",now,now,addr)
+    else:
+        repo.query("gate_queue_new",addr,now,now)
+    # No do-not-contact flag and no guessed deliverability status.
+    return {"allowed":False,
+            "reason":"qev_api_key_missing" if not configured()
+                     else "qev_verification_pending",
+            "provider_called":False}
+
+
+def _gate_existing_decision(conn,addr,row,*,customer_id,contact_id,now,repository=None):
+    """Original existing-evidence decision, without queue or history writes.
+
+    The caller must still apply the preceding cooldown and subsequent
+    attempt/queue checks. Neither a read-only decision nor a history hint
+    authorizes a worker reservation.
+    """
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("QEV evidence repository connection mismatch")
     if row and row["verdict"]=="invalid":
-        return {"allowed":False,"reason":"qev_blocked","provider_called":False}
-    contrary=contrary_delivery_evidence(conn,row,addr,customer_id=customer_id)
-    if contrary:return {**contrary,"provider_called":False}
-    proof=historical_reachability(conn,addr,customer_id=customer_id)
+        return {"allowed":False,"reason":"qev_blocked","provider_called":False},None
+    contrary=contrary_delivery_evidence(conn,row,addr,customer_id=customer_id,repository=repository)
+    if contrary:return {**contrary,"provider_called":False},None
+    proof=historical_reachability(conn,addr,customer_id=customer_id,repository=repository)
     if proof:
-        if not row or (row["verdict"] is None and row["status"]!="verifying"):
-            import qev_durable_intents as INTENTS
-            INTENTS.remember(conn,addr,customer_id,contact_id)
-            _mark_historical(conn,addr,proof)
-        return proof
+        return proof,proof if not row or (row["verdict"] is None and row["status"]!="verifying") else None
     if row and row["status"]=="historical_reachable":
         # A once-reachable address with new contrary evidence is not a
         # never-seen mailbox. Require contact review rather than paid retry.
-        return {"allowed":False,"reason":"historical_reachability_requires_review","provider_called":False}
+        return {"allowed":False,"reason":"historical_reachability_requires_review","provider_called":False},None
     if _fresh(row,now):
-        result=assess_cached(conn,row,addr,customer_id=customer_id,contact_id=contact_id,now=now)
-        return {**result,"checked_at":row["checked_at"],"valid_until":row["valid_until"],"provider_called":False}
+        result=assess_cached(conn,row,addr,customer_id=customer_id,contact_id=contact_id,now=now,repository=repository)
+        return {**result,"checked_at":row["checked_at"],"valid_until":row["valid_until"],"provider_called":False},None
     if row and row["status"]=="verifying":
         return {"allowed":False,"reason":"qev_verification_running",
-                "provider_called":False}
-    policy=attempt_policy(conn,addr,row)
+                "provider_called":False},None
+    return None,None
+
+
+def _gate_pending_decision(row,policy,now):
+    """Original retry/queue decisions after the existing-evidence stage."""
     if policy["has_attempt"]:
         if policy["retryable"]:
             return {"allowed":False,"reason":"qev_verification_pending","provider_called":False,
@@ -492,23 +545,7 @@ def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
             row["next_due_at"] and row["next_due_at"]>now):
         return {"allowed":False,"reason":"qev_mx_retry",
                 "provider_called":False}
-    # This intent survives a rollback of the caller's draft transaction.
-    # The independent worker revalidates the contact before materializing it.
-    import qev_durable_intents as INTENTS
-    INTENTS.remember(conn,addr,customer_id,contact_id)
-    if row:
-        conn.execute("""UPDATE crm_qev_verifications
-            SET status='queued',next_due_at=?,updated_at=?
-            WHERE email=?""",(now,now,addr))
-    else:
-        conn.execute("""INSERT INTO crm_qev_verifications
-            (email,status,next_due_at,updated_at)
-            VALUES(?,'queued',?,?)""",(addr,now,now))
-    # No do-not-contact flag and no guessed deliverability status.
-    return {"allowed":False,
-            "reason":"qev_api_key_missing" if not configured()
-                     else "qev_verification_pending",
-            "provider_called":False}
+    return None
 
 
 def require(conn,email,*,customer_id=None,contact_id=None,lane="email"):
@@ -529,6 +566,11 @@ def require_provider_context(task_name, context):
     The provider never sees an unverified recipient; invalid/missing context
     fails closed instead of substituting a generic company email.
     """
+    from postgres_provider_scope import current
+    scope=current()
+    if scope is not None:
+        scope.recipient(task_name,context)
+        return
     if not required() or task_name not in (
             "generate_initial_outreach_v1","generate_customer_followup_v1"):
         return
@@ -551,6 +593,36 @@ def require_provider_context(task_name, context):
     # work item and misclassify a deterministic QEV wait as WriterError.
     # Preflight queues independently; this boundary verifies a committed,
     # exact-address verdict using a read-only connection.
+    from database_engine_config import selected_engine
+    try:
+        engine = selected_engine()
+    except RuntimeError:
+        raise VerificationBlocked("qev_provider_database_unavailable") from None
+    if engine == "postgresql":
+        try:
+            from database_runtime_factory import open_pg_connection
+            conn = open_pg_connection()
+        except Exception:
+            raise VerificationBlocked("qev_provider_database_unavailable") from None
+        try:
+            with DB_ACCESS.read_snapshot(conn):
+                _require_committed_recipient(
+                    conn,
+                    recipient,
+                    customer_id=customer.get("id") or data.get("customer_id"),
+                    contact_id=person.get("id") or data.get("contact_id"),
+                )
+        except VerificationBlocked:
+            raise
+        except Exception:
+            raise VerificationBlocked("qev_provider_database_unavailable") from None
+        finally:
+            conn.close()
+        return
+    from database_engine_config import require_legacy_sqlite
+    try:require_legacy_sqlite()
+    except RuntimeError:
+        raise VerificationBlocked("qev_provider_database_unavailable") from None
     import company_runtime_scope as SCOPE
     path=SCOPE.selected_db()
     conn=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",
@@ -558,19 +630,29 @@ def require_provider_context(task_name, context):
     conn.row_factory=sqlite3.Row
     try:
         conn.execute("PRAGMA query_only=ON")
-        row=conn.execute(
-            "SELECT * FROM crm_qev_verifications WHERE email=?",
-            (normalize(recipient),)).fetchone()
-        now=_now().strftime("%Y-%m-%d %H:%M:%S")
-        assessment=assess_cached(conn,row,recipient,
+        _require_committed_recipient(conn,recipient,
             customer_id=customer.get("id") or data.get("customer_id"),
-            contact_id=person.get("id") or data.get("contact_id"),now=now)
-        if not assessment["allowed"]:
-            raise VerificationBlocked("qev_provider_verification_not_passed")
+            contact_id=person.get("id") or data.get("contact_id"))
     except sqlite3.Error as exc:
         raise VerificationBlocked("qev_provider_database_unavailable") from None
     finally:
         conn.close()
+
+
+def _require_committed_recipient(conn,recipient,*,customer_id=None,contact_id=None,now=None,repository=None):
+    """Original final read-only QEV check; not a Provider authorization.
+
+    The caller owns the committed read snapshot and all other gates.
+    """
+    from approval_evidence_repository import EvidenceRepository
+    store=repository or EvidenceRepository(conn)
+    if store.conn is not conn:
+        raise ValueError("QEV evidence repository connection mismatch")
+    row=store.qev(normalize(recipient))
+    assessment=assess_cached(conn,row,recipient,customer_id=customer_id,
+        contact_id=contact_id,now=now or _now().strftime("%Y-%m-%d %H:%M:%S"),repository=store)
+    if not assessment["allowed"]:
+        raise VerificationBlocked("qev_provider_verification_not_passed")
 
 
 def _default_transport(email,key):
@@ -619,25 +701,23 @@ def _interpret(body, email):
 
 def status_snapshot(conn):
     ensure_schema(conn)
+    core=_verification_statistics(conn)
+    from qev_delivery_policy import outcome_stats
+    has_mail=DB_ACCESS.table_exists(conn,"email_outbox")
+    comparison=outcome_stats(conn) if has_mail else {}
+    return {**core,"delivery_comparison":comparison}
+
+
+def _verification_statistics(conn,*,repository=None):
+    """Original QEV counters, independent of delivery comparison."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
     today=_now().strftime("%Y-%m-%d")
-    result={r["status"]:r["n"] for r in conn.execute(
-        "SELECT status,count(*) AS n FROM crm_qev_verifications GROUP BY status")}
-    calls=conn.execute(
-        "SELECT count(*) FROM crm_qev_api_audit WHERE requested_at>=? AND requested_at<?",
-        (today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")).fetchone()[0]
-    mx_skipped=conn.execute("""SELECT count(*) FROM crm_qev_mx_audit
-        WHERE checked_at>=? AND provider_skipped=1""",
-        (today+" 00:00:00",)).fetchone()[0]
+    result={r["status"]:r["n"] for r in repo.query("stats_counts",*())}
+    calls=repo.query("stats_calls",*(today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")).fetchone()[0]
+    mx_skipped=repo.query("stats_mx",*(today+" 00:00:00",)).fetchone()[0]
     stats={k:0 for k in ("valid","invalid","unknown","technical_failure","in_flight","legacy_unresolved","safe","valid_risk")}
-    for a in conn.execute("""SELECT a.*,e.provider_verdict,e.safe_to_send AS raw_safe,
-        e.accept_all AS raw_catchall,e.disposable AS raw_disposable,e.technical_error,
-        e.audit_id AS evidence_id,v.verdict AS cached_verdict,v.safe_to_send AS cached_safe,
-        v.accept_all AS cached_catchall,v.disposable AS cached_disposable,v.status AS cached_status,
-        (SELECT count(*) FROM crm_qev_api_audit b WHERE b.email=a.email) AS attempts
-        FROM crm_qev_api_audit a LEFT JOIN crm_qev_api_evidence e ON e.audit_id=a.id
-        LEFT JOIN crm_qev_verifications v ON v.email=a.email
-        WHERE a.requested_at>=? AND a.requested_at<?""",
-        (today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")):
+    for a in repo.query("stats_results",*(today+" 00:00:00",(_now()+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:00:00")):
         if a["result"]=="in_flight":stats["in_flight"]+=1;continue
         if a["result"]=="retry" or a["technical_error"]:stats["technical_failure"]+=1;continue
         verdict=a["provider_verdict"]
@@ -648,22 +728,19 @@ def status_snapshot(conn):
             stats["legacy_unresolved"]+=1;continue
         stats[verdict]+=1
         if verdict=="valid":stats["safe" if safe==1 and catchall==0 and disposable==0 else "valid_risk"]+=1
-    from qev_delivery_policy import outcome_stats
-    has_mail=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_outbox'").fetchone()
-    comparison=outcome_stats(conn) if has_mail else {}
     return {"provider":"QuickEmailVerification","version":VERSION,
-            "delivery_comparison":comparison,
             "key_configured":configured(),"daily_limit":MAX_CALLS_PER_DAY,
             "api_calls_today":calls,"mx_rejected_before_api_today":mx_skipped,
             "technical_retry_max_attempts":MAX_TECHNICAL_ATTEMPTS,"technical_retry_delay_minutes":TECHNICAL_RETRY_MINUTES,
             "today_results":stats,"today_timezone":"Asia/Shanghai","counts":result}
 
 
-def _attempt_evidence(conn,audit_id):
+def _attempt_evidence(conn,audit_id,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.index and not repo.has_table("crm_qev_api_evidence"):return None
     try:
-        return conn.execute("""SELECT provider_verdict,safe_to_send,accept_all,
-            role_email,disposable,provider_reason,technical_error,completed_at
-            FROM crm_qev_api_evidence WHERE audit_id=?""",(audit_id,)).fetchone()
+        return repo.query("attempt_evidence",*(audit_id,)).fetchone()
     except sqlite3.OperationalError:return None
 
 def enrich_contact_verifications(conn, contacts, *, history_limit=8):
@@ -674,11 +751,10 @@ def enrich_contact_verifications(conn, contacts, *, history_limit=8):
     domain or by a similarly named person. Address changes do not inherit
     an earlier address's 'passed' result.
     """
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
     result=[dict(contact) for contact in contacts]
-    tables={r[0] for r in conn.execute(
-        """SELECT name FROM sqlite_master WHERE type='table'
-           AND name IN ('crm_qev_verifications','crm_qev_api_audit',
-                        'crm_qev_mx_audit')""")}
+    tables={r[0] for r in repo.query("badge_tables",*())}
     if "crm_qev_verifications" not in tables:
         return result
     now=_now().strftime("%Y-%m-%d %H:%M:%S")
@@ -689,58 +765,14 @@ def enrich_contact_verifications(conn, contacts, *, history_limit=8):
         if not addr:
             continue
         if addr not in cache:
-            row=conn.execute(
-                """SELECT status,verdict,reason,safe_to_send,accept_all,
-                          role_email,disposable,suggestion,checked_at,
-                          valid_until,next_due_at,attempts,last_error,
-                          updated_at
-                   FROM crm_qev_verifications WHERE email=?""",
-                (addr,)).fetchone()
+            row=repo.query("badge_row",addr).fetchone()
             if row is None:
                 proof=historical_reachability(conn,addr,customer_id=contact.get("customer_id"))
                 cache[addr]=({"status":"historical_reachable","verdict":None,"provider":"CRM 历史邮件证据",
                     "email":addr,"checked_at":proof["checked_at"],"reason":proof["evidence"],
                     "history":[],"is_fresh":True,"attempts":0} if proof else None)
             else:
-                snapshot=dict(row)
-                snapshot["provider"]="QuickEmailVerification"
-                snapshot["email"]=addr
-                snapshot["is_fresh"]=_fresh(row,now)
-                # Eligibility is contact-specific; do not cache the decision
-                # across contacts that happen to share an address.
-                # Only recorded API calls are called API verifications.
-                # MX and DNS failures must NEVER be labeled 'API invalid'.
-                audit=[]
-                if "crm_qev_api_audit" in tables:
-                    audit.extend({
-                        "stage":"api","provider":"QuickEmailVerification",
-                        "at":r["requested_at"],"result":r["result"],
-                        "reason":r["reason"],"status_code":r["status_code"],
-                        "api_call_reserved":bool(r["charged_candidate"]),
-                        **(dict(ev) if (ev:=_attempt_evidence(conn,r["id"])) else {})
-                    } for r in conn.execute(
-                        """SELECT id,requested_at,result,reason,status_code,
-                                  charged_candidate
-                           FROM crm_qev_api_audit
-                           WHERE email=?
-                           ORDER BY id DESC LIMIT ?""",
-                        (addr,max_history)))
-                if "crm_qev_mx_audit" in tables:
-                    audit.extend({
-                        "stage":"mx","provider":"CRM DNS MX",
-                        "at":r["checked_at"],"result":r["mx_status"],
-                        "reason":("QEV 未调用" if r["provider_skipped"]
-                                  else "MX 通过，可以进入 QEV"),
-                        "source":r["source"],
-                        "api_call_reserved":False
-                    } for r in conn.execute(
-                        """SELECT checked_at,mx_status,source,provider_skipped
-                           FROM crm_qev_mx_audit
-                           WHERE email=? ORDER BY id DESC LIMIT ?""",
-                        (addr,max_history)))
-                snapshot["history"]=sorted(
-                    audit,key=lambda a:a["at"] or "",reverse=True
-                )[:max_history]
+                snapshot=_verification_history(conn,row,addr,tables,now,max_history,repository=repo)
                 cache[addr]=snapshot
         if cache[addr] is not None:
             snapshot=dict(cache[addr])
@@ -763,6 +795,42 @@ def enrich_contact_verifications(conn, contacts, *, history_limit=8):
     return result
 
 
+def _verification_history(conn,row,addr,tables,now,max_history,*,repository=None):
+    """Original raw cache and audit projection; no eligibility decision."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    snapshot=dict(row)
+    snapshot["provider"]="QuickEmailVerification"
+    snapshot["email"]=addr
+    snapshot["is_fresh"]=_fresh(row,now)
+    # Eligibility is contact-specific; do not cache the decision
+    # across contacts that happen to share an address.
+    # Only recorded API calls are called API verifications.
+    # MX and DNS failures must NEVER be labeled 'API invalid'.
+    audit=[]
+    if "crm_qev_api_audit" in tables:
+        audit.extend({
+            "stage":"api","provider":"QuickEmailVerification",
+            "at":r["requested_at"],"result":r["result"],
+            "reason":r["reason"],"status_code":r["status_code"],
+            "api_call_reserved":bool(r["charged_candidate"]),
+            **(dict(ev) if (ev:=_attempt_evidence(conn,r["id"],repository=repo)) else {})
+        } for r in repo.query("badge_api",*(addr,max_history)))
+    if "crm_qev_mx_audit" in tables:
+        audit.extend({
+            "stage":"mx","provider":"CRM DNS MX",
+            "at":r["checked_at"],"result":r["mx_status"],
+            "reason":("QEV 未调用" if r["provider_skipped"]
+                      else "MX 通过，可以进入 QEV"),
+            "source":r["source"],
+            "api_call_reserved":False
+        } for r in repo.query("badge_mx",*(addr,max_history)))
+    snapshot["history"]=sorted(
+        audit,key=lambda a:a["at"] or "",reverse=True
+    )[:max_history]
+    return snapshot
+
+
 def seed_existing_pending(conn, *,limit=30):
     """Prime verifications for review/rewrite without generating any AI copy.
 
@@ -773,36 +841,104 @@ def seed_existing_pending(conn, *,limit=30):
     if not required():
         return 0
     ensure_schema(conn)
-    tables={r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name IN ('customers','email_outbox')")}
+    from qev_repository import QEVRepository
+    repo=QEVRepository(conn)
+    return _seed_existing_pending(conn,limit=limit,repo=repo,admit=lambda addr:gate(conn,addr,lane="existing_review_preverification"))
+
+
+def _seed_existing_pending(conn,*,limit,repo,admit):
+    if repo.conn is not conn:raise ValueError("QEV seed repository connection mismatch")
+    tables={r[0] for r in repo.query("seed_tables",*())}
     if tables!={"customers","email_outbox"}:
         return 0
-    addresses=conn.execute(
-        """SELECT DISTINCT lower(trim(e.to_addr)) AS recipient
-           FROM email_outbox e
-           JOIN customers c ON c.id=e.customer_id
-           WHERE e.status IN ('draft','awaiting_approval','approved','scheduled')
-             AND e.sent_at IS NULL
-             AND e.review_held_at IS NULL
-             AND c.excluded=0 AND c.merged_into IS NULL
-             AND e.to_addr IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM crm_qev_api_audit a WHERE a.email=lower(trim(e.to_addr)))
-             AND NOT EXISTS (SELECT 1 FROM crm_qev_verifications v WHERE v.email=lower(trim(e.to_addr)))
-           ORDER BY CASE WHEN e.status='scheduled' THEN 0 ELSE 1 END,e.send_at_beijing,e.updated_at DESC LIMIT ?""",(min(int(limit),50),)
-    ).fetchall()
+    addresses=repo.query("seed_addresses",*(min(int(limit),50),)).fetchall()
     created=0
     for row in addresses:
         address=normalize(row["recipient"])
         if not address:
             continue
-        before=conn.execute(
-            "SELECT status FROM crm_qev_verifications WHERE email=?",
-            (address,)).fetchone()
-        gate(conn,address,lane="existing_review_preverification")
+        before=repo.query("seed_before",*(address,)).fetchone()
+        admit(address)
         if not before:
             created+=1
     return created
+
+
+def _select_due(conn,stamp,stale,targeted,*,repository=None):
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    row=None
+    for candidate in repo.query("due_target" if targeted else "due",*((stamp,stale,targeted) if targeted else (stamp,stale))).fetchall():
+        policy=attempt_policy(conn,candidate['email'],candidate,repository=repo)
+        if policy['has_attempt']:
+            if not policy['retryable'] or not _current_retry_relevant(conn,candidate['email'],repository=repo):continue
+            if policy['due']>stamp:continue
+        row=candidate;break
+    return row
+
+
+def _persist_api_reservation(conn,addr,checked,*,repository=None):
+    """Original write after quota/claim checks; caller owns write lock."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    claimed=repo.query('api_claim',*(checked,addr))
+    if repo.index and claimed.rowcount!=1:raise RuntimeError("QEV paid claim superseded")
+    reserved=repo.query("api_reserve",addr,checked)
+    attempt_id=(reserved if repo.index else repo.query("last_id")).fetchone()[0]
+    return attempt_id
+
+
+def _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,policy,*,repository=None,completed_at=None):
+    """Original result write body; caller owns the transaction."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    now=datetime.fromisoformat(completed_at) if completed_at is not None else _now()
+    checked=now.strftime("%Y-%m-%d %H:%M:%S")
+    if repo.index:
+        repo.admission_lock()
+        if not repo.current_api_claim(addr,attempt_id):
+            raise RuntimeError("QEV paid result claim mismatch")
+    # Keep historical age metadata for display only; completed
+    # verdicts never expire into a new paid call.
+    ttl=(14 if status=="passed" else 7 if status=="blocked" else
+         1 if status=="uncertain" else 0)
+    until=(now+timedelta(days=ttl)).strftime("%Y-%m-%d %H:%M:%S") if ttl else None
+    # Count the current completed technical failure, not quota
+    # rejection; never synthesize a verdict from a transport failure.
+    retry_at=None
+    if status=='retry' and (reason in QUOTA_REASONS or (reason in TRANSIENT_REASONS and policy['technical_attempts']+1<MAX_TECHNICAL_ATTEMPTS)):
+        retry_at=_retry_due(reason,checked)
+    data=evidence or {}
+    repo.query('api_result',*(status,data.get("verdict"),reason,data.get("safe_to_send"),
+         data.get("accept_all"),data.get("role_email"),
+         data.get("disposable"),data.get("suggestion"),
+         checked if evidence else None,until,
+         retry_at,
+         reason if status=="retry" else None,checked,addr))
+    repo.query('audit_result',*(status,reason,http_status,attempt_id))
+    repo.query('api_evidence',*(attempt_id,data.get("verdict"),data.get("safe_to_send"),data.get("accept_all"),
+         data.get("role_email"),data.get("disposable"),reason if evidence else None,
+         None if evidence else reason,checked))
+
+
+def _eligible_mx_claim(conn,addr,stamp,checked,*,repository=None):
+    """Recheck original claim and retry policy under the admission lock."""
+    from qev_repository import QEVRepository
+    repo=repository or QEVRepository(conn)
+    if repo.conn is not conn:raise ValueError("QEV claim repository connection mismatch")
+    claim=repo.query("verification",addr).fetchone()
+    policy=attempt_policy(conn,addr,claim,repository=repo)
+    if not claim or claim["status"]!="mx_checking" or claim["updated_at"]!=stamp or (policy["has_attempt"] and (not policy["retryable"] or policy["due"]>checked or not _current_retry_relevant(conn,addr,repository=repo))):
+        return None
+    return policy
+
+
+def _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evidence,http_status,policy,*,dialect="sqlite"):
+    """Original result write, committed by the caller's transaction factory."""
+    from qev_repository import QEVRepository
+    with transaction() as conn:
+        _persist_api_result(conn,addr,attempt_id,status,reason,evidence,http_status,policy,
+                            repository=QEVRepository(conn,dialect=dialect))
 
 
 def run_background(*,limit=4,transport=None,mx_resolver=None,
@@ -822,175 +958,123 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         return {"ok":True,"key_configured":False,"verified":0,
                 "blocked":0,"sent":False,"ai_called":False}
     conn=get_conn()
-    counts={"verified":0,"blocked":0,"uncertain":0,"retry":0,
-            "mx_blocked":0,"mx_retry":0,"mx_passed":0,"api_calls":0}
+    from contextlib import contextmanager
+    @contextmanager
+    def result_transaction():
+        # Preserve SQLite's original implicit write transaction.
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     try:
         ensure_schema(conn)
         import qev_durable_intents as INTENTS
         INTENTS.drain(conn)
         seeded=seed_existing_pending(conn,limit=30)
         conn.commit()
-        for _ in range(max(0,min(int(limit),10))):
-            now=_now()
-            stamp=now.strftime("%Y-%m-%d %H:%M:%S")
-            conn.execute("BEGIN IMMEDIATE")
-            # A crashed DNS-only claim can be safely rechecked. Unlike an
-            # in-flight QEV request, this state has NOT spent a provider
-            # credit, and can never have submitted a network API call.
-            stale=(now-timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
-            filter_sql=" AND email=?" if targeted else ""
-            if _provider_pause(conn,stamp):
-                conn.rollback();break
-            row=None
-            for candidate in conn.execute(
-                """SELECT * FROM crm_qev_verifications
-                   WHERE ((status IN ('queued','retry','mx_retry')
-                             AND (next_due_at IS NULL OR next_due_at<=?))
-                          OR (status='mx_checking' AND updated_at<=?))
-                   AND (verdict IS NULL OR verdict NOT IN ('valid','invalid','unknown'))
-                   """+filter_sql+" ORDER BY updated_at,email",
-                   (stamp,stale,targeted) if targeted else (stamp,stale)).fetchall():
-                policy=attempt_policy(conn,candidate['email'],candidate)
-                if policy['has_attempt']:
-                    if not policy['retryable'] or not _current_retry_relevant(conn,candidate['email']):continue
-                    if policy['due']>stamp:continue
-                row=candidate;break
-            if not row:
-                conn.rollback();break
-            addr=row["email"]
-            proof=historical_reachability(conn,addr)
-            if proof:
-                _mark_historical(conn,addr,proof)
-                conn.commit()
-                continue
-            conn.execute(
-                "UPDATE crm_qev_verifications SET status='mx_checking',"
-                "updated_at=? WHERE email=?",
-                (stamp,addr))
+        def mx(addr):
+            state=_mx_before_api(conn,addr,resolver=mx_resolver)
             conn.commit()
-
-            # MX is free and must be completed BEFORE reserving any QEV
-            # quota or creating an API-call audit record.
-            mx_state=_mx_before_api(conn,addr,resolver=mx_resolver)
-            # MX evidence is committed independently of any later QEV quota
-            # claim. SQLite INSERT opened an implicit transaction.
-            conn.commit()
-            now=_now()
-            checked=now.strftime("%Y-%m-%d %H:%M:%S")
-            if mx_state!="ok":
-                delay=(timedelta(hours=6) if mx_state=="none"
-                       else timedelta(minutes=15))
-                next_due=(now+delay).strftime("%Y-%m-%d %H:%M:%S")
-                status=("mx_blocked" if mx_state=="none" else "mx_retry")
-                conn.execute("""UPDATE crm_qev_verifications
-                    SET status=?,verdict=NULL,reason=?,safe_to_send=NULL,
-                        accept_all=NULL,role_email=NULL,disposable=NULL,
-                        suggestion=NULL,checked_at=?,valid_until=?,
-                        next_due_at=?,last_error=NULL,updated_at=?
-                    WHERE email=? AND status='mx_checking'""",
-                    (status,"mx_no_mail_exchange" if mx_state=="none"
-                     else "mx_dns_inconclusive",checked,next_due,
-                     None if mx_state=="none" else next_due,checked,addr))
-                conn.commit()
-                counts[status]+=1
-                continue
-            counts["mx_passed"]+=1
-
-            # Budget is checked and reserved only AFTER successful MX.
-            # A skipped invalid/uncertain DNS lookup cannot consume quota.
-            conn.execute("BEGIN IMMEDIATE")
-            # Recheck under the same write lock as the reservation. Even
-            # a stale DNS claim cannot reserve a second paid attempt.
-            claim=conn.execute("SELECT * FROM crm_qev_verifications WHERE email=?",(addr,)).fetchone()
-            policy=attempt_policy(conn,addr,claim)
-            if not claim or claim['status']!='mx_checking' or claim['updated_at']!=stamp or (policy['has_attempt'] and (not policy['retryable'] or policy['due']>checked or not _current_retry_relevant(conn,addr))):
-                conn.rollback();continue
-            pause=_provider_pause(conn,checked)
-            if pause:
-                conn.execute("UPDATE crm_qev_verifications SET status='queued',next_due_at=?,updated_at=? WHERE email=?",(pause,checked,addr))
-                conn.commit();break
-            proof=historical_reachability(conn,addr)
-            if proof:
-                _mark_historical(conn,addr,proof)
-                conn.commit()
-                continue
-            date=now.strftime("%Y-%m-%d")
-            used=conn.execute(
-                "SELECT count(*) FROM crm_qev_api_audit WHERE requested_at>=?",
-                (date+" 00:00:00",)).fetchone()[0]
-            if used>=MAX_CALLS_PER_DAY:
-                tomorrow=(now+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:05:00"
-                conn.execute("""UPDATE crm_qev_verifications
-                    SET status='queued',next_due_at=?,updated_at=?
-                    WHERE email=? AND status='mx_checking'""",
-                    (tomorrow,checked,addr))
-                conn.commit()
-                break
-            conn.execute(
-                "UPDATE crm_qev_verifications SET status='verifying',"
-                "attempts=attempts+1,updated_at=? "
-                "WHERE email=? AND status='mx_checking'",
-                (checked,addr))
-            conn.execute("""INSERT INTO crm_qev_api_audit
-                (email,requested_at,result) VALUES (?,?,'in_flight')""",
-                (addr,checked))
-            attempt_id=conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            conn.commit()
-            counts["api_calls"]+=1
-            status="retry";reason="provider_unavailable";evidence=None;http_status=None
-            try:
-                body=(transport or _default_transport)(addr,key)
-                http_status=200
-                status,reason,evidence=_interpret(body,addr)
-            except urllib.error.HTTPError as exc:
-                http_status=exc.code
-                reason="http_"+str(exc.code)
-            except TimeoutError:
-                reason="api_timeout"
-            except urllib.error.URLError as exc:
-                reason="api_timeout" if isinstance(exc.reason,TimeoutError) else "api_network_error"
-            except (ValueError,TypeError):
-                reason="unreadable_provider_response"
-            except Exception:
-                # No exception string: transport errors may contain the API
-                # key URL and credentials.
-                reason="provider_exception"
-            now=_now()
-            checked=now.strftime("%Y-%m-%d %H:%M:%S")
-            # Keep historical age metadata for display only; completed
-            # verdicts never expire into a new paid call.
-            ttl=(14 if status=="passed" else 7 if status=="blocked" else
-                 1 if status=="uncertain" else 0)
-            until=(now+timedelta(days=ttl)).strftime("%Y-%m-%d %H:%M:%S") if ttl else None
-            # Count the current completed technical failure, not quota
-            # rejection; never synthesize a verdict from a transport failure.
-            retry_at=None
-            if status=='retry' and (reason in QUOTA_REASONS or (reason in TRANSIENT_REASONS and policy['technical_attempts']+1<MAX_TECHNICAL_ATTEMPTS)):
-                retry_at=_retry_due(reason,checked)
-            data=evidence or {}
-            conn.execute("""UPDATE crm_qev_verifications
-                SET status=?,verdict=?,reason=?,safe_to_send=?,accept_all=?,
-                    role_email=?,disposable=?,suggestion=?,checked_at=?,
-                    valid_until=?,next_due_at=?,last_error=?,updated_at=?
-                WHERE email=? AND status='verifying'""",
-                (status,data.get("verdict"),reason,data.get("safe_to_send"),
-                 data.get("accept_all"),data.get("role_email"),
-                 data.get("disposable"),data.get("suggestion"),
-                 checked if evidence else None,until,
-                 retry_at,
-                 reason if status=="retry" else None,checked,addr))
-            conn.execute("UPDATE crm_qev_api_audit SET result=?,reason=?,status_code=? WHERE id=?",
-                         (status,reason,http_status,attempt_id))
-            conn.execute("""INSERT INTO crm_qev_api_evidence
-                (audit_id,provider_verdict,safe_to_send,accept_all,role_email,disposable,
-                 provider_reason,technical_error,completed_at) VALUES (?,?,?,?,?,?,?,?,?)""",
-                (attempt_id,data.get("verdict"),data.get("safe_to_send"),data.get("accept_all"),
-                 data.get("role_email"),data.get("disposable"),reason if evidence else None,
-                 None if evidence else reason,checked))
-            conn.commit()
-            counts["verified" if status=="passed" else status]+=1
-            if reason in ("http_402","http_429"):break
-        return {"ok":True,"key_configured":True,"seeded":seeded,**counts,
-                "sent":False,"ai_called":False}
+            return state
+        return _run_worker_loop(result_transaction,mx,seeded=seeded,limit=limit,
+            targeted=targeted,key=key,transport=transport or _default_transport)
     finally:
         conn.close()
+
+
+def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None,result_writer=None):
+    """Shared original worker decisions; only transaction and evidence ports differ."""
+    from qev_repository import QEVRepository
+    if dialect=="postgresql" and evidence_factory is None:
+        raise ValueError("PostgreSQL QEV evidence port required")
+    counts={"verified":0,"blocked":0,"uncertain":0,"retry":0,
+            "mx_blocked":0,"mx_retry":0,"mx_passed":0,"api_calls":0}
+    for _ in range(max(0,min(int(limit),10))):
+        now=_now()
+        stamp=now.strftime("%Y-%m-%d %H:%M:%S")
+        stale=(now-timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        with transaction() as conn:
+            repo=QEVRepository(conn,dialect=dialect)
+            repo.admission_lock()
+            if _provider_pause(conn,stamp,repository=repo):break
+            row=_select_due(conn,stamp,stale,targeted,repository=repo)
+            if not row:break
+            addr=row["email"]
+            evidence=evidence_factory(conn) if evidence_factory else None
+            proof=historical_reachability(conn,addr,repository=evidence)
+            if proof:
+                _mark_historical(conn,addr,proof,repository=repo)
+                continue
+            repo.query("mx_claim",stamp,addr)
+
+        # DNS-only claim committed before free DNS lookup.
+        mx_state=mx(addr,stamp) if dialect=="postgresql" else mx(addr)
+        if mx_state=="superseded":continue
+        now=_now()
+        checked=now.strftime("%Y-%m-%d %H:%M:%S")
+        if mx_state!="ok":
+            delay=timedelta(hours=6) if mx_state=="none" else timedelta(minutes=15)
+            next_due=(now+delay).strftime("%Y-%m-%d %H:%M:%S")
+            status="mx_blocked" if mx_state=="none" else "mx_retry"
+            with transaction() as conn:
+                repo=QEVRepository(conn,dialect=dialect)
+                if repo.index:
+                    repo.admission_lock()
+                    if not repo.current_mx_claim(addr,stamp):continue
+                repo.query("mx_result",status,"mx_no_mail_exchange" if mx_state=="none"
+                    else "mx_dns_inconclusive",checked,next_due,
+                    None if mx_state=="none" else next_due,checked,addr)
+            counts[status]+=1
+            continue
+        if dialect!="postgresql":counts["mx_passed"]+=1
+
+        with transaction() as conn:
+            repo=QEVRepository(conn,dialect=dialect)
+            repo.admission_lock()
+            policy=_eligible_mx_claim(conn,addr,stamp,checked,repository=repo)
+            if policy is None:continue
+            if repo.index:counts["mx_passed"]+=1
+            pause=_provider_pause(conn,checked,repository=repo)
+            if pause:
+                repo.query("pause_queue",pause,checked,addr)
+                break
+            evidence=evidence_factory(conn) if evidence_factory else None
+            proof=historical_reachability(conn,addr,repository=evidence)
+            if proof:
+                _mark_historical(conn,addr,proof,repository=repo)
+                continue
+            date=now.strftime("%Y-%m-%d")
+            used=repo.query("daily_used",date+" 00:00:00").fetchone()[0]
+            if used>=MAX_CALLS_PER_DAY:
+                tomorrow=(now+timedelta(days=1)).strftime("%Y-%m-%d")+" 00:05:00"
+                repo.query("budget_queue",tomorrow,checked,addr)
+                break
+            attempt_id=_persist_api_reservation(conn,addr,checked,repository=repo)
+        # Paid claim committed before external I/O; no retry on unknown commit.
+        counts["api_calls"]+=1
+        status="retry";reason="provider_unavailable";evidence=None;http_status=None
+        try:
+            body=transport(addr,key)
+            http_status=200
+            status,reason,evidence=_interpret(body,addr)
+        except urllib.error.HTTPError as exc:
+            http_status=exc.code
+            reason="http_"+str(exc.code)
+        except TimeoutError:
+            reason="api_timeout"
+        except urllib.error.URLError as exc:
+            reason="api_timeout" if isinstance(exc.reason,TimeoutError) else "api_network_error"
+        except (ValueError,TypeError):
+            reason="unreadable_provider_response"
+        except Exception:
+            reason="provider_exception"
+        if result_writer is not None:
+            result_writer(addr,attempt_id,checked,status,reason,evidence,http_status,policy)
+        else:
+            _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evidence,http_status,policy,dialect=dialect)
+        counts["verified" if status=="passed" else status]+=1
+        if reason in ("http_402","http_429"):break
+    return {"ok":True,"key_configured":True,"seeded":seeded,**counts,
+            "sent":False,"ai_called":False}

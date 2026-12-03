@@ -438,7 +438,7 @@ def activate_registered_official_gateway(conn, prospect_contact_id: str) -> dict
         conn.execute(
             """UPDATE contacts
                SET whatsapp=?,is_do_not_send=0,
-                   role_class=CASE WHEN TRIM(IFNULL(role_class,''))='' THEN 'sales_referral' ELSE role_class END,
+                   role_class=CASE WHEN TRIM(COALESCE(role_class,''))='' THEN 'sales_referral' ELSE role_class END,
                    verified_at=?,verify_result='通过',
                    verify_note='官网公开号码 + WhatsApp注册确认；仅作为公司转介入口'
                WHERE id=?""",

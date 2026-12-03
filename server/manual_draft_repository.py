@@ -54,7 +54,8 @@ class ManualDraftRepository(IdentityRepository):
         return self.execute(OWNER_TEST_BUSY if owner_test else BUSY,cid=cid,contact=contact).fetchone()
     def next_id(self):
         if self.dialect=="sqlite":return IdGen(self.conn,"email_outbox","EML").next()
-        return "EML-%04d"%self.conn.execute("SELECT allocate_manual_email_id()").fetchone()[0]
+        from postgres_display_ids import next_display_id
+        return next_display_id(self.conn,"email_outbox")
     def insert_draft(self,values):
         self.execute(INSERT,**values)
     def audit_draft(self,eid,reason,stamp,evidence):

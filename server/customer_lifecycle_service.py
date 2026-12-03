@@ -64,15 +64,15 @@ def is_soft_intake_technical_hold(customer: dict[str, Any]) -> bool:
     )
 
 
-def automatic_outreach_guard(conn, customer_id: str) -> dict[str, Any]:
+def automatic_outreach_guard(conn, customer_id: str, *, repository=None) -> dict[str, Any]:
     """Fail closed for proactive automatic draft creation.
 
     low_frequency is intentionally blocked here: its due review may run through
     the Task Worker, but it must not jump directly back into proactive outreach.
     """
-    projected = classify_customer(conn, customer_id)
+    projected = classify_customer(conn, customer_id, repository=repository)
     state = projected.get("state")
-    row=conn.execute(
+    row=_read(conn, repository,
         "SELECT excluded,exclude_reason,source_primary,status,merged_into,"
         " stop_reason,stop_note,notes FROM customers WHERE id=?",(customer_id,)
     ).fetchone()
@@ -98,8 +98,17 @@ def automatic_outreach_guard(conn, customer_id: str) -> dict[str, Any]:
 
 
 
-def _exists(conn, sql: str, args: tuple) -> bool:
-    return conn.execute(sql, args).fetchone() is not None
+def _read(conn, repository, sql, args):
+    if repository is not None:
+        from postgres_recovery_lifecycle import LifecycleReadPort
+        if type(repository) is not LifecycleReadPort or repository.conn is not conn:
+            raise PermissionError("Isolated lifecycle read required")
+        return repository.execute(sql,args)
+    return conn.execute(sql,args)
+
+
+def _exists(conn, sql: str, args: tuple, *, repository=None) -> bool:
+    return _read(conn,repository,sql,args).fetchone() is not None
 
 
 def _dt(value: Any) -> datetime.datetime | None:
@@ -112,8 +121,8 @@ def _dt(value: Any) -> datetime.datetime | None:
         return None
 
 
-def _latest_reliable_reply(conn, customer_id: str) -> dict[str, Any] | None:
-    row = conn.execute(
+def _latest_reliable_reply(conn, customer_id: str, *, repository=None) -> dict[str, Any] | None:
+    row = _read(conn, repository,
         """SELECT id,occurred_at_bj,channel,event_type
            FROM events
            WHERE customer_id=?
@@ -121,7 +130,7 @@ def _latest_reliable_reply(conn, customer_id: str) -> dict[str, Any] | None:
              AND event_type IN (
                '客户回复','reply','inbound_reply','email_reply','whatsapp_reply'
              )
-             AND IFNULL(occurred_at_bj,'')<>''
+             AND COALESCE(occurred_at_bj,'')<>''
            ORDER BY occurred_at_bj DESC,id DESC
            LIMIT 1""",
         (customer_id,),
@@ -129,13 +138,13 @@ def _latest_reliable_reply(conn, customer_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def _latest_pause_anchor(conn, customer_id: str) -> dict[str, Any] | None:
-    row = conn.execute(
+def _latest_pause_anchor(conn, customer_id: str, *, repository=None) -> dict[str, Any] | None:
+    row = _read(conn, repository,
         """SELECT changed_at,reason
            FROM change_log
            WHERE entity='customers' AND entity_id=?
              AND field='status' AND new_value='暂停'
-             AND IFNULL(changed_at,'')<>''
+             AND COALESCE(changed_at,'')<>''
            ORDER BY changed_at DESC,id DESC
            LIMIT 1""",
         (customer_id,),
@@ -143,8 +152,8 @@ def _latest_pause_anchor(conn, customer_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def _latest_low_frequency_anchor(conn, customer_id: str) -> dict[str, Any] | None:
-    row = conn.execute(
+def _latest_low_frequency_anchor(conn, customer_id: str, *, repository=None) -> dict[str, Any] | None:
+    row = _read(conn, repository,
         """SELECT id,created_at,trigger_at,updated_at,due_date
            FROM tasks
            WHERE customer_id=? AND status='open'
@@ -165,8 +174,8 @@ def _reply_after_anchor(
     return bool(reply_at and anchor_at and reply_at > anchor_at)
 
 
-def classify_customer(conn, customer_id: str) -> dict[str, Any]:
-    row = conn.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
+def classify_customer(conn, customer_id: str, *, repository=None) -> dict[str, Any]:
+    row = _read(conn, repository, "SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
     if not row:
         return {
             "customer_id": customer_id,
@@ -212,12 +221,12 @@ def classify_customer(conn, customer_id: str) -> dict[str, Any]:
             "evidence": evidence,
         }
 
-    latest_reply = _latest_reliable_reply(conn, customer_id)
+    latest_reply = _latest_reliable_reply(conn, customer_id, repository=repository)
     if latest_reply:
         evidence["latest_reply_event_id"] = latest_reply.get("id")
         evidence["latest_reply_at"] = latest_reply.get("occurred_at_bj")
 
-    low_frequency = _latest_low_frequency_anchor(conn, customer_id)
+    low_frequency = _latest_low_frequency_anchor(conn, customer_id, repository=repository)
     if low_frequency:
         low_frequency_anchor = (
             low_frequency.get("created_at")
@@ -238,7 +247,7 @@ def classify_customer(conn, customer_id: str) -> dict[str, Any]:
         evidence["low_frequency_awakened_by_reply"] = True
 
     if legacy == "暂停":
-        pause_anchor = _latest_pause_anchor(conn, customer_id)
+        pause_anchor = _latest_pause_anchor(conn, customer_id, repository=repository)
         evidence["pause_anchor"] = (
             pause_anchor.get("changed_at") if pause_anchor else None
         )
@@ -254,7 +263,7 @@ def classify_customer(conn, customer_id: str) -> dict[str, Any]:
             }
         evidence["pause_awakened_by_reply"] = True
 
-    active_opp = conn.execute(
+    active_opp = _read(conn, repository,
         """SELECT id,stage FROM sales_opportunities
            WHERE customer_id=? AND stage IN ('qualified','quote_sample','trial','negotiating','won')
            ORDER BY updated_at DESC,id DESC LIMIT 1""",
@@ -277,29 +286,29 @@ def classify_customer(conn, customer_id: str) -> dict[str, Any]:
         conn,
         """SELECT 1 FROM events
            WHERE customer_id=? AND direction IN ('out','outbound')
-             AND IFNULL(occurred_at_bj,'')<>'' LIMIT 1""",
-        (customer_id,),
+             AND COALESCE(occurred_at_bj,'')<>'' LIMIT 1""",
+        (customer_id,), repository=repository,
     ) or _exists(
         conn,
         """SELECT 1 FROM email_outbox
            WHERE customer_id=? AND status IN ('sent','sent_archive_failed') LIMIT 1""",
-        (customer_id,),
+        (customer_id,), repository=repository,
     ) or _exists(
         conn,
         """SELECT 1 FROM whatsapp_outbox
            WHERE customer_id=? AND status='sent' LIMIT 1""",
-        (customer_id,),
+        (customer_id,), repository=repository,
     )
     evidence["sent_outbound_exists"] = bool(sent_outbound_exists)
 
-    pending_email = conn.execute(
+    pending_email = _read(conn, repository,
         """SELECT id FROM email_outbox
            WHERE customer_id=? AND approval_status='awaiting_approval'
              AND status NOT IN ('sent','cancelled')
            ORDER BY updated_at DESC,id DESC LIMIT 1""",
         (customer_id,),
     ).fetchone()
-    pending_wa = conn.execute(
+    pending_wa = _read(conn, repository,
         """SELECT id FROM whatsapp_outbox
            WHERE customer_id=? AND approval_status='awaiting_approval'
              AND status NOT IN ('sent','cancelled')
@@ -319,13 +328,13 @@ def classify_customer(conn, customer_id: str) -> dict[str, Any]:
             },
         }
 
-    scheduled_email = conn.execute(
+    scheduled_email = _read(conn, repository,
         """SELECT id,status FROM email_outbox
            WHERE customer_id=? AND status IN ('approved','scheduled','sending')
            ORDER BY updated_at DESC,id DESC LIMIT 1""",
         (customer_id,),
     ).fetchone()
-    scheduled_wa = conn.execute(
+    scheduled_wa = _read(conn, repository,
         """SELECT id,status FROM whatsapp_outbox
            WHERE customer_id=? AND status IN ('approved','scheduled','sending','awaiting_confirmation')
            ORDER BY updated_at DESC,id DESC LIMIT 1""",
@@ -362,7 +371,7 @@ def classify_customer(conn, customer_id: str) -> dict[str, Any]:
                OR inferred_task_type IN ('waiting_reply','no_reply_followup')
              )
            LIMIT 1""",
-        (customer_id,),
+        (customer_id,), repository=repository,
     )
     if waiting:
         return {

@@ -310,6 +310,14 @@ def save_provider_enabled(enabled: bool) -> dict[str, Any]:
 
 
 def require_provider_enabled() -> None:
+    from database_engine_config import selected_engine
+    # PG may only execute the explicit private mock-transport rehearsal.
+    # Production paid invocations remain disabled before transport.
+    if selected_engine()=="postgresql":
+        from postgres_provider_scope import current
+        scope=current()
+        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        scope.check()
     if not provider_enabled():
         raise ProviderPausedError("Provider 已暂停：CRM 当前禁止任何 AI Provider 调用")
 
@@ -1189,7 +1197,11 @@ def _audit_refs(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: str | None = None) -> bool:
-    """Best-effort durable audit; Provider correctness never depends on audit DB availability."""
+    """Persist in the selected engine; PG requires explicit durable audit scope."""
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_provider_audit import persist
+        return persist(meta,status=status,error=error)
     try:
         import db as CRM_DB
         conn = CRM_DB.get_conn()
@@ -1199,77 +1211,64 @@ def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: st
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_call_audit'"
             ).fetchone():
                 return False
-            refs = meta.get("refs") or {}
-            # Preserve only measured server-side counts in the existing
-            # routing JSON, never the model's self-reported research object.
-            from agent_runtime_audit import safe_legacy_activity
-            observed_routing=dict(meta.get("skill_routing") or {})
-            if meta.get("research_activity") is not None:
-                observed_routing["observed_research_activity"]=safe_legacy_activity(meta["research_activity"])
-            columns = [
-                "id","task_name","prompt_version","provider_mode","model","status",
-                "customer_id","crm_task_id","event_id","inbound_id",
-                "skill_routing_version","skill_routing_json","skills_loaded_json",
-                "skill_manifests_json","jev_policy_json","error","started_at","finished_at","created_at"
-            ]
-            values = [
-                meta["audit_id"],meta["task_name"],meta["prompt_version"],meta["provider_mode"],
-                meta.get("model"),status,refs.get("customer_id"),refs.get("crm_task_id"),
-                refs.get("event_id"),refs.get("inbound_id"),
-                (meta.get("skill_routing") or {}).get("version") or SKILL_ROUTING_VERSION,
-                json.dumps(observed_routing,ensure_ascii=False),
-                json.dumps(meta.get("skills_loaded") or [],ensure_ascii=False),
-                json.dumps(meta.get("skill_manifests") or [],ensure_ascii=False),
-                json.dumps({
-                    **((meta.get("skill_routing") or {}).get("jev_routing") or {}),
-                    "_execution_attribution":meta.get("execution_attribution") or {
-                        "version":"m709-v1","status":"unattributed",
-                        "reason":"no_authenticated_execution_scope"},
-                },ensure_ascii=False),
-                str(error or "")[:2000] or None,meta.get("started_at"),meta.get("finished_at"),
-                meta.get("started_at"),
-            ]
-            audit_columns={r[1] for r in conn.execute("PRAGMA table_info(provider_call_audit)")}
-            # Distinguish reused stored output from a *new* chargeable CLI
-            # invocation. Do not count recovered receipts as new tokens.
-            for col in ("receipt_source","receipt_id"):
-                if col not in audit_columns:
-                    conn.execute("ALTER TABLE provider_call_audit ADD COLUMN "+col+" TEXT")
-                    audit_columns.add(col)
-            columns.extend(["receipt_source","receipt_id"])
-            values.extend([meta.get("receipt_source"),meta.get("receipt_id")])
-            if "prospect_candidate_id" in audit_columns:
-                columns.append("prospect_candidate_id")
-                values.append(refs.get("prospect_candidate_id"))
-            placeholders=",".join("?" for _ in columns)
-            conn.execute(
-                "INSERT OR REPLACE INTO provider_call_audit(" +
-                ",".join(columns) + ") VALUES(" + placeholders + ")",
-                values,
-            )
-            metrics=meta.get("context_metrics")
-            if metrics:
-                # Measure the request once, on the trusted Python side.
-                # Never persist raw prompt, email, contact or full history.
-                conn.execute("""CREATE TABLE IF NOT EXISTS provider_prompt_context_audit(
-                    audit_id TEXT PRIMARY KEY,
-                    input_bytes INTEGER NOT NULL,
-                    skill_bytes INTEGER NOT NULL,
-                    context_bytes INTEGER NOT NULL,
-                    context_metrics_json TEXT NOT NULL
-                )""")
-                conn.execute("""INSERT OR REPLACE INTO provider_prompt_context_audit(
-                    audit_id,input_bytes,skill_bytes,context_bytes,context_metrics_json)
-                    VALUES(?,?,?,?,?)""",
-                    (meta["audit_id"],metrics["total_input_bytes"],
-                     metrics["skill_excerpt_bytes"],metrics["context_json_bytes"],
-                     json.dumps(metrics,ensure_ascii=False,sort_keys=True)))
+            _write_provider_audit(conn,meta,status=status,error=error)
             conn.commit()
             return True
         finally:
             conn.close()
     except Exception:
         return False
+
+
+def _write_provider_audit(conn,meta,*,status,error=None,repository=None):
+    """Original audit payload; caller owns transaction and error handling."""
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    if repo.conn is not conn:raise ValueError("Provider audit repository connection mismatch")
+    refs = meta.get("refs") or {}
+    # Preserve the main branch's measured server-side activity only.
+    from agent_runtime_audit import safe_legacy_activity
+    observed_routing=dict(meta.get("skill_routing") or {})
+    if meta.get("research_activity") is not None:
+        observed_routing["observed_research_activity"]=safe_legacy_activity(meta["research_activity"])
+    columns = [
+        "id","task_name","prompt_version","provider_mode","model","status",
+        "customer_id","crm_task_id","event_id","inbound_id",
+        "skill_routing_version","skill_routing_json","skills_loaded_json",
+        "skill_manifests_json","jev_policy_json","error","started_at","finished_at","created_at"
+    ]
+    values = [
+        meta["audit_id"],meta["task_name"],meta["prompt_version"],meta["provider_mode"],
+        meta.get("model"),status,refs.get("customer_id"),refs.get("crm_task_id"),
+        refs.get("event_id"),refs.get("inbound_id"),
+        (meta.get("skill_routing") or {}).get("version") or SKILL_ROUTING_VERSION,
+        json.dumps(observed_routing,ensure_ascii=False),
+        json.dumps(meta.get("skills_loaded") or [],ensure_ascii=False),
+        json.dumps(meta.get("skill_manifests") or [],ensure_ascii=False),
+        json.dumps({
+            **((meta.get("skill_routing") or {}).get("jev_routing") or {}),
+            "_execution_attribution":meta.get("execution_attribution") or {
+                "version":"m709-v1","status":"unattributed",
+                "reason":"no_authenticated_execution_scope"},
+        },ensure_ascii=False),
+        str(error or "")[:2000] or None,meta.get("started_at"),meta.get("finished_at"),
+        meta.get("started_at"),
+    ]
+    audit_columns=repo.audit_columns()
+    columns.extend(["receipt_source","receipt_id"])
+    values.extend([meta.get("receipt_source"),meta.get("receipt_id")])
+    if "prospect_candidate_id" in audit_columns:
+        columns.append("prospect_candidate_id")
+        values.append(refs.get("prospect_candidate_id"))
+    repo.save_audit(columns,values)
+    metrics=meta.get("context_metrics")
+    if metrics:
+        # Measure the request once, on the trusted Python side.
+        # Never persist raw prompt, email, contact or full history.
+        repo.ensure_metrics()
+        repo.save_metrics(meta["audit_id"],metrics["total_input_bytes"],
+            metrics["skill_excerpt_bytes"],metrics["context_json_bytes"],
+            json.dumps(metrics,ensure_ascii=False,sort_keys=True))
 
 
 def flush_native_provider_audits(*,limit=20):
@@ -1326,12 +1325,18 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
     meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     import ai_mail_validation_log as VALIDATION_LOG
     VALIDATION_LOG.note_provider(meta)
-    status=meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,meta.get("receipt_source"))
-    if meta.get("provider_mode")=="antigravity":
+    from database_engine_config import selected_engine
+    synthetic=False
+    if selected_engine()=="postgresql":
+        from postgres_provider_scope import current
+        synthetic=current() is not None
+    effective_meta = {**meta,"receipt_source":"synthetic_fixture"} if synthetic else meta
+    status=effective_meta.get("receipt_outcome") or EFFICIENCY.audit_outcome("failed" if error else "completed",error,effective_meta.get("receipt_source"))
+    if effective_meta.get("provider_mode")=="antigravity":
         import antigravity_audit_outbox as OUTBOX
-        persisted=OUTBOX.submit(RUNTIME_SETTINGS_PATH,meta,status=status,error=error,writer=_persist_provider_call_audit)
+        persisted=OUTBOX.submit(RUNTIME_SETTINGS_PATH,effective_meta,status=status,error=error,writer=_persist_provider_call_audit)
     else:
-        persisted=_persist_provider_call_audit(meta,status=status,error=error)
+        persisted=_persist_provider_call_audit(effective_meta,status=status,error=error)
     public = {
         "audit_id": meta["audit_id"],
         "provider_mode":meta.get("provider_mode"),"model":meta.get("model"),
@@ -1345,6 +1350,7 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
         "skill_manifests": meta.get("skill_manifests") or [],
         "jev_routing": (meta.get("skill_routing") or {}).get("jev_routing") or {},
         "audit_persisted": persisted,
+        **({"synthetic_fixture":True} if synthetic else {}),
         "research_policy": (meta.get("skill_routing") or {}).get("research_policy"),
         "research": research,
         "research_activity": meta.get("research_activity"),
@@ -1361,30 +1367,33 @@ def _finish_provider_audit(data: dict[str, Any], meta: dict[str, Any], *, error:
 def recent_provider_call_audits(limit: int = 30) -> list[dict[str, Any]]:
     try:
         import db as CRM_DB
+        import database_access as DB_ACCESS
         conn = CRM_DB.get_conn()
         try:
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_call_audit'"
-            ).fetchone():
+            if not DB_ACCESS.table_exists(conn, "provider_call_audit"):
                 return []
-            rows = conn.execute(
-                """SELECT * FROM provider_call_audit ORDER BY created_at DESC,id DESC LIMIT ?""",
-                (max(1, min(int(limit), 100)),),
-            ).fetchall()
-            out = []
-            for row in rows:
-                d = dict(row)
-                for key in ("skill_routing_json", "skills_loaded_json", "skill_manifests_json", "jev_policy_json"):
-                    try:
-                        d[key[:-5]] = json.loads(d.get(key) or ("[]" if key != "jev_policy_json" else "{}"))
-                    except Exception:
-                        d[key[:-5]] = [] if key != "jev_policy_json" else {}
-                out.append(d)
-            return out
+            return _recent_provider_audits(conn,limit)
         finally:
             conn.close()
     except Exception:
         return []
+
+
+def _recent_provider_audits(conn,limit,*,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    if not repo.available("provider_call_audit"):return []
+    rows=repo.recent(max(1,min(int(limit),100)))
+    out = []
+    for row in rows:
+        d = dict(row)
+        for key in ("skill_routing_json", "skills_loaded_json", "skill_manifests_json", "jev_policy_json"):
+            try:
+                d[key[:-5]] = json.loads(d.get(key) or ("[]" if key != "jev_policy_json" else "{}"))
+            except Exception:
+                d[key[:-5]] = [] if key != "jev_policy_json" else {}
+        out.append(d)
+    return out
 
 
 def _http_request(task_name: str, prompt_version: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -1493,6 +1502,12 @@ class CompatiblePreflightError(EmailAIError):
 
 def _compatible_chat(profile,messages):
     """Only trusted administrator-configured HTTPS endpoint; never echo vendor error bodies."""
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_provider_scope import current
+        scope=current()
+        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        return scope.compatible(profile,messages)
     try:addresses=PROFILES.check_public_host(profile["base_url"])
     except ValueError as exc:raise CompatiblePreflightError(str(exc)) from None
     if not profile.get("api_key"):raise EmailAIError("API Key 未配置")
@@ -2505,6 +2520,13 @@ def _codex_request_admitted(task_name: str, prompt_version: str, context: dict[s
         RECEIPTS.quota_refused(receipt_dir,"local_circuit_no_call")
         raise ProviderQuotaError("Codex usage limit: circuit paused before execution")
     audit_meta["receipt_source"]="new_codex_execution"
+    run_cli=subprocess.run
+    from database_engine_config import selected_engine
+    if selected_engine()=="postgresql":
+        from postgres_provider_scope import current
+        scope=current()
+        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
+        run_cli=scope.native
     env = os.environ.copy()
     env["CODEX_HOME"] = CODEX_HOME
     try:
@@ -2534,13 +2556,13 @@ def _codex_request_admitted(task_name: str, prompt_version: str, context: dict[s
                 events_path = receipt_dir / "tool_events.jsonl"
                 fd = os.open(events_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as events:
-                    completed = subprocess.run(
+                    completed = run_cli(
                         args, cwd=CODEX_CWD, env=env, input=prompt,
                         stdout=events, stderr=subprocess.PIPE, text=True, check=False,
                     )
                 audit_meta["research_activity"] = RESEARCH_POLICY.activity(events_path)
             else:
-                completed = subprocess.run(
+                completed = run_cli(
                     args, cwd=CODEX_CWD, env=env, input=prompt,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                     check=False,

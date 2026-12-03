@@ -105,12 +105,11 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def get_policy(conn) -> dict[str, Any]:
+def get_policy(conn,*,repository=None) -> dict[str, Any]:
     """Read the optional acquisition policy; absent/partial rows use safe defaults."""
-    row = conn.execute(
-        "SELECT value_json FROM discovery_settings WHERE setting_key=?",
-        (SETTING_KEY,),
-    ).fetchone()
+    from daily_acquisition_repository import DailyAcquisitionRepository
+    repo=repository or DailyAcquisitionRepository(conn)
+    row=repo.setting(SETTING_KEY)
     raw = _json(row["value_json"], {}) if row else {}
     return _normalize_policy(raw)
 
@@ -136,80 +135,23 @@ def _count(conn, sql: str, args: tuple = ()) -> int:
     return int(conn.execute(sql, args).fetchone()[0])
 
 
-def _system_activity_metrics(conn, day: str, policy: dict[str, Any]) -> dict[str, int]:
+def _system_activity_metrics(conn, day: str, policy: dict[str, Any],*,repository=None) -> dict[str, int]:
+    from daily_acquisition_repository import DailyAcquisitionRepository
+    repo=repository or DailyAcquisitionRepository(conn)
     start, end = _day_bounds(day)
     qualified_threshold = int(
-        DISCOVERY_SETTINGS.get_core(conn).get("qualified_threshold") or 60
+        DISCOVERY_SETTINGS.get_core(conn,repository=repo).get("qualified_threshold") or 60
     )
 
-    discovered = _count(
-        conn,
-        """SELECT COUNT(*) FROM prospect_candidates
-           WHERE created_at>=? AND created_at<?""",
-        (start, end),
-    )
-    researched = _count(
-        conn,
-        """SELECT COUNT(*) FROM prospect_candidates
-           WHERE last_contact_research_at>=?
-             AND last_contact_research_at<?
-             AND COALESCE(contact_research_status,'not_started')<>'not_started'""",
-        (start, end),
-    )
-    qualified = _count(
-        conn,
-        """SELECT COUNT(*) FROM prospect_candidates
-           WHERE updated_at>=? AND updated_at<?
-             AND discovery_status IN ('qualified','promoted_to_crm')
-             AND COALESCE(total_score,0)>=?""",
-        (start, end, qualified_threshold),
-    )
-    promoted = _count(
-        conn,
-        """SELECT COUNT(*) FROM customers
-           WHERE source_primary='Prospect Discovery'
-             AND created_at>=? AND created_at<?""",
-        (start, end),
-    )
+    discovered = repo.acquisition_count("activity_discovered",*(start, end))
+    researched = repo.acquisition_count("activity_researched",*(start, end))
+    qualified = repo.acquisition_count("activity_qualified",*(start, end, qualified_threshold))
+    promoted = repo.acquisition_count("activity_promoted",*(start, end))
 
-    email_drafts = _count(
-        conn,
-        """SELECT COUNT(*)
-           FROM email_outbox o
-           JOIN customers c ON c.id=o.customer_id
-           LEFT JOIN tasks t ON t.id=o.task_id
-           WHERE o.created_at>=? AND o.created_at<?
-             AND c.source_primary='Prospect Discovery'
-             AND COALESCE(t.task_type,t.inferred_task_type)='first_touch'""",
-        (start, end),
-    )
-    whatsapp_drafts = _count(
-        conn,
-        """SELECT COUNT(*)
-           FROM whatsapp_outbox o
-           JOIN customers c ON c.id=o.customer_id
-           LEFT JOIN tasks t ON t.id=o.task_id
-           WHERE o.created_at>=? AND o.created_at<?
-             AND c.source_primary='Prospect Discovery'
-             AND COALESCE(t.task_type,t.inferred_task_type)='first_touch'""",
-        (start, end),
-    )
-    replies = _count(
-        conn,
-        """SELECT COUNT(*)
-           FROM events e JOIN customers c ON c.id=e.customer_id
-           WHERE e.direction IN ('in','inbound')
-             AND e.occurred_at_bj>=? AND e.occurred_at_bj<?
-             AND c.source_primary='Prospect Discovery'""",
-        (start, end),
-    )
-    opportunities = _count(
-        conn,
-        """SELECT COUNT(*) FROM sales_opportunities
-           WHERE source_candidate_id IS NOT NULL
-             AND created_at>=? AND created_at<?""",
-        (start, end),
-    )
+    email_drafts = repo.acquisition_count("activity_email",*(start, end))
+    whatsapp_drafts = repo.acquisition_count("activity_whatsapp",*(start, end))
+    replies = repo.acquisition_count("activity_replies",*(start, end))
+    opportunities = repo.acquisition_count("activity_opportunities",*(start, end))
     return {
         "discovered": discovered,
         "researched": researched,
@@ -223,99 +165,26 @@ def _system_activity_metrics(conn, day: str, policy: dict[str, Any]) -> dict[str
     }
 
 
-def _funnel_metrics(conn, day: str, policy: dict[str, Any]) -> dict[str, int]:
+def _funnel_metrics(conn, day: str, policy: dict[str, Any],*,repository=None) -> dict[str, int]:
     """Daily Acquisition-owned funnel only.
 
     Manual/API Discovery and unrelated Agent Work remain visible in
     system_activity_metrics but must never be presented as automatic
     acquisition output.
     """
+    from daily_acquisition_repository import DailyAcquisitionRepository
+    repo=repository or DailyAcquisitionRepository(conn)
     start, end = _day_bounds(day)
     qualified_threshold = int(
-        DISCOVERY_SETTINGS.get_core(conn).get("qualified_threshold") or 60
+        DISCOVERY_SETTINGS.get_core(conn,repository=repo).get("qualified_threshold") or 60
     )
-    discovered = _count(
-        conn,
-        """SELECT COUNT(*)
-             FROM prospect_candidates pc
-             JOIN discovery_runs dr ON dr.id=pc.discovery_run_id
-            WHERE dr.created_by='daily_acquisition'
-              AND pc.created_at>=? AND pc.created_at<?""",
-        (start, end),
-    )
-    researched = _count(
-        conn,
-        """SELECT COUNT(DISTINCT json_extract(j.value,'$.item.source_ref'))
-             FROM agent_work_runs aw, json_each(aw.result_json,'$.results') j
-            WHERE aw.actor='daily_acquisition'
-              AND aw.started_at>=? AND aw.started_at<?
-              AND json_extract(j.value,'$.status')='researched'
-              AND (
-                COALESCE(json_array_length(j.value,'$.research.accepted_contact_ids'),0)>0
-                OR json_extract(j.value,'$.research.state_after')
-                   IN ('recommended','gateway','category_review')
-                OR json_extract(j.value,'$.triage.state_after')
-                   IN ('recommended','gateway','category_review')
-              )
-              AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''""",
-        (start, end),
-    )
-    qualified = _count(
-        conn,
-        """WITH agent_candidates(candidate_id) AS (
-             SELECT pc.id
-               FROM prospect_candidates pc
-               JOIN discovery_runs dr ON dr.id=pc.discovery_run_id
-              WHERE dr.created_by='daily_acquisition'
-                AND pc.created_at>=? AND pc.created_at<?
-             UNION
-             SELECT DISTINCT json_extract(j.value,'$.item.source_ref')
-               FROM agent_work_runs aw, json_each(aw.result_json,'$.results') j
-              WHERE aw.actor='daily_acquisition'
-                AND aw.started_at>=? AND aw.started_at<?
-                AND COALESCE(json_extract(j.value,'$.status'),'')<>'error'
-                AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''
-           )
-           SELECT COUNT(*)
-             FROM prospect_candidates pc
-             JOIN agent_candidates a ON a.candidate_id=pc.id
-            WHERE pc.updated_at>=? AND pc.updated_at<?
-              AND pc.discovery_status IN ('qualified','promoted_to_crm')
-              AND COALESCE(pc.total_score,0)>=?""",
-        (start, end, start, end, start, end, qualified_threshold),
-    )
-    promoted = _count(
-        conn,
-        """SELECT COUNT(DISTINCT entity_id)
-             FROM change_log
-            WHERE entity='prospect_candidates'
-              AND field='discovery_status'
-              AND new_value='promoted_to_crm'
-              AND actor='daily_acquisition'
-              AND changed_at>=? AND changed_at<?""",
-        (start, end),
-    )
-    email_drafts = _count(
-        conn,
-        """SELECT COUNT(DISTINCT entity_id)
-             FROM change_log
-            WHERE entity='email_outbox'
-              AND field='created'
-              AND actor='daily_acquisition'
-              AND changed_at>=? AND changed_at<?""",
-        (start, end),
-    )
-    whatsapp_drafts = _count(
-        conn,
-        """SELECT COUNT(DISTINCT entity_id)
-             FROM change_log
-            WHERE entity='whatsapp_outbox'
-              AND field='created'
-              AND actor='daily_acquisition'
-              AND changed_at>=? AND changed_at<?""",
-        (start, end),
-    )
-    activity = _system_activity_metrics(conn, day, policy)
+    discovered = repo.acquisition_count("funnel_discovered",*(start, end))
+    researched = repo.acquisition_count("funnel_researched",*(start, end))
+    qualified = repo.acquisition_count("funnel_qualified",*(start, end, start, end, start, end, qualified_threshold))
+    promoted = repo.acquisition_count("funnel_promoted",*(start, end))
+    email_drafts = repo.acquisition_count("funnel_email",*(start, end))
+    whatsapp_drafts = repo.acquisition_count("funnel_whatsapp",*(start, end))
+    activity = _system_activity_metrics(conn, day, policy,repository=repo)
     return {
         "discovered": discovered,
         "researched": researched,
@@ -493,7 +362,7 @@ def _business_pressure(conn, *, now_value: str | None = None) -> dict[str, int]:
            WHERE status='open'
              AND (
                task_type IN ('reply_review','reply_prepare_quote','reply_prepare_material')
-               OR (IFNULL(task_type,'')='' AND IFNULL(note,'') LIKE '【客户新回复待处理】%')
+               OR (COALESCE(task_type,'')='' AND COALESCE(note,'') LIKE '【客户新回复待处理】%')
              )""",
     )
     # A due Opportunity Task is business pressure only while no healthy outbound
@@ -504,18 +373,18 @@ def _business_pressure(conn, *, now_value: str | None = None) -> dict[str, int]:
         conn,
         """SELECT COUNT(*) FROM tasks t
            WHERE t.status='open' AND t.opportunity_id IS NOT NULL
-             AND IFNULL(t.due_date,'')<>'' AND t.due_date<=?
+             AND COALESCE(t.due_date,'')<>'' AND t.due_date<=?
              AND NOT EXISTS (
                SELECT 1 FROM email_outbox e
                 WHERE e.task_id=t.id
                   AND e.status IN ('awaiting_approval','approved','scheduled','sending')
-                  AND IFNULL(e.needs_attention,0)=0
+                  AND COALESCE(e.needs_attention,0)=0
              )
              AND NOT EXISTS (
                SELECT 1 FROM whatsapp_outbox w
                 WHERE w.task_id=t.id
                   AND w.status IN ('awaiting_approval','approved','scheduled','sending','awaiting_confirmation')
-                  AND IFNULL(w.needs_attention,0)=0
+                  AND COALESCE(w.needs_attention,0)=0
              )""",
         (now_value,),
     )
@@ -581,11 +450,34 @@ def _system_health(runtime: dict[str, Any] | None) -> dict[str, Any]:
 
 def _research_yield_health(conn, day: str, productive: int) -> dict[str, Any]:
     """Detect repeated no-value research, independent of provider exit status."""
+    import database_access as DB_ACCESS
     start, end = _day_bounds(day)
-    attempted = _count(conn, """SELECT COUNT(DISTINCT json_extract(j.value,'$.item.source_ref'))
-        FROM agent_work_runs aw, json_each(aw.result_json,'$.results') j
-        WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
-          AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''""", (start, end))
+    attempted = _count(
+        conn,
+        DB_ACCESS.sql_for(
+            conn,
+            sqlite="""SELECT COUNT(DISTINCT json_extract(j.value,'$.item.source_ref'))
+                FROM agent_work_runs aw, json_each(CASE WHEN json_valid(aw.result_json) AND json_type(aw.result_json)='object' THEN aw.result_json ELSE '{}' END,'$.results') j
+                WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
+                  AND json_valid(j.value) AND json_type(j.value)='object'
+                  AND COALESCE(json_extract(j.value,'$.item.source_ref'),'')<>''""",
+            pg="""SELECT COUNT(DISTINCT j.value->'item'->>'source_ref')
+                FROM agent_work_runs aw, LATERAL jsonb_array_elements(
+                  CASE WHEN pg_input_is_valid(aw.result_json,'jsonb') AND jsonb_typeof(aw.result_json::jsonb)='object'
+                       THEN CASE jsonb_typeof(aw.result_json::jsonb->'results')
+                              WHEN 'array' THEN aw.result_json::jsonb->'results'
+                              WHEN 'object' THEN (SELECT COALESCE(jsonb_agg(value ORDER BY key COLLATE "C"),'[]'::jsonb) FROM jsonb_each(aw.result_json::jsonb->'results'))
+                              ELSE CASE WHEN (aw.result_json::jsonb->'results') IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(aw.result_json::jsonb->'results') END
+                            END
+                       ELSE '[]'::jsonb
+                  END
+                ) AS j(value)
+                WHERE aw.actor='daily_acquisition' AND aw.started_at>=? AND aw.started_at<?
+                  AND jsonb_typeof(j.value)='object'
+                  AND COALESCE(j.value->'item'->>'source_ref','')<>''""",
+        ),
+        (start, end),
+    )
     alert = attempted >= 3 and productive == 0
     return {"attempted": attempted, "productive": productive,
             "yield_ratio": round(productive / attempted, 3) if attempted else None,

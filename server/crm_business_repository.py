@@ -3,6 +3,7 @@
 SQLite is the only production entry. PG callers must explicitly supply a
 repository on an authenticated rehearsal transaction. No generic translation.
 """
+import database_access as DB_ACCESS
 from fastapi import HTTPException
 from db import IdGen, now_str
 import services as AUDIT
@@ -18,7 +19,10 @@ ASCII_SORT="translate(c.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrs
 
 
 class BusinessRepository:
-    def __init__(self,conn,*,dialect="sqlite"):
+    def __init__(self,conn,*,dialect=None):
+        actual=DB_ACCESS.db_dialect(conn)
+        if dialect is None or (dialect=="sqlite" and actual=="postgresql"):
+            dialect=actual
         if dialect not in ("sqlite","postgresql"):raise ValueError("Unsupported database dialect")
         self.conn=conn
         self.dialect=dialect
@@ -31,7 +35,7 @@ class BusinessRepository:
         return self.conn.execute(sqlite_sql if self.dialect=="sqlite" else pg_sql,args)
 
     def actor(self,uid,*,write=False):
-        if self.dialect=="postgresql":
+        if self.dialect=="postgresql" and not getattr(self.conn,"_is_pg_compat",False):
             if self.conn.execute("SELECT session_user::text").fetchone()[0]!=uid:
                 raise HTTPException(403,"Employee identity does not match authenticated database login")
         row=self._query("SELECT id,username,display_name,role,status FROM crm_users WHERE id=?",
@@ -87,8 +91,8 @@ class BusinessRepository:
         prefix=PREFIXES[table]
         if self.dialect=="sqlite":return IdGen(self.conn,table,prefix).next()
         # Database function owns a stable counter row; no shared MAX+1 race.
-        n=self.conn.execute("SELECT allocate_business_id(%s)",(table,)).fetchone()[0]
-        return f"{prefix}-{n:04d}"
+        from postgres_display_ids import next_display_id
+        return next_display_id(self.conn,table)
 
     def insert(self,table,values):
         if not values or not set(values)<=FIELDS[table]:raise ValueError("Unapproved insert fields")

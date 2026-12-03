@@ -67,7 +67,7 @@ def _eligible(conn,a,c,*,pending=False,allow_general=False):
         or a.get("excluded") or a.get("merged_into")):return False
     if not LIFE.automatic_outreach_guard(conn,a["id"])["allowed"]:return False
     if str(c.get("email_status") or "").lower() in {"bounce","退信","封禁"}:return False
-    if conn.execute("SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1",(addr,)).fetchone():return False
+    if conn.execute("SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1",(addr,)).fetchone():return False
     if conn.execute("""SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=?
        AND field IN ('is_do_not_send','verify_result','email')
        AND actor NOT IN ('lanjing_legacy_card_sync','lanjing_parallel_person_verifier','lanjing_research_verifier','lanjing_legacy_referral_worker','lanjing_contact_dnd_reclass_v1','system','agent') LIMIT 1""",(c["id"],)).fetchone():return False
@@ -95,7 +95,7 @@ def _eligible(conn,a,c,*,pending=False,allow_general=False):
 
 def _already(conn,c):
     return bool(conn.execute("""SELECT 1 FROM email_outbox WHERE customer_id=?
-       AND (contact_id=? OR lower(trim(ifnull(to_addr,'')))=?) LIMIT 1""",
+       AND (contact_id=? OR lower(trim(COALESCE(to_addr,'')))=?) LIMIT 1""",
        (c["customer_id"],c["id"],c["email"].strip().lower())).fetchone())
 
 def verify_pending(conn,*,limit=3,verifier=None):
@@ -114,7 +114,7 @@ def verify_pending(conn,*,limit=3,verifier=None):
                   AND c.verify_note='external_agent_unverified_needs_research'))
              AND c.verify_result='待核验'
              AND c.is_do_not_send IN (0,1) AND a.excluded=0
-             AND ifnull(a.merged_into,'')=''
+             AND COALESCE(a.merged_into,'')=''
            ORDER BY CASE WHEN c.source LIKE 'External Agent API:%'
                          THEN 0 ELSE 1 END,
                CASE c.role_class WHEN '采购' THEN 0 WHEN 'R&D' THEN 1 ELSE 2 END,
@@ -127,12 +127,18 @@ def verify_pending(conn,*,limit=3,verifier=None):
     historical=[r for r in queue if not str(r["source"]).startswith("External Agent API:")]
     named_history=[r for r in historical if _named(dict(r))]
     generic_history=[r for r in historical if not _named(dict(r))]
+    import database_access as DB_ACCESS
+    local_expr=DB_ACCESS.sql_for(
+        conn,
+        sqlite="lower(substr(to_addr,1,instr(to_addr,'@')-1))",
+        pg="lower(split_part(to_addr,'@',1))",
+    )
     urgent={r["customer_id"] for r in conn.execute(
-        """SELECT DISTINCT customer_id FROM email_outbox
+        f"""SELECT DISTINCT customer_id FROM email_outbox
            WHERE status='awaiting_approval'
              AND approval_status='awaiting_approval'
              AND approved_at IS NULL AND sent_at IS NULL
-             AND lower(substr(to_addr,1,instr(to_addr,'@')-1))
+             AND {local_expr}
                  IN ('info','contact','inquiry','enquiry','office','sales')"""
     )}
     imported.sort(key=lambda r:(
@@ -206,7 +212,7 @@ def candidates(conn,*,limit=20):
         """SELECT c.* FROM contacts c JOIN customers a ON a.id=c.customer_id
            WHERE c.verify_result='通过' AND c.email_mx=1
              AND c.verified_at IS NOT NULL AND c.is_do_not_send=0
-             AND a.excluded=0 AND ifnull(a.merged_into,'')=''
+             AND a.excluded=0 AND COALESCE(a.merged_into,'')=''
            ORDER BY c.customer_id,c.id""")]
     queue.sort(key=lambda c:(
         CONTACT_PRIORITY.priority(c)[0],

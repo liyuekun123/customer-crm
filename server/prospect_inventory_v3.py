@@ -30,9 +30,10 @@ def _obj(raw):
 def _hash(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
 
-def _rows(conn):
-    return [dict(r) for r in conn.execute("""SELECT pc.*,dr.created_by AS origin
-      FROM prospect_candidates pc LEFT JOIN discovery_runs dr ON dr.id=pc.discovery_run_id ORDER BY pc.id""")]
+def _rows(conn,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    return [dict(r) for r in repo._lookup("inventory_rows",*())]
 
 def _domain_key(p):
     domain=host(p.get("domain") or p.get("website"))
@@ -101,9 +102,14 @@ def recheck(conn,item):
     return row['contact_research_outcome']=='provider_retry' or not unchanged_exhausted(previous_attempts(conn),item)
 
 def previous_attempts(conn):
+    from database_access import sql_for
     counts=Counter()
-    for r in conn.execute("""SELECT result_json FROM agent_work_runs
-        WHERE status IN ('completed','completed_with_errors') AND instr(result_json,'inventory_fingerprint')>0"""):
+    for r in conn.execute(sql_for(conn,
+        sqlite="""SELECT result_json FROM agent_work_runs
+            WHERE status IN ('completed','completed_with_errors') AND instr(result_json,'inventory_fingerprint')>0""",
+        pg="""SELECT result_json FROM agent_work_runs
+            WHERE status IN ('completed','completed_with_errors') AND pg_catalog.strpos(COALESCE(result_json,''),'inventory_fingerprint')>0""",
+    )):
         for v in _obj(r[0]).get("results") or []:
             if not isinstance(v,dict) or v.get("inventory_skipped"):continue
             item=v.get("item") or {};fp=item.get("inventory_fingerprint")
@@ -255,10 +261,10 @@ def first_touch_candidates(conn):
            FROM tasks t JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open' AND t.is_send=1
              AND COALESCE(t.task_type,t.inferred_task_type)='first_touch'
-             AND t.note LIKE 'agent_source=prospect:%:initial' || char(10) || '%'
+             AND t.note LIKE ?
              AND c.source_primary='Prospect Discovery'
              AND COALESCE(c.excluded,0)=0 AND c.merged_into IS NULL
-           ORDER BY t.due_date,t.created_at,t.id"""):
+           ORDER BY t.due_date,t.created_at,t.id""",("agent_source=prospect:%:initial\n%",)):
         cid=row["customer_id"]
         if cid not in seen and FT.state(conn,cid,task_id=row["id"])["eligible"]:
             tasks.append(row["id"]);seen.add(cid)
@@ -295,10 +301,15 @@ def touched_ids(result):
 
 def sidecar_history(conn,key):
     # Use existing completed orchestrator results; no new ledger or worker.
+    from database_access import sql_for
     history=set()
-    for row in conn.execute("""SELECT result_json FROM worker_orchestrator_steps
-        INDEXED BY idx_wos_daily_acq_inv
-        WHERE step_name='daily_acquisition' AND instr(result_json,'inventory_fingerprint')>0"""):
+    for row in conn.execute(sql_for(conn,
+        sqlite="""SELECT result_json FROM worker_orchestrator_steps
+            INDEXED BY idx_wos_daily_acq_inv
+            WHERE step_name='daily_acquisition' AND instr(result_json,'inventory_fingerprint')>0""",
+        pg="""SELECT result_json FROM worker_orchestrator_steps
+            WHERE step_name='daily_acquisition' AND pg_catalog.strpos(result_json,'inventory_fingerprint')>0""",
+    )):
         payload=_obj(row[0])
         block=payload.get(key) or {}
         for r in block.get("results") or []:

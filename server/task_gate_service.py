@@ -70,21 +70,20 @@ def _gate_id(task_id: str, gate_type: str, entered_at: str) -> str:
     return "GAT-" + hashlib.sha256(raw).hexdigest()[:20]
 
 
-def _unique_gate_id(conn, task_id: str, gate_type: str, entered_at: str) -> str:
+def _unique_gate_id(conn, task_id: str, gate_type: str, entered_at: str, *, repository=None) -> str:
     """Keep deterministic IDs while allowing resolve+reopen within one second."""
     candidate = _gate_id(task_id, gate_type, entered_at)
-    if not conn.execute(
-        "SELECT 1 FROM task_gates WHERE id=?", (candidate,)
-    ).fetchone():
+    def exists(gid):
+        if repository is not None:return repository.gate_row(gid) is not None
+        return conn.execute("SELECT 1 FROM task_gates WHERE id=?", (gid,)).fetchone() is not None
+    if not exists(candidate):
         return candidate
     counter = 2
     while True:
         candidate = _gate_id(
             task_id, gate_type, f"{entered_at}|{counter}"
         )
-        if not conn.execute(
-            "SELECT 1 FROM task_gates WHERE id=?", (candidate,)
-        ).fetchone():
+        if not exists(candidate):
             return candidate
         counter += 1
 
@@ -347,11 +346,14 @@ def upsert_gate(
     attempt_count: int | None = None,
     max_attempts: int | None = None,
     actor: str = "system",
+    repository=None,
 ) -> dict:
     gate_type = str(gate_type or "").strip()
     if gate_type not in GATE_TYPES:
         raise GateError(f"unsupported gate_type: {gate_type}")
-    task = conn.execute(
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("Task gate repository connection mismatch")
+    task = repository.gate_task(task_id) if repository is not None else conn.execute(
         "SELECT id,customer_id,status FROM tasks WHERE id=?",
         (task_id,),
     ).fetchone()
@@ -359,7 +361,7 @@ def upsert_gate(
         raise GateError(f"task not found: {task_id}")
 
     now = now_str()
-    current = current_gate(conn, task_id)
+    current = _decode(repository.open_gate(task_id)) if repository is not None else current_gate(conn, task_id)
     # P4.2: Gate attempts mean completed Gate Recovery checks only.
     # Caller/task/provider retry counters belong in evidence_json and must not
     # advance the Recovery Schedule.
@@ -369,6 +371,9 @@ def upsert_gate(
     evidence_json = _json(evidence)
 
     if current and current["gate_type"] == gate_type:
+        if repository is not None:
+            repository.refresh_gate(current["id"],gate_source,evidence_json,now,hint)
+            return _decode(repository.gate_row(current["id"]))
         conn.execute(
             """UPDATE task_gates
                SET gate_source=?,evidence_json=?,last_checked_at=?,recovery_hint=?,
@@ -384,17 +389,27 @@ def upsert_gate(
         ).fetchone())
 
     if current:
-        conn.execute(
-            """UPDATE task_gates SET status='superseded',resolved_at=?,
-                      resolution_reason=?,updated_at=? WHERE id=? AND status='open'""",
-            (now, f"superseded_by:{gate_type}", now, current["id"]),
-        )
-        SV.log_change(
-            conn, "task_gates", current["id"], "status", "open", "superseded",
-            reason=f"P4 Gate 被新 Gate {gate_type} 取代", actor=actor,
-        )
+        if repository is not None:
+            repository.supersede_gate(current["id"],now,gate_type)
+            repository.audit_gate(current["id"],"open","superseded",f"P4 Gate 被新 Gate {gate_type} 取代",actor)
+        else:
+            conn.execute(
+                """UPDATE task_gates SET status='superseded',resolved_at=?,
+                          resolution_reason=?,updated_at=? WHERE id=? AND status='open'""",
+                (now, f"superseded_by:{gate_type}", now, current["id"]),
+            )
+            SV.log_change(
+                conn, "task_gates", current["id"], "status", "open", "superseded",
+                reason=f"P4 Gate 被新 Gate {gate_type} 取代", actor=actor,
+            )
 
-    gid = _unique_gate_id(conn, task_id, gate_type, now)
+    gid = _unique_gate_id(conn, task_id, gate_type, now, repository=repository)
+    fields=(gid,task_id,task["customer_id"],gate_type,gate_source,evidence_json,now,now,hint,attempts,max_tries,
+        RECOVERY_SCHEDULE_VERSION,now,now,now)
+    if repository is not None:
+        repository.insert_gate(fields)
+        repository.audit_gate(gid,None,"open",f"P4 Gate 建立：{gate_type} / {gate_source}",actor)
+        return _decode(repository.gate_row(gid))
     conn.execute(
         """INSERT INTO task_gates(
              id,task_id,customer_id,gate_type,gate_source,evidence_json,

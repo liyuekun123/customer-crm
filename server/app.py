@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sqlite_connection_policy as SQLITE
+import database_access as DB_ACCESS                             # noqa: E402
 from db import get_conn, init_db, DB_PATH, IdGen, now_str      # noqa: E402
 from importers import common as C                              # noqa: E402
 import queries as Q                                            # noqa: E402
@@ -217,10 +218,10 @@ async def crm_verified_employee_context(request: Request, call_next):
             try:
                 # Authorization uses resolved server routes and read-only SQL;
                 # no business mutation occurs before this ownership check.
-                with closing(SQLITE.read_only(COMPANY_SCOPE.selected_db(), timeout=6)) as scope_conn:
+                with closing(DB_ACCESS.open_readonly(COMPANY_SCOPE.selected_db(), timeout=6)) as scope_conn:
                     request.state.crm_write_scope=SALES_SCOPE.authorize_http(
                         scope_conn,request,actor_id=person["id"],role=person["role"])
-            except (SALES_SCOPE.ScopeViolation,sqlite3.Error,ValueError):
+            except (SALES_SCOPE.ScopeViolation,sqlite3.Error,DB_ACCESS.DBError,ValueError):
                 return JSONResponse(
                     {"detail":"employee is not authorized to modify this resource"},
                     status_code=403,headers={"Cache-Control":"no-store"})
@@ -233,7 +234,7 @@ def internal_lanjing_inbox_status(request:Request):
     if (not SERVICE_AUTH.enabled()
             or getattr(request.state,"crm_service_scope",None)!="inbox.monitor.read"):
         raise HTTPException(status_code=403,detail="independent service identity required")
-    with closing(SQLITE.read_only(COMPANY_SCOPE.selected_db(), timeout=5)) as conn:
+    with closing(DB_ACCESS.open_readonly(COMPANY_SCOPE.selected_db(), timeout=5)) as conn:
         counts={
             "pending_suspended_email_reviews":conn.execute(
                 "SELECT count(*) FROM email_suspended_outbox_reviews WHERE review_state='needs_review'").fetchone()[0],
@@ -257,8 +258,7 @@ def crm_session_identity(request: Request):
     person = SALES_AUTH.lookup_user(str(COMPANY_SCOPE.selected_db()), user_id=user_id)
     if not person or person["status"] != "active":
         raise HTTPException(status_code=401, detail="CRM employee not active")
-    with closing(SQLITE.read_only(COMPANY_SCOPE.selected_db(), timeout=5)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(DB_ACCESS.open_readonly(COMPANY_SCOPE.selected_db(), timeout=5, rows=True)) as conn:
         channels = [dict(r) for r in conn.execute(
             """SELECT c.id,c.channel,c.address_normalized,c.verification_status,
                       c.health_status,c.enabled,b.is_default
@@ -459,12 +459,15 @@ def _stop_background_workers():
 @app.on_event("startup")
 def _startup():
     COMPANY_SCOPE.assert_scoped_runtime()
-    if LEGACY_ARCHIVE.is_frozen(DB_PATH):
+    from database_engine_config import selected_engine
+    pg_mode = selected_engine() == "postgresql"
+    if not pg_mode and LEGACY_ARCHIVE.is_frozen(DB_PATH):
         print("[startup] LUOKE ARCHIVED; all schema writes and worker loops skipped")
         # Do not run migrate/init_db/reconciliation/startup recovery on archived DB.
         return
-    import sqlite_performance_monitor as DB_METRICS
-    DB_METRICS.start_reporter(DB_PATH)
+    if not pg_mode:
+        import sqlite_performance_monitor as DB_METRICS
+        DB_METRICS.start_reporter(DB_PATH)
     conn = get_conn()
     # 现有表必须先补列，再执行 schema.sql 中引用新列的索引；全新库则由 init_db 一次创建。
     try:
@@ -688,9 +691,9 @@ def stats():
             return conn.execute(sql).fetchone()[0]
         p1_stats = P1RL.summary(conn)
         return {
-            "customers": n("SELECT COUNT(*) FROM customers WHERE IFNULL(merged_into,'')=''"),
-            "excluded": n("SELECT COUNT(*) FROM customers WHERE excluded=1 AND IFNULL(merged_into,'')=''"),
-            "archived_merged": n("SELECT COUNT(*) FROM customers WHERE IFNULL(merged_into,'')<>''"),
+            "customers": n("SELECT COUNT(*) FROM customers WHERE COALESCE(merged_into,'')=''"),
+            "excluded": n("SELECT COUNT(*) FROM customers WHERE excluded=1 AND COALESCE(merged_into,'')=''"),
+            "archived_merged": n("SELECT COUNT(*) FROM customers WHERE COALESCE(merged_into,'')<>''"),
             "historical_rows_total": n("SELECT COUNT(*) FROM customers"),
             "contacts": n("SELECT COUNT(*) FROM contacts"),
             "events": n("SELECT COUNT(*) FROM events"),
@@ -699,10 +702,10 @@ def stats():
             "notifications_unread": n("SELECT COUNT(*) FROM crm_notifications WHERE is_read=0"),
             "p1": p1_stats,
             "by_country": rows(conn.execute(
-                "SELECT IFNULL(country,'未标注') country, COUNT(*) n FROM customers "
+                "SELECT COALESCE(country,'未标注') country, COUNT(*) n FROM customers "
                 "WHERE excluded=0 GROUP BY country ORDER BY n DESC LIMIT 12")),
             "by_priority": rows(conn.execute(
-                "SELECT IFNULL(priority,'—') priority, COUNT(*) n FROM customers "
+                "SELECT COALESCE(priority,'—') priority, COUNT(*) n FROM customers "
                 "WHERE excluded=0 GROUP BY priority ORDER BY priority")),
         }
     finally:
@@ -720,7 +723,7 @@ def ui_pulse(request: Request = None):
     conn = get_conn()
     try:
         email_count, email_updated = conn.execute(
-            f"""SELECT COUNT(*),MAX(IFNULL(e.updated_at,e.created_at))
+            f"""SELECT COUNT(*),MAX(COALESCE(e.updated_at,e.created_at))
                 FROM email_outbox e JOIN customers c ON c.id=e.customer_id
                 WHERE {email_where}
                   AND e.status IN ('draft','awaiting_approval')
@@ -728,7 +731,7 @@ def ui_pulse(request: Request = None):
             email_args,
         ).fetchone()
         transport_count, transport_updated = conn.execute(
-            f"""SELECT COUNT(*),MAX(IFNULL(e.updated_at,e.created_at))
+            f"""SELECT COUNT(*),MAX(COALESCE(e.updated_at,e.created_at))
                 FROM email_outbox e
                 WHERE {email_where}
                   AND e.status IN ('scheduled','sending','sent','sent_archive_failed')""",
@@ -740,7 +743,7 @@ def ui_pulse(request: Request = None):
             email_args,
         ).fetchone()[0]
         wa_count, wa_updated = conn.execute(
-            f"""SELECT COUNT(*),MAX(IFNULL(w.updated_at,w.created_at))
+            f"""SELECT COUNT(*),MAX(COALESCE(w.updated_at,w.created_at))
                 FROM whatsapp_outbox w JOIN customers c ON c.id=w.customer_id
                 WHERE {wa_where} AND w.status IN ('draft','awaiting_approval')""",
             wa_args,
@@ -1665,13 +1668,13 @@ def reply_review_create_next(tid: str, payload: ReplyReviewNextIn):
         if task.get("opportunity_id"):
             existing = conn.execute(
                 """SELECT id FROM tasks WHERE customer_id=? AND opportunity_id=? AND status='open' AND action=?
-                   AND IFNULL(due_date,'')=IFNULL(?,'') AND kind=? ORDER BY id LIMIT 1""",
+                   AND COALESCE(due_date,'')=COALESCE(?,'') AND kind=? ORDER BY id LIMIT 1""",
                 (task["customer_id"], task["opportunity_id"], action, payload.due_date, kind),
             ).fetchone()
         else:
             existing = conn.execute(
                 """SELECT id FROM tasks WHERE customer_id=? AND opportunity_id IS NULL AND status='open' AND action=?
-                   AND IFNULL(due_date,'')=IFNULL(?,'') AND kind=? ORDER BY id LIMIT 1""",
+                   AND COALESCE(due_date,'')=COALESCE(?,'') AND kind=? ORDER BY id LIMIT 1""",
                 (task["customer_id"], action, payload.due_date, kind),
             ).fetchone()
         created = False

@@ -281,7 +281,7 @@ def _latest_reliable_reply(conn, customer_id: str):
         """SELECT id,channel,subject,body,occurred_at_bj FROM events
            WHERE customer_id=? AND direction='in'
              AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-             AND IFNULL(occurred_at_bj,'')<>''
+             AND COALESCE(occurred_at_bj,'')<>''
            ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
         (customer_id,),
     ).fetchone()
@@ -299,7 +299,7 @@ def reconcile_all_reply_review_tasks(conn) -> dict[str, Any]:
             """SELECT DISTINCT customer_id FROM events
                WHERE direction='in'
                  AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-                 AND IFNULL(customer_id,'')<>''"""
+                 AND COALESCE(customer_id,'')<>''"""
         ).fetchall()
     }
     result = {
@@ -400,7 +400,7 @@ def ensure_reply_review_task(
                    JOIN tasks t ON t.id=i.task_id
                    WHERE e.customer_id=? AND e.direction='in' AND e.id<>?
                      AND (e.event_type='客户回复' OR (e.channel='web_form' AND e.event_type='询价'))
-                     AND t.opportunity_id=? AND IFNULL(e.occurred_at_bj,'')>?
+                     AND t.opportunity_id=? AND COALESCE(e.occurred_at_bj,'')>?
                    ORDER BY e.occurred_at_bj ASC,e.id ASC LIMIT 1""",
                 (customer_id, reply_event_id, opportunity_id, reliable_reply_at),
             ).fetchone()
@@ -409,7 +409,7 @@ def ensure_reply_review_task(
                 """SELECT id,occurred_at_bj FROM events
                    WHERE customer_id=? AND direction='in' AND id<>?
                      AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-                     AND IFNULL(occurred_at_bj,'')>?
+                     AND COALESCE(occurred_at_bj,'')>?
                    ORDER BY occurred_at_bj ASC,id ASC LIMIT 1""",
                 (customer_id, reply_event_id, reliable_reply_at),
             ).fetchone()
@@ -424,14 +424,14 @@ def ensure_reply_review_task(
                    JOIN email_outbox o ON o.crm_event_id=e.id
                    JOIN tasks t ON t.id=o.task_id
                    WHERE e.customer_id=? AND e.direction='out' AND t.opportunity_id=?
-                     AND IFNULL(e.occurred_at_bj,'')>?
+                     AND COALESCE(e.occurred_at_bj,'')>?
                    ORDER BY e.occurred_at_bj DESC,e.id DESC LIMIT 1""",
                 (customer_id, opportunity_id, reliable_reply_at),
             ).fetchone()
         else:
             later_outbound = conn.execute(
                 """SELECT id,occurred_at_bj FROM events
-                   WHERE customer_id=? AND direction='out' AND IFNULL(occurred_at_bj,'')>?
+                   WHERE customer_id=? AND direction='out' AND COALESCE(occurred_at_bj,'')>?
                    ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
                 (customer_id, reliable_reply_at),
             ).fetchone()
@@ -449,7 +449,7 @@ def ensure_reply_review_task(
             later_task = conn.execute(
                 """SELECT id,status,kind,created_at FROM tasks
                    WHERE customer_id=? AND opportunity_id=? AND kind IN ('action','follow_up','waiting')
-                     AND IFNULL(note,'') NOT LIKE ? AND IFNULL(created_at,'')>?
+                     AND COALESCE(note,'') NOT LIKE ? AND COALESCE(created_at,'')>?
                    ORDER BY created_at ASC,id ASC LIMIT 1""",
                 (customer_id, opportunity_id, REPLY_REVIEW_MARKER + "%", reliable_reply_at),
             ).fetchone()
@@ -457,7 +457,7 @@ def ensure_reply_review_task(
             later_task = conn.execute(
                 """SELECT id,status,kind,created_at FROM tasks
                    WHERE customer_id=? AND kind IN ('action','follow_up','waiting')
-                     AND IFNULL(note,'') NOT LIKE ? AND IFNULL(created_at,'')>?
+                     AND COALESCE(note,'') NOT LIKE ? AND COALESCE(created_at,'')>?
                    ORDER BY created_at ASC,id ASC LIMIT 1""",
                 (customer_id, REPLY_REVIEW_MARKER + "%", reliable_reply_at),
             ).fetchone()
@@ -733,7 +733,7 @@ def reconcile_conditional_no_reply_task_after_dispatch_cancelled(
         """SELECT id,occurred_at_bj FROM events
            WHERE customer_id=? AND direction='in'
              AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-             AND IFNULL(occurred_at_bj,'')>? ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
+             AND COALESCE(occurred_at_bj,'')>? ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
         (task['customer_id'], anchor),
     ).fetchone()
     if not latest or not _dt(latest['occurred_at_bj']):
@@ -817,7 +817,7 @@ def reconcile_all_invalidated_no_reply_followups(conn) -> dict[str, Any]:
             """SELECT id,occurred_at_bj FROM events
                WHERE customer_id=? AND direction='in'
                  AND (event_type='客户回复' OR (channel='web_form' AND event_type='询价'))
-                 AND IFNULL(occurred_at_bj,'')<>''
+                 AND COALESCE(occurred_at_bj,'')<>''
                ORDER BY occurred_at_bj DESC,id DESC LIMIT 1""",
             (customer_id,),
         ).fetchone()

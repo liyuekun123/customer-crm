@@ -101,26 +101,54 @@ def same_scope_backoff(
     current = now or _beijing_now()
     minutes = 30
     cutoff = (current - dt.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+    import database_access as DB_ACCESS
     try:
         row = conn.execute(
-            """SELECT id,completed_at,new_candidates,qualified_candidates
-               FROM discovery_runs
-               WHERE created_by='daily_acquisition' AND status='completed'
-                 AND EXISTS (SELECT 1 FROM json_each(country_scope) WHERE lower(trim(value))=lower(trim(?)))
-                 AND (SELECT count(DISTINCT upper(trim(value))) FROM json_each(product_scope))=
-                     (SELECT count(DISTINCT upper(trim(value))) FROM json_each(?))
-                 AND NOT EXISTS (SELECT upper(trim(value)) FROM json_each(product_scope)
-                     EXCEPT SELECT upper(trim(value)) FROM json_each(?))
-                 AND completed_at>=? AND completed_at<=?
-               ORDER BY completed_at DESC,id DESC LIMIT 1""",
+            DB_ACCESS.sql_for(
+                conn,
+                sqlite="""SELECT id,completed_at,new_candidates,qualified_candidates
+                   FROM discovery_runs
+                   WHERE created_by='daily_acquisition' AND status='completed'
+                     AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(country_scope) AND json_type(country_scope)='array' THEN country_scope ELSE '[]' END) WHERE lower(trim(value))=lower(trim(?)))
+                     AND (SELECT count(DISTINCT upper(trim(value))) FROM json_each(CASE WHEN json_valid(product_scope) AND json_type(product_scope)='array' THEN product_scope ELSE '[]' END))=
+                         (SELECT count(DISTINCT upper(trim(value))) FROM json_each(CASE WHEN json_valid(?) AND json_type(?)='array' THEN ? ELSE '[]' END))
+                     AND NOT EXISTS (SELECT upper(trim(value)) FROM json_each(CASE WHEN json_valid(product_scope) AND json_type(product_scope)='array' THEN product_scope ELSE '[]' END)
+                         EXCEPT SELECT upper(trim(value)) FROM json_each(CASE WHEN json_valid(?) AND json_type(?)='array' THEN ? ELSE '[]' END))
+                     AND completed_at>=? AND completed_at<=?
+                   ORDER BY completed_at DESC,id DESC LIMIT 1""",
+                pg="""SELECT id,completed_at,new_candidates,qualified_candidates
+                   FROM discovery_runs
+                   WHERE created_by='daily_acquisition' AND status='completed'
+                     AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+                         CASE WHEN pg_input_is_valid(country_scope,'jsonb') AND jsonb_typeof(country_scope::jsonb)='array'
+                              THEN country_scope::jsonb ELSE '[]'::jsonb END) AS v WHERE lower(trim(v))=lower(trim(?)))
+                     AND (SELECT count(DISTINCT upper(trim(v))) FROM jsonb_array_elements_text(
+                         CASE WHEN pg_input_is_valid(product_scope,'jsonb') AND jsonb_typeof(product_scope::jsonb)='array'
+                              THEN product_scope::jsonb ELSE '[]'::jsonb END) AS v)=
+                         (SELECT count(DISTINCT upper(trim(v))) FROM jsonb_array_elements_text(
+                         CASE WHEN pg_input_is_valid(?,'jsonb') AND jsonb_typeof(?::jsonb)='array'
+                              THEN ?::jsonb ELSE '[]'::jsonb END) AS v)
+                     AND NOT EXISTS (SELECT upper(trim(v)) FROM jsonb_array_elements_text(
+                         CASE WHEN pg_input_is_valid(product_scope,'jsonb') AND jsonb_typeof(product_scope::jsonb)='array'
+                              THEN product_scope::jsonb ELSE '[]'::jsonb END) AS v
+                         EXCEPT SELECT upper(trim(v)) FROM jsonb_array_elements_text(
+                         CASE WHEN pg_input_is_valid(?,'jsonb') AND jsonb_typeof(?::jsonb)='array'
+                              THEN ?::jsonb ELSE '[]'::jsonb END) AS v)
+                     AND completed_at>=? AND completed_at<=?
+                   ORDER BY completed_at DESC,id DESC LIMIT 1""",
+            ),
             (
                 country,
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
+                json.dumps(product_codes, ensure_ascii=False),
                 json.dumps(product_codes, ensure_ascii=False),
                 json.dumps(product_codes, ensure_ascii=False),
                 cutoff, current.strftime("%Y-%m-%d %H:%M:%S"),
             ),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, DB_ACCESS.DBError):
         return {
             "enabled": True, "active": False, "degraded": True,
             "reason": "scope_history_read_unavailable",

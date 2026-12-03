@@ -258,3 +258,36 @@
 - [x] WA local-day touch query limits historical event scan to conservative Beijing-date envelope; all original owner/transport predicates retained. Production read-only fixed-snapshot comparison across three reference dates matched every WA group and count. Workbench 0.251–0.325 s before, 0.123–0.134 s after in direct DB benchmark.
 - [x] 76 backend tests and 8 frontend tests passed. Historical native test with hardcoded past date corrected locally; that historical file is ignored/untracked and not part of Git change. New synthetic tests include foreign-mailbox/foreign-customer/unbound rejection and no write replay. No live AI, approval, send, or production-data changes.
 - [x] At 09:03 all 23 production report snapshot files contained success data, zero errors; repeated half-hour/worker updates observed, first D7/D30/D60 cohort generated. Daily rollover and second hourly cycle require actual scheduled boundary to pass; not claimed as verified.
+
+## 2026-11-28 P3主线恢复
+P1故障隔离首批179/179、已安全发布5098a89；试点默认关闭，剩余独立专项。P3-3B-2b-2名片凭证1010371保留，B-2b-3任务用途/真实SMTP去重和原D7/D15/D30规则完成双库只读适配。真PG124/124（新增32）、生产只读998/998、SQLite132/132可复现回归。两旧测试模块依赖未追踪fixture尚未复验。开发在独立p3-approval-gates分支，未上线主线新代码，生产仍SQLite。完整批准链尚未完成；详见P3实施文档。
+
+## 2026-11-28 P3-3B-2b审批事务阶段验收
+原审批门禁188/188、原生PG批准/恢复及历史修复、附件、锁竞争33/33，共221项真实隔离PG验证。SQLite扩大回归254/261，6项基线既有失败/错误、1项未追踪测试依赖。私有投影和内部投递自测仍未验收，保持B-2b实施中；不得将合成内部角色接到生产HTTP/Worker。生产继续SQLite，无发布、重启或生产数据变更。
+
+## 2026-11-28 P3审批授权补充验收
+真实PG证据188/188、写事务47/47，共235/235（新增12项身份撤销/归属/交接/SQL权限检查，另两项历史附件轮换复验）。生产数据及批准写入0，临时实例清理。私有详情、内部自测及正式HTTP权限验收未完成，仍保持P3-3B-2b实施中。没有生产部署。
+
+## 2026-11-28 P3审批前置结构与签名HTTP演练
+新增独立V1审批结构迁移及SHA256账本，12项真实PG迁移正反例，11项签名HTTP到原生审批事务测试。最终258/258（188+47+12+11），合成批准11封，无真实发送、无生产数据迁移或审批写入。仍缺私有详情、内部自测、实际网关与不可绕过写授权、全业务端到端验收，保持P3-3B-2b实施中。SQLite生产未发布或重启。
+
+## 2026-11-28 P3审批独立授权
+B-2b-8隔离PG V2一次性授权：独立签发角色、45秒原版本凭证、同事务绑定消费、受控批准及历史签名重绑定；取消writer直接更新批准字段和哈希权限。真实PG280/280（原258+新增22），生产数据及审批写入0、真实发送0。合法凭证后的完整业务门禁仍依赖受信应用层，正式网关、私有投影、内部自测和全业务端到端仍待完成。不得视作已达生产切换条件。
+
+## 2026-11-28 原审批接口PG独立服务
+P3-3B-2b-9将临时HTTP夹具换成可复用原URL/原签名协议/原批准返回结构的隔离PG单路由应用；原280项及新增12项接口检查通过，共292/292。提交不确定/锁异常为故障注入验证，拒绝自动重试与SQLite回退；生产路由、网关实际部署、请求级防重放、剩余业务权限及端到端尚未完成。生产继续SQLite，无发布或重启。
+
+## 2026-11-28 统一数据库切换验收目标
+Owner确认最终提供CRM_DB_ENGINE=sqlite|postgresql、管理员数据库管理页、一键安全切换及反向增量回滚；详见P3实施文档新增S1-S6。所有业务适配继续按原顺序，不提前开放开关。B-2b-10完成隔离V3请求防重放，真实PG300/300（原292+8）；原秒级签名的同秒重复保守拒绝，正式nonce、过期清理、实际网关及剩余业务权限仍待完成。生产仍SQLite，无数据写入、发送、发布或重启。
+
+## 2026-11-28 Owner确认在线全量迁移+不停机双写
+原停写全量重导首选调整为在线全量一致性快照、同事务CDC/可靠异步双写、持续对账、最终短时写入交接屏障与统一引擎切换、PG主库后反向镜像及安全回滚。仅一套权威业务主库；非两库独立提交、非自动故障回退。P3文档D1-D8为新增未完成的正式验收约束；S1/S3-S5与P3-6/7据此解释。尚未复制生产数据、安装生产捕获或切换主库；实际最终写入停顿须实测，正式迁移/备份决定另行授权。当前主线保持P3-3B后续顺序。
+
+## 2026-11-28 在线迁移D2-D4首批实现
+隔离真实SQLite WAL→PG四表原型：同事务捕获及seal、精确在线快照水位、COPY及类型化摘要、目标事务/receipt/checkpoint原子提交、ACK恢复。25/25；初始9行、最终210行相等，水位127；80并发源事务，40在线新增（其中39在写入任务结束前已同步）；审批PG300/300复验。全部为合成数据，实例清理，未复制生产业务数据。全业务写入覆盖、真实规模/故障、反向同步、切换及管理页仍未完成；详见P3文档。不得认定D2-D4整体关闭或生产可切换。
+
+## 2026-11-28 Owner最新决定：取消持续双写，改为全量迁移后手动切换
+以P3文档现行P3-6/7、S1-S6和M1-M5为准。D1-D8双写/实时反向同步/自动切换协调器/专用管理页退出本次必交范围，四表原型及25/25历史证据保留。继续原P3业务适配主线，交付全量迁移与对账工具、统一CRM_DB_ENGINE、最小预检及手动操作手册。正式切换须停写排空至最终迁移、校验与人工切换完成；停写时长实测。PG新写入后不得直接回旧SQLite，另行离线反迁移/恢复验收。未授权或执行正式迁移、生产修改或重启。
+
+## 2026-11-28 B-2b-11内部投递自测审批适配
+真实PG314/314（原300+自测14），合成批准13，无实际发送/生产写入；固定自测范围、PG额外本人身份及联系人证据，保留已知invalid/冷却拒绝、未来计划及禁立即发送。SQLite定向43项35通过、8因缺旧历史备份fixture无法启动；未复制真实数据。正式网关、剩余权限、私有详情及完整端到端仍待完成。按最新M1-M5推进，停止双写开发。

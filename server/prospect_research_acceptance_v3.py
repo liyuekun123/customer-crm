@@ -62,8 +62,9 @@ def snapshot(conn,*,as_of=None,receipt_root=None):
     stamp=as_of or dt.datetime.now().isoformat(timespec="seconds")
     cases=[];blind=[];counts=Counter()
     # Consistent SQLite read snapshot; caller uses read-only URI.
+    from database_access import table_columns
     if not conn.in_transaction:conn.execute("BEGIN")
-    audit_columns={r[1] for r in conn.execute("PRAGMA table_info(provider_call_audit)")}
+    audit_columns=table_columns(conn,"provider_call_audit")
     receipt_fields=",".join(k if k in audit_columns else "NULL AS "+k for k in ("receipt_source","receipt_id"))
     for cid,group in fixed_cohort().items():
         c=conn.execute("SELECT id,name,domain,country FROM customers WHERE id=?",(cid,)).fetchone()

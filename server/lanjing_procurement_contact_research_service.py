@@ -104,6 +104,9 @@ LEGAL=re.compile(r"\b(?:PRIVATE|PVT|LTD|LIMITED|INC|LLC|CO|COMPANY|"
 
 
 def ensure_schema(conn):
+    from database_access import db_dialect
+    if db_dialect(conn)=="postgresql":
+        return
     conn.execute("""CREATE TABLE IF NOT EXISTS crm_procurement_research (
        customer_id TEXT PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
        version TEXT NOT NULL, status TEXT NOT NULL,
@@ -1133,10 +1136,17 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
             "research_only":True,"sent":False}
 
 
-def persist(conn,customer,result):
+def persist(conn,customer,result,*,repository=None):
     """Only tentative contacts with preserved citations. Never unlock DNC."""
     created=[];existing=[];conflicts=[];enriched=[]
-    idgen=IdGen(conn,"contacts","CON")
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
+    idgen=repo.idgen("contacts","CON")
     for item in (result.get("findings") or [])[:16]:
         email=str(item.get("email") or "").strip().lower() or None
         name=str(item.get("name") or "").strip() or None
@@ -1155,13 +1165,9 @@ def persist(conn,customer,result):
             email=None
         if not _safe_url(url) or not (email or name):continue
         if email:
-            duplicate=conn.execute("SELECT id,customer_id FROM contacts WHERE lower(email)=?",
-                                   (email,)).fetchall()
+            duplicate=repo.rows("research_duplicate_email",email)
         else:
-            duplicate=conn.execute(
-                "SELECT id,customer_id FROM contacts WHERE customer_id=? "
-                "AND lower(trim(name))=lower(trim(?))",
-                (customer["id"],name)).fetchall()
+            duplicate=repo.rows("research_duplicate_name",customer["id"],name)
         if any(x["customer_id"]!=customer["id"] for x in duplicate):
             conflicts.append({"email":email,"reason":"other_customer_email_or_identity"})
             continue
@@ -1172,9 +1178,7 @@ def persist(conn,customer,result):
             if (email and name and item.get("fetched")
                     and RESEARCH_CONTEXT.domain_match(
                         url,customer.get("domain") or "")):
-                old=conn.execute(
-                    "SELECT * FROM contacts WHERE id=? AND customer_id=?",
-                    (duplicate[0]["id"],customer["id"])).fetchone()
+                old=repo.row("research_existing_contact",duplicate[0]["id"],customer["id"])
                 if old:
                     old=dict(old)
                     if (not old.get("name") or
@@ -1186,17 +1190,11 @@ def persist(conn,customer,result):
                         evidence="【官方页面新线索·任职待核】"+url[:450]+"；"+str(
                             item.get("excerpt") or "")[:340]
                         if changed and evidence not in str(old.get("notes") or ""):
-                            conn.execute(
-                                """UPDATE contacts SET name=?,
-                                   role=?,role_class=?,notes=?
-                                   WHERE id=? AND customer_id=?
-                                     AND is_do_not_send=0
-                                     AND (name IS NULL OR trim(name)='' OR lower(name)=lower(?))""",
-                                (name,
+                            repo._lookup("research_enrich_contact",name,
                                  item.get("role") if update_role else old.get("role"),
                                  item.get("role_class") if update_role else old.get("role_class"),
                                  (str(old.get("notes") or "")+"\n"+evidence)[-4000:],
-                                 old["id"],customer["id"],name))
+                                 old["id"],customer["id"],name)
                             enriched.append({"id":old["id"],"source_url":url,
                                              "identity_verified":False,
                                              "email_verified_here":False})
@@ -1217,18 +1215,13 @@ def persist(conn,customer,result):
             if fit:note+="\n产品线匹配判断："+fit
             if authority:note+="\n供应商引入职责假设："+authority
         cid=idgen.next()
-        conn.execute("""INSERT INTO contacts(
-          id,customer_id,name,role,role_class,email,email_type,
-          is_primary,is_fallback,is_do_not_send,source,verify_result,
-          verify_note,verified_at,email_mx,notes)
-          VALUES(?,?,?,?,?,?,?,0,0,0,?,'待核验',?,NULL,NULL,?)""",
-          (cid,customer["id"],name,item.get("role"),
+        repo._lookup("research_insert_contact",cid,customer["id"],name,item.get("role"),
            item.get("role_class") or _role_class(item.get("role")),
            email,mailbox_kind(email,name),SOURCE_PREFIX+url[:550],
            ("external_agent_unverified_needs_research"
             if item.get("company_association")=="same_domain" and not item.get("identity_unconfirmed") else
             "public_cross_domain_or_identity_unverified_needs_research"),
-           note))
+           note)
         created.append({"id":cid,"email":email,"name":name,
                         "source_url":url,"verified":False})
     return {"created":created,"existing":existing,"conflicts":conflicts,
@@ -1237,41 +1230,29 @@ def persist(conn,customer,result):
 
 
 def _next_customer(conn,current):
+    from prospect_promotion_repository import PromotionRepository
+    repo=PromotionRepository(conn,dialect="sqlite")
     due=str(current or now_str())
+    return _select_customer(conn,due,repository=repo,
+        automatic_inputs=lambda:_sqlite_selection_inputs(conn,due,repository=repo))
+
+
+def _select_customer(conn,due,*,repository,automatic_inputs):
+    """Original selection order; lazy inputs preserve the early returns."""
+    if repository.conn is not conn:raise ValueError("Selection repository connection mismatch")
     import procurement_schedule_policy as SCHED
-    manual=SCHED.next_manual(conn,due)
+    manual=SCHED.next_manual(conn,due,repository=repository)
     if manual:return manual
     # QEV Invalid recovery jobs get priority BEFORE generic acquisition, but
     # only while the SAME bounded procurement-research worker is actually
     # due. Reuse its customer quota, daily research ceiling and evidence
     # checks; recovery never licenses a separate paid AI call.
-    has_recovery=bool(conn.execute(
-        """SELECT 1 FROM sqlite_master
-           WHERE type='table' AND name='crm_contact_recovery_jobs'"""
-    ).fetchone())
-    if has_recovery:
-        urgent=conn.execute(
-            """SELECT c.* FROM crm_contact_recovery_jobs j
-               JOIN customers c ON c.id=j.customer_id
-               JOIN crm_procurement_research r ON r.customer_id=c.id
-               WHERE j.state='researching'
-                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')
-                 AND coalesce(c.excluded,0)=0
-                 AND coalesce(c.merged_into,'')=''
-                 AND coalesce(c.domain,'')<>''
-                 AND r.status IN ('deferred','retry','done_no_buyer',
-                                  'identity_hold')
-                 AND (r.next_due_at IS NULL OR r.next_due_at<=?)
-                 AND r.attempt_count<
-                     coalesce(j.research_attempts_at_start,r.attempt_count)+3
-                 AND (SELECT count(*) FROM provider_call_audit pa
-                      WHERE pa.customer_id=c.id
-                        AND pa.task_name='discover_procurement_contacts_v1'
-                        AND substr(pa.started_at,1,10)=substr(?,1,10))<2
-               ORDER BY j.created_at,j.id LIMIT 1""",
-            (due,due)).fetchone()
-        if urgent:
-            return urgent
+    urgent=_urgent_recovery_customer(conn,due,repository=repository)
+    if urgent:return urgent
+    return _automatic_customer(conn,due,repository=repository,**automatic_inputs())
+
+
+def _sqlite_selection_inputs(conn,due,*,repository):
     # Both historical held-EML reviews AND new pre-AI contact reviews
     # prioritize research. The latter does not waste a first-touch writing
     # call merely to create an EML/hold. Neither may bypass daily budget.
@@ -1280,204 +1261,86 @@ def _next_customer(conn,current):
     # Old synthetic and migrated provider audit tables may not have receipt
     # provenance. In that case count all records conservatively; only known
     # no-execution receipt sources are excluded when the column exists.
-    audit_fields={str(r["name"]) for r in conn.execute(
-        "PRAGMA table_info(provider_call_audit)")}
+    audit_fields={str(r[1]) for r in repository.rows("provider_audit_fields")}
+    import account_limit_config as LIMIT
+    eligible=_selection_eligible_owners(
+        per_owner=LIMIT.per_account(conn,"procurement_daily"),
+        accounts=lambda:LIMIT.accounts(conn),
+        budget_for_owner=lambda uid:_provider_research_budget(conn,due,owner_user_id=uid))
+    import prospect_procurement_first_v3 as STAGE
+    import prospect_post_promotion_v3 as POST
+    import lanjing_intake_dependency_recovery as DEP
+    capacity_owners=_selection_capacity_owners(conn,eligible,post_enabled=POST.enabled())
+    return dict(eligible=eligible,capacity_owners=capacity_owners,
+        receipt_column="receipt_source" in audit_fields,
+        receipt_id_column="receipt_id" in audit_fields,
+        stage_enabled=STAGE.enabled(),
+        post_enabled=POST.enabled(),dependency_enabled=DEP.enabled())
+
+
+def _selection_eligible_owners(*,per_owner,accounts,budget_for_owner):
+    """Original owner ordering and budget eligibility; no reservation."""
+    import procurement_schedule_policy as SCHED
+    if not per_owner:return []
+    return [x["id"] for x in accounts()
+            if SCHED.reserve_budget(budget_for_owner(x["id"]),False)["eligible"]]
+
+
+def _selection_capacity_owners(conn,eligible,*,post_enabled,repository=None):
+    """Original pending-email capacity projection, never acquire a slot."""
+    if repository is not None and repository.conn is not conn:
+        raise ValueError("Selection capacity repository connection mismatch")
+    if not post_enabled or not eligible:return []
+    import approval_budget_service as ABS
+    if repository is None:
+        return [u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
+    with repository.snapshot():
+        return [u for u in eligible if ABS.check(conn,"email",owner_user_id=u,repository=repository)["allowed"]]
+
+
+def _urgent_recovery_customer(conn,due,*,repository=None):
+    from prospect_promotion_repository import PromotionRepository
+    from procurement_selection_queries import URGENT_SQLITE,URGENT_POSTGRES
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if not repo.row("post_link_table","crm_contact_recovery_jobs"):return None
+    return conn.execute(URGENT_POSTGRES if repo.index else URGENT_SQLITE,(due,due)).fetchone()
+
+
+def _automatic_customer(conn,due,eligible,capacity_owners,*,receipt_column,stage_enabled,post_enabled,dependency_enabled,receipt_id_column=None,repository=None):
+    """Original selector. Owner budget/capacity inputs come from the scheduler."""
+    from prospect_promotion_repository import PromotionRepository
+    from procurement_selection_queries import AUTOMATIC_SQLITE,AUTOMATIC_POSTGRES
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    marker="%s" if repo.index else "?"
+    if receipt_id_column is None:
+        receipt_id_column=receipt_column
     proven_reuse_clause=(
         """ AND COALESCE(a.receipt_source,'') NOT IN
                        ('cached','verified_prior_provider_receipt_replay',
-                        'deduplicated_no_call')"""
-        if "receipt_source" in audit_fields else "")
-    receipt_distinct="pa.receipt_id" if "receipt_id" in audit_fields else "pa.id"
+                        'deduplicated_no_call')""" if receipt_column else "")
+    receipt_distinct="pa.receipt_id" if receipt_id_column else "pa.id"
     new_receipt_clause=(
         "AND pa.receipt_source IN ('new_codex_execution','new_http_execution','new_antigravity_execution') AND COALESCE(pa.receipt_id,'')<>''"
-        if {"receipt_source","receipt_id"}.issubset(audit_fields) else "AND 1=0")
-    import account_limit_config as LIMIT
-    eligible=[]
-    if LIMIT.per_account(conn,"procurement_daily"):
-        eligible=[x["id"] for x in LIMIT.accounts(conn)
-                  if SCHED.reserve_budget(_provider_research_budget(conn,due,owner_user_id=x["id"]),False)["eligible"]]
-    owner_order=("CASE WHEN c.owner_user_id IN ("+",".join("?" for _ in eligible)+") THEN 0 ELSE 1 END," if eligible else "")
-    import prospect_procurement_first_v3 as STAGE
-    prospect_order=("WHEN c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm') AND NOT EXISTS(SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id AND m.sent_at IS NOT NULL) THEN 1" if STAGE.enabled() else "")
-    import prospect_post_promotion_v3 as POST
-    capacity_owners=[]
-    if POST.enabled() and eligible:
-        import approval_budget_service as ABS
-        capacity_owners=[u for u in eligible if ABS.check(conn,"email",owner_user_id=u)["allowed"]]
-    conversion_order=("WHEN c.owner_user_id IN ("+",".join("?" for _ in capacity_owners)+") AND EXISTS(SELECT 1 FROM tasks vt WHERE vt.customer_id=c.id AND vt.status='open' AND vt.task_type='prospect_post_promotion_v3' AND vt.processing_state='v3_procurement_wait') THEN 0" if capacity_owners else "")
-    business_gate=("AND NOT EXISTS (SELECT 1 FROM tasks bt WHERE bt.customer_id=c.id AND bt.status='open' AND bt.task_type='prospect_post_promotion_v3' AND bt.processing_state IN ('v3_business_evidence_due','v3_business_evidence_running','v3_business_evidence_review'))" if POST.enabled() else "")
-    import lanjing_intake_dependency_recovery as DEP
-    if DEP.enabled():
+        if (receipt_column and receipt_id_column) else "AND 1=0")
+    owner_order=("CASE WHEN c.owner_user_id IN ("+",".join(marker for _ in eligible)+") THEN 0 ELSE 1 END," if eligible else "")
+    prospect_order=("WHEN c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm') AND NOT EXISTS(SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id AND m.sent_at IS NOT NULL) THEN 1" if stage_enabled else "")
+    conversion_order=("WHEN c.owner_user_id IN ("+",".join(marker for _ in capacity_owners)+") AND EXISTS(SELECT 1 FROM tasks vt WHERE vt.customer_id=c.id AND vt.status='open' AND vt.task_type='prospect_post_promotion_v3' AND vt.processing_state='v3_procurement_wait') THEN 0" if capacity_owners else "")
+    business_gate=("AND NOT EXISTS (SELECT 1 FROM tasks bt WHERE bt.customer_id=c.id AND bt.status='open' AND bt.task_type='prospect_post_promotion_v3' AND bt.processing_state IN ('v3_business_evidence_due','v3_business_evidence_running','v3_business_evidence_review'))" if post_enabled else "")
+    if dependency_enabled:
         business_gate+=""" AND (c.excluded=0 OR (
              c.source_primary='Customer Intake' AND c.status='待背调'
              AND c.exclude_reason='新接入客户待核验，禁止自动发信；人工确认准入后方可解除'
              AND EXISTS(SELECT 1 FROM crm_intake_trial_jobs it WHERE it.customer_id=c.id
                  AND it.stage NOT IN ('category_evidence_waiting','domain_research_pending','auto_deferred_no_domain'))
              AND COALESCE(trim(c.country),'')<>'')) """
-    prospect_done_due=("OR (r.status='done' AND r.next_due_at<=? AND c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if STAGE.enabled() else "")
-    return conn.execute(
-        f"""SELECT c.* FROM customers c
-           LEFT JOIN crm_procurement_research r ON r.customer_id=c.id
-           WHERE IFNULL(c.merged_into,'')=''
-             AND COALESCE(r.status,'')<>'result_review'
-             {business_gate}
-             AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.customer_id=c.id AND t.status='open' AND t.note LIKE '【连续邮箱满：暂停自动联系人背调】%')
-             AND COALESCE(c.domain,'')<>''
-             AND (c.excluded=0 OR (
-                  c.source_primary='Customer Intake' AND c.status='待背调'))
-             AND c.status IN ('待开发','待背调','已发邮件','已发WhatsApp','已双渠道发送')
-             -- A single customer must never burn every new-AI research slot
-             -- in the same day, even if another pipeline reopens its review.
-             AND (SELECT COUNT(*) FROM provider_call_audit a
-                  WHERE a.task_name='discover_procurement_contacts_v1'
-                    AND a.customer_id=c.id
-                    AND substr(a.started_at,1,10)=substr(?,1,10)
-                    {proven_reuse_clause})<2
-             AND (
-                  r.customer_id IS NULL
-                  OR r.version<>?
-                  OR (r.status='retry' AND r.attempt_count<3
-                      AND r.next_due_at<=?)
-                  OR (r.status='deferred' AND r.next_due_at<=?)
-                  OR (r.status='identity_hold' AND r.next_due_at<=?)
-                  OR (r.status='done_no_buyer'
-                      AND r.next_due_at<=?)
-                  {prospect_done_due}
-                  -- One bounded recovery for *previously persisted* malformed
-                  -- legal-suffix queries that exhausted every source lane.
-                  -- Do not reset the audit/count or retry proper no-buyer
-                  -- records before their normal cooldown.
-                  OR (r.status='done_no_buyer' AND r.attempt_count=1
-                      AND json_valid(r.queries_json)
-                      AND EXISTS (
-                        SELECT 1 FROM json_each(r.queries_json) q
-                        WHERE instr(coalesce(
-                            json_extract(q.value,'$.query'),''),' ., .')>0
-                          AND json_extract(q.value,'$.status')=
-                              'off_topic_results_not_company_evidence'))
-                  OR (r.status='running' AND r.updated_at<?)
-                  OR EXISTS (
-                    SELECT 1 FROM lanjing_generic_prewrite_reviews pw
-                    WHERE pw.customer_id=c.id AND pw.state='research'
-                      AND (pw.deadline_date>=substr(?,1,10) OR NOT EXISTS (
-                          SELECT 1 FROM provider_call_audit pa
-                          WHERE pa.customer_id=c.id
-                            AND pa.task_name='discover_procurement_contacts_v1'
-                            AND pa.started_at>=pw.started_at
-                            AND pa.status='completed' {new_receipt_clause}))
-                      AND (SELECT COUNT(DISTINCT {receipt_distinct})
-                           FROM provider_call_audit pa
-                           WHERE pa.customer_id=c.id
-                             AND pa.task_name='discover_procurement_contacts_v1'
-                             AND pa.started_at>=pw.started_at
-                             AND pa.status='completed'
-                             {new_receipt_clause})<2
-                      AND (r.customer_id IS NULL
-                        OR (r.status IN ('retry','deferred','identity_hold',
-                                        'done_no_buyer')
-                            AND r.next_due_at<=?)
-                        OR (r.status IN ('deferred','done_no_buyer')
-                            AND r.updated_at<pw.started_at))
-                  )
-                  OR EXISTS (
-                    SELECT 1 FROM lanjing_generic_draft_reviews g
-                    JOIN email_outbox m ON m.id=g.email_id
-                    WHERE g.customer_id=c.id AND g.state IN
-                        ('research','waiting_qualified_contact')
-                      AND m.status='awaiting_approval'
-                      AND m.approval_status='awaiting_approval'
-                      AND m.review_held_at IS NOT NULL
-                      AND (g.deadline_date>=substr(?,1,10) OR g.research_attempts=0)
-                      AND g.research_attempts<2
-                      AND (r.customer_id IS NULL
-                           OR (r.status IN
-                                ('retry','deferred','identity_hold','done_no_buyer')
-                               AND r.next_due_at<=?)
-                           OR (r.status='deferred'
-                               AND substr(r.next_due_at,1,10)<=substr(?,1,10))
-                           OR (r.status='done_no_buyer'
-                               AND r.updated_at < g.started_at
-                               AND g.research_attempts=0))
-                  )
-             )
-           ORDER BY {owner_order}
-             CASE
-               WHEN EXISTS (
-                 SELECT 1 FROM lanjing_generic_prewrite_reviews pw
-                 WHERE pw.customer_id=c.id AND pw.state='research'
-                   AND (pw.deadline_date>=substr(?,1,10) OR NOT EXISTS (
-                          SELECT 1 FROM provider_call_audit pa
-                          WHERE pa.customer_id=c.id
-                            AND pa.task_name='discover_procurement_contacts_v1'
-                            AND pa.started_at>=pw.started_at
-                            AND pa.status='completed' {new_receipt_clause}))
-                   AND (SELECT COUNT(DISTINCT {receipt_distinct})
-                        FROM provider_call_audit pa
-                        WHERE pa.customer_id=c.id
-                          AND pa.task_name='discover_procurement_contacts_v1'
-                          AND pa.started_at>=pw.started_at
-                          AND pa.status='completed'
-                          {new_receipt_clause})<2
-                   AND (r.customer_id IS NULL
-                     OR (r.status IN ('retry','deferred','identity_hold',
-                                     'done_no_buyer') AND r.next_due_at<=?)
-                     OR (r.status IN ('deferred','done_no_buyer')
-                         AND r.updated_at<pw.started_at))
-               ) THEN -2
-               WHEN EXISTS (
-                 SELECT 1 FROM lanjing_generic_draft_reviews g
-                 JOIN email_outbox m ON m.id=g.email_id
-                 WHERE g.customer_id=c.id AND g.state IN
-                        ('research','waiting_qualified_contact')
-                   AND m.status='awaiting_approval'
-                   AND m.approval_status='awaiting_approval'
-                   AND m.review_held_at IS NOT NULL
-                   AND (g.deadline_date>=substr(?,1,10) OR g.research_attempts=0)
-                   AND g.research_attempts<2
-                   AND (r.customer_id IS NULL
-                        OR (r.status IN
-                             ('retry','deferred','identity_hold','done_no_buyer')
-                            AND r.next_due_at<=?)
-                        OR (r.status='deferred'
-                            AND substr(r.next_due_at,1,10)<=substr(?,1,10))
-                        OR (r.status='done_no_buyer'
-                            AND r.updated_at < g.started_at
-                            AND g.research_attempts=0))
-               ) THEN -1
-               WHEN r.status IN ('retry','deferred') AND EXISTS (
-                 SELECT 1 FROM lanjing_generic_draft_reviews g
-                 JOIN email_outbox m ON m.id=g.email_id
-                 JOIN change_log cl ON cl.entity='lanjing_generic_draft_reviews'
-                   AND cl.entity_id=g.email_id AND cl.field='dependency_research_reopened'
-                 WHERE g.customer_id=c.id AND g.state='research'
-                   AND g.research_attempts<2
-                   AND m.status='awaiting_approval'
-                   AND m.approval_status='awaiting_approval'
-                   AND m.review_held_at IS NOT NULL
-               ) THEN -1
-               -- Phone-only cards with completed first-party identity are
-               -- otherwise trapped in intake research-deferred. Prioritize
-               -- their bounded independent buyer search over generic leads;
-               -- this is research priority, not contact/send eligibility.
-               WHEN EXISTS (
-                 SELECT 1 FROM crm_intake_trial_jobs t
-                 JOIN crm_intake_research_jobs j ON j.customer_id=t.customer_id
-                 WHERE t.customer_id=c.id
-                   AND t.stage='card_phone_research_deferred'
-                   AND t.outbox_id IS NULL AND j.status='done'
-                   AND json_valid(j.result_json)
-                   AND CAST(json_extract(j.result_json,'$.official_evidence')
-                            AS INTEGER)>0
-               ) THEN 0
-               {conversion_order}
-               {prospect_order}
-               WHEN EXISTS (
-                 SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id
-                   AND m.status IN ('draft','awaiting_approval')
-               ) THEN 1 ELSE 2 END,
-             c.created_at DESC
-           LIMIT 1""",(due,VERSION,due,due,due,due,
-                         *((due,) if STAGE.enabled() else ()),
+    prospect_done_due=("OR (r.status='done' AND r.next_due_at<="+marker+" AND c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if stage_enabled else "")
+    query=(AUTOMATIC_POSTGRES if repo.index else AUTOMATIC_SQLITE).format(
+        business_gate=business_gate,proven_reuse_clause=proven_reuse_clause,
+        receipt_distinct=receipt_distinct,
+        new_receipt_clause=new_receipt_clause,prospect_done_due=prospect_done_due,
+        owner_order=owner_order,conversion_order=conversion_order,prospect_order=prospect_order)
+    return conn.execute(query,(due,VERSION,due,due,due,due,
+                         *((due,) if stage_enabled else ()),
                          (dt.datetime.strptime(due[:19],"%Y-%m-%d %H:%M:%S")-
                           dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
                          due,due,
@@ -1511,18 +1374,18 @@ def _procurement_no_new_call(row):
             row["status"] in ("quota_exhausted","quota_paused","deduplicated_no_call","provider_quota_wait"))
 
 
-def provider_research_usage(conn, day, *, attribute=True):
+def provider_research_usage(conn, day, *, attribute=True,repository=None):
     """Single daily read of audit facts, including historical owner estimates.
 
     Keep the same outcome normalizer as the live admission guard. Unknown
     executions count; only proven no-call outcomes are excluded. Do not cache.
     """
     import provider_efficiency_guard as EFFICIENCY
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
     owners={}
     if attribute:
-        for a in conn.execute("""SELECT a.id,a.skill_routing_json,c.owner_user_id
-               FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id
-               WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?""",(day,)):
+        for a in repo.procurement_owner_rows(day):
             try: recorded=(json.loads(a[1] or "{}") or {}).get("procurement_budget_owner")
             except (ValueError,TypeError,AttributeError):recorded=None
             owners[a[0]]=(recorded or a[2],bool(recorded))
@@ -1531,7 +1394,7 @@ def provider_research_usage(conn, day, *, attribute=True):
                 "legacy_current_owner_estimate":0}
     total=empty()
     by_owner={}
-    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1"):
+    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1",repository=repo):
         if str(row["started_at"])[:10]!=day:continue
         key="proven_receipt_reuses" if _procurement_no_new_call(row) else "new_or_uncertain_calls"
         total[key]+=1
@@ -1546,32 +1409,66 @@ def provider_research_usage(conn, day, *, attribute=True):
     return {"company":total,"owners":by_owner}
 
 
-def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakdown=False):
+def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakdown=False,repository=None):
     """Count new/uncertain model attempts, not proven cached receipt replays.
 
     This is the CRM-local 12/day guard, unrelated to ChatGPT account UI
     five-hour/weekly usage limits. Never infer remaining platform capacity
     from the CRM database or a user screenshot.
     """
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
+    if repo.conn is not conn:raise ValueError("Provider budget repository connection mismatch")
+    if repo.index and not getattr(conn,"_is_pg_compat",False):
+        from approval_repository import PostgresApprovalRepository
+        store=PostgresApprovalRepository(conn)
+        with store.snapshot():
+            return _provider_research_budget_from_config(conn,current,
+                owner_user_id=owner_user_id,usage_breakdown=usage_breakdown,repository=repo,
+                configuration=_procurement_budget_config(conn,store=store))
+    return _provider_research_budget_from_config(conn,current,
+        owner_user_id=owner_user_id,usage_breakdown=usage_breakdown,repository=repo,
+        configuration=_procurement_budget_config(conn))
+
+
+def _procurement_budget_config(conn,*,store=None):
+    """Original configuration values from the selected database's store.
+
+    The PG caller must hold the existing approval repository snapshot.
+    """
+    import account_limit_config as LIMIT
+    if store is None:
+        configured=LIMIT.enabled(conn)
+        per_owner=LIMIT.per_account(conn,"procurement_daily")
+        maximum=(LIMIT.limits(conn)["procurement_daily"] if configured
+                 else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY)
+    else:
+        if store.conn is not conn:raise ValueError("Budget configuration connection mismatch")
+        with store.snapshot():
+            configured=store.configured()
+            config=store.config() if configured else None
+            per_owner=bool(configured and config["modes"]["procurement_daily"]=="per_account")
+            maximum=config["defaults"]["procurement_daily"] if configured else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY
+    return configured,per_owner,maximum
+
+
+def _provider_research_budget_from_config(conn,current,*,owner_user_id,usage_breakdown,repository,configuration):
+    """Shared original usage calculation; not a reservation or Worker entry."""
     day=str(current or now_str())[:10]
     import provider_efficiency_guard as EFFICIENCY
     import account_limit_config as LIMIT
-    configured=LIMIT.enabled(conn)
-    per_owner=LIMIT.per_account(conn,"procurement_daily")
-    maximum=(LIMIT.limits(conn)["procurement_daily"] if configured
-             else MAX_NEW_PROVIDER_RESEARCH_CALLS_PER_DAY)
+    repo=repository
+    configured,per_owner,maximum=configuration
     owners={}
     historical=0
     if per_owner or usage_breakdown:
-        for a in conn.execute("""SELECT a.id,a.skill_routing_json,c.owner_user_id
-               FROM provider_call_audit a LEFT JOIN customers c ON c.id=a.customer_id
-               WHERE a.task_name='discover_procurement_contacts_v1' AND a.started_at>=?""",(day,)):
+        for a in repo.procurement_owner_rows(day):
             try: recorded=(json.loads(a[1] or "{}") or {}).get("procurement_budget_owner")
             except (ValueError,TypeError,AttributeError):recorded=None
             owners[a[0]]=(recorded or a[2],bool(recorded))
     new_or_uncertain=0
     proven_no_call=0
-    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1"):
+    for row in EFFICIENCY.audit_rows(conn,since=day,task_name="discover_procurement_contacts_v1",repository=repo):
         if str(row["started_at"])[:10]!=day:continue
         if (per_owner or usage_breakdown) and owner_user_id:
             attributed,recorded=owners.get(row["id"],(None,False))
@@ -1589,7 +1486,7 @@ def _provider_research_budget(conn, current, *, owner_user_id=None, usage_breakd
         "owner_user_id":owner_user_id,
         "scope":"owner" if per_owner and owner_user_id else ("company" if configured and not per_owner else "legacy"),
         "legacy_current_owner_estimate":historical,
-        "eligible":new_or_uncertain<maximum and (not configured or LIMIT.active_owner(conn,owner_user_id) or (not per_owner and owner_user_id is None)),
+        "eligible":new_or_uncertain<maximum and (not configured or LIMIT.active_owner(conn,owner_user_id,repository=repo) or (not per_owner and owner_user_id is None)),
     }
 
 
@@ -1680,7 +1577,6 @@ def _merge_research_lead_audit(existing_json, latest_coverage, latest_findings):
 
 def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,diagnostic=None):
     """Research only; never changes existing email, scheduled job or approval."""
-    import dispatch_dependency_state as DS
     diagnostic=diagnostic if diagnostic is not None else {}
     diagnostic.update(phase="schema_and_selection",customer_id=None)
     ensure_schema(conn)
@@ -1694,64 +1590,74 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         return {"action":"idle","research_only":True,"sent":False}
     customer=dict(customer_row)
     diagnostic.update(phase="admission_and_context",customer_id=customer["id"])
-    import procurement_schedule_policy as SCHED
-    manual=customer["id"] in SCHED.manual_requests(conn,now)
-    import prospect_procurement_first_v3 as STAGE
-    if STAGE.enabled() and not manual and STAGE.linked(conn,customer["id"]):
-        stage=STAGE.assessment(conn,customer["id"])
-        recovery=conn.execute("SELECT 1 FROM crm_contact_recovery_jobs WHERE customer_id=? AND state='researching'",(customer["id"],)).fetchone() if STAGE.table(conn,"crm_contact_recovery_jobs") else None
-        if stage["state"]=="buyer_route_ready" and not recovery:
-            next_due=(dt.datetime.fromisoformat(now)+dt.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
-            conn.execute("""INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,next_due_at,last_error,created_at,updated_at)
-               VALUES(?,?,'done',0,?,'reused_verified_buyer_route',?,?)
-               ON CONFLICT(customer_id) DO UPDATE SET version=excluded.version,status='done',next_due_at=excluded.next_due_at,last_error=excluded.last_error,updated_at=excluded.updated_at""",
-               (customer["id"],VERSION,next_due,now,now))
-            conn.commit()
-            return {"action":"reused_verified_buyer_route","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False}
-    import lanjing_intake_dependency_recovery as DEP
-    if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
-        e=DEP.business_evidence(conn,customer["id"])
-        if not e["ready"]:
-            # Existing independently approved card route remains a draft-only
-            # exception, not a grant to spend procurement AI without evidence.
-            SCHED.defer(conn,customer["id"],now,e["reason"],SCHED.next_day(now))
-            conn.execute("""UPDATE crm_intake_trial_jobs SET stage='category_evidence_waiting',
-                last_error='insufficient_verified_business_category',updated_at=?
-                WHERE customer_id=? AND outbox_id IS NULL AND stage IN ('pending','retry','contact_research_pending')""",(now,customer["id"]))
-            conn.commit()
-            return {"action":"business_evidence_wait","customer_id":customer["id"],"reason":e["reason"],"provider_called":False,"sent":False}
-    admission=SCHED.reserve_budget(_provider_research_budget(conn,now,owner_user_id=customer.get("owner_user_id")),manual)
-    if not admission["eligible"]:
-        due=SCHED.next_day(now)
-        SCHED.defer(conn,customer["id"],now,admission["reason"],due)
-        conn.commit()
-        return {"action":"deferred","customer_id":customer["id"],"provider_budget":admission,
-                "next_due_at":due,"research_only":True,"sent":False,"provider_called":False}
+    early,manual,context=_admission_and_context(conn,customer,now)
+    conn.commit()
+    if early is not None:return early
     original_name=customer["name"]
-    context=RESEARCH_CONTEXT.compact_context(conn,customer)
     # Identity first. Product-grade labels such as 'ao-168' MUST NOT become
     # search terms. Official-domain evidence can furnish a research alias,
     # but never silently renames a production CRM customer.
-    conn.commit()
+    return _research_admitted_customer(conn,customer,original_name,context,now,manual,
+        search_fn=search_fn,fetch_fn=fetch_fn,provider_fn=provider_fn,diagnostic=diagnostic)
+
+
+def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=None,receipt_root=None,evidence=None):
+    """Original pre-research decisions; caller owns transaction and Worker lock."""
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Admission repository connection mismatch")
+    kw={"repository":repo} if repository is not None else {}
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        if budget_for_owner is None:raise ValueError("Explicit admission budget contract required")
+    if evidence is not None:
+        from postgres_qev_gate import ProcurementAdmissionEvidence
+        if not repo.index or type(evidence) is not ProcurementAdmissionEvidence or evidence.conn is not conn:
+            raise PermissionError("Same-transaction procurement admission evidence required")
+        evidence._check()
+    budget_for_owner=budget_for_owner or (lambda owner:_provider_research_budget(conn,now,owner_user_id=owner))
+    import procurement_schedule_policy as SCHED
+    manual=customer["id"] in SCHED.manual_requests(conn,now,**kw)
+    import prospect_procurement_first_v3 as STAGE
+    if STAGE.enabled() and not manual and STAGE.linked(conn,customer["id"],**kw):
+        stage=STAGE.assessment(conn,customer["id"],**kw,**({"evidence":evidence} if evidence is not None else {}))
+        recovery=repo._lookup("research_recovery_active",*(customer["id"],)).fetchone() if STAGE.table(conn,"crm_contact_recovery_jobs",**kw) else None
+        if stage["state"]=="buyer_route_ready" and not recovery:
+            next_due=(dt.datetime.fromisoformat(now)+dt.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+            repo._lookup("research_reuse_buyer",*(customer["id"],VERSION,next_due,now,now))
+            return {"action":"reused_verified_buyer_route","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False},manual,None
+    import lanjing_intake_dependency_recovery as DEP
+    if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
+        e=DEP.business_evidence(conn,customer["id"],**kw,**({"receipt_root":receipt_root} if repo.index else {}))
+        if not e["ready"]:
+            # Existing independently approved card route remains a draft-only
+            # exception, not a grant to spend procurement AI without evidence.
+            SCHED.defer(conn,customer["id"],now,e["reason"],SCHED.next_day(now),**kw)
+            repo._lookup("research_intake_wait",*(now,customer["id"]))
+            return {"action":"business_evidence_wait","customer_id":customer["id"],"reason":e["reason"],"provider_called":False,"sent":False},manual,None
+    admission=SCHED.reserve_budget(budget_for_owner(customer.get("owner_user_id")),manual)
+    if not admission["eligible"]:
+        due=SCHED.next_day(now)
+        SCHED.defer(conn,customer["id"],now,admission["reason"],due,**kw)
+        return {"action":"deferred","customer_id":customer["id"],"provider_budget":admission,
+                "next_due_at":due,"research_only":True,"sent":False,"provider_called":False},manual,None
+    return None,manual,RESEARCH_CONTEXT.compact_context(conn,customer,**kw)
+
+
+def _research_admitted_customer(conn,customer,original_name,context,now,manual,*,search_fn,fetch_fn,provider_fn,diagnostic):
+    import dispatch_dependency_state as DS
+    import procurement_schedule_policy as SCHED
+    from prospect_promotion_repository import PromotionRepository
+    repo=PromotionRepository(conn,dialect="sqlite")
     if RESEARCH_CONTEXT.suspicious_name(original_name):
         identity=_resolve_official_identity(customer,fetch_fn=fetch_fn)
         if identity.get("status")!="official_alias_for_research":
-            current_row=conn.execute(
-                "SELECT attempt_count FROM crm_procurement_research WHERE customer_id=?",
-                (customer["id"],)).fetchone()
+            current_row=repo._lookup("research_attempt_count",*(customer["id"],)).fetchone()
             attempt_count=int(current_row["attempt_count"]) if current_row else 0
             next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
                       dt.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-            conn.execute(
-                """INSERT INTO crm_procurement_research
-                   (customer_id,version,status,attempt_count,next_due_at,
-                    last_error,created_at,updated_at)
-                   VALUES (?,?,'identity_hold',?,?,?, ?,?)
-                   ON CONFLICT(customer_id) DO UPDATE SET
-                     version=excluded.version,status='identity_hold',
-                     next_due_at=excluded.next_due_at,
-                     last_error=excluded.last_error,updated_at=excluded.updated_at""",
-                (customer["id"],VERSION,attempt_count,next_due,
+            repo._lookup("research_identity_hold",*(customer["id"],VERSION,attempt_count,next_due,
                  "identity_presearch:"+str(identity.get("reason") or "unresolved"),
                  now,now_str()))
             conn.commit()
@@ -1767,27 +1673,11 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         context["existing_source_urls"]=[identity["url"]]+[
             u for u in context["existing_source_urls"] if u!=identity["url"]]
     diagnostic["phase"]="claim_before_external_research"
-    DS.begin_immediate(conn)
-    live=conn.execute("SELECT name,domain,owner_user_id,excluded,merged_into FROM customers WHERE id=?",(customer["id"],)).fetchone()
-    if (not live or live["merged_into"] or live["name"]!=original_name or live["domain"]!=customer["domain"]
-        or live["owner_user_id"]!=customer.get("owner_user_id") or live["excluded"]!=customer.get("excluded")):
-        conn.rollback()
+    from functools import partial
+    write_transaction=partial(DS.worker_write_transaction,conn)
+    attempts=_claim_research_transaction(write_transaction,customer,original_name,now)
+    if attempts is None:
         return {"action":"superseded","customer_id":customer["id"],"research_only":True,"provider_called":False,"sent":False}
-    old=conn.execute("SELECT attempt_count FROM crm_procurement_research "
-                     "WHERE customer_id=?",(customer["id"],)).fetchone()
-    attempts=int(old["attempt_count"]) if old else 0
-    if old:
-        conn.execute(
-            """UPDATE crm_procurement_research
-               SET version=?,status='running',attempt_count=?,updated_at=?
-               WHERE customer_id=?""",
-            (VERSION,attempts+1,now,customer["id"]))
-    else:
-        conn.execute(
-            """INSERT INTO crm_procurement_research(
-                customer_id,version,status,attempt_count,created_at,updated_at)
-               VALUES(?,?,'running',1,?,?)""",(customer["id"],VERSION,now,now))
-    conn.commit()
     # Max 12 *new* public-source AI research invocations per local day,
     # plus independently enforced Provider circuit/usage limits.
     import account_limit_config as LIMIT
@@ -1809,21 +1699,81 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
             raise
         finally:LIMIT.PROCUREMENT_OWNER.reset(token)
     diagnostic["phase"]="persist_research_result"
-    DS.begin_immediate(conn)
-    fresh=conn.execute(
-        "SELECT name,domain,merged_into,owner_user_id,excluded FROM customers WHERE id=?",
-        (customer["id"],)).fetchone()
+    return _save_research_transaction(write_transaction,customer,original_name,result,attempts,now,manual,budget,context)
+
+
+class _ResearchSuperseded(Exception):
+    """Roll back the claim transaction without changing its original result."""
+
+
+def _claim_research_transaction(transaction,customer,original_name,now,*,dialect="sqlite"):
+    """Shared original claim boundary; transaction factory owns commit/rollback."""
+    from prospect_promotion_repository import PromotionRepository
+    try:
+        with transaction() as conn:
+            repo=PromotionRepository(conn,dialect=dialect)
+            attempts=_start_research_record(conn,customer,original_name,now,repository=repo)
+            if attempts is None:raise _ResearchSuperseded()
+    except _ResearchSuperseded:
+        return None
+    return attempts
+
+
+def _save_research_transaction(transaction,customer,original_name,result,attempts,now,manual,budget,context,*,dialect="sqlite",repository_factory=None):
+    """Shared original persistence boundary, after external research."""
+    from prospect_promotion_repository import PromotionRepository
+    with transaction() as conn:
+        repo=repository_factory(conn) if repository_factory else PromotionRepository(conn,dialect=dialect)
+        if repo.conn is not conn or repo.index!=int(dialect=="postgresql"):
+            raise ValueError("Research repository transaction mismatch")
+        saved=_persist_research_result(conn,customer,original_name,result,attempts,now,manual,budget,context,repository=repo)
+    return saved
+
+
+def _start_research_record(conn,customer,original_name,now,*,repository=None):
+    """Original start bookkeeping, not a worker claim or budget admission.
+
+    Caller retains the original scheduler lock and transaction boundary.
+    """
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
+    live=repo.row("research_result_identity",customer["id"])
+    if (not live or live["merged_into"] or live["name"]!=original_name or live["domain"]!=customer["domain"]
+        or live["owner_user_id"]!=customer.get("owner_user_id") or live["excluded"]!=customer.get("excluded")):
+        return None
+    old=repo.row("research_attempt_count",customer["id"])
+    attempts=int(old["attempt_count"]) if old else 0
+    if old:
+        repo._lookup("research_start_existing",VERSION,attempts+1,now,customer["id"])
+    else:
+        repo._lookup("research_start_new",customer["id"],VERSION,now,now)
+    return attempts
+
+
+def _persist_research_result(conn,customer,original_name,result,attempts,now,manual,budget,context,*,repository=None):
+    """Original result persistence; caller owns the research write transaction."""
+    import procurement_schedule_policy as SCHED
+    import prospect_procurement_first_v3 as STAGE
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    if repo.conn is not conn:raise ValueError("Research repository connection mismatch")
+    if repo.index:
+        from postgres_rehearsal_adapter import require_transaction
+        require_transaction(conn)
+        conn.execute("SELECT pg_advisory_xact_lock(76431004)")
+    fresh=repo.row("research_result_identity",customer["id"])
     if not fresh or fresh["merged_into"] or (
             fresh["name"]!=original_name or fresh["domain"]!=customer["domain"]
             or fresh["owner_user_id"]!=customer.get("owner_user_id") or fresh["excluded"]!=customer.get("excluded")):
-        conn.execute(
-            """UPDATE crm_procurement_research SET status='superseded',
-                 last_error='company_identity_changed',updated_at=?
-               WHERE customer_id=?""",(now_str(),customer["id"]))
-        conn.commit()
+        repo._lookup("research_superseded",now_str(),customer["id"])
         return {"action":"superseded","customer_id":customer["id"],
                 "research_only":True,"sent":False}
-    saved=persist(conn,customer,result)
+    saved=persist(conn,customer,result,repository=repo)
     unavailable=sum(x.get("status")=="unavailable"
                     for x in result.get("coverage") or [])
     no_matching_search_evidence=not any(
@@ -1852,11 +1802,9 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
     next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
               dt.timedelta(days=1 if status in ("retry","deferred") else 30)
               ).strftime("%Y-%m-%d %H:%M:%S")
-    if manual and status in ("done","done_no_buyer","retry") and SCHED.table(conn,"lanjing_manual_info_followup_requests"):
-        active_parallel=conn.execute("""SELECT 1 FROM lanjing_manual_info_followup_requests
-            WHERE customer_id=? AND mode='parallel' AND state IN ('research','verifying','drafted_partial')
-            AND deadline_date>=substr(?,1,10) LIMIT 1""",(customer["id"],SCHED.next_day(now))).fetchone()
-        if active_parallel and customer["id"] in SCHED.manual_requests(conn,now):
+    if manual and status in ("done","done_no_buyer","retry") and SCHED.table(conn,"lanjing_manual_info_followup_requests",repository=repo):
+        active_parallel=repo.row("research_parallel_active",customer["id"],SCHED.next_day(now))
+        if active_parallel and customer["id"] in SCHED.manual_requests(conn,now,repository=repo):
             next_due=SCHED.next_day(now)
     if ai_status=="daily_budget_deferred":
         next_due=SCHED.next_day(now)
@@ -1868,26 +1816,17 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
         reset=state.get("probe_after")
         if reset:
             next_due=dt.datetime.fromisoformat(reset).astimezone(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-    previous=conn.execute(
-        "SELECT queries_json FROM crm_procurement_research WHERE customer_id=?",
-        (customer["id"],)).fetchone()
+    previous=repo.row("research_audit",customer["id"])
     combined_coverage=_merge_research_lead_audit(
         previous["queries_json"] if previous else None,
         result.get("coverage") or [],result.get("findings") or [])
-    conn.execute(
-        """UPDATE crm_procurement_research
-           SET status=?,next_due_at=?,queries_json=?,findings_json=?,
-               covered_sources_json=?,last_error=?,updated_at=?,
-               attempt_count=CASE WHEN ? THEN MAX(0,attempt_count-1) ELSE attempt_count END
-           WHERE customer_id=? AND version=? AND status='running'""",
-        (status,next_due,
+    repo._lookup("research_finish",status,next_due,
          json.dumps(combined_coverage,ensure_ascii=False),
          json.dumps((result.get("findings") or [])[:16],ensure_ascii=False),
          json.dumps(result.get("sources_checked") or [],ensure_ascii=False),
          "provider_result_uncertain" if status=="result_review" else "provider_quota_wait" if quota_wait else budget.get("reason","daily_budget_exhausted") if ai_status=="daily_budget_deferred" else "public_sources_off_topic_or_unavailable" if status=="retry" else
-         "research_coverage_incomplete_low_frequency" if STAGE.enabled() and STAGE.linked(conn,customer["id"]) and status=="done_no_buyer" and (unreliable or ai_status!="completed") else None,
-         now_str(),int(quota_wait),customer["id"],VERSION))
-    conn.commit()
+         "research_coverage_incomplete_low_frequency" if STAGE.enabled() and STAGE.linked(conn,customer["id"],repository=repo) and status=="done_no_buyer" and (unreliable or ai_status!="completed") else None,
+         now_str(),int(quota_wait),customer["id"],VERSION)
     return {"action":status,"customer_id":customer["id"],"sources_checked":
             result.get("sources_checked") or [],"new_contact_candidates":len(saved["created"]),
             "provider_budget":budget,
@@ -1899,6 +1838,26 @@ def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,d
                 x.get("company_association")=="cross_domain_requires_verification"
                 for x in result.get("findings") or []),
             "research_only":True,"sent":False,"email_mutations":0}
+
+
+def _recover_worker_startup(conn,current=None,*,repository=None,budget_for_owner=None):
+    """Original startup recovery; caller owns Worker lock and transaction.
+
+    A PG caller must supply its same-transaction budget contract. This
+    helper neither acquires a Worker identity nor authorizes execution.
+    """
+    import procurement_schedule_policy as SCHED
+    import lanjing_intake_dependency_recovery as DEP
+    if repository is None:
+        recovered=SCHED.recover_interrupted(conn,current)
+        released=DEP.release_old_reservations(conn,current)
+    else:
+        if repository.conn is not conn:raise ValueError("Startup repository connection mismatch")
+        if budget_for_owner is None:raise ValueError("Explicit startup budget contract required")
+        stamp=current or now_str()
+        recovered=SCHED.recover_interrupted(conn,stamp,repository=repository,budget_for_owner=budget_for_owner)
+        released=DEP._release_old_reservations(conn,stamp,repository=repository,budget_for_owner=budget_for_owner)
+    return recovered,released
 
 
 def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
@@ -1926,9 +1885,7 @@ def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
         with SCHED.worker_lock(conn) as acquired:
             if not acquired:return {"ok":True,"action":"worker_busy","researched":0,"sent":False}
             ensure_schema(conn)
-            recovered=SCHED.recover_interrupted(conn,current)
-            import lanjing_intake_dependency_recovery as DEP
-            DEP.release_old_reservations(conn,current)
+            _recover_worker_startup(conn,current)
             conn.commit()
             items=[]
             for _ in range(max(1,min(int(limit),2))):
@@ -1950,7 +1907,7 @@ def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
 
 
 
-def _first_party_published_related_domain(conn,customer_id,company_domain,mail_host):
+def _first_party_published_related_domain(conn,customer_id,company_domain,mail_host,*,repository=None):
     """Cross-domain procurement alias is usable only with two independent ties.
 
     (1) Original association/exhibitor source explicitly lists the buying
@@ -1963,11 +1920,12 @@ def _first_party_published_related_domain(conn,customer_id,company_domain,mail_h
     expected=str(company_domain or "").lower().removeprefix("www.")
     host=str(mail_host or "").lower().strip()
     if not expected or not host:return False
-    for row in conn.execute(
+    if repository is not None and repository.conn is not conn:raise ValueError("Related domain connection mismatch")
+    for row in (repository.related_domains(customer_id) if repository else conn.execute(
         """SELECT source,email FROM contacts
            WHERE customer_id=? AND source LIKE 'Agent官网研究:%'
              AND email IS NOT NULL AND verify_result NOT IN
-                  ('退信','无MX','语法非法','封禁')""",(customer_id,)).fetchall():
+                  ('退信','无MX','语法非法','封禁')""",(customer_id,)).fetchall()):
         source=str(row["source"] or "")
         origin=source.split("Agent官网研究:",1)[-1]
         origin_host=str(urlparse(origin).hostname or "").lower().removeprefix("www.")
@@ -1998,7 +1956,7 @@ def verify_pending_departments(conn, *, check_fn=None, limit=2):
              AND ct.email IS NOT NULL
              AND ct.is_do_not_send=0
              AND ct.verify_note IN ('external_agent_unverified_needs_research', 'public_cross_domain_or_identity_unverified_needs_research')
-             AND IFNULL(c.merged_into,'')=''
+             AND COALESCE(c.merged_into,'')=''
            ORDER BY ct.id LIMIT 30""",(SOURCE_PREFIX+"%",)).fetchall()
     checked=0;verified=0
     for raw in rows:
@@ -2019,7 +1977,7 @@ def verify_pending_departments(conn, *, check_fn=None, limit=2):
             continue
         # Never retry a known bounced address via the department lane.
         if conn.execute(
-            "SELECT 1 FROM events WHERE lower(trim(ifnull(bounce_addr,'')))=? "
+            "SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? "
             "LIMIT 1",(email,)).fetchone():continue
         checked+=1
         try:
@@ -2059,11 +2017,10 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
     if _running_test_process() and (fetch_fn is None or check_fn is None):
         return {"checked":0,"verified":0,"reason":"mock_required_in_tests"}
     import emailcheck as EC
+    from database_access import table_exists
     fetch=fetch_fn or _safe_fetch
     check=check_fn or EC.check
-    manual_exists=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='lanjing_manual_info_followup_requests'").fetchone())
+    manual_exists=table_exists(conn,"lanjing_manual_info_followup_requests")
     manual_clause=(
         """ OR EXISTS(
             SELECT 1 FROM lanjing_manual_info_followup_requests mr
@@ -2079,7 +2036,7 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
            WHERE ct.source LIKE ? AND ct.verify_result='待核验'
              AND ct.name IS NOT NULL AND ct.email IS NOT NULL
              AND ct.role IS NOT NULL AND ct.is_do_not_send=0
-             AND IFNULL(c.merged_into,'')='' AND c.excluded=0
+             AND COALESCE(c.merged_into,'')='' AND c.excluded=0
              AND (EXISTS(SELECT 1 FROM lanjing_generic_draft_reviews g
                         WHERE g.customer_id=ct.customer_id
                           AND g.state IN ('research','waiting_qualified_contact'))
@@ -2113,7 +2070,7 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
             continue
         if conn.execute(
                 """SELECT 1 FROM events WHERE
-                   lower(trim(ifnull(bounce_addr,'')))=? LIMIT 1""",
+                   lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1""",
                 (email,)).fetchone():
             continue
         checked+=1

@@ -20,14 +20,14 @@ RECENT_FAILURE_WINDOW=10
 FAILURE_TRIP_COUNT=4
 
 
-def report(conn,*,as_of=None):
+def report(conn,*,as_of=None,repository=None):
+    from provider_audit_repository import ProviderAuditRepository
+    repo=repository or ProviderAuditRepository(conn)
     as_of=as_of or dt.datetime.now(TZ)
     today=as_of.strftime("%Y-%m-%d")
     week=(as_of-dt.timedelta(days=7)).strftime("%Y-%m-%d")
-    audit_exists=bool(conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_call_audit'"
-    ).fetchone())
-    rows=QUOTA.audit_rows(conn,since=week)[:2000] if audit_exists else []
+    audit_exists=repo.available("provider_call_audit")
+    rows=QUOTA.audit_rows(conn,since=week,repository=repo)[:2000] if audit_exists else []
     recent=[x for x in rows if str(x["started_at"] or "")[:10]>=today]
     counts=Counter(x["status"] for x in recent)
     tasks=Counter(x["task_name"] for x in recent)
@@ -47,7 +47,7 @@ def report(conn,*,as_of=None):
         audit_exists and not (len(latest)>=RECENT_FAILURE_WINDOW
                  and failure_recent>=FAILURE_TRIP_COUNT)
     )
-    outcomes=PROVIDER_OUTCOME.report(conn,as_of=as_of)
+    outcomes=PROVIDER_OUTCOME.report(conn,as_of=as_of,repository=repo)
     if outcomes["quality_circuit_tripped"]:
         allowed=False
     reason=("audit_unavailable" if not audit_exists else

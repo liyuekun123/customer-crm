@@ -23,6 +23,8 @@ class WorkspaceError(ValueError):
 
 
 def _open(*, writable=False, dbfile=None):
+    from database_engine_config import require_legacy_sqlite
+    require_legacy_sqlite()
     path=Path(dbfile or WORK).resolve()
     # Fail closed for Luoke archive and shared-knowledge DBs. Production has a
     # fixed WORK path; tests may supply an explicitly isolated temporary DB.

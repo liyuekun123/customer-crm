@@ -69,13 +69,11 @@ def official_alias(company: dict, fetched_pages: list[dict]) -> dict:
             "reason": "no_first_party_attributable_company_name"}
 
 
-def compact_context(conn, customer: dict, *, max_contacts: int = 12) -> dict:
+def compact_context(conn, customer: dict, *, max_contacts: int = 12,repository=None) -> dict:
     """No raw private correspondence, prices, repeated CRM dump or imagined jobs."""
-    rows = [dict(x) for x in conn.execute(
-        """SELECT id,name,role,role_class,email,source,verify_result,
-                  email_mx,verified_at,verify_note,notes,is_do_not_send,email_type
-           FROM contacts WHERE customer_id=? ORDER BY id""",
-        (customer["id"],))]
+    from prospect_promotion_repository import PromotionRepository
+    repo=repository or PromotionRepository(conn,dialect="sqlite")
+    rows = [dict(x) for x in repo.rows("research_context_contacts",customer["id"])]
     def useful(row):
         return bool(row.get("name") or row.get("email"))
     usable = [r for r in rows if useful(r)]
@@ -83,7 +81,7 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12) -> dict:
     # behind a generic verified/sales gateway merely because the latter
     # has a display name. Verification/MX never sort business relevance.
     usable.sort(key=lambda r: (
-        0 if CONTACTS.original_material_route(conn,customer["id"],r) and CONTACTS.cold_referral_eligible(r) else 1,
+        0 if CONTACTS.original_material_route(conn,customer["id"],r,repository=repo) and CONTACTS.cold_referral_eligible(r) else 1,
         CONTACTS.priority(r)[0],
         0 if r.get("name") and r.get("email") else
         1 if r.get("name") else 2,
@@ -106,7 +104,7 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12) -> dict:
             "source": source, "mailbox_mx_checked": row.get("email_mx")==1,
             "mailbox_mx_status":row.get("email_mx"),
             "contact_purpose":CONTACTS.classification(row),
-            "original_card_route":CONTACTS.original_card_route(conn,customer["id"],row),
+            "original_card_route":CONTACTS.original_card_route(conn,customer["id"],row,repository=repo),
             "contact_purpose_is_not_current_role_proof":True,
             "source_verification": row.get("verify_result") or "unverified",
             "current_affiliation_verified": False,
@@ -125,12 +123,8 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12) -> dict:
     # Previously, a blocked professional source such as a 403 URL vanished
     # entirely between AI attempts. Reuse only the non-authorizing audit
     # breadcrumb, NEVER as verified current employment or a sendable email.
-    if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='crm_procurement_research'").fetchone():
-        row=conn.execute(
-            "SELECT queries_json FROM crm_procurement_research "
-            "WHERE customer_id=?",(customer["id"],)).fetchone()
+    if repo.row("post_link_table","crm_procurement_research"):
+        row=repo.row("research_audit",customer["id"])
         try:
             audits=json.loads(row["queries_json"] or "[]") if row else []
             for item in audits if isinstance(audits,list) else []:
@@ -159,17 +153,14 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12) -> dict:
         except (TypeError,ValueError,KeyError):
             pass
     import prospect_procurement_first_v3 as STAGE
-    prospect=STAGE.linked(conn,customer["id"]) if STAGE.enabled() else None
+    prospect=STAGE.linked(conn,customer["id"],repository=repo) if STAGE.enabled() else None
     prospect_hints=[]
     if prospect:
-        for raw in conn.execute("""SELECT source_url,source_title FROM prospect_evidence
-            WHERE candidate_id=? AND evidence_type='website_page' ORDER BY id LIMIT 20""",(prospect["id"],)):
+        for raw in repo.rows("research_source_urls",prospect["id"]):
             url=str(raw["source_url"] or "")
             if domain_match(url,customer.get("domain") or "") and url.startswith("https://") and url not in sources:
                 sources.append(url)
-        for raw in conn.execute("""SELECT name,job_title,department,email,source_url,source_text,verification_status
-            FROM prospect_contacts WHERE candidate_id=? AND verification_status<>'rejected'
-            ORDER BY confidence DESC,id LIMIT 12""",(prospect["id"],)):
+        for raw in repo.rows("research_contact_hints",prospect["id"]):
             r=dict(raw)
             if not domain_match(r.get("source_url"),customer.get("domain") or ""):continue
             if not r.get("name") and not r.get("email"):continue
@@ -181,7 +172,7 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12) -> dict:
                 "verification_status":r.get("verification_status"),"current_affiliation_verified":False})
     import shared_business_evidence as SHARED
     return {
-        "independent_business_evidence":SHARED.context(conn,customer) if SHARED.enabled() else None,
+        "independent_business_evidence":SHARED.context(conn,customer,repository=repo) if SHARED.enabled() else None,
         "prior_prospect_contact_hints":prospect_hints,
         "customer_id": customer["id"],
         "public_company": {
