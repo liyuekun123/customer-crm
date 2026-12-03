@@ -47,25 +47,44 @@ _OFFICIAL_GENERAL_SOURCE_PREFIXES = (
 )
 
 _PERMANENT_DIAGNOSTIC = re.compile(
-    r"\b5\d\d\b|\b5\.\d\.\d\b|"
-    r"user unknown|unknown user|no such user|mailbox unavailable|"
+    r"\b5\d\d\b|\b5\.\d+\.\d+\b|"
+    r"user unknown|unknown user|no such user|no such recipient|mailbox unavailable|"
     r"mailbox not found|recipient rejected|invalid recipient|"
-    r"does not exist|address rejected",
+    r"does not exist|doesn't exist|address rejected|unroute?able address|"
+    r"host or domain name not found|mailbox full|quota exceeded|out of storage space",
     re.I,
 )
 
+_ENHANCED_CODE_RE = re.compile(r"\b([45]\.\d+\.\d+)\b")
+
 _EXPLICIT_MISSING_MAILBOX = re.compile(
-    r"\b(?:no such user|unknown user|user unknown|unknown recipient|"
+    r"\b(?:no such user|no such recipient|unknown user|user unknown|unknown recipient|"
     r"recipient (?:does not exist|not found|unknown)|"
     r"mailbox (?:does not exist|not found)|"
     r"(?:email |mail )?account (?:does not exist|not found)|"
-    r"email account.{0,70}does not exist|"
+    r"user doesn't exist|email account.{0,70}does not exist|"
     r"no existe ese usuario|email address could not be found|"
-    r"invalid recipient|invalid mailbox)\b",re.I)
+    r"invalid recipient|invalid mailbox|bad recipient address syntax|"
+    r"undeliverable address)\b",re.I)
+
+_MAILBOX_FULL_FAILURE = re.compile(
+    r"\b(?:mailbox full|full mailbox|mailbox(?: for\s+user)? is full|"
+    r"quota exceeded|over quota|out of storage space|insufficient storage|"
+    r"quotaexceededexception|storage\s+quota)\b",
+    re.I,
+)
+
+_MX_OR_ROUTING_FAILURE = re.compile(
+    r"\b(?:host or domain name not found|domain (?:does not exist|not found)|"
+    r"no mx\b|mx (?:record )?not found|unroute?able address|unable to route|"
+    r"hop count exceeded|mail loop|routing loop|"
+    r"sendernotauthenticatedforgroup|tenantattribution)\b",
+    re.I,
+)
+
 _NON_ADDRESS_FAILURE = re.compile(
     r"\b(?:access denied|policy|spam|blocked|blacklist|blocklist|"
-    r"mail loop|hop count exceeded|relay denied|rate limit|quota|"
-    r"full mailbox|mailbox full|temporary|routing loop)\b",re.I)
+    r"relay denied|rate limit|temporary)\b",re.I)
 
 
 _EXCHANGE_RECIPIENT_REJECTED_541 = re.compile(
@@ -75,29 +94,80 @@ _EXCHANGE_RECIPIENT_REJECTED_541 = re.compile(
 )
 
 
-def proven_missing_mailbox(item:dict[str,Any]) -> bool:
-    """Only explicit nonexistent/permanently-rejected recipient evidence authorizes DNC.
+def _enhanced_codes(item: dict[str, Any]) -> tuple[str, set[str]]:
+    raw_status = str(item.get("status_code") or "").strip()
+    raw_diag = str(item.get("diagnostic") or "").strip()
+    status_matches = _ENHANCED_CODE_RE.findall(raw_status)
+    diag_matches = _ENHANCED_CODE_RE.findall(raw_diag)
+    primary = status_matches[0] if status_matches else (diag_matches[0] if diag_matches else raw_status)
+    return primary, set(status_matches) | set(diag_matches)
 
-    A final 5.x delivery failure can be a routing, policy or server issue;
-    MX success likewise never proves a specific mailbox exists.
-    Microsoft 365 / Exchange Online 550 5.4.1 Recipient address rejected: Access denied
-    is Directory-Based Edge Blocking (nonexistent tenant recipient or permanent external
-    recipient refusal) and must never be retried.
-    """
-    action=str(item.get('action') or '').lower().strip()
-    code=str(item.get('status_code') or '').strip()
-    diagnostic=str(item.get('diagnostic') or '')
-    if action not in ('','failed') or code.startswith('4.'):
+
+def is_mailbox_full_bounce(item: dict[str, Any]) -> bool:
+    """Detect recipient mailbox-full / over-quota DSNs (4.2.2, 5.2.2, quota exceeded)."""
+    action = str(item.get("action") or "").lower().strip()
+    if action not in ("", "failed"):
         return False
     if _sender_reputation_rejection(item):
         return False
-    if (code == '5.4.1' and 'recipient address rejected' in diagnostic.lower()) or _EXCHANGE_RECIPIENT_REJECTED_541.search(diagnostic):
+    _, codes = _enhanced_codes(item)
+    if codes & {"4.2.2", "5.2.2"}:
+        return True
+    combined = f"{item.get('status_code') or ''} {item.get('diagnostic') or ''}"
+    return bool(_MAILBOX_FULL_FAILURE.search(combined))
+
+
+def is_mx_or_routing_bounce(item: dict[str, Any]) -> bool:
+    """Detect MX unreachable, bad domain, unrouteable address, or permanent routing/group blocks."""
+    action = str(item.get("action") or "").lower().strip()
+    if action not in ("", "failed"):
+        return False
+    if _sender_reputation_rejection(item):
+        return False
+    primary, codes = _enhanced_codes(item)
+    if primary.startswith("4."):
+        return False
+    if codes & {"5.1.2", "5.4.4", "5.4.6", "5.4.14", "5.7.64", "5.7.133"}:
+        return True
+    combined = f"{item.get('status_code') or ''} {item.get('diagnostic') or ''}"
+    return bool(_MX_OR_ROUTING_FAILURE.search(combined))
+
+
+def proven_missing_mailbox(item:dict[str,Any]) -> bool:
+    """Return True when DSN proves this recipient address must be marked do-not-send.
+
+    Covers:
+    - Nonexistent mailbox / bad recipient syntax (5.1.1, 5.1.3, 5.1.6, 5.1.10,
+      M365 550 5.4.1 Recipient address rejected: Access denied, explicit user/recipient unknown)
+    - MX unreachable / domain not found / unrouteable / permanent routing or tenant/group blocks
+      (5.1.2, 5.4.4, 5.4.6, 5.4.14, 5.7.64, 5.7.133, Unrouteable address, Host not found)
+    - Mailbox full / quota exceeded (4.2.2, 5.2.2, out of storage space, QuotaExceededException)
+
+    Sender-reputation blocklist rejections (e.g. Spamhaus DBL) and ordinary 4xx transient
+    server errors NEVER mark the recipient as do-not-send.
+    """
+    action=str(item.get('action') or '').lower().strip()
+    diagnostic=str(item.get('diagnostic') or '')
+    status_raw=str(item.get('status_code') or '').strip()
+    combined=f"{status_raw} {diagnostic}"
+    if action not in ('','failed'):
+        return False
+    if _sender_reputation_rejection(item):
+        return False
+    if is_mailbox_full_bounce(item):
+        return True
+    primary, codes = _enhanced_codes(item)
+    if primary.startswith('4.'):
+        return False
+    if ('5.4.1' in codes and 'recipient address rejected' in combined.lower()) or _EXCHANGE_RECIPIENT_REJECTED_541.search(combined):
+        return True
+    if codes & {'5.1.1','5.1.3','5.1.6','5.1.10'}:
+        return True
+    if is_mx_or_routing_bounce(item):
         return True
     if _NON_ADDRESS_FAILURE.search(diagnostic):
         return False
-    if code in ('5.1.1','5.1.10'):
-        return True
-    if _EXPLICIT_MISSING_MAILBOX.search(diagnostic):
+    if _EXPLICIT_MISSING_MAILBOX.search(combined):
         return True
     return False
 
@@ -134,21 +204,31 @@ def has_blocking_bounce(conn, email: str) -> dict[str, Any] | None:
 def classify_permanent_bounce(item: dict[str, Any]) -> dict[str, Any]:
     """CRM-side defense-in-depth for permanent DSN evidence.
 
-    Email MCP already filters for permanent DSNs. CRM repeats the decision so a
-    future parser regression can never turn a 4.x temporary failure into
-    do-not-send state.
+    Email MCP forwards both permanent and temporary DSNs. Mailbox-full / over-quota
+    DSNs (4.2.2 / 5.2.2 / quota exceeded) and 5xx recipient/MX/routing failures
+    are classified as permanent DNC-eligible bounces; other 4xx transient errors
+    remain temporary.
     """
     action = str(item.get("action") or "").strip().lower()
     status = str(item.get("status_code") or "").strip()
     diagnostic = str(item.get("diagnostic") or "").strip()
+    primary, codes = _enhanced_codes(item)
     mailbox_invalid = proven_missing_mailbox(item)
 
-    if status.startswith("4.") or status=="5.2.2":
+    if is_mailbox_full_bounce(item):
+        return {
+            "permanent": True,
+            "recipient_invalid": True,
+            "classification": "permanent",
+            "reason": "mailbox_full_dnc",
+            "rule_version": PERMANENCE_RULE_VERSION,
+        }
+    if status.startswith("4.") or primary.startswith("4."):
         return {
             "permanent": False,
-            "recipient_invalid":False,
+            "recipient_invalid": False,
             "classification": "temporary",
-            "reason": "mailbox_capacity_5_2_2" if status=="5.2.2" else "enhanced_status_4xx",
+            "reason": "enhanced_status_4xx",
             "rule_version": PERMANENCE_RULE_VERSION,
         }
     # The upstream mail server may supply only an SMTP 421/450/451/452 line.
@@ -156,30 +236,30 @@ def classify_permanent_bounce(item: dict[str, Any]) -> dict[str, Any]:
     if not status and re.search(r"\b4(?:[0-9]{2}|\.[0-9]+\.[0-9]+)\b",diagnostic):
         return {
             "permanent": False,
-            "recipient_invalid":False,
+            "recipient_invalid": False,
             "classification": "temporary",
             "reason": "smtp_transient_diagnostic",
             "rule_version": PERMANENCE_RULE_VERSION,
         }
-    if status.startswith("5.") and action in {"", "failed"}:
+    if (status.startswith("5.") or primary.startswith("5.") or any(c.startswith("5.") for c in codes)) and action in {"", "failed"}:
         return {
             "permanent": True,
-            "recipient_invalid":mailbox_invalid,
+            "recipient_invalid": mailbox_invalid,
             "classification": "permanent",
             "reason": "enhanced_status_5xx",
             "rule_version": PERMANENCE_RULE_VERSION,
         }
-    if action == "failed" and _PERMANENT_DIAGNOSTIC.search(diagnostic):
+    if action == "failed" and _PERMANENT_DIAGNOSTIC.search(f"{status} {diagnostic}"):
         return {
             "permanent": True,
-            "recipient_invalid":mailbox_invalid,
+            "recipient_invalid": mailbox_invalid,
             "classification": "permanent",
             "reason": "permanent_diagnostic",
             "rule_version": PERMANENCE_RULE_VERSION,
         }
     return {
         "permanent": False,
-        "recipient_invalid":False,
+        "recipient_invalid": False,
         "classification": "unconfirmed",
         "reason": "insufficient_permanent_dsn_evidence",
         "rule_version": PERMANENCE_RULE_VERSION,
@@ -188,7 +268,13 @@ def classify_permanent_bounce(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _email(value: Any) -> str:
-    return str(value or "").strip().lower()
+    addr = str(value or "").strip().lower()
+    if "@" in addr:
+        local, domain = addr.rsplit("@", 1)
+        if len(local) >= 2 and local.startswith('"') and local.endswith('"'):
+            local = local[1:-1]
+        addr = f"{local}@{domain}"
+    return addr
 
 
 def _mid(value: Any) -> str:
@@ -557,7 +643,7 @@ def select_accepted_whatsapp_candidate(
 
 def _recipients(row: dict[str, Any]) -> set[str]:
     return {
-        addr.strip().lower()
+        _email(addr)
         for _, addr in getaddresses([str(row.get("to_addr") or ""), str(row.get("cc") or "")])
         if addr and addr.strip()
     }
@@ -1851,7 +1937,11 @@ def ingest_bounce(conn, item: dict[str, Any]) -> dict[str, Any]:
         notice_body=(
             "系统已记录发件域名信誉拒收；不将收件人判为无效，不自动切换联系人。"
             if sender_reputation else
-            "已证实该收件邮箱不存在；此地址禁发，其他联系人不受影响。"
+            "收件邮箱空间已满（quota/mailbox full）；此地址已标记禁发，其他联系人不受影响。"
+            if is_mailbox_full_bounce(item) else
+            "收件域名 MX 不可达或永久路由/投递阻断；此地址已标记禁发，其他联系人不受影响。"
+            if is_mx_or_routing_bounce(item) else
+            "已证实该收件邮箱不存在或地址非法；此地址禁发，其他联系人不受影响。"
             if mailbox_invalid else
             "DSN 没有证实收件邮箱不存在；仅暂停该地址自动使用，保留历史记录，"
             "需核查服务器路由/策略与邮箱身份；不自动切换或发送。"
