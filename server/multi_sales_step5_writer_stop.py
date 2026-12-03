@@ -89,9 +89,10 @@ def _legacy_drained(runtime_root:Path,*,allow_active_leases:bool=False,
                 if conn.execute("SELECT count(*) FROM outbox WHERE status IN "
                     "('pending','scheduled','sending','delivery_unknown')").fetchone()[0]:
                     return False
+        import database_access as DB_ACCESS
+        import time as _time
         crm=base/'server/data/lanjing_crm.db'
-        with closing(sqlite3.connect(crm.resolve().as_uri()+'?mode=ro',
-                                     uri=True,timeout=5)) as conn:
+        with closing(DB_ACCESS.open_readonly(crm.resolve(),timeout=5)) as conn:
             conn.execute('PRAGMA query_only=ON')
             # Initial STOP proof issuance remains STRICT: no unbound approved
             # mail is allowed. After that signed cutover, an accidentally
@@ -119,7 +120,7 @@ def _legacy_drained(runtime_root:Path,*,allow_active_leases:bool=False,
                 return False
             if not allow_active_leases and conn.execute("""SELECT count(*) FROM email_account_sync_leases
                 WHERE lease_token IS NOT NULL
-                  AND lease_expires_at>strftime('%s','now')""").fetchone()[0]:
+                  AND lease_expires_at>?""",(int(_time.time()),)).fetchone()[0]:
                 return False
             # Preserve STRICT pre-cutover STOP: historical 4192 unknown
             # deliveries with an outstanding approval must freeze cutover.
@@ -169,7 +170,7 @@ def _legacy_drained(runtime_root:Path,*,allow_active_leases:bool=False,
                   (email_id,post_cutover_approved_since,post_cutover_approved_since)).fetchone()
                 if not allowed:return False
         return True
-    except (OSError,sqlite3.Error):
+    except (OSError,sqlite3.Error,DB_ACCESS.DBError):
         return False
 
 

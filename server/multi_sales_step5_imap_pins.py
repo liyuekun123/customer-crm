@@ -26,8 +26,8 @@ class Stage5PinDenied(ValueError):pass
 
 
 def expected(database:Path):
-    with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',
-                                  uri=True,timeout=5)) as conn:
+    import database_access as DB_ACCESS
+    with closing(DB_ACCESS.open_readonly(Path(database).resolve(),timeout=5,rows=True)) as conn:
         conn.row_factory=sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
         rows=conn.execute('''SELECT a.id,a.address_normalized,b.user_id
@@ -66,6 +66,11 @@ def verify(database:Path,runtime:Path):
         return True
     except (ValueError,OSError,sqlite3.Error,ATTEST.AttestationError):
         return False
+    except Exception as exc:
+        import database_access as DB_ACCESS
+        if isinstance(exc, DB_ACCESS.DBError):
+            return False
+        raise
 
 
 def install(database:Path,runtime:Path,*,backup_decision:str,

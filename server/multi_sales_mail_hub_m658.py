@@ -158,11 +158,12 @@ def inspect(conn:sqlite3.Connection,actor:str,account_id:str,
 
 def inspect_readonly(database:Path,actor:str,account_id:str,
                      *,iris_source_running:bool=False)->dict:
+    import database_access as DB_ACCESS
     try:
         with closing(SQLITE.read_only(Path(database).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             return inspect(conn,actor,account_id,
                            iris_source_running=iris_source_running)
-    except (sqlite3.Error,OSError) as exc:
+    except (sqlite3.Error,DB_ACCESS.DBError,OSError) as exc:
         raise MailHubRegistryError("Mailbox registry unavailable") from exc

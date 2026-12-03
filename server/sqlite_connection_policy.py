@@ -30,6 +30,32 @@ def is_report_read_only():
     return _report_readonly.get()
 
 
+def _should_route_to_postgres(path) -> bool:
+    from database_engine_config import selected_engine
+    if selected_engine() != "postgresql":
+        return False
+    from legacy_archive_guard import is_frozen
+    resolved = os.path.realpath(os.fspath(path))
+    if is_frozen(resolved):
+        return False
+    name = os.path.basename(resolved).lower()
+    if name in {
+        "isolated_outbox.sqlite3",
+        "control.sqlite3",
+        "lanjing_outbox.db",
+        "iris_email_outbox.db",
+        "outbox.db",
+        "luoke_crm.db",
+    }:
+        return False
+    from db import LANJING_PRODUCTION_DB_PATH
+    configured = os.environ.get("CRM_DB")
+    targets = {LANJING_PRODUCTION_DB_PATH}
+    if configured:
+        targets.add(os.path.realpath(configured))
+    return resolved in targets
+
+
 def open_connection(path, *, mode, timeout, rows=False, foreign_keys=False,
                     isolation_level=""):
     if is_report_read_only():
@@ -38,6 +64,9 @@ def open_connection(path, *, mode, timeout, rows=False, foreign_keys=False,
         raise ValueError("Explicit SQLite mode required")
     if not 0 <= timeout <= 60:
         raise ValueError("SQLite timeout out of range")
+    if _should_route_to_postgres(path):
+        from database_runtime_factory import open_pg_connection
+        return open_pg_connection(read_only=(mode == "ro"))
     if mode != "ro":
         from db import _assert_safe_db_path
         from legacy_archive_guard import is_frozen

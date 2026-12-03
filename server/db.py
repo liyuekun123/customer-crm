@@ -51,7 +51,28 @@ def get_conn(db_path: str | None = None):
         if db_path is not None:
             raise RuntimeError("Explicit SQLite path cannot be passed when CRM_DB_ENGINE=postgresql")
         from database_runtime_factory import open_pg_connection
-        return open_pg_connection()
+        conn = open_pg_connection()
+        if not _running_test_process():
+            import luoke_business_context as _brand
+            if _brand.PUBLIC_BRAND == "lanjing":
+                try:
+                    _sig = conn.execute(
+                        "SELECT signature_text,signature_html FROM email_signature_settings "
+                        "WHERE company_id='LANJING'"
+                    ).fetchone()
+                    if conn.in_transaction:
+                        conn.rollback()
+                except DB_ACCESS.DBError as exc:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    if "does not exist" not in str(exc).lower() and "no such table" not in str(exc).lower():
+                        conn.close()
+                        raise
+                else:
+                    if _sig:
+                        _brand.EMAIL_SIGNATURE_TEXT = _sig["signature_text"]
+                        _brand.EMAIL_SIGNATURE_HTML = _sig["signature_html"]
+        return conn
     from database_engine_config import require_legacy_sqlite
     require_legacy_sqlite()
     path = db_path or DB_PATH

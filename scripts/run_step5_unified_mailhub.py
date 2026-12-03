@@ -52,9 +52,9 @@ def main():
                 or not STOP.post_cutover_drained(runtime,allow_active_leases=True)
                 or not PINS.verify(ROOT/'server/data/lanjing_crm.db',runtime)):
             raise SystemExit('4193 startup denied: frozen cutover/legacy STOP/pins not verified')
-        import sqlite3
-        with closing(sqlite3.connect((ROOT/'server/data/lanjing_crm.db').as_uri()+'?mode=ro',
-                                     uri=True,timeout=6)) as conn:
+        import database_access as DB_ACCESS
+        with closing(DB_ACCESS.open_readonly(
+                (ROOT/'server/data/lanjing_crm.db').resolve(),timeout=6)) as conn:
             conn.execute('PRAGMA query_only=ON')
             owners=conn.execute('''SELECT b.user_id,a.id,a.address_normalized
               FROM channel_accounts a JOIN user_channel_bindings b

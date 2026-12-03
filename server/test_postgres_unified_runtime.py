@@ -204,6 +204,30 @@ class DualEnginePostgresIntegrationTests(unittest.TestCase):
                                 cid2 = db.IdGen(conn2, "customers", "CUS").next()
                                 self.assertEqual(cid2, "CUS-0002")
 
+                        # Verify SQLITE.read_only routes active CRM_DB to PG while keeping
+                        # local mail queue files (isolated_outbox.sqlite3) on SQLite.
+                        import sqlite3 as _sqlite3
+                        import sqlite_connection_policy as SQLITE
+                        fake_crm = root / "active_crm.db"
+                        fake_queue = root / "isolated_outbox.sqlite3"
+                        with _sqlite3.connect(fake_queue) as qcon:
+                            qcon.execute("CREATE TABLE q(x INT)")
+                            qcon.execute("INSERT INTO q VALUES (7)")
+                            qcon.commit()
+                        with patch.dict(os.environ, {"CRM_DB": str(fake_crm)}):
+                            pg_ro = SQLITE.read_only(fake_crm, timeout=5)
+                            try:
+                                self.assertEqual(DB_ACCESS.db_dialect(pg_ro), "postgresql")
+                                self.assertEqual(pg_ro.execute("SELECT count(*) FROM customers").fetchone()[0], 1)
+                            finally:
+                                pg_ro.close()
+                            q_ro = SQLITE.read_only(fake_queue, timeout=5)
+                            try:
+                                self.assertEqual(DB_ACCESS.db_dialect(q_ro), "sqlite")
+                                self.assertEqual(q_ro.execute("SELECT x FROM q").fetchone()[0], 7)
+                            finally:
+                                q_ro.close()
+
                         # crm_app cannot alter display_id_counters directly or truncate tables.
                         import psycopg
                         with self.assertRaises(psycopg.errors.InsufficientPrivilege):
@@ -249,3 +273,31 @@ class DualEnginePostgresIntegrationTests(unittest.TestCase):
                         ro_conn.close()
                 finally:
                     close_pg_pools()
+
+    def test_pg_env_file_loader_enforces_0600_and_precedence(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "pg.env"
+            env_file.write_text(
+                "export CRM_PG_HOST='127.0.0.1'\n"
+                "export CRM_PG_PORT='5432'\n"
+                "export CRM_PG_DATABASE='test_db'\n"
+                "export CRM_PG_USER='crm_app'\n"
+                "export CRM_PG_SCHEMA='p3_env_test'\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o644)
+            with patch.dict(os.environ, {"CRM_PG_ENV_FILE": str(env_file)}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "0600"):
+                    postgres_config(require=True)
+            os.chmod(env_file, 0o600)
+            with patch.dict(
+                os.environ,
+                {"CRM_PG_ENV_FILE": str(env_file), "CRM_PG_SCHEMA": "p3_override"},
+                clear=True,
+            ):
+                cfg = postgres_config(require=True)
+                self.assertEqual(cfg["host"], "127.0.0.1")
+                self.assertEqual(cfg["database"], "test_db")
+                self.assertEqual(cfg["user"], "crm_app")
+                self.assertEqual(cfg["schema"], "p3_override")
