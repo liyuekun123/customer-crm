@@ -275,3 +275,23 @@ test("cron heartbeat distinguishes a healthy empty ledger from a stopped schedul
   assert.equal(status.health.state,"critical");
   assert.equal(status.health.outstanding,0);
 });
+
+test("self-ignore cookie suppresses operator opens and clicks while serving pixel and redirect",async()=>{
+  const e=env(),openTok="S".repeat(42),clickTok="T".repeat(42);
+  e.records.set(openTok,JSON.stringify({kind:"open",destination:null,collect_until:Math.floor(Date.now()/1000)+3600,collect:true}));
+  e.records.set(clickTok,JSON.stringify({kind:"click",destination:"https://lanjingchemical.com/products/ao-1010",collect_until:Math.floor(Date.now()/1000)+3600,collect:true}));
+  const enable=await worker.fetch(new Request("https://track.lanjingchemical.com/self-ignore?action=on"),e,context());
+  assert.equal(enable.status,200);
+  const setCookie=enable.headers.get("set-cookie")||"";
+  assert.match(setCookie,/lj_self_ignore=1.*SameSite=None/i);
+  const pixel=await worker.fetch(new Request("https://track.lanjingchemical.com/o/"+openTok,{headers:{cookie:"lj_self_ignore=1"}}),e,context());
+  assert.equal(pixel.status,200);
+  assert.equal(pixel.headers.get("content-type"),"image/gif");
+  const click=await worker.fetch(new Request("https://track.lanjingchemical.com/c/"+clickTok,{headers:{cookie:"lj_self_ignore=1"}}),e,context());
+  assert.equal(click.status,302);
+  assert.equal(click.headers.get("location"),"https://lanjingchemical.com/products/ao-1010");
+  assert.equal(e.events.length,0);
+  const normal=await worker.fetch(new Request("https://track.lanjingchemical.com/o/"+openTok),e,context());
+  assert.equal(normal.status,200);
+  assert.equal(e.events.length,1);
+});

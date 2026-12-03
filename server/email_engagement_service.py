@@ -899,6 +899,35 @@ def revoke(conn: sqlite3.Connection, email_id: str) -> None:
                  "WHERE email_id=?", (now, email_id))
 
 
+def revoke_for_bounce(conn: sqlite3.Connection, email_id: str) -> bool:
+    """Best-effort revoke of tracking tokens when an email permanently bounces.
+
+    Always revokes local CRM manifest/tokens even if the edge worker is
+    temporarily unreachable, and never interrupts bounce ingestion.
+    """
+    if not email_id or not schema_ready(conn):
+        return False
+    try:
+        revoke(conn, email_id)
+        return True
+    except Exception:
+        try:
+            now = utc_now()
+            conn.execute(
+                "UPDATE email_engagement_manifests SET enabled=0, revoked_at_utc=? "
+                "WHERE email_id=? AND revoked_at_utc IS NULL",
+                (now, email_id),
+            )
+            conn.execute(
+                "UPDATE email_engagement_tokens SET revoked_at_utc=? "
+                "WHERE email_id=? AND revoked_at_utc IS NULL",
+                (now, email_id),
+            )
+            return True
+        except Exception:
+            return False
+
+
 def observe(conn: sqlite3.Connection, *, event_id: str, token: str | None = None,
             token_hash: str | None = None, kind: str, observed_at_utc: str, method="GET",
             bot_suspected=False) -> dict:
@@ -941,6 +970,16 @@ def observe(conn: sqlite3.Connection, *, event_id: str, token: str | None = None
     ).fetchone()
     if not link or link[7] or link[8] != 1:
         raise EngagementError("Unknown or revoked token")
+    try:
+        ds_row = conn.execute(
+            "SELECT delivery_status FROM email_outbox WHERE id=?", (link[0],)
+        ).fetchone()
+        if ds_row and str(ds_row[0] or "").strip().lower() == "bounced":
+            raise EngagementError("Bounced email cannot record recipient engagement")
+    except EngagementError:
+        raise
+    except Exception:
+        pass
     if not tracking_switches(conn, link[2])["effective_enabled"]:
         raise EngagementError("Tracking disabled by global or customer switch")
     if effective_mode(conn) == "owner_test" and not (

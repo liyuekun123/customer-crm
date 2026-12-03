@@ -75,6 +75,29 @@ function constantTimeHex(a,b) {
   for(let i=0;i<a.length;i++)x|=a.charCodeAt(i)^b.charCodeAt(i);
   return x===0;
 }
+const SELF_IGNORE_COOKIE = "lj_self_ignore";
+function hasSelfIgnoreCookie(req) {
+  const raw = req.headers.get("cookie") || "";
+  return /(?:^|;\s*)lj_self_ignore=1(?:;|$)/.test(raw);
+}
+function selfIgnorePage(req, url) {
+  if (req.method !== "GET") return new Response("Method not allowed", {status: 405});
+  const action = (url.searchParams.get("action") || "").trim().toLowerCase();
+  const h = new Headers(headers("text/html; charset=utf-8"));
+  let active = hasSelfIgnoreCookie(req);
+  if (action === "on") {
+    h.append("set-cookie", `${SELF_IGNORE_COOKIE}=1; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=None`);
+    active = true;
+  } else if (action === "off") {
+    h.append("set-cookie", `${SELF_IGNORE_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`);
+    active = false;
+  }
+  const statusText = active
+    ? "已开启本机忽略：此浏览器打开邮件（含发件箱/退信/转发）均不计入客户打开或点击。"
+    : "未开启本机忽略：此浏览器加载追踪图片会按普通请求记录。";
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lanjing 邮件追踪本机排除</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:48px auto;padding:0 20px;color:#1f2937;line-height:1.6}h2{margin:0 0 12px}.box{border:1px solid #d1d5db;border-radius:10px;padding:20px;background:#f9fafb}.ok{color:#065f46;font-weight:600}.off{color:#92400e;font-weight:600}.btn{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600;color:#fff;background:#111827}.btn.off{background:#dc2626}</style></head><body><div class="box"><h2>邮件追踪本机忽略设置</h2><p class="${active ? "ok" : "off"}">${statusText}</p><p>${active ? '<a class="btn off" href="/self-ignore?action=off">关闭本机忽略</a>' : '<a class="btn" href="/self-ignore?action=on">开启本机忽略</a>'}</p></div></body></html>`;
+  return new Response(html, {status: 200, headers: h});
+}
 function isBot(req) {
   const ua=(req.headers.get("user-agent")||"").toLowerCase();
   return req.method==="HEAD"||/scanner|proofpoint|mimecast|barracuda|safelinks|bot\b|crawler|curl\//.test(ua)||
@@ -159,7 +182,8 @@ async function publicRequest(req,env,ctx,path) {
   if(kind==="click"&&!validDestination(route.destination))
     return new Response("Unsafe destination",{status:404});
   // A persistence error cannot change the approved redirect destination.
-  if(route.collect&&Date.now()/1000<route.collect_until&&
+  // Requests carrying the operator's self-ignore cookie never record an open/click.
+  if(!hasSelfIgnoreCookie(req)&&route.collect&&Date.now()/1000<route.collect_until&&
      (env.EVENT_QUEUE||env.ENGAGEMENT_LEDGER)) {
     const event={event_id:crypto.randomUUID().replaceAll("-",""),
       token_hash:await tokenHash(token),kind,occurred_at_utc:new Date().toISOString(),
@@ -331,6 +355,7 @@ export default {
     if(u.pathname==="/admin/routes"&&request.method==="POST")return register(request,env);
     if(u.pathname==="/admin/revoke"&&request.method==="POST")return unregister(request,env);
     if(u.pathname==="/admin/sync-status"&&request.method==="GET")return syncStatus(request,env);
+    if(u.pathname==="/self-ignore")return selfIgnorePage(request,u);
     return publicRequest(request,env,ctx,u.pathname);
   },
   async queue(batch,env){await flushQueue(batch,env);},

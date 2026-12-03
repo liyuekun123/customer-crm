@@ -1919,6 +1919,12 @@ def ingest_bounce(conn, item: dict[str, Any]) -> dict[str, Any]:
                 delivery_status = _update_outbox(
                     conn, enriched, recipient, reason=reason, when=when,
                 )
+                if delivery_status == "bounced":
+                    try:
+                        import email_engagement_service as _EES
+                        _EES.revoke_for_bounce(conn, enriched["id"])
+                    except Exception:
+                        pass
 
     bid = _bounce_id(folder, uidvalidity, uid, recipient)
     conn.execute(
