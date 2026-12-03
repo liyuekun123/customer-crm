@@ -312,16 +312,18 @@ def _eligible(conn,*,as_of=None):
 
 
 def _queries(candidate,gap):
+    from lanjing_procurement_contact_research_service import _english_country
     name=str(candidate["company_name"] or "").strip()
-    country=str(candidate["country"] or "").strip()
+    country=_english_country(candidate["country"])
+    head=f'"{name}" {country}' if country else f'"{name}"'
     if gap=="legal_identity_country":
-        return [f'"{name}" {country} registered company legal entity registry',
-                f'"{name}" {country} plastic masterbatch manufacturer address exhibition']
+        return [f'{head} registered company legal entity registry',
+                f'{head} plastic masterbatch manufacturer address exhibition']
     if gap=="official_contact_source":
-        return [f'"{name}" {country} association exhibitor member company contact',
-                f'"{name}" {country} plastic masterbatch exhibition directory']
-    return [f'"{name}" {country} polymer masterbatch raw material industry application',
-            f'"{name}" {country} actual buyer importer bill of lading additive products']
+        return [f'{head} association exhibitor member company contact',
+                f'{head} plastic masterbatch exhibition directory']
+    return [f'{head} polymer masterbatch raw material industry application',
+            f'{head} actual buyer importer bill of lading additive products']
 
 
 def _accept(candidate,result):

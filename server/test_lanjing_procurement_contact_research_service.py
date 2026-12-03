@@ -132,6 +132,22 @@ class ProcurementEvidenceTests(unittest.TestCase):
         self.assertTrue(all('"Korea ABC"' in query for _,query in terms))
         self.assertFalse(any(" ., ." in query for _,query in terms))
         self.assertFalse(any("Korea ABC ., ." in query for _,query in terms))
+        by_cat=dict(terms)
+        self.assertIn("South Korea",by_cat["purchase_roles"])
+        self.assertNotIn("韩国",by_cat["purchase_roles"])
+
+    def test_chinese_country_names_mapped_to_english_in_procurement_queries(self):
+        india=dict(P.queries({"name":"BabanPlastic","country":"印度"}))
+        self.assertIn("India",india["purchase_roles"])
+        self.assertIn("PLEXCONCIL",india["association_roster"])
+        self.assertNotIn("印度",india["purchase_roles"])
+        ph=dict(P.queries({"name":"First In Colours","country":"菲律宾"}))
+        self.assertIn("Philippines",ph["purchase_roles"])
+        self.assertIn("PPIA",ph["association_roster"])
+        self.assertNotIn("菲律宾",ph["purchase_roles"])
+        unknown=dict(P.queries({"name":"Example Plastics","country":"待确认"}))
+        self.assertNotIn("待确认",unknown["purchase_roles"])
+        self.assertNotIn("  ",unknown["purchase_roles"])
 
     def test_malformed_offtopic_audit_gets_one_priority_research_retry(self):
         # A flawed prior search left a phone-only company idle for 30 days.

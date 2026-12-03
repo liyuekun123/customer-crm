@@ -403,11 +403,61 @@ def _independently_supported_ai_person(original, customer, url, proposed):
     return None
 
 
+_COUNTRY_EN={
+    "中国":"China","中国台湾":"Taiwan","台湾":"Taiwan","乌克兰":"Ukraine",
+    "伊朗":"Iran","俄罗斯":"Russia","保加利亚":"Bulgaria","克罗地亚":"Croatia",
+    "几内亚":"Guinea","加拿大":"Canada","南非":"South Africa","印度":"India",
+    "印尼":"Indonesia","印度尼西亚":"Indonesia","厄瓜多尔":"Ecuador",
+    "哥伦比亚":"Colombia","土耳其":"Turkey","埃及":"Egypt","塞尔维亚":"Serbia",
+    "墨西哥":"Mexico","委内瑞拉":"Venezuela","孟加拉":"Bangladesh",
+    "孟加拉国":"Bangladesh","尼日利亚":"Nigeria","巴勒斯坦":"Palestine",
+    "巴基斯坦":"Pakistan","巴拉圭":"Paraguay","巴西":"Brazil","希腊":"Greece",
+    "德国":"Germany","意大利":"Italy","捷克":"Czech Republic","摩洛哥":"Morocco",
+    "斯里兰卡":"Sri Lanka","新加坡":"Singapore","新西兰":"New Zealand",
+    "日本":"Japan","智利":"Chile","比利时":"Belgium","沙特":"Saudi Arabia",
+    "沙特阿拉伯":"Saudi Arabia","法国":"France","波兰":"Poland",
+    "波兰/德国":"Poland Germany","泰国":"Thailand","澳大利亚":"Australia",
+    "瑞典":"Sweden","瑞典/全球集团":"Sweden","瑞士":"Switzerland",
+    "科威特":"Kuwait","秘鲁":"Peru","约旦":"Jordan","罗马尼亚":"Romania",
+    "美国":"United States","肯尼亚":"Kenya","芬兰":"Finland",
+    "英国":"United Kingdom","荷兰":"Netherlands","菲律宾":"Philippines",
+    "葡萄牙":"Portugal","西班牙":"Spain","越南":"Vietnam","阿根廷":"Argentina",
+    "阿联酋":"UAE","韩国":"South Korea","马来西亚":"Malaysia","黎巴嫩":"Lebanon",
+    "待确认":"","未知":"","unknown":"","n/a":"",
+    "algérie":"Algeria","brasil":"Brazil","perú":"Peru","беларусь":"Belarus",
+    "the netherlands":"Netherlands",
+}
+
+_COUNTRY_PLASTICS_ORG={
+    "india":"PLEXCONCIL",
+    "malaysia":"MPMA",
+    "vietnam":"VPA",
+    "philippines":"PPIA",
+    "turkey":"PAGEV",
+    "united kingdom":"BPF",
+}
+
+
+def _english_country(raw):
+    text=" ".join(str(raw or "").strip().split())[:35]
+    if not text:
+        return ""
+    mapped=_COUNTRY_EN.get(text)
+    if mapped is not None:
+        return mapped
+    mapped=_COUNTRY_EN.get(text.lower())
+    if mapped is not None:
+        return mapped
+    # Never mix untranslated CJK characters into English search queries.
+    if re.search(r"[\u4e00-\u9fff]",text):
+        return ""
+    return text
+
+
 def queries(customer):
     name=" ".join(str(customer.get("name") or "").split())[:95]
-    country=str(customer.get("country") or "").strip()[:35]
-    country_org=("PLEXCONCIL" if country.lower() in {"india","印度"}
-                 else "plastics industry association")
+    country_en=_english_country(customer.get("country"))
+    country_org=_COUNTRY_PLASTICS_ORG.get(country_en.lower(),"plastics industry association")
     # Removing "Co., Ltd." leaves orphan punctuation otherwise (e.g.
     # Korea PTG ., .), poisoning exact-phrase queries. Preserve meaningful
     # words and Hangul; strip punctuation from the DISCOVERY term only.
@@ -418,12 +468,13 @@ def queries(customer):
         if len(x)>=6))[:2]
     company=("("+" OR ".join(f'"{x}"' for x in variants)+")"
              if variants else f'"{name}"')
+    company_geo=f"{company} {country_en}" if country_en else company
     return [
-        ("purchase_roles",f'{company} {country} procurement purchasing head buyer email'),
+        ("purchase_roles",f'{company_geo} procurement purchasing head buyer email'),
         ("association_roster",f'{company} {country_org} association directory purchase email'),
         ("import_export",f'{company} customs import exporter importer purchase contact'),
         ("exhibitor_catalogue",f'{company} plastics expo exhibitor catalogue contact buyer'),
-        ("professional_profiles",f'{company} {country} purchasing sourcing manager LinkedIn'),
+        ("professional_profiles",f'{company_geo} purchasing sourcing manager LinkedIn'),
         ("purchase_department",f'{company} purchase@ procurement@ purchasing sourcing email'),
     ]
 
