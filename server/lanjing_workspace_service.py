@@ -22,7 +22,31 @@ class WorkspaceError(ValueError):
     pass
 
 
+class _ClosingPGConn:
+    """Wrap PGCompatConnection so `with _open() as conn:` commits and returns it to pool."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self._conn
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._conn.__exit__(exc_type, exc, tb)
+        finally:
+            self._conn.close()
+
+
 def _open(*, writable=False, dbfile=None):
+    from database_engine_config import selected_engine
+    if selected_engine() == "postgresql" and dbfile is None:
+        from database_runtime_factory import open_pg_connection
+        return _ClosingPGConn(open_pg_connection(read_only=not writable))
     from database_engine_config import require_legacy_sqlite
     require_legacy_sqlite()
     path=Path(dbfile or WORK).resolve()

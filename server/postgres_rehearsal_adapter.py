@@ -64,6 +64,8 @@ def execute(conn,statement,**values):
 
 
 def require_transaction(conn):
+    if getattr(conn, "_is_pg_compat", False):
+        return
     from psycopg.pq import TransactionStatus
     if conn.info.transaction_status!=TransactionStatus.INTRANS:
         raise RuntimeError("Explicit transaction required")

@@ -11,6 +11,11 @@ import re
 
 
 def _db(path=None):
+    from database_engine_config import selected_engine
+    if selected_engine() == "postgresql" and path is None:
+        from database_runtime_factory import open_pg_connection
+        from lanjing_workspace_service import _ClosingPGConn
+        return _ClosingPGConn(open_pg_connection(read_only=False))
     from database_engine_config import require_legacy_sqlite
     require_legacy_sqlite()
     p=Path(path or WORK).resolve()

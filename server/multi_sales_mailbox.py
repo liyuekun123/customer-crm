@@ -61,7 +61,7 @@ def bound_employee_identity_mailbox(conn: sqlite3.Connection, owner_user_id: str
     # Admin Alex logs in with the alexli alias. Only the unified 4193
     # transport may use his independently proven, unique mailbox owner.
     if (user[1]=="admin"
-            and (store.dialect=="sqlite" or getattr(store,"full_registry",False))
+            and (store.dialect=="sqlite" or getattr(store,"full_registry",False) or getattr(conn,"_is_pg_compat",False))
             and mailbox.get("endpoint")=="http://127.0.0.1:4193"):
         try:
             import multi_sales_mail_hub_m658 as HUB

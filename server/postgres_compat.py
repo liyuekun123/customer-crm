@@ -53,6 +53,8 @@ class PGCompatRow:
     def __eq__(self, other) -> bool:
         if isinstance(other, PGCompatRow):
             return self._values == other._values and self._names == other._names
+        if isinstance(other, tuple):
+            return self._values == other
         return False
 
     def __repr__(self) -> str:
@@ -362,6 +364,25 @@ class PGCompatConnection:
             if low == "database_list":
                 import os as _os
                 return _SyntheticRowCursor([(0, "main", _os.environ.get("CRM_DB") or "")])
+            if low.startswith("table_info(") and low.endswith(")"):
+                tbl = pragma[pragma.find("(") + 1 : pragma.rfind(")")].strip().strip('"').strip("'").lower()
+                if not re.fullmatch(r"[a-z_][a-z0-9_]*", tbl):
+                    raise ValueError(f"Invalid table name in PRAGMA table_info: {sql}")
+                if self._query_only and not self.in_transaction:
+                    self._pg_conn.execute("SET TRANSACTION READ ONLY")
+                cur = self._pg_conn.execute(
+                    """SELECT (ordinal_position - 1) AS cid,
+                              column_name AS name,
+                              data_type AS type,
+                              CASE WHEN is_nullable = 'NO' THEN 1 ELSE 0 END AS notnull,
+                              column_default AS dflt_value,
+                              0 AS pk
+                       FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = %s
+                       ORDER BY ordinal_position""",
+                    (tbl,),
+                )
+                return PGCompatCursor(cur)
             if (low.startswith("foreign_keys")
                     or low.startswith("busy_timeout")
                     or low.startswith("synchronous")

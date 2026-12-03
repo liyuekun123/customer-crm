@@ -30,8 +30,11 @@ AUDIT=Statement("""INSERT INTO change_log(entity,entity_id,field,old_value,new_v
  ("eid","reason","stamp","evidence"))
 
 class ManualDraftRepository(IdentityRepository):
+    @property
+    def _p3_rehearsal(self):
+        return self.dialect=="postgresql" and not getattr(self.conn,"_is_pg_compat",False)
     def lock_actor(self,uid):
-        if self.dialect=="sqlite":return
+        if not self._p3_rehearsal:return
         if self.conn.execute("SELECT session_user::text").fetchone()[0]!=uid:
             raise HTTPException(403,"Employee identity does not match authenticated database login")
         if self.conn.execute("SHOW transaction_isolation").fetchone()[0]!="read committed":
@@ -40,7 +43,7 @@ class ManualDraftRepository(IdentityRepository):
         self.conn.execute("SELECT lock_manual_draft_runtime()")
         BusinessRepository(self.conn,dialect="postgresql").actor(uid,write=True)
     def start(self,uid,cid):
-        if self.dialect=="sqlite":BUSINESS._active_owner(self.conn,uid,cid)
+        if not self._p3_rehearsal:BUSINESS._active_owner(self.conn,uid,cid)
         else:
             self.lock_actor(uid)
             owner=self.owner(cid)
@@ -50,10 +53,13 @@ class ManualDraftRepository(IdentityRepository):
     def contact(self,cid,contact):return self.execute(CONTACT,cid=cid,contact=contact).fetchone()
     def task(self,cid,task):return self.execute(TASK,cid=cid,task=task).fetchone()
     def busy(self,cid,contact,owner_test):
-        if owner_test and self.dialect!="sqlite":raise RuntimeError("Owner-test exception not ported")
+        if owner_test and self._p3_rehearsal:raise RuntimeError("Owner-test exception not ported")
+        if not self._p3_rehearsal:
+            sql=(OWNER_TEST_BUSY if owner_test else BUSY).sqlite
+            return self.conn.execute(sql.replace(":cid","?").replace(":contact","?"),(cid,contact)).fetchone()
         return self.execute(OWNER_TEST_BUSY if owner_test else BUSY,cid=cid,contact=contact).fetchone()
     def next_id(self):
-        if self.dialect=="sqlite":return IdGen(self.conn,"email_outbox","EML").next()
+        if not self._p3_rehearsal:return IdGen(self.conn,"email_outbox","EML").next()
         from postgres_display_ids import next_display_id
         return next_display_id(self.conn,"email_outbox")
     def insert_draft(self,values):
@@ -63,7 +69,7 @@ class ManualDraftRepository(IdentityRepository):
 
     def mine(self,uid,eid):
         from multi_sales_original_draft_m632 import _mine
-        if self.dialect=="sqlite":return _mine(self.conn,uid,eid)
+        if not self._p3_rehearsal:return _mine(self.conn,uid,eid)
         self.lock_actor(uid)
         row=self.conn.execute("SELECT * FROM email_outbox WHERE id=%s",(eid,)).fetchone()
         if not row:raise HTTPException(404,"邮件不存在")
@@ -75,12 +81,12 @@ class ManualDraftRepository(IdentityRepository):
         except MAIL.MailboxIdentityError as exc:raise HTTPException(403,"当前员工没有此邮箱的独立访问权限") from exc
         return data,mailbox
     def has_handoff(self,eid):
-        if self.dialect=="sqlite":
+        if not self._p3_rehearsal:
             from multi_sales_original_draft_m632 import _has_personal_handoff
             return _has_personal_handoff(self.conn,eid)
         return bool(self.conn.execute("SELECT manual_handoff_exists(%s)",(eid,)).fetchone()[0])
     def revoke(self,uid,eid,before,updates,reason):
-        if self.dialect=="sqlite":
+        if not self._p3_rehearsal:
             self.conn.execute("UPDATE email_outbox SET "+",".join(k+"=?" for k in updates)+" WHERE id=?",[*updates.values(),eid])
             AUDIT_SERVICE.log_changes(self.conn,"email_outbox",eid,before,updates,reason=reason,actor=uid)
             return

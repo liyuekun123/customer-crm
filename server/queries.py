@@ -1405,21 +1405,22 @@ GAP_FIELDS = [
 
 def gaps(conn, field: str = "", limit: int = 300) -> dict:
     out = []
+    valid_fields = {f for f, _ in GAP_FIELDS}
     for f, label in GAP_FIELDS:
         n = conn.execute(
-            f"SELECT COUNT(*) FROM customers WHERE excluded=0 AND COALESCE({f},'')=''"
+            f"SELECT COUNT(*) FROM customers WHERE excluded=0 AND COALESCE(CAST({f} AS TEXT),'')=''"
         ).fetchone()[0]
         out.append({"field": f, "label": label, "missing": n,
                     "selected": f == field})
-    if not field:
+    if not field or field not in valid_fields:
         return {"fields": out}
     rows = [dict(r) for r in conn.execute(
         f"""SELECT c.id, c.name, c.country, c.priority, c.score, c.customer_type,
                    c.status, c.source_primary,
                    (SELECT COUNT(*) FROM events e WHERE e.customer_id=c.id) n_events
             FROM customers c
-            WHERE c.excluded=0 AND COALESCE(c.{field},'')=''
-            ORDER BY (c.priority IS NULL), c.priority, c.name LIMIT ?""", (limit,))]
+            WHERE c.excluded=0 AND COALESCE(CAST(c.{field} AS TEXT),'')=''
+            ORDER BY c.priority ASC NULLS LAST, c.name LIMIT ?""", (limit,))]
     return {"field": field, "fields": out, "items": rows}
 
 

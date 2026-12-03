@@ -43,7 +43,7 @@ def _scope(conn,*,repository=None):
 def _facts(conn, customer_id, recipient="", *, require_link=True,repository=None,knowledge=None):
     from approval_evidence_repository import EvidenceRepository
     store=repository or EvidenceRepository(conn)
-    if store.dialect=="postgresql" and knowledge is None:
+    if store.dialect=="postgresql" and not getattr(conn,"_is_pg_compat",False) and knowledge is None:
         raise WorkspaceError("PG隔离历史档案未提供")
     knowledge=knowledge or KNOWLEDGE
     _scope(conn,repository=store)

@@ -39,6 +39,7 @@ class IdentityRepository:
         from database_access import db_dialect
         dialect=dialect or db_dialect(conn)
         self.conn=conn;self.dialect=dialect
+        self.full_registry=bool(dialect=="sqlite" or getattr(conn,"_is_pg_compat",False))
         if dialect=="postgresql":
             if not hasattr(conn,"begin_write"):
                 from postgres_rehearsal_adapter import require_transaction

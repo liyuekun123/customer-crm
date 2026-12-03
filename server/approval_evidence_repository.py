@@ -140,7 +140,7 @@ class EvidenceRepository:
     def linked_official_contact(self,cid,contact):
         # The isolated PostgreSQL evidence schema does not yet include the
         # prospect source tables. Fail closed there, never query SQLite.
-        if self.dialect!="sqlite":return False
+        if self.dialect!="sqlite" and not getattr(self.conn,"_is_pg_compat",False):return False
         import re
         import prospect_procurement_first_v3 as P
         if not P.table(self.conn,"prospect_contacts"):return False
