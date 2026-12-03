@@ -45,4 +45,17 @@ class MimeDigestTests(unittest.TestCase):
                       D.approved_evidence({"body_text":text,
                        "body_html":html.replace("Second","Changed")},[])
                        ["body_html_sha256"])
+ def test_sent_archive_pixel_stripped_html_matches_and_other_edits_fail(self):
+  pixel='<img src="https://track.lanjingchemical.com/o/DX-CpHmoUaFxSDX8YkqPR1cIBDZjVcWsu80e0tQsn0Y" width="1" height="1" alt="" style="display:none">'
+  logo='<img src="https://lanjingchemical.com/logo.png" width="184" height="58">'
+  row={"body_text":"Hello","body_html":f"<div>Hello{logo}{pixel}</div>"}
+  stripped_msg=EmailMessage()
+  stripped_msg.set_content("Hello")
+  stripped_msg.add_alternative(f"<div>Hello{logo}</div>",subtype="html")
+  actual_stripped=D.evidence(stripped_msg.as_bytes())
+  self.assertTrue(D.approved_evidence_matches(actual_stripped,row,[]))
+  tampered_msg=EmailMessage()
+  tampered_msg.set_content("Hello")
+  tampered_msg.add_alternative("<div>Hello</div>",subtype="html")
+  self.assertFalse(D.approved_evidence_matches(D.evidence(tampered_msg.as_bytes()),row,[]))
 if __name__=="__main__":unittest.main()

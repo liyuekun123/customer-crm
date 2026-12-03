@@ -74,4 +74,12 @@ class SentVerifierTests(unittest.TestCase):
   with patch.object(V.DISPATCH,"history_search") as history:
    self.assertIsNone(V.verify(None,self.row,self.job))
    history.assert_not_called()
+ def test_sent_archive_tracking_pixel_stripped_still_verifies(self):
+  pixel='<img src="https://track.lanjingchemical.com/o/DX-CpHmoUaFxSDX8YkqPR1cIBDZjVcWsu80e0tQsn0Y" width="1" height="1" alt="" style="display:none">'
+  self.row["body_text"]="Hello"
+  self.row["body_html"]=f"<div>Hello{pixel}</div>"
+  self.item["mime_evidence"]=MIME.approved_evidence({"body_text":"Hello","body_html":"<div>Hello</div>"},[])
+  self.assertEqual(self.verify()["mailbox_account_id"],"iris_fake")
+  self.item["mime_evidence"]=MIME.approved_evidence({"body_text":"Hello","body_html":"<div>Tampered</div>"},[])
+  self.assertIsNone(self.verify())
 if __name__=="__main__":unittest.main()

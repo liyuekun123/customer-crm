@@ -4,12 +4,21 @@ Never trust unbounded raw MIME; caller must read with BODY.PEEK[] and a byte cap
 """
 import hashlib
 import json
+import re
 from email import policy
 from email.parser import BytesParser
 
 MAX_MIME_BYTES=16*1024*1024
 MAX_PARTS=64
 MAX_PART_BYTES=12*1024*1024
+
+# Exact 1x1 open-tracking pixel stripped ONLY from our own IMAP Sent archive
+# copy (see luoke-email-mcp/mailimap.py:strip_tracking_pixels_for_sent_archive)
+# so viewing Sent never records false recipient opens.
+_SENT_ARCHIVE_TRACKING_PIXEL_RE=re.compile(
+    r"""<img\b[^>]{0,400}\bsrc\s*=\s*(["'])https?://(?:track\.lanjingchemical\.com|tracking\.example\.test)/o/[A-Za-z0-9_-]{30,100}\1[^>]*>""",
+    re.I,
+)
 
 class MimeEvidenceError(ValueError):pass
 
@@ -75,3 +84,30 @@ def approved_evidence(row,manifest):
         "body_html_sha256":hashlib.sha256(serialized_text(row.get("body_html")).encode()).hexdigest(),
         "attachments":[{"name":x["name"],"size":x["size"],"sha256":x["sha256"]}
                        for x in manifest]}
+
+
+def strip_sent_archive_tracking_pixels(html:str|None)->str:
+    raw=str(html or "")
+    if not raw or not _SENT_ARCHIVE_TRACKING_PIXEL_RE.search(raw):
+        return raw
+    return _SENT_ARCHIVE_TRACKING_PIXEL_RE.sub("",raw)
+
+
+def approved_evidence_matches(actual,row,manifest)->bool:
+    """Verify Sent IMAP MIME digest against approved content.
+
+    Matches exact approved HTML OR the exact HTML with only our own 1x1
+    open-tracking pixel stripped during IMAP Sent archival. Any other HTML,
+    text, or attachment difference still fails closed.
+    """
+    expected=approved_evidence(row,manifest)
+    if actual==expected:
+        return True
+    raw_html=str(row.get("body_html") or "")
+    stripped_html=strip_sent_archive_tracking_pixels(raw_html)
+    if stripped_html!=raw_html:
+        stripped_row=dict(row)
+        stripped_row["body_html"]=stripped_html
+        if actual==approved_evidence(stripped_row,manifest):
+            return True
+    return False

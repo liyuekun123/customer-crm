@@ -82,8 +82,7 @@ def verify(conn,row,job):
             if not receipt:return None
             manifest=json.loads(receipt["manifest_json"])
             if len(manifest)!=len(paths):return None
-        expected=MIME.approved_evidence(row,manifest)
-        if item["mime_evidence"]!=expected:return None
+        if not MIME.approved_evidence_matches(item["mime_evidence"],row,manifest):return None
         return {"matches":1,"folder":"Sent","uid":uid,
                 "message_id":message_id,"mailbox_account_id":account}
     except Exception:
