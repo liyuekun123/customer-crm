@@ -205,8 +205,11 @@ class QEVRepository:
         if not self.index:
             self.conn.execute("BEGIN IMMEDIATE")
             return
-        from postgres_rehearsal_adapter import require_transaction
-        require_transaction(self.conn)
+        if hasattr(self.conn,"begin_write"):
+            self.conn.begin_write()
+        else:
+            from postgres_rehearsal_adapter import require_transaction
+            require_transaction(self.conn)
         if tuple(self.conn.execute("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')").fetchone())!=("read committed","off"):
             raise RuntimeError("QEV admission requires a read-write READ COMMITTED transaction")
         self.conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(QEV_ADMISSION_LOCK,))

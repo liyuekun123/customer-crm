@@ -7,6 +7,7 @@ from __future__ import annotations
 from contact_identity_policy import mailbox_kind
 
 import datetime as dt
+import http.client
 import io
 import ipaddress
 import json
@@ -1364,7 +1365,7 @@ def _resolve_official_identity(customer, *, fetch_fn=None):
         try:
             text=fetcher(url)
             if text:pages.append({"url":url,"text":str(text)[:12000]})
-        except (ValueError,OSError,httpx.HTTPError):
+        except (ValueError,OSError,httpx.HTTPError,http.client.HTTPException):
             continue
     return RESEARCH_CONTEXT.official_alias(customer,pages)
 
@@ -1646,11 +1647,14 @@ def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=
 
 
 def _research_admitted_customer(conn,customer,original_name,context,now,manual,*,search_fn,fetch_fn,provider_fn,diagnostic):
+    import database_access as DB_ACCESS
     import dispatch_dependency_state as DS
     import procurement_schedule_policy as SCHED
     from prospect_promotion_repository import PromotionRepository
-    repo=PromotionRepository(conn,dialect="sqlite")
+    repo=PromotionRepository(conn,dialect=DB_ACCESS.db_dialect(conn))
     if RESEARCH_CONTEXT.suspicious_name(original_name):
+        if getattr(conn,"in_transaction",False):
+            conn.commit()
         identity=_resolve_official_identity(customer,fetch_fn=fetch_fn)
         if identity.get("status")!="official_alias_for_research":
             current_row=repo._lookup("research_attempt_count",*(customer["id"],)).fetchone()
@@ -1685,6 +1689,10 @@ def _research_admitted_customer(conn,customer,original_name,context,now,manual,*
     diagnostic["phase"]="external_research"
     with LIMIT.procurement_lock(conn,owner) as acquired:
         budget=SCHED.reserve_budget(_provider_research_budget(conn,now,owner_user_id=owner),manual)
+        if getattr(conn,"in_transaction",False):
+            # Release any implicit PG read transaction before long network/AI I/O
+            # so PostgreSQL idle_in_transaction_session_timeout cannot kill conn.
+            conn.commit()
         if not acquired:
             budget["eligible"]=False
             budget["reason"]="account_research_in_flight"

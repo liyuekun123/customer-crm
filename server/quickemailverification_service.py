@@ -974,20 +974,23 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         INTENTS.drain(conn)
         seeded=seed_existing_pending(conn,limit=30)
         conn.commit()
-        def mx(addr):
+        conn_dialect=DB_ACCESS.db_dialect(conn)
+        compat_pg=(conn_dialect=="postgresql" and hasattr(conn,"begin_write"))
+        def mx(addr,_stamp=None):
             state=_mx_before_api(conn,addr,resolver=mx_resolver)
             conn.commit()
             return state
         return _run_worker_loop(result_transaction,mx,seeded=seeded,limit=limit,
-            targeted=targeted,key=key,transport=transport or _default_transport)
+            targeted=targeted,key=key,transport=transport or _default_transport,
+            dialect=conn_dialect,compat_pg=compat_pg)
     finally:
         conn.close()
 
 
-def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None,result_writer=None):
+def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None,result_writer=None,compat_pg=False):
     """Shared original worker decisions; only transaction and evidence ports differ."""
     from qev_repository import QEVRepository
-    if dialect=="postgresql" and evidence_factory is None:
+    if dialect=="postgresql" and evidence_factory is None and not compat_pg:
         raise ValueError("PostgreSQL QEV evidence port required")
     counts={"verified":0,"blocked":0,"uncertain":0,"retry":0,
             "mx_blocked":0,"mx_retry":0,"mx_passed":0,"api_calls":0}

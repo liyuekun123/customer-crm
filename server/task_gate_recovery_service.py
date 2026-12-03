@@ -582,11 +582,13 @@ def execute_one(task_id: str, *, research_fn=None) -> dict[str, Any]:
                 "reason": "P4.2 provider retry worker owns this Gate",
             }
         if gate_type == "ambiguous_identity":
-            return _advance_failure(
+            out = _advance_failure(
                 conn, task,
                 result="ambiguous_identity_still_requires_unique_evidence",
                 details={"plan": plan},
             )
+            conn.commit()
+            return out
 
         candidate_id = _candidate_id(task, gate)
         identity_changes = _sync_identity_from_candidate(

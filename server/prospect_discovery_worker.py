@@ -118,9 +118,25 @@ def _loop() -> None:
             _wake.clear()
             _wake.wait(_IDLE_POLL_SECONDS)
             continue
-        run_id = _find_next_run()
+        try:
+            run_id = _find_next_run()
+        except Exception as exc:
+            _set(running=False, current_run_id=None, last_action="poll_error", last_error=str(exc), last_tick=now_str())
+            _wake.clear()
+            _wake.wait(_IDLE_POLL_SECONDS)
+            continue
         if run_id:
-            DRAIN.run("crm",process_run,run_id)
+            try:
+                result = DRAIN.run("crm", process_run, run_id)
+            except Exception as exc:
+                _set(running=False, current_run_id=None, last_run_id=run_id,
+                     last_action="failed", last_error=str(exc), last_tick=now_str())
+                _wake.clear()
+                _wake.wait(_IDLE_POLL_SECONDS)
+                continue
+            if isinstance(result, dict) and result.get("status") == "failed":
+                _wake.clear()
+                _wake.wait(_IDLE_POLL_SECONDS)
             continue
         _set(running=False, current_run_id=None, last_action="idle", last_tick=now_str())
         _wake.clear()

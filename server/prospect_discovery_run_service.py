@@ -2001,10 +2001,24 @@ def _persisted_run_counts(conn, run_id: str, qualified_threshold: int | None = N
 
 
 def _run_lock_path(conn, run_id: str) -> str:
-    dbrow=conn.execute("PRAGMA database_list").fetchone()
-    dbfile=str(dbrow["file"] or "memory") if dbrow else "memory"
-    digest=hashlib.sha256((dbfile+"|"+run_id).encode()).hexdigest()[:20]
-    return os.path.join(tempfile.gettempdir(),f"luoke-discovery-{digest}.lock")
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        dbfile = (
+            "postgresql:"
+            + str(os.environ.get("CRM_PG_DATABASE") or "lanjing_crm")
+            + ":"
+            + str(os.environ.get("CRM_PG_SCHEMA") or "lanjing_crm")
+        )
+    else:
+        dbrow = conn.execute("PRAGMA database_list").fetchone()
+        if dbrow is None:
+            dbfile = "memory"
+        elif isinstance(dbrow, (tuple, list)):
+            dbfile = str((dbrow[2] if len(dbrow) > 2 else "") or "memory")
+        else:
+            dbfile = str(dbrow["file"] or "memory")
+    digest = hashlib.sha256((dbfile + "|" + run_id).encode()).hexdigest()[:20]
+    return os.path.join(tempfile.gettempdir(), f"luoke-discovery-{digest}.lock")
 
 
 def _save_progress(conn, run_id: str, *, status: str, found: int, created: int,
