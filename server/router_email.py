@@ -1479,6 +1479,42 @@ def get_email_draft(email_id: str, request: Request = None):
         conn.close()
 
 
+@router.get("/email-outbox/{email_id}/approval-preflight")
+def get_email_draft_approval_preflight(
+    email_id: str,
+    request: Request,
+    expected_content_hash: str = "",
+):
+    """Read-only approval preflight fallback when native personal cutover is in hold mode."""
+    import multi_sales_original_approval_m634 as APPROVAL_CHECK
+    conn = get_conn()
+    try:
+        row = _select_one(conn, email_id)
+        _require_email_review_owner(row, request)
+        uid = _email_review_actor(request)
+        report = APPROVAL_CHECK.inspect(
+            conn,
+            uid,
+            email_id,
+            expected_content_hash=expected_content_hash,
+        )
+        cutover_ready = (
+            os.environ.get("LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED") == "1"
+            and os.environ.get("LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED") == "1"
+        )
+        if not cutover_ready:
+            reasons = list(report.get("blocking_reasons") or [])
+            hold_msg = "4193 统一发信服务在 CRM 启动时未就绪，当前处于只读保护模式；请确认 4193 服务正常后重启 CRM"
+            if hold_msg not in reasons:
+                reasons.insert(0, hold_msg)
+            report["blocking_reasons"] = reasons
+            report["approval_enabled"] = False
+            report["schedule_enabled"] = False
+        return report
+    finally:
+        conn.close()
+
+
 @router.get("/email-outbox/{email_id}/quality-preview")
 def get_email_draft_quality_preview(email_id: str, request: Request):
     """Owner-only, non-mutating V2 shadow assessment of a saved draft.
