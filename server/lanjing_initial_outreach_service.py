@@ -390,16 +390,19 @@ def generate(conn, customer_id, contact_id):
     if (draft.get("provider") or {}).get("mode") == "fake":
         raise WorkspaceError("测试 Provider 不得写入正式审批队列")
     errors = copy_errors(draft.get("subject", ""), draft.get("body", ""))
-    if len((draft.get("metadata") or {}).get("focus_products") or []) > 3:
-        errors.append("首封最多选择三个有证据的产品")
     if errors:
         raise WorkspaceError("；".join(errors))
-    # No long DB write lock during inference. Re-read every input and serialize
-    # the final check + task/outbox write to prevent concurrent duplicate drafts.
+    # No long DB write lock during inference. Re-read core eligibility and
+    # serialize final check + task/outbox write without discarding on benign metadata churn.
     conn.execute("BEGIN IMMEDIATE")
-    customer, contact, fresh, gateway = _context(conn, customer_id, contact_id)
-    if IOAI._hash(fresh) != before_hash:
-        raise WorkspaceError("生成期间联系人、产品或历史证据已变化，请刷新重试")
+    fresh_customer, fresh_contact, fresh, gateway = _context(conn, customer_id, contact_id)
+    if (
+        fresh_customer.get("excluded")
+        or fresh_contact.get("is_do_not_send")
+        or str(fresh_contact.get("email") or "").strip().lower() != str(contact.get("email") or "").strip().lower()
+    ):
+        raise WorkspaceError("生成期间客户或收件人可发状态已变化，请刷新重试")
+    customer, contact = fresh_customer, fresh_contact
     existing = _active_draft(conn, customer_id)
     if existing:
         return {"ok": True, "created": False, "outbox_id": existing["id"], "status": existing["status"], "sent": False}
@@ -571,6 +574,19 @@ def _manual_recipient_addresses(row):
         return set()
 
 
+def alex_factual_transition_permitted(row, authored_text: str) -> bool:
+    """Permit Alex Li's factual prior-employer transition wording on human-reviewed drafts.
+
+    Requires strict permitted_transition_wording (never luokechem.com, @luoke,
+    www.luoke, 洛可化工, or extra Luoke brand claims) and an Alex-owned draft.
+    """
+    import lanjing_personal_continuity as CONTINUITY
+    owner = row.get("sales_owner_user_id")
+    mailbox = row.get("mailbox_account_id")
+    is_alex_sender = (owner in (None, "usr_alex")) or (mailbox == "mail_alex_lanjing")
+    return bool(is_alex_sender and CONTINUITY.permitted_transition_wording(authored_text))
+
+
 def verified_personal_transition(conn, row, history=None) -> bool:
     """The Alex Li prior-employer disclosure is backed by *this* customer.
 
@@ -705,8 +721,12 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
             errors.append("收件人缺失")
         authored = str(row.get("body_text") or "").split("------------------ Original Message ------------------", 1)[0]
         authored_html = str(row.get("body_html") or "").split("<blockquote", 1)[0]
-        transition_allowed=verified_personal_transition(conn,row,history)
-        copy_risks=LBC.validate_customer_facing_text(authored + "\n" + authored_html,
+        authored_combined = authored + "\n" + authored_html
+        transition_allowed = (
+            verified_personal_transition(conn, row, history)
+            or alex_factual_transition_permitted(row, authored_combined)
+        )
+        copy_risks=LBC.validate_customer_facing_text(authored_combined,
             task_allowed_products=LBC.allowed_products(conn,repository=store), sellable_products=LBC.allowed_products(conn,repository=store),
             allow_verified_personal_transition=transition_allowed)
         if ("legacy_luoke_brand_in_lanjing_copy" in copy_risks

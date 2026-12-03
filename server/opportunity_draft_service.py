@@ -183,7 +183,8 @@ def _generate_whatsapp(conn, task: dict, opp: dict, customer: dict) -> dict:
         )
         return {"status":"failed","failure_kind":"provider_error","block_reason":str(exc),"channel":"whatsapp","outbox_id":None,"created_draft":False,"provider_failure_persisted":True}
 
-    risks = [str(x).strip() for x in raw.get("risk_flags") or [] if str(x).strip()]
+    provider_advisories = [str(x).strip() for x in raw.get("risk_flags") or [] if str(x).strip()]
+    risks: list[str] = []
     message = str(raw.get("suggested_message") or "").strip()[:4096]
     if not message:
         risks.append("missing_suggested_message")
@@ -199,7 +200,7 @@ def _generate_whatsapp(conn, task: dict, opp: dict, customer: dict) -> dict:
     except (TypeError, ValueError):
         confidence = 0.0
     if confidence < 0.60:
-        risks.append(f"opportunity_whatsapp_confidence_low:{confidence:.2f}")
+        provider_advisories.append(f"opportunity_whatsapp_confidence_low:{confidence:.2f}")
     risks = list(dict.fromkeys(risks))
     if risks:
         return {

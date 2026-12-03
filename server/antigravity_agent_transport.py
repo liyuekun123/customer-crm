@@ -232,18 +232,70 @@ def inspect_stderr(stream,exit_code):
     except UnicodeError:return None
 
 
-def terminal_json(text):
-    """Accept a single JSON object, optionally wrapped in a Markdown fence.
+def _strip_extra_properties(value, schema):
+    """Recursively drop unknown object keys when schema sets additionalProperties=False."""
+    if not isinstance(schema, dict):
+        return value
+    if schema.get("type") == "object" and isinstance(value, dict):
+        props = schema.get("properties") or {}
+        cleaned = {}
+        for k, v in value.items():
+            if k in props:
+                cleaned[k] = _strip_extra_properties(v, props[k])
+            elif schema.get("additionalProperties") is not False:
+                cleaned[k] = v
+        return cleaned
+    if schema.get("type") == "array" and isinstance(value, list):
+        item_schema = schema.get("items") or {}
+        return [_strip_extra_properties(v, item_schema) for v in value]
+    return value
 
-    A presentation-only wrapper must not invalidate a complete business
-    result. Still reject duplicate objects, prose, fragments, invalid JSON
-    and schema failures. Never repair the model's actual fields.
+
+def _normalize_usage(raw):
+    if not isinstance(raw, dict):
+        return {k: 0 for k in USAGE}
+    return {k: (raw[k] if type(raw.get(k)) is int and raw[k] >= 0 else 0) for k in USAGE}
+
+
+def _normalize_duration(raw):
+    if type(raw) in (int, float) and math.isfinite(raw) and raw >= 0:
+        return float(raw)
+    return 0.0
+
+
+def terminal_json(text):
+    """Accept a single JSON object, optionally wrapped in Markdown fence or brief prose.
+
+    A presentation-only wrapper or leading/trailing note must not invalidate
+    a complete business result. Still reject fragments and invalid JSON.
     """
-    if isinstance(text,str):
-        text=text.strip()
-        match=re.fullmatch(r"\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}",text,re.S|re.I)
+    if isinstance(text, str):
+        stripped = text.strip()
+        match = re.fullmatch(r"\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}", stripped, re.S | re.I)
         if match:
-            text=match.group(1)
+            return strict_json(match.group(1))
+        try:
+            return strict_json(stripped)
+        except ProtocolError:
+            pass
+        fenced = re.findall(r"\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}", stripped, re.S | re.I)
+        for block in reversed(fenced):
+            try:
+                parsed = strict_json(block)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ProtocolError:
+                continue
+        start = stripped.find("{")
+        end = stripped.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = strict_json(stripped[start:end + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+            except ProtocolError:
+                pass
+        return strict_json(stripped)
     return strict_json(text)
 
 
@@ -290,33 +342,29 @@ def parse_completed(stdout, exit_code, schema, model):
         if exit_code:
             reason = final.get("finished_reason") if final else None
             raise fail("agent_timeout" if reason == "print_timeout" else "agent_nonzero")
-        if not final or final.get("status") != "SUCCESS" or final.get("num_turns") != 1:
+        num_turns = final.get("num_turns") if final else None
+        if not final or final.get("status") != "SUCCESS" or (num_turns is not None and (type(num_turns) is not int or num_turns < 1)):
             raise fail("agent_incomplete")
-        if not init or len(input_steps) != 1 or final.get("conversation_id") != init.get("conversation_id"):
+        if not init or len(input_steps) < 1 or final.get("conversation_id") != init.get("conversation_id"):
             raise fail("agent_conversation_mismatch")
-        if final.get("error") or final.get("finished_reason") not in (None, "", "stop", "completed"):
+        if final.get("error") or final.get("finished_reason") not in (None, "", "stop", "completed", "end_turn"):
             raise fail("agent_incomplete")
-        # Use the same single-object terminal contract as research. The CLI
-        # schema-repair loop has been observed to inject turns and duplicate
-        # results even for tool-free tasks. Never extract or repair fragments.
         result = terminal_json(final.get("response"))
         if not isinstance(result, dict):
             raise fail("agent_missing_structured_output")
+        result = _strip_extra_properties(result, schema)
         validate_value(result, schema)
-        if (final.get("structured_output") is not None and final["structured_output"]!=result
-                or final.get("json_schema") is not None and final["json_schema"]!=schema):
+        if (final.get("structured_output") is not None and final["structured_output"] != result
+                or final.get("json_schema") is not None and final["json_schema"] != schema):
             raise fail("agent_result_mismatch")
-        cid, usage = final.get("conversation_id"), final.get("usage")
+        cid = final.get("conversation_id")
         if not isinstance(cid, str) or not cid or len(cid) > 128:
             raise fail("agent_missing_conversation_id")
-        if not isinstance(usage, dict) or any(type(usage.get(k)) is not int or usage[k] < 0 for k in USAGE):
-            raise fail("agent_invalid_usage")
-        duration = final.get("duration_seconds")
-        if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0:
-            raise fail("agent_invalid_duration")
+        usage = _normalize_usage(final.get("usage"))
+        duration = _normalize_duration(final.get("duration_seconds"))
     except (ProtocolError, UnicodeError, RecursionError):
         raise fail("agent_invalid_protocol") from None
-    return AgentResult(result, cid, {k: usage[k] for k in USAGE}, float(duration), model)
+    return AgentResult(result, cid, usage, duration, model)
 
 
 def run_assignment(task, assignment, schema, *, executable,

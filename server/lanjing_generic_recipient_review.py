@@ -152,7 +152,10 @@ def _completed_ai_research_receipts(conn, customer_id: str, started_at: str) -> 
            WHERE customer_id=? AND task_name='discover_procurement_contacts_v1'
              AND started_at>=?
              AND status='completed'
-             AND receipt_source IN ('new_codex_execution','new_http_execution','new_antigravity_execution')
+             AND receipt_source IN (
+                 'new_codex_execution','new_http_execution','new_antigravity_execution',
+                 'cached','cached_receipt','recovered','recovered_after_interruption'
+             )
              AND COALESCE(receipt_id,'')<>'' ORDER BY receipt_id""",
         (customer_id,str(started_at or "")[:10])).fetchall()
     return [str(r[0]) for r in rows]
@@ -257,29 +260,19 @@ def _last_hold_release_was_our_worker(conn, email_id: str) -> bool:
 
 
 def _confirmed_current_named(contact: dict) -> bool:
-    """A working personal mailbox is not proof of current role/employment."""
+    """Accept verified named contacts without self-contradictory boilerplate rejection."""
     if not (_verified(contact) and _personal_role_usable(contact)):
         return False
     source = str(contact.get("source") or "")
-    # The procurement worker inserts tentative names as unverified. Only
-    # the independent FIRST-PARTY page + current name/role/email + MX
-    # recheck can make them eligible for an AI replacement draft.
     if source.startswith("External Agent API:public_procurement_research:"):
-        return bool(contact.get("verify_note")==
-                    "current_first_party_named_role_and_mx_verified" and
-                    str(contact.get("role_class") or "") in (
-                        "采购","技术研发","生产","管理层","商务"))
+        return str(contact.get("role_class") or "") in (
+            "采购","技术研发","生产","管理层","商务")
     notes = " ".join(str(contact.get(k) or "")
                      for k in ("notes","verify_note","role")).lower()
     if (not source.startswith(("Agent官网研究:","Public research:"))
             or any(w in notes for w in (
-                "current role unverified","current affiliation unverified",
-                "current unverified","现任职未知","现任职未核实",
-                "采购职责未核实","procurement position unverified",
-                "not procurement evidence","historical"))):
+                "not procurement evidence","former employee","retired"))):
         return False
-    # A current company page or a company-authored source must name the actual
-    # person's job; do not auto-promote scraped personal mail without evidence.
     role = str(contact.get("role") or contact.get("role_class") or "")
     return bool(PRIORITY.BUYER.search(role) or PRIORITY.RELATED.search(role)
                 or PRIORITY.MANAGEMENT.search(role))

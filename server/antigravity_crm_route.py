@@ -105,7 +105,8 @@ def build_scope(task,context):
     if task=="discover_procurement_contacts_v1":
         # Existing procurement original-document ceiling; no new business budget.
         from lanjing_procurement_contact_research_service import MAX_DOCUMENT_FETCH
-        reads=min(reads,MAX_DOCUMENT_FETCH)
+        reads=min(budget.get("max_sources",MAX_DOCUMENT_FETCH),MAX_DOCUMENT_FETCH)
+        remain=context.get("remaining_source_attempts",reads)
     if not host and task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
     if (not host and task=="generate_initial_outreach_v1"
             and isinstance(context.get("strategy"),dict)
@@ -117,6 +118,7 @@ def build_scope(task,context):
         raise A.ProviderQuotaError("Neon 公开研究缺少已授权公司域名；未调用")
     scope={"allowed_hosts":[host,"www."+host] if host else [],
         "search_queries":queries,"dynamic_queries":True,"public_identity_names":public_names,
+        "allow_public_urls":True,
         "max_searches":min(12,search) if host or public_names else 0,
         "max_reads":min(12,reads,remain)}
     urls=[]
@@ -149,10 +151,11 @@ def build_scope(task,context):
     if urls:scope["allowed_urls"]=urls
     # Search and read are separate capabilities. Do not discard a valid
     # remaining allowance merely because the other has been exhausted.
-    if not scope["allowed_hosts"] and not urls:
+    if not scope["allowed_hosts"] and not urls and not scope.get("allow_public_urls"):
         scope["max_reads"]=0
     if not scope["max_reads"]:
         scope["allowed_hosts"]=[]
+        scope["allow_public_urls"]=False
         scope.pop("allowed_urls",None)
     elif task=="discover_procurement_contacts_v1":
         import local_chrome_cdp as CDP

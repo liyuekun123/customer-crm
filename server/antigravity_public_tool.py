@@ -31,12 +31,28 @@ def parse_scope(path):
     return validate_scope(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
+def _host_allowed(hostname: str | None, allowed_hosts) -> bool:
+    if not hostname:
+        return False
+    host = hostname.lower().rstrip(".")
+    for allowed in allowed_hosts or ():
+        base = str(allowed or "").lower().rstrip(".")
+        if not base:
+            continue
+        root = base[4:] if base.startswith("www.") else base
+        if host == base or host == root or host.endswith("." + root):
+            return True
+    return False
+
+
 def validate_scope(data):
     required={"allowed_hosts","search_queries","max_searches","max_reads"}
-    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries","allowed_urls","public_identity_names"}:
+    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{"dynamic_queries","allowed_urls","public_identity_names","allow_public_urls"}:
         raise ValueError("invalid_scope")
     if type(data.get("dynamic_queries",False)) is not bool:
         raise ValueError("invalid_dynamic_scope")
+    if type(data.get("allow_public_urls",False)) is not bool:
+        raise ValueError("invalid_public_urls_scope")
     if not isinstance(data["search_queries"],list) or len(data["search_queries"])>12 or any(
             not isinstance(q,str) or not q.strip() or len(q)>240 for q in data["search_queries"]):
         raise ValueError("invalid_query_scope")
@@ -57,7 +73,12 @@ def validate_scope(data):
             raise ValueError("invalid_budget")
     if data["max_reads"]:
         from antigravity_research_evidence import PublicSourceReader
-        PublicSourceReader(data["allowed_hosts"],max_reads=data["max_reads"],allowed_urls=data.get("allowed_urls",[]))
+        PublicSourceReader(
+            data["allowed_hosts"],
+            max_reads=data["max_reads"],
+            allowed_urls=data.get("allowed_urls",[]),
+            allow_public_urls=bool(data.get("allow_public_urls")),
+        )
     elif data["allowed_hosts"]!=[] or data.get("allowed_urls"):
         raise ValueError("zero_read_scope_requires_no_hosts")
     if not data["max_searches"] and (data["search_queries"] or data.get("dynamic_queries")):
@@ -66,32 +87,43 @@ def validate_scope(data):
 
 
 def valid_search(args,scope):
-    """Allow independent query combinations of trusted public vocabulary.
+    """Allow autonomous public web search scoped to the current company.
 
-    Only the trusted caller supplies this vocabulary. Never derive it from
-    private correspondence or let the model enlarge its scope. Exact probes
-    retain their old semantics. Public host authorization remains separate.
+    Avoids the old 45-word closed vocabulary trap so AI can search industry
+    terms, non-English titles, cities, associations, and discovered contacts,
+    while blocking control characters and raw private email addresses.
     """
-    if not scope["max_searches"] or not isinstance(args,dict) or set(args)!={"query"}:
+    if not scope["max_searches"] or not isinstance(args,dict):
+        return False
+    if not set(args) <= {"query", "domain"} or "query" not in args:
         return False
     query=args["query"]
     if not isinstance(query,str) or not query.strip() or len(query)>240:
         return False
+    if "domain" in args and (not isinstance(args["domain"],str) or len(args["domain"])>120):
+        return False
     if not scope.get("dynamic_queries"):
         return query in scope["search_queries"]
-    # Plain words and public domain labels only, no URLs, mailbox addresses,
-    # search operators, control characters, arbitrary quoted private text.
-    if not re.fullmatch(r"[\w .-]+",query) or any(ord(c)<32 for c in query):
+    if any(ord(c)<32 for c in query) or "@" in query:
         return False
-    words=query.casefold().split()
-    vocab={word for phrase in scope["search_queries"] for word in phrase.casefold().split()}
-    # Either the known public domain or a full public company name is
-    # sufficient. Do not force domain-restricted searches.
+    words=re.findall(r"[\w.-]+", query.casefold())
+    if not words:
+        return False
+    # Require a lightweight company anchor (domain or any meaningful token
+    # from the company name) so searches stay relevant to this customer.
     first=scope["search_queries"][0] if scope["search_queries"] else ""
-    anchors=set(first.casefold().split()) if first not in scope.get("public_identity_names",[]) else set()
-    identity_match=anchors.intersection(words) or any(
-        set(name.casefold().split())<=set(words) for name in scope.get("public_identity_names",[]))
-    return bool(words and set(words)<=vocab and identity_match)
+    anchors=set()
+    if first and first not in scope.get("public_identity_names",[]):
+        anchors.add(first.casefold())
+        anchors.add(first.casefold().split(".")[0])
+    for name in scope.get("public_identity_names",[]):
+        for tok in re.findall(r"[\w.-]+", name.casefold()):
+            if len(tok)>=3:
+                anchors.add(tok)
+    if not anchors:
+        return True
+    q_lower=query.casefold()
+    return any(tok in q_lower for tok in anchors)
 
 
 def valid_url(args,scope):
@@ -99,7 +131,9 @@ def valid_url(args,scope):
         return False
     try:
         canonical=safe_url(args["url"])
-        return urlsplit(canonical).hostname in scope["allowed_hosts"] or canonical in scope.get("allowed_urls",[])
+        if scope.get("allow_public_urls"):
+            return True
+        return _host_allowed(urlsplit(canonical).hostname, scope["allowed_hosts"]) or canonical in scope.get("allowed_urls",[])
     except (ValueError,TypeError):
         return False
 
@@ -192,7 +226,8 @@ class PublicMCP:
         if reader is None:
             from antigravity_research_evidence import PublicSourceReader
             reader=PublicSourceReader(scope["allowed_hosts"],max_reads=scope["max_reads"],
-                                      allowed_urls=scope.get("allowed_urls",[]))
+                                      allowed_urls=scope.get("allowed_urls",[]),
+                                      allow_public_urls=bool(scope.get("allow_public_urls")))
         self.reader=reader
         # Separate durable workspace budget at the MCP boundary. Do not rely
         # on a successful hook or reset the allowance when MCP reconnects.

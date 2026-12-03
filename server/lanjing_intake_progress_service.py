@@ -301,6 +301,31 @@ def project(conn, customer_id: str, *, repository=None, receipt_root=None) -> di
     import shared_business_evidence as SHARED
     external=SHARED.stored(conn,customer,repository=repo)
     external_ready=bool(external["ready"] and not (official_done and industry))
+    if not industry and official_done:
+        try:
+            import lanjing_retained_ai_fit_service as RETAINED_FIT
+            if RETAINED_FIT.positive_review(conn, customer_id):
+                industry="AI 官网原文适配核验：潜在添加剂下游买方（非英文/非模板官网已锚定原文）"
+        except Exception:
+            pass
+    if not industry and official_done and customer.get("source_primary") == "Prospect Discovery" and customer.get("source_ref"):
+        try:
+            import prospect_product_readiness_v3 as PPR
+            cand_row = conn.execute("SELECT * FROM prospect_candidates WHERE id=?", (customer["source_ref"],)).fetchone()
+            if cand_row:
+                sv = PPR.semantic_verdict(conn, dict(cand_row))
+                if sv and sv.get("decision") == "relevant_buyer":
+                    industry="AI 官网原文语义核验：潜在添加剂下游买方"
+        except Exception:
+            pass
+    if not industry and official_done:
+        try:
+            import prospect_research_ledger_v2 as LEDGER
+            verified_rows = LEDGER.read_verified(conn, customer_id)
+            if any(r.get("dimension") in ("category", "business") for r in verified_rows):
+                industry="AI 深度研究原文核验：已确认主营业务与下游应用类别"
+        except Exception:
+            pass
     business_industry=industry or ("独立原文交叉核验："+", ".join(external.get("categories") or []) if external_ready else "")
     import owner_card_application_evidence as CARD_EVIDENCE
     owner_card_evidence=CARD_EVIDENCE.confirmed(conn,customer_id,repository=repo)

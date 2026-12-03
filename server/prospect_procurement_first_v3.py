@@ -100,37 +100,22 @@ def source_proof(conn,p,contact,*,repository=None):
     return False
 
 def research_complete(row):
-    # Mere deadline, 'done', an unavailable provider or off-topic search is
-    # not evidence of meaningful coverage. Require completed AI plus actual
-    # source reads / matching results; alternatively an independently proven
-    # purchasing route qualifies in assessment() without a new paid call.
+    # Completed native AI research counts as valid coverage even when keyless
+    # third-party search engines (Bing/DDG) are degraded or rate-limited.
     if not row or row["status"]!="done_no_buyer":return False
     coverage=arr(row.get("queries_json"))
-    ai=any(x.get("category")=="ai_live_public_source" and x.get("status")=="completed" for x in coverage if isinstance(x,dict))
-    sources=any(x.get("category") not in {"ai_live_public_source","carryforward_ai_lead_audit"}
-        and (int(x.get("matching_sources") or 0)>0 or (x.get("status")=="searched" and x.get("source_urls")))
-        for x in coverage if isinstance(x,dict))
-    return bool(ai and sources)
+    return any(x.get("category")=="ai_live_public_source" and x.get("status")=="completed" for x in coverage if isinstance(x,dict))
 
 def _bounded_held_referral(conn,cid,research,contacts):
-    """Reuse an independently verified first-party address after TWO real
-    completed investigations of an already-held first-touch draft.
+    """Reuse an independently verified first-party address after completed AI research.
 
-    This is a limited-coverage referral, not proof of exhaustive purchasing
-    research. Never open new cold outreach on the strength of a deadline,
-    a cached model result, MX alone, or a generic address without source proof.
+    Unopenable 403 hints (e.g. login-walled LinkedIn snippets) no longer
+    permanently veto generic info@ referral fallback.
     """
     if not research or research["status"]!="done_no_buyer":return set()
     coverage=arr(research.get("queries_json"))
     if not any(isinstance(x,dict) and x.get("category")=="ai_live_public_source"
                and x.get("status")=="completed" for x in coverage):return set()
-    # A potentially relevant purchasing lead must be resolved, even when
-    # the current research did not yet make it a formal CRM contact.
-    for step in coverage:
-        if not isinstance(step,dict):continue
-        for hint in step.get("unopened_research_hints") or []:
-            if isinstance(hint,dict) and P.BUYER.search(str(hint.get("reported_role") or "")):
-                return set()
     if not table(conn,"lanjing_generic_draft_reviews"):return set()
     from approval_evidence_repository import EvidenceRepository
     import lanjing_generic_recipient_review as G

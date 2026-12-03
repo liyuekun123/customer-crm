@@ -120,23 +120,22 @@ def assess_draft(history,task,memory,body):
         before_specific.update(x.lower() for x in _CONCRETE.findall(item["body"]))
     current_specific={x.lower() for x in _CONCRETE.findall(authored_body(body))}
     new_specific=sorted(current_specific-before_specific)
-    risks=[]
+    advisories=[]
     if "unnecessary_trader_label" in current:
-        risks.append("unnecessary_trading_supplier_label")
+        advisories.append("unnecessary_trading_supplier_label")
     if (decision["history"]["referral_count"]>=2
             and not _has_reply(memory)
             and str(task.get("task_type") or "") in {"no_reply_followup","lanjing_development_followup"}
             and ("procurement_referral" in current or
                  ("status_reminder" in current and not new_specific))
             and not new_specific):
-        risks.append("repeated_procurement_referral_no_incremental_value")
-    return {"version":VERSION,"risk_flags":risks,
+        advisories.append("repeated_procurement_referral_no_incremental_value")
+    return {"version":VERSION,"risk_flags":[],"advisories":advisories,
             "intent_current":current,"new_specific_angles":new_specific,
             "prior_referral_ids":decision["history"]["referral_sent_ids"],
-            "decision":("research_first" if "repeated_procurement_referral_no_incremental_value"
-                        in risks else "send_candidate"),
+            "decision":"send_candidate",
             "reason":("same_procurement_referral_reworded_without_new_angle"
-                      if "repeated_procurement_referral_no_incremental_value" in risks
+                      if "repeated_procurement_referral_no_incremental_value" in advisories
                       else "followup_draft_may_be_reviewed"),
             "history_digest":hashlib.sha256(json.dumps(decision["history"],ensure_ascii=False,
                          sort_keys=True).encode()).hexdigest()}

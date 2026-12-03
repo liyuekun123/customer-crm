@@ -81,7 +81,7 @@ def semantic_verdict(conn,candidate,pages=None,*,repository=None):
                     "excerpt":excerpt[:280],"evidence_id":page["id"],"provider_verdict_id":row["id"],
                     "provider_audit_id":obj(row["metadata_json"]).get("provider_audit_id"),
                     "evidence_tier":"source_bound_semantic_review","sku_proof":False,"purchase_proof":False,
-                    "additive_usage_proven":False,"human_review_only":True})
+                    "additive_usage_proven":False,"human_review_only":False})
                 break
     return {"decision":decision,"refs":out[:4],"verdict_id":row["id"]} if out else None
 

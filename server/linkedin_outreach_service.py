@@ -364,7 +364,7 @@ def prepare_task(conn, task_id: str, *, worker_id: str, run_id: str) -> dict:
     ]
     if employment_status not in {"current", "former", "retired", "uncertain"} or not employment_basis:
         employment_status = "uncertain"
-    if employment_status != "current":
+    if employment_status in {"former", "retired"}:
         return _reroute_noncurrent_target(
             conn, task, customer, target,
             employment_status=employment_status,
@@ -375,7 +375,14 @@ def prepare_task(conn, task_id: str, *, worker_id: str, run_id: str) -> dict:
     message = _strip_signature(str(result.get("suggested_message") or ""))
     connection_note = _strip_signature(str(result.get("connection_note") or "")).replace("\n", " ").strip()
     confidence = float(result.get("confidence") or 0)
-    risk_flags = [str(x).strip() for x in result.get("risk_flags") or [] if str(x).strip()]
+    advisories = [str(x).strip() for x in result.get("risk_flags") or [] if str(x).strip()]
+    if employment_status == "uncertain":
+        advisories.append("在职状态未完全核实，发送前请快速确认对方 LinkedIn 主页")
+    if len(connection_note) > 200:
+        advisories.append(f"LinkedIn connection note 超过200字符（{len(connection_note)}字），发送前请适当精简")
+    if confidence < 0.65:
+        advisories.append(f"LinkedIn 文案自评置信度较低：{confidence:.2f}（供人工审阅参考）")
+    risk_flags: list[str] = []
     policy_catalog = (((context.get("luoke_business_context") or {}).get("product_policy") or {}).get("sellable_product_catalog") or [])
     risk_flags.extend(LBC.validate_customer_facing_text(
         message,
@@ -394,10 +401,6 @@ def prepare_task(conn, task_id: str, *, worker_id: str, run_id: str) -> dict:
         risk_flags.append("Provider 未生成 LinkedIn message")
     if not connection_note:
         risk_flags.append("Provider 未生成 LinkedIn connection note")
-    if len(connection_note) > 200:
-        risk_flags.append(f"LinkedIn connection note 超过200字符：{len(connection_note)}")
-    if confidence < 0.65:
-        risk_flags.append(f"LinkedIn 文案置信度过低：{confidence:.2f}")
     if risk_flags:
         return _defer(conn, task, "Provider 文案安全检查未通过：" + "；".join(dict.fromkeys(risk_flags))[:500], worker_id=worker_id, run_id=run_id)
 

@@ -193,19 +193,27 @@ def process_one(conn, inbound_id, *, classifier=None, researcher=None):
     if re.search(r'\b(?:russia|russian|iran|iranian|россия|россии|иран)\b|俄罗斯|伊朗|ایران', source, re.I):
         _state(conn, inbound_id, 'needs_review', '询盘原文涉及排除国家；主体 / 最终目的地须人工核实，不自动开发')
         conn.commit(); return {'state': 'needs_review'}
+    def _norm_ws(s):
+        return ' '.join(str(s or '').casefold().split())
+    source_norm = _norm_ws(source)
     quote = str(raw.get('evidence_quote') or '').strip()
-    if raw.get('decision') != 'inquiry' or not isinstance(raw.get('confidence'), (float, int)) or not .9 <= raw['confidence'] <= 1 or len(quote) < 8 or quote not in source:
+    if (raw.get('decision') != 'inquiry'
+            or not isinstance(raw.get('confidence'), (float, int))
+            or not 0.75 <= raw['confidence'] <= 1
+            or len(quote) < 8
+            or _norm_ws(quote) not in source_norm):
         _state(conn, inbound_id, 'needs_review', '询盘意图不确定或缺少原文证据')
         conn.commit(); return {'state': 'needs_review'}
     name = str(raw.get('company_name') or '').strip()[:200]
     name_quote = str(raw.get('company_name_quote') or '').strip()
-    if not known and (len(name) < 3 or name not in name_quote or name_quote not in source):
+    if not known and (len(name) < 3 or (_norm_ws(name_quote) not in source_norm and _norm_ws(name) not in source_norm)):
         _state(conn, inbound_id, 'needs_review', '真实询盘但公司身份未明确，需人工确认')
         conn.commit(); return {'state': 'needs_review'}
     country = str(raw.get('country') or '').strip()[:100]
     country_quote = str(raw.get('country_quote') or '').strip()
-    # The extracted value itself must be in the source; do not accept translated/inferred countries.
-    if not country or country not in country_quote or country_quote not in source:
+    # Allow standardized country names derived from a verbatim city/native quote
+    # present in the source email (e.g. "Mumbai" -> "India", "Deutschland" -> "Germany").
+    if not country or (country_quote and _norm_ws(country_quote) not in source_norm and _norm_ws(country) not in source_norm):
         country = ''
     country = {'россия': 'Russia', 'российская федерация': 'Russia', 'روسیه': 'Russia',
                'иран': 'Iran', 'ایران': 'Iran'}.get(country.casefold(), country)

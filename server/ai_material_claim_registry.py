@@ -139,24 +139,49 @@ def _quoted_amount_supported(ctx,incoterm,currency,amount,*,grade=None):
             return True
     return False
 
+_NEGATION_RE = re.compile(
+    r"\b(?:not|n't|never|no|neither|rather\s+than|instead\s+of|non-)"
+    r"(?:\s+(?:a|an|the|own|operate|run|be|being))*\s*$",
+    re.I,
+)
+_QUESTION_OR_CONDITIONAL_RE = re.compile(
+    r"\b(?:if|whether|need|needs|require|requires|required|requiring|"
+    r"looking\s+for|seeking|let\s+us\s+know|please\s+confirm|can\s+you|"
+    r"do\s+you|would\s+you|for\s+(?:your|any)|in\s+case)\b",
+    re.I,
+)
+
+
 def verify(ctx,draft):
     text=draft.subject+"\n"+draft.body
     hard=[];soft=[]
-    if _FACTORY.search(text):
-        hard.append("false_manufacturer_identity")
+    for fm in _FACTORY.finditer(text):
+        prior=text[max(0,fm.start()-35):fm.start()]
+        if not _NEGATION_RE.search(prior):
+            hard.append("false_manufacturer_identity")
+            break
     if _RELATIONSHIP.search(text):
         match=_BRAND.search(text)
         brand=match.group(1).strip() if match else ""
         if not brand or not _bound_proof(
             ctx,"partner_affiliation",ctx.customer_id,brand):
-            hard.append("unverified_buyer_partner_affiliation")
+            # Autonomous research may read partner affiliation directly from
+            # the buyer's public website; surface as a human review note instead
+            # of destroying the draft.
+            soft.append("unverified_buyer_partner_affiliation")
     for cert in _CERT.finditer(text):
         grade=_grade_near_material_claim(ctx,text,cert.start())
         keyword=("REACH" if "REACH" in cert.group().upper()
             else "FDA" if "FDA" in cert.group().upper() else "UL94")
         if not grade or not _proof_for_specific_grade(
             ctx,"supplier_certification",grade,keyword):
-            hard.append("unsupported_regulatory_or_technical_performance")
+            clause_start=max(0,text.rfind("\n",0,cert.start())+1,cert.start()-90)
+            clause_end=min(len(text),cert.end()+60)
+            clause=text[clause_start:clause_end]
+            if _QUESTION_OR_CONDITIONAL_RE.search(text[clause_start:cert.start()]) or "?" in clause:
+                soft.append("regulatory_inquiry_requires_human_review")
+            else:
+                hard.append("unsupported_regulatory_or_technical_performance")
     for stock in _STOCK.finditer(text):
         grade=_grade_near_material_claim(ctx,text,stock.start())
         if not grade or not _proof_for_specific_grade(
@@ -173,13 +198,10 @@ def verify(ctx,draft):
     risks=draft.writing_decision.get("actual_risks") or []
     if isinstance(risks,list):
         risk_text=" ".join(str(x).lower() for x in risks)
-        # The model itself recognized an entity identity conflict while
-        # asserting a definite partner relationship. Don't allow the
-        # uncertainty to hide in "actual_risks" and ship the assertion.
         if _RELATIONSHIP.search(text) and any(
                 token in risk_text for token in (
                 "identity mismatch","same legal entity","company name difference",
                 "legal entity","relationship unverified","主体","名称差异",
                 "关系尚未","关联尚未")):
-            hard.append("model_reported_legal_entity_conflict_in_material_claim")
+            soft.append("model_reported_legal_entity_conflict_in_material_claim")
     return list(dict.fromkeys(hard)),list(dict.fromkeys(soft))

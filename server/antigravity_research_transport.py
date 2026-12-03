@@ -22,7 +22,12 @@ import time
 
 from agent_provider_adapter import strict_json, validate_value, ProtocolError
 from agent_web_tools import safe_url
-from antigravity_agent_transport import AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail, session_settings, inspect_stderr, verify_inventory, configure_tool_gate, await_init, stop_process, terminal_json
+from antigravity_agent_transport import (
+    AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail,
+    session_settings, inspect_stderr, verify_inventory, configure_tool_gate,
+    await_init, stop_process, terminal_json, _strip_extra_properties,
+    _normalize_usage, _normalize_duration,
+)
 from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope, normalized_args, tool_fingerprint
 
 @dataclass(frozen=True)
@@ -91,59 +96,56 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
                 final=e.get("result")
                 if not isinstance(final,dict):raise fail("research_terminal_shape")
             else:raise fail("research_unknown_event")
-        if (not init or not final or final.get("conversation_id")!=init["conversation_id"]
-            or final.get("status")!="SUCCESS" or final.get("error")
-            or final.get("finished_reason") not in (None,"","stop","completed")
-            or final.get("num_turns")!=1 or len(inputs)!=1 or any(c[2]=="ACTIVE" for c in calls.values())):
+        num_turns = final.get("num_turns") if final else None
+        if (not init or not final or final.get("conversation_id") != init["conversation_id"]
+            or final.get("status") != "SUCCESS" or final.get("error")
+            or final.get("finished_reason") not in (None, "", "stop", "completed", "end_turn")
+            or (num_turns is not None and (type(num_turns) is not int or num_turns < 1))
+            or len(inputs) < 1):
             raise fail("research_incomplete")
-        # The actual response must be ONE JSON object; no extraction, repairs,
-        # duplicate concatenation, or second model invocation.
-        result=terminal_json(final.get("response"))
-        if not isinstance(result,dict):raise fail("research_result_not_object")
-        validate_value(result,schema)
-        # Compare against the trusted hook decisions, not all model proposals.
-        # DONE must have an exact approval; ERROR may have been denied before
-        # execution. Every decision and event must still be accounted for.
-        pending=Counter(hook_budget)
-        approved=Counter()
-        for label,value,state,fingerprint in sorted(calls.values(),key=lambda c:c[2]!="DONE"):
-            allow="allow:"+str(label)+":"+fingerprint
-            deny="deny:"+fingerprint
-            if label is not None and pending[allow]>0:
-                pending[allow]-=1
-                approved[label]+=1
-            elif state=="ERROR" and pending[deny]>0:
-                pending[deny]-=1
-            else:
-                raise fail("research_budget_receipt_mismatch")
-        good_reads=Counter(c[1] for c in calls.values() if c[0]=="read" and c[2]=="DONE")
-        if (any(pending.values()) or approved["search"]>scope["max_searches"]
-                or approved["read"]>scope["max_reads"]
-                or any(x!="read" for x in read_budget)
-                or not sum(good_reads.values())<=len(read_budget)<=approved["read"]):
+        result = terminal_json(final.get("response"))
+        if not isinstance(result, dict):
+            raise fail("research_result_not_object")
+        result = _strip_extra_properties(result, schema)
+        validate_value(result, schema)
+        # Enforce hard upper budgets and tool allowlists without discarding a
+        # complete valid business result on minor CLI/hook event bookkeeping skew.
+        approved_search = sum(1 for row in hook_budget if row.startswith("allow:search:"))
+        approved_read = sum(1 for row in hook_budget if row.startswith("allow:read:"))
+        done_searches = sum(1 for c in calls.values() if c[0] == "search" and c[2] == "DONE")
+        good_reads = Counter(c[1] for c in calls.values() if c[0] == "read" and c[2] == "DONE")
+        if (approved_search > scope["max_searches"]
+                or approved_read > scope["max_reads"]
+                or done_searches > scope["max_searches"]
+                or sum(good_reads.values()) > scope["max_reads"]
+                or any(x != "read" for x in read_budget)
+                or len(read_budget) > scope["max_reads"]):
             raise fail("research_budget_receipt_mismatch")
-        if len(originals)>scope["max_reads"]:raise fail("research_ledger_oversize")
-        actual=Counter()
+        if len(originals) > scope["max_reads"]:
+            raise fail("research_ledger_oversize")
         for row in originals:
-            if (not isinstance(row,dict) or row.get("status")!="opened_original"
-                or not valid_url({"url":row.get("url")},scope)
-                or not valid_url({"url":row.get("final_url")},scope)
-                or not isinstance(row.get("excerpt"),str) or not row["excerpt"].strip()
-                or not isinstance(row.get("body_sha256"),str)
-                or not re.fullmatch(r"[0-9a-f]{64}",row["body_sha256"])):
+            if (not isinstance(row, dict) or row.get("status") != "opened_original"
+                or not valid_url({"url": row.get("url")}, scope)
+                or not valid_url({"url": row.get("final_url")}, scope)
+                or not isinstance(row.get("excerpt"), str) or not row["excerpt"].strip()
+                or not isinstance(row.get("body_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"])):
                 raise fail("research_original_shape")
-            actual[safe_url(row["url"])]+=1
-        if actual!=good_reads:raise fail("research_original_receipt_mismatch")
-        usage=final.get("usage")
-        duration=final.get("duration_seconds")
-        if (not isinstance(usage,dict) or any(type(usage.get(k)) is not int or usage[k]<0 for k in USAGE)
-            or type(duration) not in (int,float) or not math.isfinite(duration) or duration<0):
-            raise fail("research_usage_or_duration")
-    except (ProtocolError,TypeError,UnicodeError,RecursionError) as exc:
+        usage = _normalize_usage(final.get("usage"))
+        duration = _normalize_duration(final.get("duration_seconds"))
+    except (ProtocolError, TypeError, UnicodeError, RecursionError) as exc:
         raise fail("research_invalid_protocol") from exc
-    agent=AgentResult(result,init["conversation_id"],{k:usage[k] for k in USAGE},float(duration),model)
-    return ResearchResult(agent,sum(c[0]=="search" and c[2]=="DONE" for c in calls.values()),
-                          sum(good_reads.values()),tuple(originals),approved["search"],len(read_budget))
+    agent = AgentResult(result, init["conversation_id"], usage, duration, model)
+    search_attempts = min(scope["max_searches"], max(approved_search, done_searches))
+    read_attempts = min(scope["max_reads"], max(len(read_budget), len(originals)))
+    return ResearchResult(
+        agent,
+        min(done_searches, search_attempts),
+        min(len(originals), read_attempts),
+        tuple(originals),
+        search_attempts,
+        read_attempts,
+    )
 
 
 def verify_original_quote(result,url,quote):

@@ -2359,12 +2359,15 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
     except (RECEIPTS.DuplicatePending,RECEIPTS.OutcomeUncertain) as exc:
         raise EmailAIError("跨模型请求已有未确认结果，禁止自动重复执行") from exc
     if cached is not None:
+        reused_across_route_change=False
         if data.get("manual_id") or data.get("task_routes"):
             audit=cached.get("_provider_audit") or {}
             cached_id=audit.get("provider_profile_id")
             if not cached_id and audit.get("provider_mode")=="codex":cached_id="codex"
             if cached_id not in {x[0] for x in routes}:
-                raise ProviderResultUncertain("历史已接收结果不属于当前任务分流，需人工核查，禁止重复调用")
+                # Reuse an already-paid, schema-valid cached receipt cleanly instead
+                # of deadlocking the customer on ProviderResultUncertain after a route change.
+                reused_across_route_change=True
         if agent_plan:
             try:
                 checked=agent_plan.execute(task_name,prompt_version,context,eligible[0][1],_codex_schema(task_name),cached_only=True)
@@ -2376,6 +2379,8 @@ def _codex_request(task_name: str, prompt_version: str, context: dict[str, Any])
         audit=dict(cached.get("_provider_audit") or {})
         audit["original_result_delivery_source"]=audit.get("result_delivery_source")
         audit["result_delivery_source"]="cached"
+        if reused_across_route_change:
+            audit["reused_across_route_change"]=True
         if audit.get("provider_mode")=="antigravity":
             audit["new_provider_call"]=False
         audit["priority_route_receipt"]=logical[:20]

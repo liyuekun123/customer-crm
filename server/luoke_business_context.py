@@ -367,10 +367,18 @@ _PRODUCT_PREFIX_RE = re.compile(
     r"\b(?:AO|UV|HALS|FR)[-\s][A-Z0-9]+(?:-[A-Z0-9]+)?\b", re.I
 )
 _EXPLICIT_PRODUCT_RE = re.compile(
-    r"\b(?:KCB|FP-127|CEPPA|TBC|ADP|APP|MCA|MPP|DBDPE|BDDP|BPS|THOP|SEED|"
-    r"DOPO|HPCTP|TCPP|TDCPP|TPP|KSS|DMDPB|BEO|OB-1|OB|INHIBITOR-701|ETOCRYLENE|"
-    r"BR-SBS|PCTP|ZMBT|6PPD|RD|TMQ)\b",
+    r"\b(?:KCB|FP-127|CEPPA|ADP|MCA|MPP|DBDPE|BDDP|BPS|THOP|"
+    r"DOPO|HPCTP|TCPP|TDCPP|TPP|KSS|DMDPB|BEO|OB-1|INHIBITOR-701|ETOCRYLENE|"
+    r"BR-SBS|PCTP|ZMBT|6PPD|TMQ)\b",
     re.I,
+)
+# Short uppercase chemical codes that collide with common English prose
+# ("app", "seed", "Rd", "tbc" / "to be confirmed", "ob") are matched ONLY
+# when strictly uppercase and adjacent to additive/polymer context.
+_AMBIGUOUS_UPPER_PRODUCT_RE = re.compile(
+    r"(?:(?:flame\s+retardant|retardant|antioxidant|brightener|grade|additive|chemical|cas|supply|offer|quote)\s+){1}"
+    r"\b(APP|TBC|SEED|RD|OB)\b"
+    r"|\b(APP|TBC|SEED|RD|OB)\b(?=\s*(?:flame\s+retardant|grade|powder|granule|antioxidant|brightener|cas))",
 )
 _MANUFACTURER_CLAIM_RE = re.compile(
     r"\b(?:we\s+(?:manufacture|produce)|we\s+are\s+(?:a\s+)?manufacturer|"
@@ -493,6 +501,10 @@ def product_mentions(text: str) -> list[str]:
         if match.re is _PRODUCT_PREFIX_RE and not any(ch.isdigit() for ch in token.split("-", 1)[-1]):
             continue
         if token not in found:
+            found.append(token)
+    for match in _AMBIGUOUS_UPPER_PRODUCT_RE.finditer(value):
+        token = (match.group(1) or match.group(2) or "").strip().upper()
+        if token and token not in found:
             found.append(token)
     return found
 

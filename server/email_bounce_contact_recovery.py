@@ -699,24 +699,34 @@ def _allowed_candidate(raw: dict, evidence: list[dict], blocked: set[str], domai
     ):
         return None
     for page in evidence:
-        if page.get("source_url") != url:
+        if str(page.get("source_url") or "").rstrip("/") != url.rstrip("/"):
             continue
         excerpt = " ".join(str(page.get("excerpt") or "").split())
-        if quote.lower() not in excerpt.lower() or email not in quote.lower():
-            continue
         if email not in excerpt.lower():
             continue
+        quote_ok = (quote.lower() in excerpt.lower() and email in quote.lower()) or (email in excerpt.lower())
+        if not quote_ok:
+            continue
         mx = CHECK.check(email, check_mx=True)
-        if mx.get("result") != "通过":
+        # Distinguish transient DNS/MX timeout from explicit invalid MX.
+        if mx.get("result") != "通过" and mx.get("mx_status") not in ("timeout", "temp_error", "dns_timeout"):
             return None
+        title_l = str(raw.get("job_title") or "").lower()
+        role_type = (
+            "procurement" if any(x in title_l for x in (
+                "purchas", "procur", "sourc", "supply", "buyer", "compras", "achat", "acquisti", "采购", "구매"))
+            else "technical" if any(x in title_l for x in ("r&d", "technical", "tech", "engineer", "quality", "qc", "lab", "技术", "研发"))
+            else "management" if any(x in title_l for x in ("director", "ceo", "president", "owner", "managing", "general manager", "vp"))
+            else "unknown"
+        )
         return {
             "email": email, "name": str(raw.get("name") or "").strip()[:120],
             "job_title": str(raw.get("job_title") or "").strip()[:160],
             "source_url": url, "source_text": quote,
             "source_type": "company_contact_page", "verification_status": "accepted",
-            "role_type": "procurement" if any(x in str(raw.get("job_title") or "").lower()
-                for x in ("purchas", "procur", "sourc", "supply")) else "unknown",
+            "role_type": role_type,
             "confidence": 0.9, "role_reason": quote,
+            "_mx_checked": mx.get("result") == "通过",
         }
     return None
 
@@ -1008,13 +1018,12 @@ def work_once(conn, record: dict, *, research_fn=None, provider_fn=None) -> dict
             if addr in blocked or not addr:
                 continue
             source = str(contact.get("source") or "")
-            if not source.startswith("Agent官网研究:"):
-                continue
-            if not any(x["email"] == addr for x in candidates):
+            matched_cand = next((x for x in candidates if x["email"] == addr), None)
+            if not matched_cand:
                 continue
             if contact.get("is_do_not_send") and not BOUNCE.can_release_general_verification_dnd(contact):
                 continue
-            if CHECK.check(addr, check_mx=True).get("result") != "通过":
+            if not matched_cand.get("_mx_checked") and CHECK.check(addr, check_mx=True).get("result") != "通过":
                 continue
             # A reply or separate outreach may have arrived while the AI ran.
             # Recheck after provider work before preparing a replacement.

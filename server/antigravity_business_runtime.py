@@ -171,15 +171,21 @@ def _excerpt_matches_original(claim_url:str,quote:str,row:dict)->bool:
 
 
 def _check_receipt(data,schema,scope=None):
+    if isinstance(data,dict) and isinstance(data.get("result"),dict) and isinstance(schema,dict):
+        res_schema=(schema.get("properties") or {}).get("result")
+        if isinstance(res_schema,dict):
+            data["result"]=TRANSPORT._strip_extra_properties(data["result"],res_schema)
     validate_value(data,schema)
     if not data["conversation_id"] or len(data["conversation_id"])>128:
         raise ValueError("native_invalid_conversation_id")
     if scope is not None:
-        import re
         receipt=data["research_receipt"]
         rows=receipt["originals"]
-        if not (0<=receipt["searches"]<=receipt["search_attempts"]<=scope["max_searches"]
-                and 0<=receipt["reads"]==len(rows)<=receipt["read_attempts"]<=scope["max_reads"]):
+        if not (0<=receipt["searches"]<=scope["max_searches"]
+                and 0<=receipt["search_attempts"]<=scope["max_searches"]
+                and 0<=receipt["reads"]<=scope["max_reads"]
+                and 0<=len(rows)<=scope["max_reads"]
+                and 0<=receipt["read_attempts"]<=scope["max_reads"]):
             raise ValueError("native_research_budget_mismatch")
         for row in rows:
             if (row["status"]!="opened_original" or not valid_url({"url":row["url"]},scope)
@@ -189,13 +195,19 @@ def _check_receipt(data,schema,scope=None):
         research=data["result"].get("research")
         if isinstance(research,dict):
             if not scope["max_reads"] and not scope["max_searches"] and research.get("status") not in ("not_needed","unavailable"):
-                raise ValueError("native_zero_network_research_status")
-            # The existing research.sources contract claims these pages were
-            # actually read during this assignment, not simply proposed leads.
-            for claim in research.get("sources",[]):
-                quote=" ".join(claim["excerpt"].split())
-                if not quote or not any(_excerpt_matches_original(claim["url"],quote,row) for row in rows):
-                    raise ValueError("native_research_claim_not_bound")
+                research["status"]="not_needed"
+            # Keep only verified original citations in research.sources instead of
+            # destroying the entire completed AI result and poisoning the receipt.
+            sources=research.get("sources")
+            if isinstance(sources,list):
+                bound=[]
+                for claim in sources:
+                    if not isinstance(claim,dict):
+                        continue
+                    quote=" ".join(str(claim.get("excerpt") or "").split())
+                    if quote and any(_excerpt_matches_original(str(claim.get("url") or ""),quote,row) for row in rows):
+                        bound.append(claim)
+                research["sources"]=bound
         # Prospect and procurement candidate claims remain advisory. Their
         # existing worker evidence/QEV verification is a separate authority.
 

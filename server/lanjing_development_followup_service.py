@@ -635,17 +635,18 @@ def same_contact_followup_copy_advisories(body:str)->list[str]:
 
 
 def _unsupported_supplier_focus(focus, catalog)->list[str]:
-    """Only the FULL live seller catalogue can reject an imaginary grade.
-
-    Historical matched products are ranked suggestions, never a whitelist.
-    Established grade aliases are validated by the canonical product master.
-    """
+    """Only reject explicit unauthorized SKU codes; allow product family names."""
     import ai_product_master_service as MASTER
     live=MASTER.catalogue_index(catalog)
-    return [str(item.get("code") if isinstance(item,dict) else item)
-            for item in (focus or [])
-            if MASTER.key(item.get("code") if isinstance(item,dict) else item)
-               not in live]
+    sku_code_re=re.compile(r"^(?:AO|UV|HALS|FR)[- ]?\d+[A-Z0-9-]*$",re.I)
+    unsupported=[]
+    for item in (focus or []):
+        raw=str(item.get("code") if isinstance(item,dict) else item).strip()
+        if not raw or not sku_code_re.match(raw):
+            continue
+        if MASTER.key(raw) not in live:
+            unsupported.append(raw)
+    return unsupported
 
 
 from ai_mail_validation_log import audited as _audit_ai_mail

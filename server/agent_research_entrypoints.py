@@ -134,16 +134,21 @@ class ResearchPlan(ENTRY.WritingPlan):
                     if not loop.gateway.web._permit("url",url):
                         raise ENTRY.WritingAdapterError("research_source_revoked")
             ledger=EvidenceLedger(j.folder,r,authorize=loop.security,source_recheck=recheck)
+            from urllib.parse import urlparse
+            def _root_host(u):
+                return (urlparse(str(u or "")).hostname or "").lower().removeprefix("www.")
             pages={}
             for eid,record in state["sources"].items():
-                # No cross-domain redirects or country-conflicted originals
-                # may become evidence via the old verifier's URL alone.
-                if record["source_type"] not in ("official_original","public_original") or record["source_url"]!=record["final_url"]:
+                if record["source_type"] not in ("official_original","public_original"):
+                    continue
+                if _root_host(record["source_url"]) != _root_host(record["final_url"]):
                     continue
                 if "official_country_identity_conflict" in record.get("conflicts",[]):continue
                 payload=ledger.read(eid,expected=record)
                 if payload.get("raw_base64") is None:continue
                 pages[record["source_url"]]=(record,payload["text"])
+                if record.get("final_url"):
+                    pages[record["final_url"]]=(record,payload["text"])
             return pages
 
     def verify_prospect(self,report,domain,company):

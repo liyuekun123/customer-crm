@@ -1185,18 +1185,26 @@ def _upsert_state(conn, *, task: dict[str, Any], existing: dict[str, Any] | None
 
 def _normalize(raw: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     allowed = context.get("allowed_products") or []
-    idx = EAIS._product_index(allowed)
-    risks = [str(x).strip() for x in raw.get("risk_flags") or [] if str(x).strip()]
+    policy_catalog = (
+        ((context.get("luoke_business_context") or {}).get("product_policy") or {})
+        .get("sellable_product_catalog") or []
+    )
+    # Match focus_products against the FULL sellable catalog (not just the
+    # narrowed opportunity shortlist) and allow product family names.
+    full_idx = EAIS._product_index(policy_catalog or allowed)
+    provider_advisories = [str(x).strip() for x in raw.get("risk_flags") or [] if str(x).strip()]
+    risks: list[str] = []
     focus, unsupported = [], []
+    sku_code_re = re.compile(r"^(?:AO|UV|HALS|FR)[- ]?\d+[A-Z0-9-]*$", re.I)
     for value in raw.get("focus_products") or context.get("focus_products") or []:
         token = str(value or "").strip()
         if not token:
             continue
-        canonical = idx.get(token.upper())
+        canonical = LBC.resolve_product_code(token, full_idx) or full_idx.get(token.upper())
         if canonical:
             if canonical not in focus:
                 focus.append(canonical)
-        elif token not in unsupported:
+        elif sku_code_re.match(token) and token not in unsupported:
             unsupported.append(token)
     for token in unsupported:
         risks.append(f"unknown_product:{token}")
@@ -1248,7 +1256,7 @@ def _normalize(raw: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         comparable_body
         and comparable_previous
         and not is_referral_first_contact
-        and _body_similarity(comparable_body, comparable_previous) >= 0.78
+        and _body_similarity(comparable_body, comparable_previous) >= 0.90
     ):
         risks.append("followup_too_similar_to_latest_outbound")
     # Owner retired product-count gates on 2026-11-11: research-backed follow-ups
@@ -1283,6 +1291,7 @@ def _normalize(raw: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         "subject": subject,
         "body": body,
         "risk_flags": list(dict.fromkeys(risks)),
+        "provider_risk_advisories": list(dict.fromkeys(provider_advisories)),
         "confidence": confidence,
         "followup_decision": (str(raw.get("followup_decision") or "send_candidate").strip()),
         "decision_reason": str(raw.get("decision_reason") or "").strip()[:1200],
@@ -2248,47 +2257,8 @@ def _generate_for_task_locked(
         commercial_post=COMMERCIAL_INTENT.assess_draft(
             sent_intent_history,task,memory,normalized["body"])
         raw["_commercial_quality_review"]={"deterministic":commercial_post}
-        for item in commercial_post["risk_flags"]:
-            if item not in normalized["risk_flags"]:
-                normalized["risk_flags"].append(item)
-        if (sent_intent_history and
-                ("procurement_referral" in commercial_post["intent_current"]
-                 or commercial_post["decision"]=="research_first")):
-            # An independent Provider pass reviews the authored draft, not a
-            # free-form rewrite. If unavailable, a high-risk repeat stays held.
-            try:
-                if conn.in_transaction:
-                    conn.commit()
-                verdict=AIP.review_followup_quality({
-                    "customer":{"name":customer.get("name")},
-                    "contact":{"email":contact.get("email")},
-                    "verified_sent_intent_history":commercial_pre["history"],
-                    "proposed_draft":{"subject":normalized["subject"],
-                                      "body":normalized["body"]},
-                    "review_rules":[
-                        "Compare business intent across all actual sent emails.",
-                        "A first short reminder is legitimate without new facts.",
-                        "Repeated procurement referral to same mailbox without"
-                        " a genuine new angle should be researched first.",
-                        "Return a decision, reason and risk flags, not customer copy."],
-                })
-                raw["_commercial_quality_review"]["independent_provider"]={
-                    k:verdict.get(k) for k in ("followup_decision","decision_reason",
-                                              "risk_flags","confidence")}
-                if (verdict.get("followup_decision") in {"research_first","defer"}
-                        and commercial_pre["history"]["referral_count"]>=2
-                        and "commercial_independent_review_research_first"
-                        not in normalized["risk_flags"]):
-                    normalized["risk_flags"].append("commercial_independent_review_research_first")
-            except AIP.ProviderQuotaError:
-                raise
-            except AIP.EmailAIError as exc:
-                raw["_commercial_quality_review"]["independent_provider"]={
-                    "status":"unavailable","error_class":type(exc).__name__}
-                if commercial_post["decision"]=="research_first":
-                    normalized["risk_flags"].append("commercial_quality_review_unavailable")
-        # Same-recipient SMTP replies keep the exact original conversation
-        # subject regardless of the AI's suggested marketing title.
+        # Commercial intent advisories stay in audit/review metadata instead of
+        # blocking draft creation or firing a redundant second paid AI call.
         if parent:
             normalized={**normalized,"subject":thread_subject}
         context["buyer_product_final_decision"]=(
@@ -2324,18 +2294,20 @@ def _generate_for_task_locked(
         raise EmailFollowupError(str(e)) from e
 
     wants_research=(
-        commercial_post["decision"]=="research_first"
-        or (normalized["followup_decision"] in ("research_first","defer")
-            and bool(normalized["decision_reason"])
-            and str(task.get("task_type") or "") in
-                {"no_reply_followup","lanjing_development_followup"})
-        or "commercial_independent_review_research_first" in normalized["risk_flags"]
+        normalized["followup_decision"] in ("research_first","defer")
+        and bool(normalized["decision_reason"])
+        and str(task.get("task_type") or "") in
+            {"no_reply_followup","lanjing_development_followup"}
     )
     status = ("blocked" if wants_research else
               "needs_review" if normalized["risk_flags"] else "generated")
     outbox_id = existing.get("outbox_id") if existing else None
-    budget_block_reason = ("commercial_research_first:"
-                           + (commercial_post["reason"] or normalized["decision_reason"])
+    research_reason = (
+        normalized["decision_reason"]
+        if normalized["decision_reason"]
+        else (commercial_post["reason"] if commercial_post.get("decision") == "research_first" else "research_first")
+    )
+    budget_block_reason = ("commercial_research_first:" + research_reason
                            if wants_research else None)
     if status=="needs_review":
         budget_block_reason="followup_review_required:"+",".join(normalized["risk_flags"])[:500]

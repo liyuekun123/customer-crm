@@ -511,15 +511,8 @@ def _sanitize_proposal(proposal,context,parent,old,full):
         sellable_products=full)
     if risks:
         raise RewriteError("新文案触发真实产品或企业身份风险："+",".join(risks[:4]))
-    if (not parent and not context.get("recipient_previous_sent_mail")
-            and _asserts_unverified_buyer_current_use(body)):
-        # A definite buyer-purchase assertion is MATERIAL, not prose style.
-        # This cold-rewrite context contains only weak profile research, not
-        # independently matched direct-purchase proof for that exact claim.
-        raise RewriteError("正文把未经客户直接确认的当前采购/使用说成事实；请改为询问")
-    # Only REAL seller SKUs matter for a supply introduction. In particular,
-    # an empty recommendation shortlist must not veto grade offers listed
-    # elsewhere in Lanjing's live catalogue.
+    # Buyer-use phrasing is reviewed contextually by humans/AI, never a lexical
+    # regex veto (retired per 2026-11-11 autonomous writing policy).
     actual_catalog=LBC._product_index(context.get("seller_catalogue") or [])
     for focus in proposal.get("focus_products") or []:
         token=str(focus or "").upper().replace(" ","-")

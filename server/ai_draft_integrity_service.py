@@ -82,10 +82,18 @@ def review(context,proposal)->C.DraftReviewV1:
     material_errors,material_notes=MATERIAL.verify(c,d)
     hard.extend(material_errors)
     sku=_catalog_aliases(c)
+    sku_norm={s.upper().replace(" ","-") for s in sku} | {s.upper().replace("-","").replace(" ","") for s in sku}
     mentions={x.upper().replace(" ","-") for x in _GRADE.findall(text)}
-    mentioned_selected={str(x).upper().replace(" ","-") for x in d.selected_products}
+    # Only check explicit SKU-like entries in selected_products; allow product
+    # family names such as "Antioxidants" or "Light stabilizers".
+    mentioned_selected={
+        str(x).upper().replace(" ","-")
+        for x in d.selected_products
+        if _GRADE.fullmatch(str(x).strip())
+    }
     for code in sorted(mentions|mentioned_selected):
-        if code not in sku:hard.append("unknown_seller_grade:"+code)
+        if code not in sku and code not in sku_norm and code.replace("-","") not in sku_norm:
+            hard.append("unknown_seller_grade:"+code)
     # Do not infer buyer procurement or usage from regex word patterns.
     # Contextual claims must be evaluated by the AI with actual evidence;
     # unresolved buyer-demand ambiguity belongs in human draft review, not

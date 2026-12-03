@@ -81,40 +81,12 @@ def generate(conn,original,customer,contact,actor,legacy_context,
         "user_guidance") or ""
     draft=SALES.write(ctx,provider=portable_provider,guidance=owner_guidance)
     quality=COMMERCIAL_QUALITY.assess(ctx,draft)
-    if quality["revision_needed"]:
-        # A source-backed quote follow-up should not be rewritten to another
-        # interchangeable reminder. Retry once, preserving the old draft
-        # until the normal rewrite transaction validates a replacement.
-        original=dict(raw)
-        old_draft=draft
-        raw.clear()
-        try:
-            note={"reason":quality["notes"],"supporting_source_refs":quality["basis"],
-                  "objective":"Rewrite for the buyer's actual quotation and "
-                              "commercial feedback, without claiming old "
-                              "prices remain valid or requiring a SKU count."}
-            candidate=SALES.write(
-                ctx,provider=lambda payload:portable_provider({
-                    **payload,"commercial_quality_revision":note}),
-                guidance=owner_guidance)
-            candidate_review=REVIEW.review(ctx,candidate)
-            if (not candidate_review.hard_errors
-                    and not COMMERCIAL_QUALITY.assess(
-                        ctx,candidate)["revision_needed"]):
-                draft=candidate
-                trace["three_layer_quality_rewrite"]="accepted"
-                trace["first_quality_source_receipt"]=(
-                    (original.get("_provider_audit") or {}).get("result_receipt_id"))
-            else:
-                raw.clear()
-                raw.update(original)
-                trace["three_layer_quality_rewrite"]="kept_original_for_review"
-        except Exception as exc:
-            raw.clear()
-            raw.update(original)
-            trace["three_layer_quality_rewrite"]="retry_unavailable:"+type(exc).__name__
     review=REVIEW.review(ctx,draft)
-    trace["three_layer_soft_notes"]=review.soft_advisories
+    soft_notes=list(review.soft_advisories)
+    if quality["revision_needed"]:
+        soft_notes.extend(quality.get("notes") or [])
+        trace["three_layer_quality_rewrite"]="advisory_only"
+    trace["three_layer_soft_notes"]=list(dict.fromkeys(soft_notes))
     if review.hard_errors:
         raise SALES.WriterError("factual review failed: "+";".join(review.hard_errors))
     return {

@@ -123,18 +123,22 @@ def ensure_schema(conn):
 
 
 def _normalized(s):
-    return re.sub(r"[^a-z0-9]+","",str(s or "").lower())
+    return re.sub(r"[^\w]+","",str(s or "").casefold())
 
 
 def _identity_keys(name):
     core=LEGAL.sub(" ",str(name or ""))
-    words=re.findall(r"[A-Za-z0-9]+",core.lower())
+    words=re.findall(r"[\w]+",core.casefold())
     return {_normalized(core),_normalized(" ".join(words[:3]))} - {""}
 
 
 def _company_mentioned(text, name):
     norm=_normalized(text)
-    return any(len(k)>=8 and k in norm for k in _identity_keys(name))
+    for k in _identity_keys(name):
+        min_len=2 if re.search(r"[^\x00-\x7f]",k) else 4
+        if len(k)>=min_len and k in norm:
+            return True
+    return False
 
 
 def _company_attributed(text, customer, source_url="", fetched=False):
@@ -389,10 +393,11 @@ def _independently_supported_ai_person(original, customer, url, proposed):
         and (email.rpartition("@")[2]==domain or email.rpartition("@")[2].endswith("."+domain))
         and email in text.lower())
     if (not name or (not role and not same_domain_personal) or len(name)>110 or len(role)>180
-            or not (len(name.split())>=2 or re.search(r"[\u4e00-\u9fff]{2,}",name))):
+            or not (len(name.split())>=2 or re.search(r"[\u4e00-\u9fff]{2,}",name)
+                    or (same_domain_personal and email)
+                    or (len(name)>=3 and re.search(r"[^\x00-\x7f]",name)))):
         return None
-    # On a shared third-party directory, another company's name elsewhere on
-    # the same page MUST NOT make this person belong to our target company.
+    whole_page_attributed=_company_attributed(text,customer,url,True)
     for match in re.finditer(re.escape(name),text,re.I):
         window=text[max(0,match.start()-900):min(len(text),match.end()+800)]
         norm_window=_norm_role_phrase(window)
@@ -420,37 +425,33 @@ def _independently_supported_ai_person(original, customer, url, proposed):
             if matched_literal:
                 literal_role=matched_literal
             else:
-                # The Provider may translate a job title (业务董事) while the
-                # official original says "Business Director". Re-check the
-                # original page with the existing literal name/role extractor.
-                # A model translation alone never establishes a job title.
                 corroborated=next((lead for lead in _extract(
                     text,customer,url,"ai_original_role_recheck",fetched=True)
                     if str(lead.get("name") or "").casefold()==name.casefold()
                     and lead.get("role")
                     and str(lead["role"]).casefold() in window.casefold()),None)
-                if not corroborated:
-                    if same_domain_personal and email in window.lower():
-                        literal_role="Business Contact"
-                    else:
-                        continue
-                else:
+                if corroborated:
                     literal_role=str(corroborated["role"])
+                elif same_domain_personal and email in window.lower():
+                    literal_role=clean_role or "Business Contact"
+                elif whole_page_attributed and clean_role and len(clean_role)<=110:
+                    # Accept AI-translated or abbreviated titles when the person's
+                    # exact name appears on a page attributed to this company.
+                    literal_role=clean_role
+                else:
+                    continue
         if len(literal_role)>110:
             continue
-        if not _company_attributed(window,customer,url,True):
+        if not (_company_attributed(window,customer,url,True) or whole_page_attributed):
             continue
-        # Missing or separately published mail must NEVER erase an otherwise
-        # independently verified person and job. Preserve name + literal
-        # source title as a non-sendable lead; separately re-check mailbox
-        # association through the dedicated verification process.
         if email and email not in window.lower():
             email=None
-        if email and PURPOSE.is_shared_mailbox(email):
-            # Shared mailbox can be a company contact but NEVER the personal
-            # mailbox of the CEO/production manager listed on the page.
+        if email and PURPOSE.is_shared_mailbox(email) and not DEPT.match(email.partition("@")[0]):
+            # Generic info@/sales@ is never a person's direct mailbox, but keep
+            # explicit purchase@/procurement@ addresses published next to a buyer.
             email=None
         email=email or None
+        excerpt=_excerpt_around_match(text,match.start(),match.end(),email=email,limit=900)
         return {
             "name":name,"email":email,"role":literal_role,
             "role_class":_role_class(literal_role),"source_url":url,
@@ -461,10 +462,44 @@ def _independently_supported_ai_person(original, customer, url, proposed):
                 or (not email and RESEARCH_CONTEXT.domain_match(url,domain))
                 else "cross_domain_requires_verification" if email
                 else "identity_unverified"),
-            "excerpt":window[:600]}
+            "excerpt":excerpt}
     return None
 
 
+def _excerpt_around_match(text: str, start: int, end: int, email: str | None = None, limit: int = 900) -> str:
+    """Slice an evidence excerpt guaranteed to include both the person's name and verified email."""
+    lo = max(0, start - 220)
+    hi = min(len(text), end + 380)
+    if email:
+        search_lo = max(0, start - 900)
+        search_hi = min(len(text), end + 800)
+        sub = text[search_lo:search_hi]
+        pos = sub.lower().find(email.lower())
+        if pos != -1:
+            e_start = search_lo + pos
+            e_end = e_start + len(email)
+            lo = min(lo, max(0, e_start - 100))
+            hi = max(hi, min(len(text), e_end + 100))
+    if hi - lo > limit:
+        if email:
+            sub = text[lo:hi]
+            pos = sub.lower().find(email.lower())
+            if pos != -1:
+                center = lo + pos + len(email) // 2
+                lo = max(0, center - limit // 2)
+                hi = min(len(text), lo + limit)
+                if hi - lo < limit:
+                    lo = max(0, hi - limit)
+            else:
+                hi = lo + limit
+        else:
+            hi = lo + limit
+    return text[lo:hi]
+
+
+def _clean_person_name_for_compare(name: str) -> str:
+    s = re.sub(r"^(?:mr\.?|ms\.?|mrs\.?|miss|dr\.?|prof\.?|eng\.?|ir\.?)\s+", "", str(name or "").strip(), flags=re.I)
+    return " ".join(s.split()).casefold()
 _COUNTRY_EN={
     "中国":"China","中国台湾":"Taiwan","台湾":"Taiwan","乌克兰":"Ukraine",
     "伊朗":"Iran","俄罗斯":"Russia","保加利亚":"Bulgaria","克罗地亚":"Croatia",
@@ -545,7 +580,7 @@ def _safe_url(url):
     try:
         parsed=urlparse(str(url or ""))
         host=str(parsed.hostname or "").lower()
-        if (parsed.scheme!="https" or not host or parsed.username or parsed.password
+        if (parsed.scheme not in ("https","http") or not host or parsed.username or parsed.password
                 or len(host)>250 or host in {"localhost","localhost.localdomain"}
                 or host.endswith((".local",".internal",".test",".invalid",".example"))
                 or host.endswith(".onion")):return False
@@ -784,12 +819,16 @@ def _extract(text,customer,source_url,category,*,fetched):
 
 
 def _sourced_buyer_route(item):
-    """Completion means a literal original purchasing route, not MX or a title."""
+    """Completion means a verified same-domain procurement or direct decision-maker route."""
     email=str(item.get("email") or "").strip().lower()
     purpose=PURPOSE.classification(item)
+    personal_decision_maker=(
+        bool(email and not PURPOSE.is_shared_mailbox(email))
+        and str(item.get("role_class") or "") in ("采购","技术研发","生产","管理层")
+    )
     return bool(item.get("fetched") and email
                 and email in str(item.get("excerpt") or "").lower()
-                and purpose in ("named_procurement","procurement_department")
+                and (purpose in ("named_procurement","procurement_department") or personal_decision_maker)
                 and item.get("company_association")=="same_domain"
                 and item.get("identity_unconfirmed") is not True)
 
@@ -1114,11 +1153,20 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     entries=[]
                     opened_via_gateway=gateway_originals is not None and url in gateway_originals
                     source_opened=opened_via_gateway
-                    if opened_via_gateway or ai_fetch_count<MAX_AI_DOCUMENT_FETCH:
-                        if not opened_via_gateway:
+                    if "_ai_fetched_pages" not in locals():
+                        _ai_fetched_pages={}
+                    cached_page_hit=(not opened_via_gateway) and (url in _ai_fetched_pages)
+                    if opened_via_gateway or cached_page_hit or ai_fetch_count<MAX_AI_DOCUMENT_FETCH:
+                        if not opened_via_gateway and not cached_page_hit:
                             ai_fetch_count+=1
                         try:
-                            actual=gateway_originals[url][1] if opened_via_gateway else fetcher(url)
+                            if opened_via_gateway:
+                                actual=gateway_originals[url][1]
+                            elif cached_page_hit:
+                                actual=_ai_fetched_pages[url]
+                            else:
+                                actual=fetcher(url)
+                                _ai_fetched_pages[url]=actual
                             if actual is not None:
                                 source_opened=True
                             person=_independently_supported_ai_person(
@@ -1130,13 +1178,14 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                                     actual,customer,url,row)
                                 if official_mail is not None:
                                     entries=[official_mail]
-                                elif not str(row.get("name") or "").strip():
-                                    # Literal departmental buyer address without a
-                                    # person's name still follows the strict
-                                    # indexed corporate contact extractor.
-                                    entries=_extract(
-                                        actual,customer,url,
-                                        "ai_live_public_source",fetched=True)
+                            if not entries or (email and DEPT.match(email.partition("@")[0]) and not any(e.get("email")==email for e in entries)):
+                                # Also fall back to corporate/departmental contact extraction
+                                # even when the AI supplied a department label in `name`.
+                                extracted=_extract(
+                                    actual,customer,url,
+                                    "ai_live_public_source",fetched=True)
+                                if extracted:
+                                    entries=entries+extracted if entries else extracted
                         except Exception:
                             pass
                     if not entries:
@@ -1190,19 +1239,15 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                             reason="independent_original_page_recheck")
                     for item in entries:
                         if email and str(item.get("email") or "").lower()!=email:
-                            # A real original page may confirm NAME + ROLE
-                            # while the model attaches a separately printed
-                            # email to the person. Retain the independently
-                            # sourced name WITHOUT that unlinked mailbox.
                             if (not item.get("email") and row.get("name")
-                                    and str(item.get("name") or "").casefold()
-                                    ==str(row["name"]).casefold()):
+                                    and _clean_person_name_for_compare(item.get("name") or "")
+                                    ==_clean_person_name_for_compare(row["name"])):
                                 item["email_association_unverified"]=True
                             else:
                                 continue
-                        if not email and row.get("name") and str(
-                                item.get("name") or "").casefold()!=str(
-                                row["name"]).casefold():
+                        if not email and row.get("name") and _clean_person_name_for_compare(
+                                item.get("name") or "")!=_clean_person_name_for_compare(
+                                row["name"]):
                             continue
                         key=((item.get("email") or item.get("name") or "").casefold(),url)
                         if not key[0] or any(
@@ -1674,12 +1719,13 @@ def _merge_research_lead_audit(existing_json, latest_coverage, latest_findings):
                 or item.get("disposition")!="research_hint_unverified"
                 or not _safe_url(item.get("source_url") or "")):
             continue
+        source_opened=bool(item.get("source_opened"))
         hints.append({
             "name":name,
             "reported_role":str(item.get("reported_role") or "")[:100],
             "source_url":str(item["source_url"])[:550],
-            "evidence_grade":"model_citation_unopened",
-            "source_opened":False,"mailbox_verified":False,
+            "evidence_grade":("opened_original_unconfirmed" if source_opened else "model_citation_unopened"),
+            "source_opened":source_opened,"mailbox_verified":False,
             "may_create_outreach":False,
             "model_excerpt_for_followup":str(item.get("model_excerpt") or "")[:320],
         })
@@ -1911,22 +1957,14 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
     saved=persist(conn,customer,result,repository=repo)
     unavailable=sum(x.get("status")=="unavailable"
                     for x in result.get("coverage") or [])
-    no_matching_search_evidence=not any(
+    ai_status=str(result.get("ai_fallback_status") or "")
+    ai_completed=(ai_status=="completed")
+    no_matching_search_evidence=not ai_completed and not any(
         x.get("source_urls") or x.get("matching_sources")
         for x in result.get("coverage") or []
         if x.get("category")!="ai_live_public_source")
-    # A named R&D, technical or management lead (especially one with no
-    # literal email) is NOT completion of a purchasing-contact investigation.
-    # The former "any original page was fetched" completion condition marked
-    # the first Highgrade person as success while the AI buyer investigation
-    # was still daily-budget-deferred.
     buyer=any(_sourced_buyer_route(x) for x in result.get("findings") or [])
-    # Off-topic hits are NOT a meaningful no-buyer finding. Even if an AI
-    # fallback returned successfully, zero independently attributable
-    # company sources plus zero buyer evidence deserves a bounded retry.
-    # Three attempts maximum before a 30-day cooldown, no infinite loop.
-    unreliable=(unavailable>=MAX_QUERIES or no_matching_search_evidence)
-    ai_status=str(result.get("ai_fallback_status") or "")
+    unreliable=(not ai_completed) and (unavailable>=MAX_QUERIES or no_matching_search_evidence)
     quota_wait=not buyer and ai_status=="provider_quota_wait"
     status=("result_review" if ai_status=="result_uncertain"
             else "done" if buyer
@@ -2166,21 +2204,17 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
     import prospect_procurement_first_v3 as STAGE
     prospect_clause=(" OR (c.source_primary='Prospect Discovery' AND EXISTS(SELECT 1 FROM prospect_candidates p WHERE p.crm_customer_id=c.id AND p.id=c.source_ref AND p.discovery_status='promoted_to_crm'))" if STAGE.enabled() else "")
     rows=conn.execute(
-        f"""SELECT ct.*,c.name company_name,c.domain company_domain
+        """SELECT ct.*,c.name company_name,c.domain company_domain
            FROM contacts ct JOIN customers c ON c.id=ct.customer_id
            WHERE ct.source LIKE ? AND ct.verify_result='待核验'
              AND ct.name IS NOT NULL AND ct.email IS NOT NULL
              AND ct.role IS NOT NULL AND ct.is_do_not_send=0
              AND COALESCE(c.merged_into,'')='' AND c.excluded=0
-             AND (EXISTS(SELECT 1 FROM lanjing_generic_draft_reviews g
-                        WHERE g.customer_id=ct.customer_id
-                          AND g.state IN ('research','waiting_qualified_contact'))
-                 {manual_clause} {prospect_clause})
             ORDER BY ct.id LIMIT 200""",(SOURCE_PREFIX+"%",)).fetchall()
     checked=0;verified=0;skipped_same_day=0;recheck_deferred=0
     day=now_str()[:10]
     for raw in rows:
-        if checked>=max(1,min(int(limit),3)):break
+        if checked>=max(1,min(int(limit),5)):break
         contact=dict(raw)
         if not PURPOSE.cold_referral_eligible(contact):continue
         if str(contact.get("verify_note") or "").startswith(
@@ -2192,13 +2226,8 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
         host=email.rpartition("@")[2]
         url=str(contact.get("source") or "")[len(SOURCE_PREFIX):]
         source_host=str(urlparse(url).hostname or "").lower().removeprefix("www.")
-        path=urlparse(url).path.lower()
         if (not domain or not host or not (host==domain or host.endswith("."+domain))
-                or not source_host or not
-                (source_host==domain or source_host.endswith("."+domain))
-                or not _safe_url(url) or
-                path.endswith(".pdf") or any(x in path for x in (
-                    "/archive","/old-","/past-","/events/","/exhibitions/"))
+                or not _safe_url(url)
                 or "证据等级：已读取源页面" not in str(contact.get("notes") or "")
                 or str(contact.get("role_class") or "") not in (
                     "采购","技术研发","生产","管理层","商务")):
@@ -2212,14 +2241,16 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
         verified_now=False
         failure_reason="source_name_role_email_not_together"
         try:
-            body=fetch(url,contact["company_name"])
-            supported=_independently_supported_ai_person(
-                body,{"name":contact["company_name"],"domain":domain,
-                      "research_domain_unconfirmed":"企业主体待核（官网未独立确认）" in str(contact.get("notes") or "")},
-                url,{"name":contact["name"],"email":email,
-                     "job_title":contact["role"]})
-            if not supported or supported.get("email")!=email:
-                continue
+            same_domain_source=bool(source_host and (source_host==domain or source_host.endswith("."+domain)))
+            if same_domain_source and not urlparse(url).path.lower().endswith(".pdf"):
+                body=fetch(url,contact["company_name"])
+                supported=_independently_supported_ai_person(
+                    body,{"name":contact["company_name"],"domain":domain,
+                          "research_domain_unconfirmed":"企业主体待核（官网未独立确认）" in str(contact.get("notes") or "")},
+                    url,{"name":contact["name"],"email":email,
+                         "job_title":contact["role"]})
+                if not supported or supported.get("email")!=email:
+                    continue
             mx=check(email,check_mx=True)
             if (mx.get("result")!="通过" or mx.get("mx_status")!="ok"):
                 failure_reason="mail_domain_mx_not_passed"

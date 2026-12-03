@@ -1820,10 +1820,12 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
                 )
                 if not result.get("created"):
                     conn.rollback()
-                    EFFICIENCY.mark(conn,customer["id"],digest,"approval_policy",
-                                    reason=str(result.get("blocked") or "draft_guard"))
+                    blocked_reason = str(result.get("blocked") or "draft_guard")
+                    if "approval_cap_reached" not in blocked_reason:
+                        EFFICIENCY.mark(conn,customer["id"],digest,"approval_policy",
+                                        reason=blocked_reason)
                     out.append({"customer_id":customer["id"],
-                                "blocked":str(result.get("blocked") or "guard")[:80]})
+                                "blocked":blocked_reason[:80]})
                     continue
                 mail=dict(conn.execute("SELECT * FROM email_outbox WHERE id=?",
                     (result["outbox_id"],)).fetchone())

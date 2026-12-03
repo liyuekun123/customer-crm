@@ -104,7 +104,9 @@ def _interrupted_decision(r,calls,now,*,budget):
       and x["status"] not in ("quota_exhausted","quota_paused","deduplicated_no_call","provider_quota_wait") for x in calls)
     completed=next((x for x in calls if x.get("customer_id")==r["customer_id"] and x.get("status")=="completed" and x.get("receipt_id")),None)
     if completed:
-        return "completed_receipt_requires_review",None,str(completed["receipt_id"])[:80]
+        # Completed receipt already exists on disk; re-queue immediately so the
+        # next worker tick replays the cached receipt without re-billing the provider.
+        return "completed_receipt_replay",now,None
     b=budget()
     reason="interrupted_provider_outcome_wait" if paid else "daily_budget_exhausted" if not b["eligible"] else "interrupted_requeued"
     due=next_day(now) if paid or not b["eligible"] else now

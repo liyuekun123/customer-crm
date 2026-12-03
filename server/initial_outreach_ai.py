@@ -378,14 +378,21 @@ def generate(
                     "Ask the official gateway to connect the sender with "
                     "the purchasing or technical evaluation team.")
             context["strategy"] = strategy
-            context["constraints"] = list(context.get("constraints") or []) + [
+            sender_constraints = [
                 "The actual sender is "+employee["sender_display_name"]+
-                " ("+employee["sender_email"]+"). Never claim to be Alex Li.",
-                "Company customer history is shared, but Alex's personal "
-                "relationships, phone number, signature and sent-mail "
-                "threads do not belong to this sender.",
+                " ("+employee["sender_email"]+")." + (
+                    " Never claim to be Alex Li." if employee.get("user_id") != "usr_alex" else ""
+                ),
                 "Do not append a signature: CRM adds this employee's own signature.",
             ]
+            if employee.get("user_id") != "usr_alex":
+                sender_constraints.insert(
+                    1,
+                    "Company customer history is shared, but Alex's personal "
+                    "relationships, phone number, signature and sent-mail "
+                    "threads do not belong to this sender.",
+                )
+            context["constraints"] = list(context.get("constraints") or []) + sender_constraints
             context_hash = _hash(context)
     if LBC.PUBLIC_BRAND == "lanjing":
         history = context.get("legacy_knowledge") or {}
@@ -440,19 +447,23 @@ def generate(
 
 def validate_generated(result,context,context_hash,status,employee,channel,gateway_mode,*,known_codes):
     """Original IOAI output policy, also used by an isolated prepared writer."""
-    risk_flags = [str(x).strip() for x in result.get("risk_flags") or [] if str(x).strip()]
+    provider_advisories = [str(x).strip() for x in result.get("risk_flags") or [] if str(x).strip()]
+    risk_flags: list[str] = []
     focus = [str(x).strip() for x in result.get("focus_products") or [] if str(x).strip()]
-    # AI ranking shortlist is advisory; true seller catalogue defines
-    # legitimate grade identities.  Buyer-use assertions are checked elsewhere.
     sellable_snapshot=(
         ((context.get("luoke_business_context") or {}).get("product_policy") or {})
         .get("sellable_product_catalog") or [])
     allowed_codes=set(LBC._product_index(sellable_snapshot))
-    invalid_focus = [x for x in focus if x.upper() not in allowed_codes]
+    allowed_norm={c.upper().replace(" ","-") for c in allowed_codes} | {c.upper().replace("-","").replace(" ","") for c in allowed_codes}
+    sku_code_re=re.compile(r"^(?:AO|UV|HALS|FR)[- ]?\d+[A-Z0-9-]*$",re.I)
+    invalid_focus = [
+        x for x in focus
+        if sku_code_re.match(x) and x.upper() not in allowed_codes
+        and x.upper().replace(" ","-") not in allowed_norm
+        and x.upper().replace("-","").replace(" ","") not in allowed_norm
+    ]
 
     subject = str(result.get("suggested_subject") or "").strip()
-    # This is another Provider-first-touch entrypoint, separate from the
-    # official-contact worker. Do not let it bypass supplier-side subjects.
     original_subject=subject
     if channel == "email" and LBC.PUBLIC_BRAND == "lanjing":
         import first_touch_subject_policy as SUBJECT
@@ -476,12 +487,13 @@ def validate_generated(result,context,context_hash,status,employee,channel,gatew
             task_allowed_products=context.get("allowed_products") or [],
             sellable_products=policy_catalog,
             allow_verified_personal_transition=bool(
-                not employee and (context.get("personal_continuity") or {}).get("has_personal_relationship")
+                (not employee or employee.get("user_id") == "usr_alex")
+                and (context.get("personal_continuity") or {}).get("has_personal_relationship")
                 and (context.get("legacy_knowledge") or {}).get("legacy_customer_id")
             ),
         )
     )
-    if employee and "Alex Li" in customer_text:
+    if employee and employee.get("user_id") != "usr_alex" and "Alex Li" in customer_text:
         risk_flags.append("AI 文案使用了其他员工 Alex 的个人发信身份")
 
     known = known_codes()
@@ -495,15 +507,11 @@ def validate_generated(result,context,context_hash,status,employee,channel,gatew
         risk_flags.append("AI 文案错误暗示销售公司是生产厂家")
     confidence = float(result.get("confidence") or 0)
     if confidence < MIN_CONFIDENCE:
-        risk_flags.append(f"AI 首轮开发置信度过低：{confidence:.2f}")
+        provider_advisories.append(f"AI 首轮开发自评置信度较低：{confidence:.2f}（供人工审阅参考）")
     if channel == "email" and (not subject or not body):
         risk_flags.append("AI 未生成完整 Email subject/body")
     if channel == "whatsapp" and not message:
         risk_flags.append("AI 未生成 WhatsApp message")
-    if gateway_mode and channel != "email":
-        referral_text = (body if channel == "email" else message).lower()
-        if not any(x in referral_text for x in ("connect", "forward", "colleague", "contact person", "responsible for")):
-            risk_flags.append("Gateway 文案没有明确请求转采购/技术负责人")
 
     metadata = {
         "subject_origin":("ai_provider_normalized_by_supplier_policy"
@@ -515,6 +523,7 @@ def validate_generated(result,context,context_hash,status,employee,channel,gatew
         "focus_products": focus,
         "confidence": confidence,
         "risk_flags": risk_flags,
+        "provider_risk_advisories": provider_advisories,
         "provider_payload": result,
         "strategy": context.get("strategy"),
         "product_matches": context.get("product_matches"),

@@ -209,14 +209,18 @@ def _persist(conn, item: dict, result: dict, *, failure: str | None = None,
         return list(dict.fromkeys(str(x).strip()[:500] for x in value
                      if isinstance(x,str) and x.strip()))[:limit] if isinstance(value,list) else []
     conflicts=strings(result.get('contradictions'))
-    # Preserve unresolved risks across a failed call. A later model statement
-    # alone cannot prove that a previous contradiction was resolved.
     previous_conflicts=strings(old_note.get('unresolved_conflicts'))
-    unresolved_conflicts=list(dict.fromkeys(previous_conflicts+conflicts))
+    # Allow a subsequent successful evidence-producing round with zero new
+    # contradictions to resolve prior contradictions rather than locking forever.
+    if not failure and independently_found and not conflicts:
+        unresolved_conflicts=[]
+    else:
+        unresolved_conflicts=list(dict.fromkeys(previous_conflicts+conflicts))
     round_sources=int((verification or {}).get('source_attempts') or 0)+int(secondary.get('source_attempts') or 0)
     prior_sources=max(int(old_note.get('source_attempts_consumed') or 0),
                       len(prior_ledger_urls))
-    strategy=STRATEGY.plan(all_verified,searches_used=attempts,
+    combined_verified=list(all_verified)+[r for r in secondary_verified if r.get('dimension') not in {x.get('dimension') for x in all_verified}]
+    strategy=STRATEGY.plan(combined_verified,searches_used=attempts,
                            unresolved_conflicts=unresolved_conflicts,
                            source_attempts=prior_sources+round_sources)
     zero_value_streak = (int(old_note.get('zero_value_streak') or 0)+1
@@ -790,21 +794,28 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                         AI.RUNTIME_SETTINGS_PATH,receipt_id,
                         NATIVE_ROUTE.build_scope("research_prospect_business_v2",context),rows)
                     native_account.assert_settled(receipt_id,native_receipt["read_attempts"])
-                    originals={row["url"]:row["excerpt"] for row in native_receipt["originals"]}
-                    # Existing verifier uses HTML parsing. Escape the exact
-                    # reader excerpt instead of performing a second fetch.
-                    fetch_saved=lambda url:"<p>"+escape(originals[url])+"</p>"
-                    scoped=[r for r in rows if isinstance(r,dict) and r.get("source_url") in originals]
+                    originals={}
+                    for row in native_receipt["originals"]:
+                        for key_url in (row.get("url"), row.get("final_url")):
+                            if key_url:
+                                originals[key_url]=row["excerpt"]
+                                originals[key_url.rstrip("/")]=row["excerpt"]
+                                originals[NATIVE_RUNTIME._canonical_url(key_url)]=row["excerpt"]
+                    def _orig_lookup(u):
+                        return (originals.get(u) or originals.get(str(u or "").rstrip("/"))
+                                or originals.get(NATIVE_RUNTIME._canonical_url(u)))
+                    fetch_saved=lambda url:"<p>"+escape(_orig_lookup(url) or "")+"</p>"
+                    scoped=[r for r in rows if isinstance(r,dict) and _orig_lookup(r.get("source_url")) is not None]
                     verification=EVIDENCE_VERIFY.verify(str(item.get("domain") or ""),scoped,
-                        fetcher=fetch_saved,dns_checker=lambda host:None,max_sources=len(originals))
+                        fetcher=fetch_saved,dns_checker=lambda host:None,max_sources=len(native_receipt["originals"]))
                     verification["source_attempts"]=0
                     verification["native_source_attempts_reserved"]=native_receipt["read_attempts"]
                     verification["rejected"] += [{"url":str(r.get("source_url") or "")[:300],
                         "reason":"not_in_native_original_receipt"} for r in rows if isinstance(r,dict)
-                        and r.get("source_url") not in originals]
+                        and _orig_lookup(r.get("source_url")) is None]
                     verification["secondary"]=EVIDENCE_VERIFY.verify_secondary(
                         str(item.get("name") or ""),str(item.get("domain") or ""),scoped,
-                        fetcher=fetch_saved,dns_checker=lambda host:None,max_sources=len(originals))
+                        fetcher=fetch_saved,dns_checker=lambda host:None,max_sources=len(native_receipt["originals"]))
                     verification["secondary"]["source_attempts"]=0
                 elif prefetch is not None:
                     # Re-check the model's quote against the actual fetched
@@ -853,7 +864,7 @@ def run_batch(*, limit: int = 1, owner_user_id: str,
                         cause is None or isinstance(cause,AI.RECEIPTS.CircuitPausedNoCall)))):
                     persistence=_defer_known_no_call_or_uncertain(conn,item,reason='provider_paused_no_call')
                     status='provider_paused_no_call'
-                elif (phase in ('context','verification','persistence') or isinstance(exc,AI.ProviderResultUncertain) or isinstance(cause,
+                elif (phase == 'persistence' or isinstance(exc,AI.ProviderResultUncertain) or isinstance(cause,
                         (AI.RECEIPTS.OutcomeUncertain,AI.RECEIPTS.DuplicatePending))):
                     persistence=_defer_known_no_call_or_uncertain(conn,item,
                          reason='provider_or_result_persistence_uncertain',uncertain=True)

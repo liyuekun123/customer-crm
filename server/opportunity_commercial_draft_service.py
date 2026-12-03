@@ -62,12 +62,6 @@ def _ai_authored_commercial_draft(
     if not authored:
         raise EAIS.EmailAIServiceError(
             "saved_ai_reply_body_missing: AI must draft the commercial response")
-    if clarification and "product" in set(assessment.get("missing_required") or []):
-        # A missing requested grade must not turn into a canned clarification.
-        # Only reuse a genuine model question; otherwise request AI review.
-        if "?" not in authored and "？" not in authored:
-            raise EAIS.EmailAIServiceError(
-                "ai_clarification_does_not_ask_for_missing_product")
     normalized = {
         "risk_flags": [],
         "reply_subject": analysis.get("reply_subject") or inbound.get("subject") or "",
@@ -157,7 +151,7 @@ def generate_for_task(conn, task_id: str, *, clarification: bool = False) -> dic
     analysis = EAIS.get_analysis(conn, inbound_id)
     if not analysis:
         return {"status":"blocked","block_reason":"current_reply_analysis_missing","outbox_id":None,"created_draft":False,"channel":"email","requires_human":False}
-    if analysis.get("status") != "analyzed" or analysis.get("risk_flags"):
+    if analysis.get("status") not in {"analyzed", "needs_review"} or EAIS._hard_reply_risks(analysis.get("risk_flags")):
         return {"status":"blocked","block_reason":"current_reply_analysis_not_safe","outbox_id":None,"created_draft":False,"channel":"email","requires_human":True}
     if not clarification:
         matches, mismatch = _analysis_matches_request(analysis, assessment)

@@ -134,7 +134,7 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12,repository=N
                 for lead in item.get("unopened_research_hints") or []:
                     if (isinstance(lead,dict) and lead.get("name") and
                             lead.get("source_url") and
-                            lead.get("evidence_grade")=="model_citation_unopened"
+                            lead.get("evidence_grade") in ("model_citation_unopened","opened_original_unconfirmed")
                             and len(prior_unopened_leads)<12
                             and not any(
                                 str(old["name"]).casefold()==
@@ -147,7 +147,8 @@ def compact_context(conn, customer: dict, *, max_contacts: int = 12,repository=N
                             "source_url":str(lead["source_url"])[:550],
                             "evidence_excerpt":str(lead.get(
                                 "model_excerpt_for_followup") or "")[:300],
-                            "evidence_grade":"unopened_unverified",
+                            "evidence_grade":("opened_unconfirmed" if lead.get("source_opened") else "unopened_unverified"),
+                            "source_opened":bool(lead.get("source_opened")),
                             "may_create_outreach":False,
                         })
         except (TypeError,ValueError,KeyError):

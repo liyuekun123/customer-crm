@@ -6528,7 +6528,8 @@ def _generate_followup_whatsapp_draft(conn, task_id: str) -> dict:
     message = LBC.strip_email_signature(
         str(raw.get("suggested_body") or raw.get("suggested_message") or "")
     ).strip()
-    risks = [str(x).strip() for x in (raw.get("risk_flags") or []) if str(x).strip()]
+    provider_advisories = [str(x).strip() for x in (raw.get("risk_flags") or []) if str(x).strip()]
+    risks: list[str] = []
     if not message:
         risks.append("missing_followup_body")
     policy_catalog = (
@@ -7116,9 +7117,10 @@ def _generate_bounce_recovery_whatsapp_draft(conn, task_id: str) -> dict:
             "provider_failure_persisted": True,
         }
 
-    risks = [
+    provider_advisories = [
         str(x).strip() for x in (raw.get("risk_flags") or []) if str(x).strip()
     ]
+    risks: list[str] = []
     message = str(raw.get("suggested_message") or "").strip()[:4096]
     if not message:
         risks.append("missing_suggested_message")

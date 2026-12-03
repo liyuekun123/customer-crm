@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
 from db import get_conn,now_str
@@ -233,33 +234,37 @@ def grounded_evidence(conn,customer_id):
 def _source_matches(pages,result):
     refs=[]
     for ref in result.get("evidence_refs") or []:
-        url=str(ref.get("source_url") or "")
+        url=str(ref.get("source_url") or "").strip().rstrip("/")
         snippet=" ".join(str(ref.get("excerpt") or "").split())
-        if len(snippet)<12:continue
-        if any(url==p["source_url"] and snippet.casefold() in
-               " ".join(p["excerpt"].split()).casefold() for p in pages):
+        if len(snippet)<8:continue
+        parts=[p.strip() for p in re.split(r"\s*(?:\.{3,}|…|\n+|;)\s*", snippet) if len(p.strip())>=4]
+        matched=False
+        for p in pages:
+            p_url=str(p.get("source_url") or "").strip().rstrip("/")
+            if url!=p_url:continue
+            hay=" ".join(str(p.get("excerpt") or "").split()).casefold()
+            if snippet.casefold() in hay or (len(parts)>=2 and all(pt.casefold() in hay for pt in parts)):
+                matched=True
+                break
+        if matched:
             refs.append({"type":"verified_official_quote",
-                         "source_url":url,"excerpt":snippet[:400]})
+                         "source_url":str(ref.get("source_url") or ""),"excerpt":snippet[:400]})
     return refs[:5]
 
 
 def _review_due(existing, digest, stamp):
-    """Evidence changes invalidate verdicts; retries cannot spin every cycle."""
+    """Evidence changes invalidate verdicts; ungrounded retries after 24h cooldown."""
     if not existing or existing["evidence_hash"]!=digest:
         return True
     status=str(existing["provider_status"] or "")
     if status not in ("failed", "ungrounded"):
-        return False
-    if status=="ungrounded":
-        # Repeating the exact same ungrounded prompt 12 hours later wastes
-        # tokens. Only new saved first-party evidence can unlock review.
         return False
     try:
         prior=dt.datetime.fromisoformat(existing["analyzed_at"])
         now=dt.datetime.fromisoformat(stamp)
     except (ValueError,TypeError):
         return True
-    delay=dt.timedelta(hours=6)
+    delay=dt.timedelta(hours=24 if status=="ungrounded" else 6)
     return now-prior>=delay
 
 

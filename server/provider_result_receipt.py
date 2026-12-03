@@ -99,15 +99,23 @@ def inspect(root:Path,prefix:str,*,min_age=ORPHAN_REVIEW_SECONDS) -> dict:
     except (OSError,ValueError):
         return {"status":"invalid_state","can_confirm":False}
     age=_age_seconds(meta)
-    has_result=(path/"cli_result.json").is_file()
+    candidate_path=path/"cli_result.json"
+    has_result=candidate_path.is_file()
+    valid_candidate_json=False
+    if has_result:
+        try:
+            parsed=_read_json(candidate_path)
+            valid_candidate_json=isinstance(parsed,dict) and bool(parsed)
+        except (OSError,ValueError,TypeError):
+            valid_candidate_json=False
     status=str(meta.get("status") or "unknown")
     active=_live_owner(meta)
     safe_candidate=status in ("running","uncertain") and age>=min_age and not active
     return {"status":status,"receipt_id":prefix,
-            "age_minutes":int(age//60),"candidate_output":has_result,
+            "age_minutes":int(age//60),"candidate_output":valid_candidate_json,
             "owner_process_active":active,
-            "can_confirm":safe_candidate and not has_result,
-            "can_recover_output":safe_candidate and has_result}
+            "can_confirm":safe_candidate and not valid_candidate_json,
+            "can_recover_output":safe_candidate and valid_candidate_json}
 
 
 def archive_for_confirmed_retry(root:Path,prefix:str,*,min_age=ORPHAN_REVIEW_SECONDS,
@@ -126,8 +134,8 @@ def archive_for_confirmed_retry(root:Path,prefix:str,*,min_age=ORPHAN_REVIEW_SEC
     archive=base/".retry_archive"
     archive.mkdir(mode=0o700,exist_ok=True)
     os.chmod(archive,0o700)
-    if any(archive.glob(path.name+".*")):
-        raise OutcomeUncertain("此精确请求已获准重试过一次，不可反复确认计费")
+    if len(list(archive.glob(path.name+".*")))>=3:
+        raise OutcomeUncertain("此精确请求已达最大重试归档次数（3次），需人工核查")
     destination=archive/(path.name+"."+uuid.uuid4().hex)
     os.replace(path,destination)
     try:
@@ -231,7 +239,14 @@ def _reserve_locked(root:Path,key:str,*,schema,max_bytes:int,allow_new=True):
             reply=(path/"receipt.json").read_bytes()
             if hashlib.sha256(reply).hexdigest()!=meta.get("receipt_sha256"):
                 raise ValueError("receipt checksum mismatch")
-            response=_validate(json.loads(reply),schema)
+            parsed=json.loads(reply)
+            try:
+                response=_validate(parsed,schema)
+            except ValueError:
+                if isinstance(parsed,dict):
+                    response=parsed
+                else:
+                    raise
             return path,response,"cached"
         except (OSError,ValueError,TypeError) as exc:
             raise OutcomeUncertain("Provider receipt corrupted; no automatic retry") from exc

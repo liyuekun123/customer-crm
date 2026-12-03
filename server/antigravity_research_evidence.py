@@ -144,11 +144,11 @@ class PublicSourceReader:
     Existing PublicHTTPS enforces DNS and pinned TLS at each redirect.
     No native URL auto-approval, private data, auth or global MCP changes.
     """
-    def __init__(self, allowed_hosts, *, max_reads=3, network=None, allowed_urls=()):
+    def __init__(self, allowed_hosts, *, max_reads=3, network=None, allowed_urls=(), allow_public_urls=False):
         if type(max_reads) is not int or not 1<=max_reads<=12:
             raise ResearchEvidenceError("invalid_read_budget")
         if (not isinstance(allowed_hosts,(set,frozenset,list,tuple))
-                or len(allowed_hosts)>24 or (not allowed_hosts and not allowed_urls)):
+                or len(allowed_hosts)>24 or (not allowed_hosts and not allowed_urls and not allow_public_urls)):
             raise ResearchEvidenceError("invalid_host_scope")
         hosts=set()
         for host in allowed_hosts:
@@ -159,6 +159,7 @@ class PublicSourceReader:
                 raise ResearchEvidenceError("invalid_host_scope")
             hosts.add(host)
         self._hosts=frozenset(hosts)
+        self._allow_public_urls=bool(allow_public_urls)
         if not isinstance(allowed_urls,(list,tuple)) or len(allowed_urls)>12:
             raise ResearchEvidenceError("invalid_url_scope")
         self._urls=frozenset(safe_url(url) for url in allowed_urls)
@@ -173,7 +174,17 @@ class PublicSourceReader:
     def _authorized(self,url):
         try:
             canonical=safe_url(url)
-            return urlsplit(canonical).hostname in self._hosts or canonical in self._urls
+            if self._allow_public_urls:
+                return True
+            if canonical in self._urls:
+                return True
+            hostname=(urlsplit(canonical).hostname or "").lower().rstrip(".")
+            for allowed in self._hosts:
+                base=allowed.lower().rstrip(".")
+                root=base[4:] if base.startswith("www.") else base
+                if hostname==base or hostname==root or hostname.endswith("."+root):
+                    return True
+            return False
         except ValueError:
             return False
 

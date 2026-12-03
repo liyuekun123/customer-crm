@@ -137,6 +137,15 @@ class Turn:
     reported_model: str | None
 
 
+def _model_matches(reported: str | None, expected: str) -> bool:
+    if not reported or not expected:
+        return False
+    if reported == expected:
+        return True
+    # Allow dated snapshot aliases (e.g. gpt-4o -> gpt-4o-2024-08-06).
+    return reported.startswith(expected + "-") or expected.startswith(reported + "-")
+
+
 def _usage(raw):
     if raw is None:
         return None
@@ -146,7 +155,9 @@ def _usage(raw):
     result = {k: raw[k] for k in fields if k in raw}
     if any(type(v) is not int or v < 0 for v in result.values()):
         raise ProtocolError("invalid_usage")
-    if len(result) == 3 and result["total_tokens"] != result["prompt_tokens"] + result["completion_tokens"]:
+    # Reasoning/cached tokens can make total_tokens exceed prompt + completion;
+    # only reject when total_tokens is strictly smaller than prompt + completion.
+    if len(result) == 3 and result["total_tokens"] < result["prompt_tokens"] + result["completion_tokens"]:
         raise ProtocolError("invalid_usage_total")
     return result or None
 
@@ -160,7 +171,7 @@ def received_usage(raw, route):
     """
     try:
         value = strict_json(raw)
-        if not isinstance(value, dict) or value.get("model") != route.model or value.get("error"):
+        if not isinstance(value, dict) or not _model_matches(value.get("model"), route.model) or value.get("error"):
             return None
         return _usage(value.get("usage"))
     except (ProtocolError, TypeError, ValueError):
@@ -278,7 +289,7 @@ class ProtocolAdapter:
         model = data.get("model")
         if model is not None and (not isinstance(model,str) or not model.strip()):
             raise ProtocolError("invalid_reported_model")
-        if model != self.route.model:
+        if not _model_matches(model, self.route.model):
             raise ProtocolError("reported_model_mismatch")
         content = msg.get("content")
         raw_calls = msg.get("tool_calls")

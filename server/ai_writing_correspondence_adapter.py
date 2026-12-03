@@ -180,47 +180,13 @@ def generate(conn,customer_id,contact_id,legacy_context,*,lane,
         raise SALES.WriterError("three-layer factual review: "+
                                 ";".join(integrity.hard_errors))
     quality=COMMERCIAL_QUALITY.assess(c,draft)
+    soft_notes=list(integrity.soft_advisories)
     if quality["revision_needed"] and not analysis:
-        # One bounded, auditable Provider retry only when a verified quotation
-        # was reduced to generic copy. Never impose a fixed SKU count/template.
-        original=dict(raw)
-        prior_draft=draft
-        raw.clear()
-        try:
-            revision={
-                "reason":quality["notes"],
-                "supporting_source_refs":quality["basis"],
-                "objective":"Choose the buyer-specific commercial angle for the "
-                            "existing quotation; use relevant, verified quote "
-                            "and buyer feedback naturally, without repeating "
-                            "expired prices or implying an old quote is valid.",
-                "instruction":"Rewrite the whole proposed email for human "
-                              "approval, not a mechanical date/grade insertion. "
-                              "No mandatory SKU count or stock phrase."
-            }
-            candidate=SALES.write(c,provider=lambda payload:provider({
-                **payload,"commercial_quality_revision":revision}))
-            candidate_review=REVIEW.review(c,candidate)
-            candidate_quality=COMMERCIAL_QUALITY.assess(c,candidate)
-            if not candidate_review.hard_errors and not candidate_quality["revision_needed"]:
-                draft=candidate
-                integrity=candidate_review
-                trace["three_layer_quality_rewrite"]="accepted"
-                raw["_commercial_quality_audit"]={
-                    "initial_source_receipt":(
-                        (original.get("_provider_audit") or {}).get("result_receipt_id")),
-                    "reason":quality["notes"],"result":"revised_once"}
-            else:
-                raw.clear()
-                raw.update(original)
-                trace["three_layer_quality_rewrite"]="kept_original_for_review"
-        except Exception as exc:
-            raw.clear()
-            raw.update(original)
-            trace["three_layer_quality_rewrite"]="retry_unavailable:"+type(exc).__name__
-        if draft is prior_draft:
-            integrity=REVIEW.review(c,draft)
-    trace["three_layer_soft_notes"]=integrity.soft_advisories
+        # Surface commercial-quality notes for human review rather than firing
+        # a silent second paid AI rewrite call.
+        soft_notes.extend(quality.get("notes") or [])
+        trace["three_layer_quality_rewrite"]="advisory_only"
+    trace["three_layer_soft_notes"]=list(dict.fromkeys(soft_notes))
     if analysis:
         # Preserve ALL analysis fields: intent, requested items, quote
         # blocking questions, risk flags and revision history.

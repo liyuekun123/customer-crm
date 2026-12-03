@@ -738,7 +738,9 @@ def build_context(conn, inbound_id: str) -> tuple[dict[str, Any], dict[str, Any]
             context["luoke_business_context"]=company_context
             context["constraints"]["rules"].extend([
                 "The sender is "+personal["sender_display_name"]+
-                " ("+personal["sender_email"]+"), never Alex Li.",
+                " ("+personal["sender_email"]+")." + (
+                    " Never claim to be Alex Li." if personal.get("user_id") != "usr_alex" else ""
+                ),
                 "Only reply within the real inbound mailbox of this sender; "
                 "shared historical customer messages from colleagues are not "
                 "the sender's original email thread.",
@@ -938,7 +940,9 @@ def _normalize(conn, inbound: dict[str, Any], context: dict[str, Any],
         elif token not in unsupported:
             unsupported.append(token)
     for token in unsupported:
-        risks.append(f"unknown_product:{token}")
+        # Customer's requested out-of-catalog/competitor grade is an inquiry
+        # supply-check item, not an AI hallucination hard risk.
+        provider_advisories.append(f"out_of_catalog_requested_product:{token}")
 
     subject = _reply_subject(
         raw.get("suggested_reply_subject"),inbound.get("subject"),
@@ -957,13 +961,18 @@ def _normalize(conn, inbound: dict[str, Any], context: dict[str, Any],
             ((context.get("luoke_business_context") or {}).get("product_policy") or {})
             .get("sellable_product_catalog") or []
         )
-        risks.extend(
-            LBC.validate_customer_facing_text(
-                body,
-                task_allowed_products=context.get("allowed_products") or [],
-                sellable_products=policy_catalog,
-            )
-        )
+        inbound_text = (str(inbound.get("subject") or "") + "\n" + str(inbound.get("body_text") or "")).upper()
+        for r in LBC.validate_customer_facing_text(
+            body,
+            task_allowed_products=context.get("allowed_products") or [],
+            sellable_products=policy_catalog,
+        ):
+            if r.startswith("unknown_product_in_customer_copy:"):
+                tok = r.split(":", 1)[1].strip().upper()
+                if tok and (tok in inbound_text or tok.replace("-", " ") in inbound_text or tok.replace("-", "") in inbound_text):
+                    provider_advisories.append(f"customer_requested_unlisted_grade_echoed:{tok}")
+                    continue
+            risks.append(r)
     if intent == "拒绝":
         risks.append("customer_refusal_no_auto_draft")
 
@@ -1078,7 +1087,7 @@ def _create_reply_draft(
             # Sharing a customer timeline does not make Alex's IMAP message
             # an Iris inbox thread. Never create a reply under a new sender.
             return refused(["reply_parent_mailbox_mismatch"])
-        if personal_sender and "Alex Li" in str(normalized.get("reply_body") or ""):
+        if personal_sender and personal_sender.get("user_id") != "usr_alex" and "Alex Li" in str(normalized.get("reply_body") or ""):
             return refused(["reply_sender_claim_mismatch"])
     # Use the live company signature persisted in CRM. The module fallback
     # may differ from the operator-approved signature in email_signature_settings.
@@ -1489,7 +1498,7 @@ def analyze_inbound(
         NS.resolve_notification(conn, f"email-ai-reply:{inbound_id}")
     except AIP.ProviderQuotaError:
         raise
-    except AIP.EmailAIError as e:
+    except (AIP.EmailAIError, ValueError) as e:
         failure_count, next_retry_at = _failed_retry_state(existing, now)
         if existing:
             conn.execute(
@@ -1909,7 +1918,7 @@ def _reanalyze_inbound_impl(
         normalized = _normalize(conn, inbound, context, raw)
     except AIP.ProviderQuotaError:
         raise
-    except AIP.EmailAIError as e:
+    except (AIP.EmailAIError, ValueError) as e:
         raise EmailAIServiceError(str(e)) from e
 
     re_quote=_quote_readiness(conn,inbound,normalized)
