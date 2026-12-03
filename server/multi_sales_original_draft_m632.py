@@ -316,10 +316,11 @@ def _verified_thread_edit(conn,before,submitted,account):
             raise HTTPException(409,"原邮件引用链损坏") from exc
         if stored_refs!=refs:
             raise HTTPException(409,"草稿 References 与实际收到的父邮件不一致")
-    # CC and the future dispatch time are editable outbound fields; neither
-    # changes the proven inbound correspondent or RFC ancestry. The new time
-    # is part of the approval digest and must be reviewed again after saving.
-    for key in ("contact_id","task_id","to_addr","subject"):
+    # Subject, CC and the future dispatch time are editable outbound fields;
+    # none of them changes the proven inbound correspondent or RFC ancestry
+    # (In-Reply-To / References remain locked). Any edit updates content_hash
+    # and requires fresh human approval before sending.
+    for key in ("contact_id","task_id","to_addr"):
         if key in submitted and (submitted[key] or None)!=(before.get(key) or None):
             raise HTTPException(409,"回复邮件不能在编辑正文时改变原联系人、收件人或线程元数据")
     # Attachment additions/changes likewise do not affect RFC ancestry.
@@ -495,9 +496,9 @@ def edit(database,uid,email_id,payload:DraftPatchIn):
         is_thread=bool(before.get("reply_to_inbound_id") or before.get("in_reply_to")
                        or before.get("references_json") not in (None,"","[]"))
         if is_thread:
-            # Time/CC/attachment edits must not require an inbound message:
-            # outbound follow-ups legitimately reference an earlier SENT mail.
-            for key in ("contact_id","task_id","to_addr","subject"):
+            # Subject/time/CC/attachment edits do not alter RFC In-Reply-To/References:
+            # outbound follow-ups and inbound replies keep their verified thread parent.
+            for key in ("contact_id","task_id","to_addr"):
                 if key in submitted and (submitted[key] or None)!=(before.get(key) or None):
                     raise HTTPException(409,
                         "回复邮件不能在编辑时改变原联系人、收件人或线程元数据")
@@ -516,6 +517,8 @@ def edit(database,uid,email_id,payload:DraftPatchIn):
         for key in ("to_addr","cc","subject","send_at_beijing"):
             if key in submitted:
                 data[key]=(submitted[key] or "").strip() or None
+        if "subject" in data and not data["subject"]:
+            raise HTTPException(422,"邮件主题不能为空")
         _emails(data.get("to_addr"),allow_many=False)
         _emails(data.get("cc"),allow_many=True)
         if "send_at_beijing" in data and data["send_at_beijing"]:

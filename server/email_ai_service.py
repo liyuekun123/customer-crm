@@ -780,18 +780,25 @@ def _input_hash(context: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+_REPLY_SUBJECT_PREFIX_RE = re.compile(
+    r"^(?:\s*(?:re|r|aw|sv|rif|res|vs|odp|回复|答复)(?:\[\d+\])?\s*[:：]\s*)+",
+    re.I,
+)
+
+
 def _reply_subject(value: Any, inbound_subject: Any, *,
                    verified_thread: bool=False) -> str:
-    # The actual inbound parent subject is authoritative for a linked reply.
-    # AI-generated marketing subject changes can split the email conversation
-    # despite otherwise correct In-Reply-To and References headers.
+    # The actual inbound parent subject is authoritative for a linked reply,
+    # while localized reply prefixes (e.g. Italian "R:", German "AW:", Nordic "SV:")
+    # are normalized to a single clean "Re:" prefix instead of stacking "Re: R:".
     subject=(str(inbound_subject or "").strip() if verified_thread
              else str(value or "").strip() or str(inbound_subject or "").strip())
     if not subject:
         return "Re: Your message"
-    if re.match(r"^\s*re\s*:", subject, re.I):
-        return subject[:300]
-    return ("Re: " + subject)[:300]
+    core = _REPLY_SUBJECT_PREFIX_RE.sub("", subject).strip()
+    if not core:
+        return "Re: Your message"
+    return ("Re: " + core)[:300]
 
 
 def _reply_body(value: Any) -> str:
