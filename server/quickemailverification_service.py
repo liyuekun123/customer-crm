@@ -407,7 +407,7 @@ def contrary_delivery_evidence(conn,row,email,*,customer_id=None,repository=None
     return None
 
 
-def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,repository=None):
+def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,repository=None,manual_authorized=False):
     """QEV transport risk only; existing independent business route/approval
     policies remain authoritative, including sales-desk prohibition."""
     stamp=now or _now().strftime("%Y-%m-%d %H:%M:%S")
@@ -434,12 +434,21 @@ def assess_cached(conn,row,email,*,customer_id=None,contact_id=None,now=None,rep
     if r.get("accept_all")!=1 and r.get("role_email")!=1:
         return result(False,"qev_uncertain",risk_reason="unexplained_provider_risk")
     c,evidence=_contact_evidence(conn,email,customer_id,contact_id,repository=repository)
+    if evidence=="contact_restricted":
+        return result(False,"qev_uncertain",risk_reason=evidence)
     if evidence=="original_card" and r.get("accept_all")==1 and r.get("safe_to_send")!=1:
+        if manual_authorized:
+            return result(True,None,risk_level="manual_authorized_valid",evidence="manual_recipient_authorization")
         # The card identifies a route, not current mailbox existence. A
         # risky catch-all needs stronger evidence than card + MX alone.
         return result(False,"qev_uncertain",risk_reason="unsafe_accept_all_card_only")
     if evidence in {"original_card","official_exact_address","official_independent_exact_verification","actual_customer_reply"}:
         return result(True,None,risk_level="evidence_supported",evidence=evidence)
+    if manual_authorized:
+        # Human-edited/created drafts carrying an exact whole-envelope
+        # manual_recipient_authorization still require QEV verdict=valid,
+        # disposable=0, no bounces/cooldown, and non-restricted contact.
+        return result(True,None,risk_level="manual_authorized_valid",evidence="manual_recipient_authorization")
     return result(False,"qev_uncertain",risk_reason=evidence)
 
 def gate(conn, email, *, customer_id=None, contact_id=None, lane="email"):
@@ -942,7 +951,7 @@ def _save_api_result_transaction(transaction,addr,attempt_id,status,reason,evide
 
 
 def run_background(*,limit=4,transport=None,mx_resolver=None,
-                   only_email=None):
+                   only_email=None,conn_factory=None,skip_seed=False):
     """Independent budgeted provider worker; no AI inference or SMTP.
 
     Claim is committed BEFORE network I/O. In-flight crash remains
@@ -954,10 +963,10 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
         return {"ok":False,"reason":"invalid_specific_email","api_calls":0,
                 "sent":False,"ai_called":False}
     key=str(os.environ.get(KEY_ENV) or "").strip()
-    if not key:
+    if not key and transport is None:
         return {"ok":True,"key_configured":False,"verified":0,
                 "blocked":0,"sent":False,"ai_called":False}
-    conn=get_conn()
+    conn=conn_factory() if conn_factory is not None else get_conn()
     from contextlib import contextmanager
     @contextmanager
     def result_transaction():
@@ -970,10 +979,13 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
             raise
     try:
         ensure_schema(conn)
-        import qev_durable_intents as INTENTS
-        INTENTS.drain(conn)
-        seeded=seed_existing_pending(conn,limit=30)
-        conn.commit()
+        if not skip_seed:
+            import qev_durable_intents as INTENTS
+            INTENTS.drain(conn)
+            seeded=seed_existing_pending(conn,limit=30)
+            conn.commit()
+        else:
+            seeded=0
         conn_dialect=DB_ACCESS.db_dialect(conn)
         compat_pg=(conn_dialect=="postgresql" and hasattr(conn,"begin_write"))
         def mx(addr,_stamp=None):
@@ -985,6 +997,108 @@ def run_background(*,limit=4,transport=None,mx_resolver=None,
             dialect=conn_dialect,compat_pg=compat_pg)
     finally:
         conn.close()
+
+
+def verify_outbox_recipients_for_approval(database,row,*,transport=None,mx_resolver=None):
+    """Run synchronous MX + QEV verification for unverified To-recipients right
+    before human approval. Never runs inside the approval write transaction,
+    never re-queries completed verdicts, never checks CC-only addresses, and
+    never weakens invalid/disposable/bounce/cooldown blocks.
+    """
+    if not configured() and transport is None:
+        return {"attempted":[],"skipped":"qev_not_configured","sent":False}
+    import qev_delivery_policy as QEV_DELIVERY
+    import lanjing_internal_delivery_selftest as SELFTEST
+    from lanjing_initial_outreach_service import _manual_recipient_addresses
+    from approval_evidence_repository import EvidenceRepository
+    from qev_repository import QEVRepository
+    from temporary_delivery_policy import cooldown
+    import sqlite_connection_policy as SQLITE
+
+    row=dict(row)
+    if SELFTEST.is_selftest(row):
+        return {"attempted":[],"skipped":"owner_selftest","sent":False}
+    recipients=QEV_DELIVERY.addresses(row)
+    if not recipients:
+        return {"attempted":[],"skipped":"no_recipients","sent":False}
+    manual_addrs=_manual_recipient_addresses(row)
+    open_rw=lambda:SQLITE.open_connection(database,mode="rw",timeout=15,rows=True)
+    to_verify=[]
+    conn=open_rw()
+    try:
+        store=EvidenceRepository(conn)
+        if not store.available("crm_qev_verifications"):
+            if not required():
+                return {"attempted":[],"skipped":"qev_table_absent","sent":False}
+            ensure_schema(conn)
+            conn.commit()
+            store=EvidenceRepository(conn)
+        enforce=(store.dialect=="postgresql") or required() or store.commissioned()
+        if not enforce:
+            return {"attempted":[],"skipped":"qev_not_required","sent":False}
+        now=_now().strftime("%Y-%m-%d %H:%M:%S")
+        candidates=[]
+        for addr in recipients:
+            norm=normalize(addr)
+            if not norm:
+                continue
+            raw=store.qev(norm)
+            if raw and raw["verdict"] in ("valid","invalid","unknown"):
+                continue
+            if cooldown(conn,norm,now,repository=store):
+                continue
+            if historical_reachability(conn,norm,customer_id=row.get("customer_id"),repository=store):
+                continue
+            contact_id=row.get("contact_id") if norm==normalize(row.get("to_addr")) else None
+            assessed=assess_cached(
+                conn,raw,norm,
+                customer_id=row.get("customer_id"),
+                contact_id=contact_id,
+                now=now,
+                repository=store,
+                manual_authorized=(norm in manual_addrs),
+            )
+            if not assessed["allowed"] and assessed["reason"] in (
+                "qev_verification_pending","qev_queued","qev_retry","qev_mx_retry"
+            ):
+                candidates.append((norm,contact_id))
+        conn.commit()
+        for norm,contact_id in candidates:
+            try:
+                repo=QEVRepository(conn)
+                repo.admission_lock()
+                gate_store=EvidenceRepository(conn)
+                stamp=_now().strftime("%Y-%m-%d %H:%M:%S")
+                res=_gate_after_cooldown(
+                    conn,norm,
+                    customer_id=row.get("customer_id"),
+                    contact_id=contact_id,
+                    now=stamp,
+                    repo=repo,
+                    evidence=gate_store,
+                    remember=lambda:None,
+                )
+                conn.commit()
+                if not res.get("allowed") and res.get("reason") in (
+                    "qev_verification_pending","qev_queued","qev_retry","qev_mx_retry"
+                ):
+                    to_verify.append(norm)
+            except Exception:
+                conn.rollback()
+                raise
+    finally:
+        conn.close()
+    results={}
+    for norm in to_verify:
+        results[norm]=run_background(
+            limit=1,
+            transport=transport,
+            mx_resolver=mx_resolver,
+            only_email=norm,
+            conn_factory=open_rw,
+            skip_seed=True,
+        )
+    return {"attempted":to_verify,"results":results,"sent":False}
 
 
 def _run_worker_loop(transaction,mx,*,seeded,limit,targeted,key,transport,dialect="sqlite",evidence_factory=None,result_writer=None,compat_pg=False):

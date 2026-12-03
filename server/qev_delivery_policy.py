@@ -24,8 +24,10 @@ def errors(conn,row,*,require_missing=False,repository=None):
     if not store.available("crm_qev_verifications"):
         return ["QEV 核验数据不可用"] if require_missing or Q.required() else []
     from sales_recipient_policy import actual_reply
+    from lanjing_initial_outreach_service import _manual_recipient_addresses
     import lanjing_internal_delivery_selftest as SELFTEST
     owner_test=SELFTEST.is_selftest(row)
+    manual_addrs=_manual_recipient_addresses(row)
     if owner_test:
         if store.dialect=="sqlite":return []
         evidence=SELFTEST.evidence_errors(row,store)
@@ -36,7 +38,8 @@ def errors(conn,row,*,require_missing=False,repository=None):
     require_missing=store.dialect=="postgresql" or require_missing or Q.required() or store.commissioned()
     issues=[]
     for addr in addresses(row):
-        raw=store.qev(Q.normalize(addr))
+        norm=Q.normalize(addr)
+        raw=store.qev(norm)
         if raw and raw["verdict"]=="invalid":
             issues.append("QEV 已核实邮箱无效："+addr);continue
         from temporary_delivery_policy import cooldown
@@ -44,7 +47,13 @@ def errors(conn,row,*,require_missing=False,repository=None):
         if wait:
             issues.append("临时投递失败，复核前暂停触达："+addr+"；最早 "+wait["until"]);continue
         if not raw and (not require_missing or owner_test):continue
-        a=Q.assess_cached(conn,raw,addr,customer_id=row.get("customer_id"),contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None,repository=store)
+        a=Q.assess_cached(
+            conn,raw,addr,
+            customer_id=row.get("customer_id"),
+            contact_id=row.get("contact_id") if addr==Q.normalize(row.get("to_addr")) else None,
+            repository=store,
+            manual_authorized=bool(norm and norm in manual_addrs),
+        )
         if not a["allowed"]:issues.append("QEV 收件人待复核："+addr+" ("+str(a["reason"])+")")
     # A real temporary SMTP/DSN failure remains independent of QEV.
     # Never query QEV for CC-only addresses, even if a cached verdict exists.

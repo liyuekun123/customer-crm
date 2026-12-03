@@ -48,6 +48,26 @@ def approve(database,uid,email_id,payload:DRAFT.ApprovalIn):
     # all independent approval checks remain mandatory.
     if payload.approved_by not in (None,uid):
         raise HTTPException(409,"不能代其他员工审批")
+    # Synchronously verify any unverified To-recipient via MX + QEV OUTSIDE the
+    # approval write transaction so ad-hoc/manual drafts do not fail with
+    # qev_verification_pending on the human's approve click.
+    from contextlib import closing
+    import sqlite_connection_policy as SQLITE
+    import quickemailverification_service as QEV
+    pre_row=None
+    with closing(SQLITE.read_only(database,timeout=12,rows=True)) as ro_conn:
+        cand,_=DRAFT._mine(ro_conn,uid,email_id)
+        if (not _intent(ro_conn,email_id) and not _immediate_intent(ro_conn,email_id)
+            and cand["status"] in ("draft","awaiting_approval")
+            and not cand.get("approved_at") and not cand.get("approved_content_hash")
+            and cand.get("approval_status")!="approved" and not cand.get("review_held_at")
+            and not cand.get("sent_at") and not cand.get("email_mcp_msgid")
+            and not cand.get("smtp_message_id") and not cand.get("crm_event_id")):
+            pre_digest=EOS.compute_content_hash(cand)
+            if cand.get("content_hash")==pre_digest and payload.expected_content_hash==pre_digest:
+                pre_row=dict(cand)
+    if pre_row is not None:
+        QEV.verify_outbox_recipients_for_approval(database,pre_row)
     def work(conn):
         row,_=DRAFT._mine(conn,uid,email_id)
         if _intent(conn,email_id) or _immediate_intent(conn,email_id):
