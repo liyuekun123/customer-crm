@@ -1763,7 +1763,7 @@ def load_task_context(conn, task_id: str, *, reader=None) -> dict:
         # P1-04 fact loading must remain read-only and local. Queue/Shadow/Safe-Write
         # never hits the shared quote-history network endpoint; price lookup belongs
         # to the later explicit commercial Draft step.
-        if reader.dialect!="sqlite":
+        if reader.dialect!="sqlite" and not getattr(conn,"_is_pg_compat",False):
             raise NotImplementedError("PostgreSQL commercial assessment is not adapted")
         commercial_assessment = OCS.assess(
             conn, task_opportunity_id, fetch_quote_history=False

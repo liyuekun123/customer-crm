@@ -311,13 +311,16 @@ def save_provider_enabled(enabled: bool) -> dict[str, Any]:
 
 def require_provider_enabled() -> None:
     from database_engine_config import selected_engine
-    # PG may only execute the explicit private mock-transport rehearsal.
-    # Production paid invocations remain disabled before transport.
+    # In isolated PG tests/rehearsals, keep requiring explicit mock scope.
+    # In live production PG runtime, execute normal provider policy checks.
     if selected_engine()=="postgresql":
         from postgres_provider_scope import current
+        from postgres_config import is_test_process
         scope=current()
-        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
-        scope.check()
+        if scope is not None:
+            scope.check()
+        elif is_test_process():
+            raise EmailAIError("PostgreSQL Provider execution not yet enabled")
     if not provider_enabled():
         raise ProviderPausedError("Provider 已暂停：CRM 当前禁止任何 AI Provider 调用")
 
@@ -1197,22 +1200,24 @@ def _audit_refs(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def _persist_provider_call_audit(meta: dict[str, Any], *, status: str, error: str | None = None) -> bool:
-    """Persist in the selected engine; PG requires explicit durable audit scope."""
+    """Persist in the selected engine; rehearsal PG uses explicit isolated audit scope."""
     from database_engine_config import selected_engine
     if selected_engine()=="postgresql":
-        from postgres_provider_audit import persist
-        return persist(meta,status=status,error=error)
+        from postgres_provider_scope import current
+        from postgres_config import is_test_process
+        if current() is not None or is_test_process():
+            from postgres_provider_audit import persist
+            return persist(meta,status=status,error=error)
     try:
         import db as CRM_DB
+        import database_access as DB_ACCESS
         conn = CRM_DB.get_conn()
         try:
             conn.execute("PRAGMA busy_timeout=50")
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_call_audit'"
-            ).fetchone():
+            if not DB_ACCESS.table_exists(conn, "provider_call_audit"):
                 return False
-            _write_provider_audit(conn,meta,status=status,error=error)
-            conn.commit()
+            with DB_ACCESS.begin_write(conn):
+                _write_provider_audit(conn,meta,status=status,error=error)
             return True
         finally:
             conn.close()
@@ -1505,9 +1510,12 @@ def _compatible_chat(profile,messages):
     from database_engine_config import selected_engine
     if selected_engine()=="postgresql":
         from postgres_provider_scope import current
+        from postgres_config import is_test_process
         scope=current()
-        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
-        return scope.compatible(profile,messages)
+        if scope is not None:
+            return scope.compatible(profile,messages)
+        if is_test_process():
+            raise EmailAIError("PostgreSQL Provider execution not yet enabled")
     try:addresses=PROFILES.check_public_host(profile["base_url"])
     except ValueError as exc:raise CompatiblePreflightError(str(exc)) from None
     if not profile.get("api_key"):raise EmailAIError("API Key 未配置")
@@ -2524,9 +2532,12 @@ def _codex_request_admitted(task_name: str, prompt_version: str, context: dict[s
     from database_engine_config import selected_engine
     if selected_engine()=="postgresql":
         from postgres_provider_scope import current
+        from postgres_config import is_test_process
         scope=current()
-        if scope is None:raise EmailAIError("PostgreSQL Provider execution not yet enabled")
-        run_cli=scope.native
+        if scope is not None:
+            run_cli=scope.native
+        elif is_test_process():
+            raise EmailAIError("PostgreSQL Provider execution not yet enabled")
     env = os.environ.copy()
     env["CODEX_HOME"] = CODEX_HOME
     try:

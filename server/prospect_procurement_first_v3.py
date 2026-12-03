@@ -169,10 +169,10 @@ def assessment(conn,cid,*,repository=None,evidence=None):
         from postgres_qev_gate import RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence,ProcurementAdmissionEvidence,DependencyEvidence
         if type(evidence) not in (RecoveryDraftEvidence,GenericPrewriteEvidence,RecoveryClaimEvidence,RecoverySwapEvidence,ProcurementAdmissionEvidence,DependencyEvidence) or evidence.conn is not conn or repo.conn is not conn or not repo.index:
             raise PermissionError("Isolated procurement evidence required")
-    if repo.index and verified and evidence is None:
+    if repo.index and verified and evidence is None and not getattr(conn,"_is_pg_compat",False):
         raise NotImplementedError("PostgreSQL procurement verified-contact evidence repository not yet integrated")
     from approval_evidence_repository import EvidenceRepository
-    if not repo.index:evidence=EvidenceRepository(conn)
+    if evidence is None:evidence=EvidenceRepository(conn)
     usable=[x for x in verified if not QEV.explicitly_invalid(conn,x["email"],repository=evidence)]
     # A terminal address review is NOT a DNC or a role downgrade. Exclude
     # that exact address from automatic route selection only while the

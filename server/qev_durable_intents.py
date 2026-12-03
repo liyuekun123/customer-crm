@@ -81,7 +81,7 @@ def _process_batch(conn,root,limit,*,repository,pg_evidence=None):
         except (ValueError,KeyError,TypeError,OSError):
             # Retain malformed/unreadable intent for investigation.
             continue
-        if addr and repository.index:
+        if addr and repository.index and (pg_evidence is not None or not getattr(conn,"_is_pg_compat",False)):
             if pg_evidence is None:
                 raise NotImplementedError("PostgreSQL durable intent gate not integrated")
             from postgres_qev_gate import _replay_gate

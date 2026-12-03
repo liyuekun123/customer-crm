@@ -381,8 +381,8 @@ class PGCompatConnection:
                 cur = None
             self._dirty_writes = True
             return PGCompatCursor(cur) if cur is not None else _SyntheticRowCursor()
-        if head in ("BEGIN", "BEGIN DEFERRED", "BEGIN TRANSACTION"):
-            if self._query_only:
+        if head in ("BEGIN", "BEGIN DEFERRED", "BEGIN TRANSACTION", "BEGIN READ ONLY"):
+            if self._query_only or head == "BEGIN READ ONLY":
                 if not self.in_transaction:
                     cur = self._pg_conn.execute("SET TRANSACTION READ ONLY")
                     return PGCompatCursor(cur)
