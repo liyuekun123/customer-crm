@@ -3273,10 +3273,13 @@ function scheduledApprovalCardHtml(m) {
 let sentHistoryOnlyOpened = false;
 function sentHistoryHtml(m, index = 0) {
   const sentAt = String(m.sent_at || m.updated_at || "").slice(0, 19) || "—";
-  const openRequests = Math.max(0, Number(m.open_requests || 0));
-  const clickRequests = Math.max(0, Number(m.click_requests || 0));
+  const isBounced = m.delivery_status === "bounced";
+  const openRequests = isBounced ? 0 : Math.max(0, Number(m.open_requests || 0));
+  const clickRequests = isBounced ? 0 : Math.max(0, Number(m.click_requests || 0));
   const hasTracking = m.tracking_enabled !== null && m.tracking_enabled !== undefined;
-  const tracking = openRequests
+  const tracking = isBounced
+    ? ""
+    : openRequests
     ? `<span class="pill ok sent-history-open-pill" title="记录到 ${openRequests} 次追踪图片请求，可能包含邮箱代理或自动预加载，不能证明客户本人阅读">👁 打开请求 ${openRequests}</span>`
     : hasTracking && Number(m.tracking_enabled) === 1
       ? '<span class="pill warn" title="追踪已开启，但尚未收到图片打开请求；不能据此判断未阅读">👁 追踪中</span>'
@@ -3519,7 +3522,7 @@ async function renderApprovals(options = {}) {
   waApprovalItems = wr.items || [];
   const terminalFailureHistory = r.terminal_failure_history || { total: 0, items: [] };
   const sentHistory = r.sent_history || [];
-  const recentlyOpened = sentHistory.filter((m) => Number(m.open_requests || 0) > 0).length;
+  const recentlyOpened = sentHistory.filter((m) => m.delivery_status !== "bounced" && Number(m.open_requests || 0) > 0).length;
   const ec = r.counts || {};
   const qev = r.email_verification || null;
   const wc = wr.counts || {};
