@@ -332,7 +332,7 @@ def prepare(conn,cid,*,ai_draft=None):
     if existing:return {"ok":False,"blocked":"existing_first_touch_task"}
     # No customer-facing copy without a complete Provider result.
     if not ai_draft or (ai_draft.get("provider") or {}).get("mode") not in (
-            "codex","http"):
+            "codex","http","antigravity"):
         return {"ok":False,"candidate_id":cid,"blocked":"ai_provider_required"}
     binding=ai_draft.get("recipient_binding")
     if binding and binding!={"customer_id":customer["id"],"contact_id":contact["id"],"email":contact["email"],"owner_user_id":customer.get("owner_user_id")}:

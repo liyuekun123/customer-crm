@@ -180,7 +180,7 @@ def handoff(conn,cid,*,revision,review_hash,policy_hash,confirmation,
     else:
         raise ValueError("不支持的开发稿准备来源")
     if LBC.PUBLIC_BRAND=="lanjing" and (
-          not ai_copy or ai_copy.get("provider_mode") not in ("codex","http")
+          not ai_copy or ai_copy.get("provider_mode") not in ("codex","http","antigravity")
           or not ai_copy.get("subject") or not ai_copy.get("body_text")):
         raise ValueError("必须先使用真实AI Provider生成合格邮件，禁止旧模板移交")
     # Caller controls BEGIN IMMEDIATE and commit so evaluation, checks and insert

@@ -1475,7 +1475,7 @@ def reconcile_untouched_followup_subjects(conn, *, limit=24):
            WHERE (
                 g.status='generated' OR
                 (g.id IS NULL AND t.task_type='no_reply_followup'
-                 AND e.ai_provider IN ('codex','http')
+                 AND e.ai_provider IN ('codex','http','antigravity')
                  AND e.ai_prompt_version=?
                  AND TRIM(COALESCE(e.ai_context_hash,''))<>'')
            )

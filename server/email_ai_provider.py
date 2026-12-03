@@ -360,7 +360,7 @@ def _priority_selected(task_name=None):
 def active_profile(task_name=None):
     pinned=_PINNED_PROFILE.get()
     if pinned is not _UNPINNED:return pinned
-    if MODE not in ("codex","http"):return None
+    if MODE not in ("codex","http","antigravity"):return None
     try:
         data=PROFILES.read(RUNTIME_SETTINGS_PATH)
         if MODE=="codex" and (data.get("manual_id") or data.get("priority_order") is not None or data.get("task_routes")):return _priority_selected(task_name)[1]

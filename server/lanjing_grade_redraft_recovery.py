@@ -48,7 +48,7 @@ def eligible(conn, source_id, *, requeued=False):
     m=dict(old)
     if not (m.get("status")=="awaiting_approval"
             and m.get("approval_status")=="awaiting_approval"
-            and m.get("ai_provider") in ("codex","http")
+            and m.get("ai_provider") in ("codex","http","antigravity")
             and m.get("ai_prompt_version")=="lanjing-intake-timeboxed-first-touch-v1"
             and not any(m.get(k) for k in (
                 "approved_at","approved_content_hash","sent_at",

@@ -1166,7 +1166,7 @@ def prepare_due_approval(conn=None, *, limit=2, today=None):
                     continue
             import email_ai_provider as AIP
             source=AIP.provider_status()
-            if source.get("mode") not in ("codex","http"):
+            if source.get("mode") not in ("codex","http","antigravity"):
                 _defer_failed_ai(conn,task)
                 retry_deferred+=1
                 continue

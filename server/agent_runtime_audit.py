@@ -312,7 +312,7 @@ def legacy_activity(routing,provider_mode):
     raw=raw if isinstance(raw,dict) else {}
     # Old rows with no observed event counts must remain unknown.
     fields=("web_calls","local_commands","opened_originals","source_attempts")
-    return {"mode":mode,"provider_mode":provider_mode if provider_mode in ("codex","http") else "unknown",
+    return {"mode":mode,"provider_mode":provider_mode if provider_mode in ("codex","http","antigravity") else "unknown",
         "observation_status":raw.get("status") if raw.get("status") in ("recorded","unavailable","completed","partial","empty") else "unknown",
         **{k:_count(raw.get(k)) for k in fields},
         "actual_cost":None,"actual_paid_calls":None,

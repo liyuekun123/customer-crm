@@ -1131,7 +1131,7 @@ def _decode_approval_row(row, conn=None) -> dict:
             d[key[:-5]] = []
     if d.get("ai_origin_blocked"):
         d["source_kind"] = "legacy_template"
-    elif (str(d.get("ai_provider") or "").strip().lower() in {"codex","http"}
+    elif (str(d.get("ai_provider") or "").strip().lower() in {"codex","http","antigravity"}
           and str(d.get("ai_prompt_version") or "").startswith("initial-outreach")):
         d["source_kind"] = "ai_initial_outreach"
     elif d.get("followup_generation_id"):

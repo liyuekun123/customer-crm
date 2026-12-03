@@ -2496,7 +2496,7 @@ def _create_email_draft(
     # still edit an existing approval draft in the normal UI.
     if LBC.PUBLIC_BRAND=="lanjing":
         origin=ai_draft.get("provider") or {}
-        if (origin.get("mode") not in ("codex","http")
+        if (origin.get("mode") not in ("codex","http","antigravity")
                 or not str(ai_draft.get("subject") or "").strip()
                 or not str(ai_draft.get("body") or "").strip()):
             return {"channel":"email","created":False,

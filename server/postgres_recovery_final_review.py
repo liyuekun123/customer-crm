@@ -53,7 +53,7 @@ def review(port,row,*,knowledge,provider_mode=None):
     # Use original technical check's provider classification for the review
     # only. Persisted rehearsal rows and audit remain explicitly synthetic.
     checked=dict(row)
-    if provider_mode in ("codex","http"):checked["ai_provider"]=provider_mode
+    if provider_mode in ("codex","http","antigravity"):checked["ai_provider"]=provider_mode
     errors=(FIRST.approval_errors(port.conn,checked,repository=store,knowledge=knowledge)
         +EOS.outbound_closing_errors(checked,conn=port.conn,identity_repository=port.identity_store)
         +EOS.mandatory_ai_source_errors(checked,port.conn,repository=store))

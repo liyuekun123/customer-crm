@@ -36,7 +36,7 @@ def eligible(conn, *, claimed=False, revision="grade", resume_stage=None):
     if not (
         mail["status"]=="awaiting_approval" and
         mail["approval_status"]=="awaiting_approval" and
-        mail["ai_provider"] in ("codex","http") and
+        mail["ai_provider"] in ("codex","http","antigravity") and
         mail["ai_prompt_version"]=="lanjing-intake-timeboxed-first-touch-v1" and
         not any(mail.get(k) for k in (
           "approved_at","approved_by","approved_by_user_id",

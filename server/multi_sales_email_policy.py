@@ -197,7 +197,7 @@ def freeze_new_draft(conn: sqlite3.Connection, email_id: str,*,repository=None) 
                            or account["verification_status"] != "verified"):
         raise MAIL.MailboxIdentityError(
             "Employee AI draft blocked: mailbox ownership or identity unverified")
-    if native_personal and data.get("ai_provider") in ("codex","http"):
+    if native_personal and data.get("ai_provider") in ("codex","http","antigravity"):
         # A verified employee's actual sender must have been present in the
         # prompt BEFORE provider generation, not inferred after the fact.
         try:
@@ -332,7 +332,7 @@ def approval_identity_errors(conn: sqlite3.Connection, row: dict,*,identity_repo
     # follow-ups whose email_followup_generation pointer did not commit.
     # In-Reply-To alone is not proof of a same-recipient RFC conversation.
     if (row.get("in_reply_to") and not row.get("reply_to_inbound_id")
-            and row.get("ai_provider") in ("codex","http")
+            and row.get("ai_provider") in ("codex","http","antigravity")
             and str(row.get("ai_prompt_version") or "").startswith(
                 "customer-followup-")):
         import multi_sales_sent_parent_proof as PARENT_PROOF

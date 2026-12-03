@@ -152,7 +152,7 @@ class RecoveryDraftPort(PurposeEvidence):
     def completed_research(self,cid,start):
         row=self._read("""SELECT COUNT(DISTINCT receipt_id) FROM provider_call_audit
             WHERE customer_id=%s AND task_name='discover_procurement_contacts_v1'
-              AND started_at>=%s AND status='completed' AND receipt_source='new_codex_execution'
+              AND started_at>=%s AND status='completed' AND receipt_source IN ('new_codex_execution','new_http_execution','new_antigravity_execution')
               AND COALESCE(receipt_id,'')<>''""",cid,str(start or "")[:10]).fetchone()
         return min(GENERIC.RESEARCH_ATTEMPT_LIMIT,max(0,int(row[0] or 0)))
     def prewrite_ready(self,cid,addr,stamp):

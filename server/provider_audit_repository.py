@@ -138,8 +138,8 @@ class ProviderAuditRepository(PromotionRepository):
         return self.conn.execute(sql,(limit,))
 
     def copy_draft_counts(self,cid,since):
-        sql=("SELECT SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=%s AND created_at>=%s" if self.index else
-             "SELECT SUM(CASE WHEN ai_provider IN ('codex','http') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=? AND created_at>=?")
+        sql=("SELECT SUM(CASE WHEN ai_provider IN ('codex','http','antigravity') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=%s AND created_at>=%s" if self.index else
+             "SELECT SUM(CASE WHEN ai_provider IN ('codex','http','antigravity') THEN 1 ELSE 0 END),SUM(CASE WHEN status='awaiting_approval' THEN 1 ELSE 0 END) FROM email_outbox WHERE customer_id=? AND created_at>=?")
         return self.conn.execute(sql,(cid,since)).fetchone()
 
     def prospect_budget_owners(self):

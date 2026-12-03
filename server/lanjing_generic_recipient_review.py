@@ -152,7 +152,7 @@ def _completed_ai_research_receipts(conn, customer_id: str, started_at: str) -> 
            WHERE customer_id=? AND task_name='discover_procurement_contacts_v1'
              AND started_at>=?
              AND status='completed'
-             AND receipt_source IN ('new_codex_execution','new_http_execution')
+             AND receipt_source IN ('new_codex_execution','new_http_execution','new_antigravity_execution')
              AND COALESCE(receipt_id,'')<>'' ORDER BY receipt_id""",
         (customer_id,str(started_at or "")[:10])).fetchall()
     return [str(r[0]) for r in rows]
@@ -461,11 +461,20 @@ def before_new_cold_draft(conn, customer_id: str, address: str,
         if repository is not None:
             row=repository.prewrite_review(customer_id,addr,day.isoformat(),_deadline(day).isoformat(),stamp)
         else:
+            import database_access as DB_ACCESS
             conn.execute(
-                """INSERT OR IGNORE INTO lanjing_generic_prewrite_reviews
-                   (customer_id,recipient,started_at,deadline_date,
-                    base_research_attempts,state,updated_at)
-                   VALUES (?,?,?,?,?,'research',?)""",
+                DB_ACCESS.sql_for(
+                    conn,
+                    sqlite="""INSERT OR IGNORE INTO lanjing_generic_prewrite_reviews
+                       (customer_id,recipient,started_at,deadline_date,
+                        base_research_attempts,state,updated_at)
+                       VALUES (?,?,?,?,?,'research',?)""",
+                    pg="""INSERT INTO lanjing_generic_prewrite_reviews
+                       (customer_id,recipient,started_at,deadline_date,
+                        base_research_attempts,state,updated_at)
+                       VALUES (?,?,?,?,?,'research',?)
+                       ON CONFLICT DO NOTHING""",
+                ),
                 (customer_id,addr,day.isoformat(),_deadline(day).isoformat(),
                  _research_count(conn,customer_id),stamp))
             row=conn.execute(
@@ -716,11 +725,20 @@ def reconcile_pending(conn, *, today: date | None = None,
         if not state:
             started=max(POLICY_START,_source_date(mail.get("created_at"),today))
             baseline=_research_count(conn,mail["customer_id"])
+            import database_access as DB_ACCESS
             conn.execute(
-                """INSERT OR IGNORE INTO lanjing_generic_draft_reviews
-                   (email_id,customer_id,started_at,deadline_date,
-                    base_research_attempts,state,updated_at)
-                   VALUES (?,?,?,? ,?,'research',?)""",
+                DB_ACCESS.sql_for(
+                    conn,
+                    sqlite="""INSERT OR IGNORE INTO lanjing_generic_draft_reviews
+                       (email_id,customer_id,started_at,deadline_date,
+                        base_research_attempts,state,updated_at)
+                       VALUES (?,?,?,? ,?,'research',?)""",
+                    pg="""INSERT INTO lanjing_generic_draft_reviews
+                       (email_id,customer_id,started_at,deadline_date,
+                        base_research_attempts,state,updated_at)
+                       VALUES (?,?,?,?,?,'research',?)
+                       ON CONFLICT DO NOTHING""",
+                ),
                 (mail["id"],mail["customer_id"],started.isoformat(),
                  _deadline(started).isoformat(),baseline,stamp))
             state=dict(conn.execute(

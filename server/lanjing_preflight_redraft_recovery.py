@@ -162,7 +162,7 @@ def reconcile(conn:sqlite3.Connection,*,limit=12,now=None,runtime_root=None,dry_
              AND e.smtp_status='preflight_refused'
              AND e.sent_at IS NULL AND e.smtp_message_id IS NULL
              AND e.crm_event_id IS NULL
-             AND e.ai_provider IN ('codex','http')
+             AND e.ai_provider IN ('codex','http','antigravity')
              AND e.ai_prompt_version=?
              AND e.created_at>=?
              AND t.stage='awaiting_approval'

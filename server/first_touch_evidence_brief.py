@@ -254,7 +254,7 @@ def approval_grade_errors(conn, row,*,repository=None):
     claims remain subject to hard review. No provider metadata is trusted
     as proof of those claims.
     """
-    if str(row.get("ai_provider") or "").casefold() not in ("codex","http"):
+    if str(row.get("ai_provider") or "").casefold() not in ("codex","http","antigravity"):
         return []
     try:
         metadata=json.loads(row.get("ai_metadata_json") or "{}")

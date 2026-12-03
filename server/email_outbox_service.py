@@ -374,7 +374,7 @@ def mandatory_ai_source_errors(row: Mapping[str, Any], conn=None,*,repository=No
     """
     if LBC.PUBLIC_BRAND != "lanjing":
         return []
-    if str(row.get("ai_provider") or "").strip().casefold() in ("codex","http"):
+    if str(row.get("ai_provider") or "").strip().casefold() in ("codex","http","antigravity"):
         import first_touch_evidence_brief as GRADE_EVIDENCE
         import first_touch_business_quality as BUSINESS_SCOPE
         return (GRADE_EVIDENCE.approval_grade_errors(conn,row,repository=repository)+
