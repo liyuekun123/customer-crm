@@ -129,7 +129,7 @@ def plan_errors(conn,row,action,ref=None,*,repository=None):
         localtz=ZoneInfo(zone)
         beijing=dt.datetime.fromisoformat(raw.replace("T"," ")).replace(tzinfo=BJ)
         local=beijing.astimezone(localtz)
-        if local.weekday() not in SV.WORK_WEEKDAYS or not (
+        if not SV.is_workday(local.date(), cust["country"]) or not (
            dt.time(*SV.EMAIL_LOCAL_HHMM)<=local.time()<=dt.time(*SV.EMAIL_LATEST_LOCAL_HHMM)):
             errors.append("客户开发邮件计划必须在客户当地工作日09:00–16:00内")
         current=ref or dt.datetime.now(BJ)

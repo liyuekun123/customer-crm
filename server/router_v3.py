@@ -42,6 +42,9 @@ class OpportunityPatch(BaseModel):
     blocker: Optional[str] = None
     owner: Optional[str] = None
     closed_reason: Optional[str] = None
+    actual_payment_terms: Optional[str] = None
+    payment_on_time: Optional[int] = None
+    payment_note: Optional[str] = None
     reason: Optional[str] = None
 
 

@@ -1674,6 +1674,12 @@ def prepare_batch(*, limit: int=DRAFT_BATCH) -> dict:
             str(pair[0].get("role_class") or "") not in ("采购","R&D"),
             not bool(pair[0].get("name")),
             pair[1]["id"]))
+        import daily_outreach_planner as PLANNER
+        if PLANNER.mode()=="on" and len(candidates)>=2:
+            wrapped=[{"customer_id":pair[1]["id"],"pair":pair} for pair in candidates]
+            ordered=PLANNER.reorder_with_country_cap(
+                conn,wrapped,customer_key="customer_id",due_key=None,batch_slots=max(6,call_budget))
+            candidates=[w["pair"] for w in ordered]
         import release_drain as DRAIN
         for contact,customer in candidates:
             if DRAIN.holding("crm"):break

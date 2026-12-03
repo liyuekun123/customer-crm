@@ -433,7 +433,9 @@ def pending(conn):
         rows=[r for r in rows if r["id"] not in cooldown]
     import prospect_inventory_v3 as INV
     _,duplicates=INV.canonical(conn)
-    return [r for r in rows if r["id"] not in duplicates and INV.first_touch_clear(conn,r["crm_customer_id"])]
+    eligible=[r for r in rows if r["id"] not in duplicates and INV.first_touch_clear(conn,r["crm_customer_id"])]
+    import daily_outreach_planner as PLANNER
+    return PLANNER.reorder_with_country_cap(conn, eligible, customer_key="crm_customer_id", due_key=None)
 
 
 def run_once(*,limit=MAX_PER_RUN):

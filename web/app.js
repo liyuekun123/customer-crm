@@ -9352,6 +9352,109 @@ function bindTodayLoadControls(body) {
   $$("[data-today-partial-customer]",body).forEach(b=>b.addEventListener("click",()=>openCustomerFromAnywhere(b.dataset.todayPartialCustomer)));
 }
 
+function outreachReasonText(code) {
+  const m = {
+    hot_lead: "热线索",
+    producer_fit: "生产/母粒高匹配",
+    low_fit_type: "低匹配类型",
+    contact_procurement: "采购直联",
+    contact_technical: "技术/R&D",
+    contact_management: "管理层",
+    contact_gateway: "通用/商务转介",
+    clicked: "有真实点击",
+    has_replied_before: "历史有回复",
+    fatigue: "近期触达降权",
+    christmas_lull: "圣诞淡季",
+    pre_lull_window: "圣诞前窗口加速",
+    country_cap_relaxed: "无他国候选放宽国别上限",
+    confirm_payment_terms_before_first_quote: "首次报价前确认付款条件",
+    recommend_whatsapp: "建议优先 WhatsApp（人工审批）",
+    customer_payment_on_time: "历史按时回款加权",
+    customer_payment_overdue: "历史回款异常降权",
+  };
+  if (m[code]) return m[code];
+  const ov = /^overdue_(\d+)d$/.exec(String(code || ""));
+  if (ov) return `逾期 ${ov[1]} 天`;
+  return String(code || "");
+}
+
+function outreachDeferText(code) {
+  return {
+    capacity: "超出今日待审批名额（顺延轮动）",
+    seasonal_lull: "欧美/拉美圣诞淡季顺延",
+    country_cap: "单国上限 40% 顺延",
+  }[code] || String(code || "顺延");
+}
+
+function renderSingleOutreachPlanBlock(plan, openCust, defaultOpen) {
+  const sum = plan.summary || {};
+  const lanes = sum.lanes || {};
+  const labels = plan.lane_labels || { L0: "热线索", L1: "重点跟进", L2: "新开发", L3: "培育/激活" };
+  const budget = plan.approval_budget || {};
+  const countries = Object.entries(sum.countries || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k}×${v}`).join(" · ");
+  const selected = Array.isArray(plan.selected) ? plan.selected : [];
+  const deferred = Array.isArray(plan.deferred) ? plan.deferred : [];
+  const ownerTitle = plan.owner_name || plan.owner_user_id || "本人";
+  const selectedHtml = selected.length ? selected.map((x) => {
+    const sw = x.send_window || {};
+    const timeText = sw.beijing
+      ? `北京 ${String(sw.beijing).slice(5, 16)}${sw.local ? ` / 当地 ${String(sw.local).slice(5, 16)}` : ""}`
+      : "待补时区";
+    const why = (x.reasons || []).slice(0, 4).map(outreachReasonText).filter(Boolean).join(" · ");
+    const ch = x.channel_recommendation && x.channel_recommendation.recommended_channel === "whatsapp"
+      ? ` <span class="pill" title="${esc(x.channel_recommendation.reason || "")}">建议 WhatsApp</span>` : "";
+    return `<div class="taskline">
+      <span class="pill">${esc(labels[x.lane] || x.lane)}</span>
+      <span ${openCust(x.customer_id)}>${esc(x.customer_name || x.customer_id)}</span>
+      <span class="act">${esc(x.country || "未知")} · ${esc(x.tier || "B")}级 · ${Number(x.score || 0).toFixed(1)}分${ch}${why ? ` · ${esc(why)}` : ""}<div class="faint">${esc(timeText)}</div></span>
+    </div>`;
+  }).join("") : '<div class="empty compact">当前没有纳入今日计划的候选</div>';
+  const deferredHtml = deferred.length ? `<details style="margin-top:8px">
+    <summary class="faint">顺延候选 <b>${sum.deferred ?? deferred.length}</b> 项（展示前 ${Math.min(deferred.length, 30)} 项 · 含顺延原因）</summary>
+    ${deferred.slice(0, 30).map((x) => `<div class="taskline">
+      <span class="due">${esc(labels[x.lane] || x.lane)} · ${Number(x.score || 0).toFixed(1)}分</span>
+      <span ${openCust(x.customer_id)}>${esc(x.customer_name || x.customer_id)}</span>
+      <span class="act">${esc(x.country || "未知")} · ${esc(x.tier || "B")}级 · ${esc(outreachDeferText(x.defer))}</span>
+    </div>`).join("")}
+  </details>` : "";
+  return `<details ${defaultOpen ? "open" : ""} style="margin-top:8px">
+    <summary><b>${esc(ownerTitle)}</b> · 候选 ${Number(sum.candidates || 0)} · 入选 <b>${Number(sum.selected || 0)}</b> · 顺延 ${Number(sum.deferred || 0)} · 待审 ${budget.pending ?? "—"}/${budget.cap ?? 25}（剩余 ${budget.remaining ?? "—"}）</summary>
+    <div class="faint" style="margin:6px 0">
+      车道：热线索 <b>${lanes.L0 || 0}</b> · 重点跟进 <b>${lanes.L1 || 0}</b> · 新开发 <b>${lanes.L2 || 0}</b> · 培育 <b>${lanes.L3 || 0}</b>
+      ${countries ? ` · 国家：${esc(countries)}` : ""}
+    </div>
+    ${plan.backlog_note ? `<div class="faint" style="margin-bottom:6px">${esc(plan.backlog_note)}</div>` : ""}
+    ${selectedHtml}
+    ${deferredHtml}
+  </details>`;
+}
+
+function renderTodayOutreachPlanCard(data, openCust, loadResult) {
+  if (!data) {
+    return `<div class="card" id="todayOutreachPlanCard"><h3>今日外联计划</h3><div class="faint">${loadResult?.error ? "暂未取得今日外联计划" : "正在加载今日外联计划…"} · 不影响今日业务操作</div></div>`;
+  }
+  const allPlans = Array.isArray(data.plans) ? data.plans : [];
+  const actor = currentSignedActorId;
+  const ordered = actor
+    ? [...allPlans.filter((p) => p.owner_user_id === actor), ...allPlans.filter((p) => p.owner_user_id !== actor)]
+    : allPlans;
+  const modeLabel = data.mode === "on"
+    ? "已生效（按计划顺序生成草稿）"
+    : (data.configured_mode === "auto" && data.activate_on
+      ? `预览中（将于 ${data.activate_on} 自动生效）`
+      : "只读预览（尚未接管草稿顺序）");
+  const totalSelected = ordered.reduce((acc, p) => acc + Number(p?.summary?.selected || 0), 0);
+  return `<div class="card" id="todayOutreachPlanCard">
+    <h3>今日外联计划 <span class="n">${totalSelected}</span></h3>
+    <div class="faint" style="margin-bottom:6px">
+      模式：<b>${esc(modeLabel)}</b> · 只排序与建议时间，不批准、不发送；所有外发仍需人工审批。
+    </div>
+    ${ordered.length ? ordered.map((p, idx) => renderSingleOutreachPlanBlock(p, openCust, idx === 0)).join("") : '<div class="empty compact">暂无今日外联计划候选</div>'}
+  </div>`;
+}
+
 async function renderToday() {
   if (todayRenderBusy) { todayRenderPending=true; return; }
   todayRenderBusy=true;
@@ -9370,6 +9473,7 @@ async function renderToday() {
   const optional=[
     {url:"/api/agent-daily-activity?limit=30",label:"Agent 今日活动"},
     {url:"/api/daily-acquisition/today-results",label:"潜客开发结果"},
+    {url:"/api/outreach-plan",label:"今日外联计划"},
   ];
   const primary=new Array(core.length);
   const secondary=new Array(optional.length);
@@ -9427,7 +9531,7 @@ async function renderToday() {
 
 function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,partialNotice) {
   const [w,taskData,agentData,aiQuestions]=Array.from(primary,x=>x?.value);
-  const [oh,ad,businessPipeline]=Array.from(secondary,x=>x?.value);
+  const [oh,ad,businessPipeline,outreachPlanData]=Array.from(secondary,x=>x?.value);
   const aw=agentData||{},tw=taskData||{};
   const agentKnown=!!agentData,taskKnown=!!taskData;
   const knownFocus=agentKnown&&taskKnown&&!!aiQuestions;
@@ -9857,6 +9961,8 @@ function renderTodayContent(body,hadContent,savedScrollY,primary,secondary,parti
             <div class="faint">其余到期研究任务会继续依优先级自动处理，不限制每日研究总项数。</div>
           </details>` : ""}
         </div>
+
+      ${renderTodayOutreachPlanCard(outreachPlanData, openCust, secondary[3])}
 
       <div class="card" id="todayFollowupCard"><h3>节奏提醒（非待办） <span class="n">${c.followup || 0}</span></h3>\n        <div class="faint" style="margin-bottom:6px">仅表示时间上到了复核节点；Agent 会先核对真实回复、退信和当前上下文，再决定下一步。暂无新增价值本身不会阻止正常跟进，任何外发仍需人工审批。</div>
         ${taskRows(w.followup, (r) => `<div class="taskline">

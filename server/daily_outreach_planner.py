@@ -29,16 +29,37 @@ from typing import Any, Iterable
 import market_profile_policy as MARKET
 import outreach_priority_service as SCORE
 
-VERSION = "daily-outreach-planner-v1-20261203"
+VERSION = "daily-outreach-planner-v2-20261203"
 LANE_SHARE = {"L1": 0.5, "L2": 0.375, "L3": 0.125}
 COUNTRY_SHARE = 0.4
 HORIZON_HOURS = 24
 LANE_LABEL = {"L0": "热线索", "L1": "重点跟进", "L2": "新开发", "L3": "培育/激活"}
+DEFAULT_ACTIVATE_DATE = "2026-12-05"
 
 
-def mode() -> str:
+def configured_mode() -> str:
     value = os.environ.get("CRM_OUTREACH_PLANNER_MODE", "shadow").strip().lower()
-    return value if value in ("off", "shadow", "on") else "shadow"
+    return value if value in ("off", "shadow", "on", "auto") else "shadow"
+
+
+def activate_date() -> datetime.date | None:
+    raw = os.environ.get("CRM_OUTREACH_PLANNER_ACTIVATE_DATE", DEFAULT_ACTIVATE_DATE).strip()
+    if not raw:
+        return None
+    try:
+        return datetime.date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+
+
+def mode(now: datetime.datetime | None = None) -> str:
+    cfg = configured_mode()
+    if cfg != "auto":
+        return cfg
+    target = activate_date()
+    if target is None:
+        return "shadow"
+    return "on" if _now(now).date() >= target else "shadow"
 
 
 def _now(value: datetime.datetime | None = None) -> datetime.datetime:
@@ -76,7 +97,7 @@ def candidate_tasks(conn, *, owner_user_id: str | None, now: datetime.datetime,
     stops = ",".join("?" for _ in SCORE.STOP_STATUSES)
     owner_sql = " AND c.owner_user_id=?" if owner_user_id else ""
     rows = conn.execute(
-        f"""SELECT t.id,t.customer_id,t.task_type,t.kind,t.due_date,t.is_send,t.action
+        f"""SELECT t.id,t.customer_id,t.task_type,t.kind,t.due_date,t.is_send,t.action,t.note
             FROM tasks t JOIN customers c ON c.id=t.customer_id
             WHERE t.status='open' AND COALESCE(t.kind,'')<>'waiting'
               AND (COALESCE(t.is_send,0)=1 OR t.task_type IN
@@ -84,14 +105,19 @@ def candidate_tasks(conn, *, owner_user_id: str | None, now: datetime.datetime,
                    OR t.task_type LIKE 'reply%' OR t.task_type LIKE 'opportunity%'
                    OR t.task_type LIKE 'quote%' OR t.task_type LIKE 'sample%')
               AND COALESCE(t.due_date,'')<>'' AND t.due_date<=?
-              AND COALESCE(t.processing_state,'')<>'loop_frozen'
+              AND COALESCE(t.processing_state,'') NOT IN ('loop_frozen','awaiting_approval','scheduled','sent')
               AND (COALESCE(t.processing_state,'')<>'needs_human'
                    OR t.task_type LIKE 'reply%' OR t.task_type LIKE 'opportunity%')
+              AND NOT EXISTS (
+                  SELECT 1 FROM email_outbox eo
+                  WHERE eo.task_id=t.id
+                    AND eo.status IN ('awaiting_approval','approved','scheduled','sending')
+              )
               AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
               AND COALESCE(c.status,'') NOT IN ({stops}){owner_sql}
             ORDER BY t.due_date,t.id""",
         (horizon, *SCORE.STOP_STATUSES, *((owner_user_id,) if owner_user_id else ()))).fetchall()
-    keys = ("id", "customer_id", "task_type", "kind", "due_date", "is_send", "action")
+    keys = ("id", "customer_id", "task_type", "kind", "due_date", "is_send", "action", "note")
     seen: set[str] = set()
     out = []
     for row in rows:
@@ -229,7 +255,9 @@ def build_plan(conn, *, owner_user_id: str | None = None, now: datetime.datetime
         countries[key] = countries.get(key, 0) + 1
     remaining = budget.get("remaining")
     return {
-        "version": VERSION, "mode": mode(), "owner_user_id": owner_user_id,
+        "version": VERSION, "mode": mode(now), "configured_mode": configured_mode(),
+        "activate_on": (activate_date().isoformat() if configured_mode() == "auto" and activate_date() else None),
+        "owner_user_id": owner_user_id,
         "generated_at_bj": now.strftime("%Y-%m-%d %H:%M"), "daily_slots": daily_slots,
         "approval_budget": budget,
         "backlog_note": ("审批积压已满：先审批现有草稿，新的草稿会按本计划顺序生成"
@@ -262,7 +290,7 @@ def rank_index(conn, customer_ids: Iterable[str], *, now: datetime.datetime | No
 def reorder(conn, rows: list[dict], *, customer_key: str = "customer_id",
             due_key: str = "due_date", now: datetime.datetime | None = None) -> list[dict]:
     """Planner order when mode=on; otherwise the caller's FIFO order unchanged."""
-    if mode() != "on" or len(rows) < 2:
+    if mode(now) != "on" or len(rows) < 2:
         return rows
     try:
         index = rank_index(conn, (r.get(customer_key) for r in rows), now=now)
@@ -270,3 +298,53 @@ def reorder(conn, rows: list[dict], *, customer_key: str = "customer_id",
         return rows  # Fail open to the existing FIFO order; never block work.
     return sorted(rows, key=lambda r: (-index.get(r.get(customer_key), -1e9),
                                        str(r.get(due_key) or "")))
+
+
+def reorder_with_country_cap(
+    conn,
+    rows: list[dict],
+    *,
+    customer_key: str = "customer_id",
+    due_key: str | None = "due_date",
+    now: datetime.datetime | None = None,
+    batch_slots: int = 10,
+) -> list[dict]:
+    """Order first-touch / outreach candidates by planner score + 40% country cap.
+
+    When mode!=on, returns ``rows`` untouched. When mode==on, ranks by score
+    within each owner's pool and interleaves/caps any single country to at most
+    ``max(2, ceil(batch_slots * COUNTRY_SHARE))`` in the head window while other
+    countries exist, relaxing once no alternative country remains.
+    """
+    if mode(now) != "on" or len(rows) < 2:
+        return rows
+    try:
+        now = _now(now)
+        cids = [r.get(customer_key) for r in rows if r.get(customer_key)]
+        customers = _customers(conn, cids)
+        index = rank_index(conn, cids, now=now)
+    except Exception:
+        return rows
+    ranked = sorted(
+        rows,
+        key=lambda r: (
+            -index.get(r.get(customer_key), -1e9),
+            str(r.get(due_key) or "") if due_key else "",
+        ),
+    )
+    cap = max(2, math.ceil(max(2, int(batch_slots)) * COUNTRY_SHARE))
+    primary: list[dict] = []
+    overflow: list[dict] = []
+    counts: dict[tuple[str, str], int] = {}
+    for item in ranked:
+        cid = item.get(customer_key)
+        cust = customers.get(cid) or {}
+        owner = str(cust.get("owner_user_id") or "")
+        iso = MARKET.iso2(cust.get("country")) or "--"
+        key = (owner, iso)
+        if counts.get(key, 0) < cap:
+            primary.append(item)
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            overflow.append(item)
+    return primary + overflow

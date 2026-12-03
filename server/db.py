@@ -210,6 +210,20 @@ def init_db(conn: sqlite3.Connection | None = None, *, _force_sqlite_reference: 
     change_log_cols = {
         r[1] for r in conn.execute("PRAGMA table_info(change_log)")
     }
+    for _pay_tbl in ("quotes", "sales_opportunities"):
+        _pay_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_pay_tbl})")}
+        if _pay_cols:
+            _pay_changed = False
+            for _col, _ddl in (
+                ("actual_payment_terms", "TEXT"),
+                ("payment_on_time", "INTEGER"),
+                ("payment_note", "TEXT"),
+            ):
+                if _col not in _pay_cols:
+                    conn.execute(f"ALTER TABLE {_pay_tbl} ADD COLUMN {_col} {_ddl}")
+                    _pay_changed = True
+            if _pay_changed:
+                conn.commit()
     if change_log_cols:
         change_log_changed = False
         for name in ("worker_run_id", "evidence_json"):

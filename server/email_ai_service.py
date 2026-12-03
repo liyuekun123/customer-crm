@@ -197,10 +197,10 @@ def _event_mailbox_scope_clause(alias: str) -> str:
         OR ({alias}.channel='email' AND (
           EXISTS (SELECT 1 FROM email_inbound scoped_i
                   WHERE scoped_i.event_id={alias}.id
-                    AND scoped_i.mailbox_account_id IS ?)
+                    AND scoped_i.mailbox_account_id IS NOT DISTINCT FROM ?)
           OR EXISTS (SELECT 1 FROM email_outbox scoped_o
                      WHERE scoped_o.crm_event_id={alias}.id
-                       AND scoped_o.mailbox_account_id IS ?)
+                       AND scoped_o.mailbox_account_id IS NOT DISTINCT FROM ?)
         ))
     )"""
 
@@ -269,11 +269,16 @@ def _recent_history(
 def _thread_context(conn, inbound: dict[str, Any]) -> dict[str, Any]:
     outbox = None
     if inbound.get("outbox_id"):
-        outbox_scope = (" AND mailbox_account_id IS ?"
-                        if LBC.PUBLIC_BRAND == "lanjing" else "")
         outbox_params = [inbound["outbox_id"]]
-        if outbox_scope:
-            outbox_params.append(inbound.get("mailbox_account_id"))
+        if LBC.PUBLIC_BRAND == "lanjing":
+            mb_id = inbound.get("mailbox_account_id")
+            if mb_id is None:
+                outbox_scope = " AND mailbox_account_id IS NULL"
+            else:
+                outbox_scope = " AND mailbox_account_id = ?"
+                outbox_params.append(mb_id)
+        else:
+            outbox_scope = ""
         raw = conn.execute(
             f"""SELECT id,subject,body_text,to_addr,cc,attachments_json,send_at_beijing,sent_at,
                        smtp_message_id,status,delivery_status,task_id,crm_event_id
@@ -537,6 +542,23 @@ def _draft_normalized_for_analysis(conn, inbound, normalized, readiness):
     if readiness.get('required') and quote_preparation_available(conn, inbound['id'], normalized):
         prepared['source_analysis_risk_flags'] = list(normalized.get('risk_flags') or [])
         prepared['draft_review_warnings'] = list(prepared.get('draft_review_warnings') or [])
+        # Market payment-terms internal review reminder (advisory only; never blocks quote prep).
+        try:
+            import market_profile_policy as _MPP
+            _cust_row = conn.execute(
+                "SELECT country FROM customers WHERE id=?", (inbound.get('customer_id'),)
+            ).fetchone()
+            _prof = _MPP.profile_for(_cust_row['country'] if _cust_row else None)
+            if _prof.get('quote_precondition') == 'confirm_payment_terms_before_first_quote':
+                _note = (
+                    f"市场付款前置提醒（{_prof.get('region') or '未知'}"
+                    f"{'/' + _prof['iso2'] if _prof.get('iso2') else ''}，仅内部审核提醒、不阻断报价准备）："
+                    f"首次报价前请先确认付款条件 — 默认建议：{_prof.get('default_terms')}"
+                )
+                if _note not in prepared['draft_review_warnings']:
+                    prepared['draft_review_warnings'].append(_note)
+        except Exception:
+            pass
         # The old renderer discarded AI prose, so an unverified numeric claim
         # could disappear before human approval. Now that prose is preserved,
         # a material price/technical claim cannot be silently risk-cleared.

@@ -344,6 +344,7 @@ def update_opportunity(conn, opportunity_id: str, values: dict[str, Any], *, act
     allowed = {
         "title", "stage", "priority", "product_codes", "application", "demand_summary",
         "commercial_context", "next_action", "next_action_at", "blocker", "owner", "closed_reason",
+        "actual_payment_terms", "payment_on_time", "payment_note",
     }
     unknown = set(values) - allowed
     if unknown:
@@ -353,6 +354,9 @@ def update_opportunity(conn, opportunity_id: str, values: dict[str, Any], *, act
         raise OpportunityError(f"stage 需为：{', '.join(STAGES)}")
     if "priority" in patch and patch["priority"] not in PRIORITIES:
         raise OpportunityError(f"priority 需为：{', '.join(PRIORITIES)}")
+    if "payment_on_time" in patch and patch["payment_on_time"] is not None:
+        if type(patch["payment_on_time"]) is not int or patch["payment_on_time"] not in (0, 1):
+            raise OpportunityError("payment_on_time 仅允许 0（逾期/异常）、1（按时回款）或 null")
     if "product_codes" in patch:
         patch["product_codes_json"] = json.dumps(
             _canonical_products(conn, patch.pop("product_codes")), ensure_ascii=False

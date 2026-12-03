@@ -1706,12 +1706,14 @@ class _ResearchSuperseded(Exception):
     """Roll back the claim transaction without changing its original result."""
 
 
-def _claim_research_transaction(transaction,customer,original_name,now,*,dialect="sqlite"):
+def _claim_research_transaction(transaction,customer,original_name,now,*,dialect=None):
     """Shared original claim boundary; transaction factory owns commit/rollback."""
     from prospect_promotion_repository import PromotionRepository
+    import database_access as DB_ACCESS
     try:
         with transaction() as conn:
-            repo=PromotionRepository(conn,dialect=dialect)
+            effective_dialect=dialect or DB_ACCESS.db_dialect(conn)
+            repo=PromotionRepository(conn,dialect=effective_dialect)
             attempts=_start_research_record(conn,customer,original_name,now,repository=repo)
             if attempts is None:raise _ResearchSuperseded()
     except _ResearchSuperseded:
@@ -1719,12 +1721,14 @@ def _claim_research_transaction(transaction,customer,original_name,now,*,dialect
     return attempts
 
 
-def _save_research_transaction(transaction,customer,original_name,result,attempts,now,manual,budget,context,*,dialect="sqlite",repository_factory=None):
+def _save_research_transaction(transaction,customer,original_name,result,attempts,now,manual,budget,context,*,dialect=None,repository_factory=None):
     """Shared original persistence boundary, after external research."""
     from prospect_promotion_repository import PromotionRepository
+    import database_access as DB_ACCESS
     with transaction() as conn:
-        repo=repository_factory(conn) if repository_factory else PromotionRepository(conn,dialect=dialect)
-        if repo.conn is not conn or repo.index!=int(dialect=="postgresql"):
+        effective_dialect=dialect or DB_ACCESS.db_dialect(conn)
+        repo=repository_factory(conn) if repository_factory else PromotionRepository(conn,dialect=effective_dialect)
+        if repo.conn is not conn or repo.index!=int(effective_dialect=="postgresql"):
             raise ValueError("Research repository transaction mismatch")
         saved=_persist_research_result(conn,customer,original_name,result,attempts,now,manual,budget,context,repository=repo)
     return saved

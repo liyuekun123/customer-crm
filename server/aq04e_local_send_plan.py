@@ -80,7 +80,7 @@ def dispatch_errors(conn,row,action):
     try:
         bj=dt.datetime.fromisoformat(when).replace(tzinfo=ZONE_BJ)
         local=bj.astimezone(ZoneInfo(zone))
-        if local.weekday() >= 5 or not dt.time(9,0) <= local.time() <= dt.time(16,0):
+        if not SV.is_workday(local.date(), item["country"]) or not dt.time(9,0) <= local.time() <= dt.time(16,0):
             return ["客户当地时间不在工作日09:00–16:00安全窗口，禁止定时发送"]
         if bj < dt.datetime.now(ZONE_BJ)+dt.timedelta(minutes=2):
             return ["计划时间已过或太近，请重新计算当地工作日时间并重新审批"]

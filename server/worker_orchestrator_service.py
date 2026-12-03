@@ -2193,6 +2193,16 @@ def _step_recalculate_today(_limit: int) -> dict:
         # records or consuming research attempts every orchestrator tick.
         import lanjing_generic_recipient_review as GENERIC_REVIEW
         generic_review = GENERIC_REVIEW.scan_pending(conn, limit=120)
+        weekly_calibration = None
+        if (
+            os.environ.get("CRM_OUTREACH_WEEKLY_CALIBRATION_ENABLED") == "1"
+            and os.environ.get("CRM_TEST_MODE") != "1"
+        ):
+            try:
+                import outreach_weekly_calibration as WEEKLY_CAL
+                weekly_calibration = WEEKLY_CAL.maybe_run_weekly(conn)
+            except Exception as _cal_exc:
+                weekly_calibration = {"ok": False, "error": type(_cal_exc).__name__}
     finally:
         conn.close()
     return {
@@ -2202,6 +2212,7 @@ def _step_recalculate_today(_limit: int) -> dict:
         "today": out,
         "outreach_funnel": funnel,
         "generic_mailbox_review": generic_review,
+        "weekly_calibration": weekly_calibration,
     }
 
 

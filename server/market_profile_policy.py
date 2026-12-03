@@ -65,9 +65,49 @@ _DEVELOPED_APAC = ("KR", "JP", "SG", "TW", "HK", "AU", "NZ")
 _NORTH_AMERICA = ("US", "CA")
 # Markets with an owner-relevant Christmas / New Year slowdown.
 _CHRISTMAS_LULL = set(_EU_CORE) | set(_EU_EAST) | set(_NORTH_AMERICA) | {"AU", "NZ"} | set(_LATAM)
-# Friday-Saturday weekend markets (informational for planners; the shared
-# send-time helper still owns physical scheduling).
+# Boxing Day / St. Stephen's Day (Dec 26): Europe, UK, Australia, New Zealand only
+# (NOT US, Canada or Latin America).
+_BOXING_DAY_MARKETS = set(_EU_CORE) | set(_EU_EAST) | {"AU", "NZ"}
+# Friday-Saturday weekend markets (Saudi Arabia, Kuwait, Qatar, Oman, Bahrain,
+# Jordan, Egypt, Israel). UAE shifted to Sat-Sun in 2022.
 _FRI_SAT_WEEKEND = {"SA", "KW", "QA", "OM", "BH", "JO", "EG", "IL"}
+# Markets where follow-up 2 / 3 recommends WhatsApp when a verified number exists.
+_WA_FOLLOWUP_MARKETS = (
+    set(_SOUTH_ASIA) | set(_GULF) | set(_N_AFRICA) | set(_SS_AFRICA) | {"TR"}
+)
+_EID_MARKETS = (
+    set(_GULF) | set(_N_AFRICA) | {"TR", "ID", "MY", "PK", "BD"}
+) - {"IL"}
+_DIWALI_MARKETS = {"IN", "LK"}
+_CNY_MARKETS = {"CN", "TW", "HK", "SG", "MY", "VN"}
+
+# Compact multi-year key commercial holiday windows (local dates, inclusive).
+_KEY_HOLIDAY_WINDOWS: tuple[tuple[str, frozenset[str], tuple[tuple[str, str], ...]], ...] = (
+    ("Diwali", frozenset(_DIWALI_MARKETS), (
+        ("2025-10-20", "2025-10-21"),
+        ("2026-11-08", "2026-11-09"),
+        ("2027-10-29", "2027-10-30"),
+        ("2028-10-17", "2028-10-18"),
+    )),
+    ("Eid al-Fitr", frozenset(_EID_MARKETS), (
+        ("2025-03-30", "2025-04-01"),
+        ("2026-03-20", "2026-03-22"),
+        ("2027-03-09", "2027-03-11"),
+        ("2028-02-26", "2028-02-28"),
+    )),
+    ("Eid al-Adha", frozenset(_EID_MARKETS), (
+        ("2025-06-06", "2025-06-08"),
+        ("2026-05-27", "2026-05-29"),
+        ("2027-05-16", "2027-05-18"),
+        ("2028-05-05", "2028-05-07"),
+    )),
+    ("Chinese New Year", frozenset(_CNY_MARKETS), (
+        ("2025-01-28", "2025-02-02"),
+        ("2026-02-16", "2026-02-21"),
+        ("2027-02-05", "2027-02-10"),
+        ("2028-01-25", "2028-01-30"),
+    )),
+)
 
 _TERMS_ADVANCE = "预付30% + 见提单副本付余款，或即期信用证；要账期须走信用保险"
 _TERMS_TT = "T/T（可协商短账期）"
@@ -225,9 +265,9 @@ def _override_path() -> Path | None:
     return Path(db_path).expanduser().parent / "market_profiles.json" if db_path else None
 
 
-_ALLOWED_OVERRIDE = {"q_pay", "price_sensitivity", "default_terms", "quote_precondition",
-                     "preferred_channels", "cadence_speed", "strategy_notes",
-                     "payment_reliability"}
+_ALLOWED_OVERRIDE = {"q_pay", "progress_multiplier", "price_sensitivity", "default_terms",
+                     "quote_precondition", "preferred_channels", "cadence_speed",
+                     "strategy_notes", "payment_reliability"}
 
 
 def _overrides() -> dict[str, dict[str, Any]]:
@@ -248,24 +288,39 @@ def _overrides() -> dict[str, dict[str, Any]]:
                 clean["q_pay"] = min(1.2, max(0.5, float(clean["q_pay"])))
             except (TypeError, ValueError):
                 clean.pop("q_pay")
+        if "progress_multiplier" in clean:
+            try:
+                clean["progress_multiplier"] = min(1.15, max(0.85, float(clean["progress_multiplier"])))
+            except (TypeError, ValueError):
+                clean.pop("progress_multiplier")
         if clean.get("cadence_speed") not in (None, *CADENCE_SPEED_FACTOR):
             clean.pop("cadence_speed")
         out[str(code).upper()] = clean
     return out
 
 
-def profile_for(country: Any) -> dict[str, Any]:
+def default_profile_for(country: Any) -> dict[str, Any]:
+    """Immutable baseline market profile without any market_profiles.json override."""
     code = iso2(country)
     group = _REGION_BY_ISO.get(code or "", "unknown")
     base = dict(_REGION_DEFAULTS[group])
-    base.update(_overrides().get(code or "", {}))
     base["preferred_channels"] = list(base.get("preferred_channels") or ())
+    base.setdefault("progress_multiplier", 1.0)
     base.update({
         "version": VERSION, "iso2": code, "market_group": group,
         "weekend": "fri_sat" if code in _FRI_SAT_WEEKEND else "sat_sun",
         "christmas_lull_market": code in _CHRISTMAS_LULL,
         "cadence_factor": CADENCE_SPEED_FACTOR.get(base.get("cadence_speed"), 1.0),
     })
+    return base
+
+
+def profile_for(country: Any) -> dict[str, Any]:
+    code = iso2(country)
+    base = default_profile_for(country)
+    base.update(_overrides().get(code or "", {}))
+    base["preferred_channels"] = list(base.get("preferred_channels") or ())
+    base["cadence_factor"] = CADENCE_SPEED_FACTOR.get(base.get("cadence_speed"), 1.0)
     return base
 
 
@@ -279,3 +334,82 @@ def seasonal_state(profile: dict[str, Any], local_date: datetime.date) -> str | 
     if PRE_LULL_START <= md < LULL_START:
         return "pre_lull"
     return None
+
+
+def weekend_weekdays(country: Any) -> frozenset[int]:
+    """Return local weekend weekday indices (Mon=0 .. Sun=6) for ``country``."""
+    code = iso2(country)
+    if code in _FRI_SAT_WEEKEND:
+        return frozenset({4, 5})
+    return frozenset({5, 6})
+
+
+def work_weekdays(country: Any) -> frozenset[int]:
+    """Return local business weekday indices (Mon=0 .. Sun=6) for ``country``."""
+    return frozenset(range(7)) - weekend_weekdays(country)
+
+
+def key_holiday(local_date: datetime.date, country: Any) -> str | None:
+    """Return holiday name when ``local_date`` falls on a major market holiday."""
+    code = iso2(country)
+    if not code:
+        return None
+    md = (local_date.month, local_date.day)
+    if code in _CHRISTMAS_LULL and md in ((12, 25), (1, 1)):
+        return "Christmas/New Year"
+    if code in _BOXING_DAY_MARKETS and md == (12, 26):
+        return "Boxing Day"
+    iso_day = local_date.isoformat()
+    for name, markets, ranges in _KEY_HOLIDAY_WINDOWS:
+        if code not in markets:
+            continue
+        for start, end in ranges:
+            if start <= iso_day <= end:
+                return name
+    return None
+
+
+def is_workday(local_date: datetime.date, country: Any) -> bool:
+    """True when ``local_date`` is neither a local weekend nor a major holiday."""
+    if local_date.weekday() in weekend_weekdays(country):
+        return False
+    return key_holiday(local_date, country) is None
+
+
+def recommend_channel(
+    country: Any,
+    *,
+    cadence_step: int | None = None,
+    has_verified_whatsapp: bool = False,
+    whatsapp_number: str | None = None,
+) -> dict[str, Any]:
+    """Advisory channel suggestion for follow-up 2 / 3 in WA-heavy markets.
+
+    Never auto-switches channel and never grants approval/send permission.
+    """
+    code = iso2(country)
+    if (
+        code in _WA_FOLLOWUP_MARKETS
+        and cadence_step in (2, 3)
+        and has_verified_whatsapp
+    ):
+        return {
+            "recommended_channel": "whatsapp",
+            "advisory_only": True,
+            "human_approval_required": True,
+            "auto_switch": False,
+            "cadence_step": int(cadence_step),
+            "market": code,
+            "whatsapp_number": whatsapp_number,
+            "reason": f"{code} 市场跟进第 {int(cadence_step)} 轮且已有核验 WhatsApp 号码，建议优先考虑 WhatsApp（仅供参考，仍需人工审批，不自动换渠道）",
+        }
+    return {
+        "recommended_channel": "email",
+        "advisory_only": True,
+        "human_approval_required": True,
+        "auto_switch": False,
+        "cadence_step": cadence_step,
+        "market": code,
+        "whatsapp_number": None,
+        "reason": None,
+    }

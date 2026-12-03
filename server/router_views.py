@@ -194,15 +194,46 @@ def get_outreach_plan(owner: Optional[str] = None):
     import daily_outreach_planner as PLANNER
     conn = get_conn()
     try:
+        names = {r[0]: (r[1] or r[0]) for r in conn.execute(
+            "SELECT id, COALESCE(display_name, username, id) FROM crm_users"
+        ).fetchall()}
         if owner:
             plan = PLANNER.build_plan(conn, owner_user_id=owner)
-            return {"ok": True, "mode": plan["mode"], "plans": [plan]}
+            plan["owner_name"] = names.get(owner, owner)
+            return {
+                "ok": True,
+                "mode": plan["mode"],
+                "configured_mode": plan.get("configured_mode"),
+                "activate_on": plan.get("activate_on"),
+                "plans": [plan],
+            }
         owners = [r[0] for r in conn.execute(
             """SELECT DISTINCT owner_user_id FROM customers
                WHERE excluded=0 AND COALESCE(merged_into,'')=''
                  AND COALESCE(owner_user_id,'')<>'' ORDER BY owner_user_id""").fetchall()]
-        plans = [PLANNER.build_plan(conn, owner_user_id=uid) for uid in owners]
-        return {"ok": True, "mode": PLANNER.mode(), "plans": plans}
+        plans = []
+        for uid in owners:
+            p = PLANNER.build_plan(conn, owner_user_id=uid)
+            p["owner_name"] = names.get(uid, uid)
+            plans.append(p)
+        return {
+            "ok": True,
+            "mode": PLANNER.mode(),
+            "configured_mode": PLANNER.configured_mode(),
+            "activate_on": (PLANNER.activate_date().isoformat() if PLANNER.configured_mode() == "auto" and PLANNER.activate_date() else None),
+            "plans": plans,
+        }
+    finally:
+        conn.close()
+
+
+@router.get("/outreach-calibration")
+def get_outreach_calibration(days: int = 30):
+    """每周按市场/员工统计验收指标与付款质量/推进概率校准（只读）。"""
+    import outreach_weekly_calibration as CAL
+    conn = get_conn()
+    try:
+        return CAL.compute_report(conn, days=days)
     finally:
         conn.close()
 

@@ -772,6 +772,9 @@ class QuoteIn(BaseModel):
     packing: Optional[str] = None
     valid_until: Optional[str] = None
     note: Optional[str] = None
+    actual_payment_terms: Optional[str] = None
+    payment_on_time: Optional[int] = None
+    payment_note: Optional[str] = None
     event_id: Optional[str] = None
     reason: Optional[str] = None
 
@@ -788,6 +791,8 @@ def create_quote(cust: str, payload: QuoteIn):
                 "SELECT 1 FROM events WHERE id=? AND customer_id=?",
                 (payload.event_id,cust)).fetchone():
             raise HTTPException(409, "报价引用的沟通记录不存在或不属于当前客户")
+        if payload.payment_on_time is not None and payload.payment_on_time not in (0, 1):
+            raise HTTPException(400, "payment_on_time 仅允许 0（逾期/异常）、1（按时回款）或 null")
         vals = {f: getattr(payload, f) for f in QUOTE_FIELDS
                 if f not in {"reason", "opportunity_id"} and getattr(payload, f) is not None}
         vals["opportunity_id"] = _validate_quote_opportunity(conn, cust, payload.opportunity_id)
@@ -810,6 +815,8 @@ def patch_quote(qid: str, payload: QuoteIn):
     conn = get_conn()
     try:
         before = _need(conn, "quotes", qid)
+        if payload.payment_on_time is not None and payload.payment_on_time not in (0, 1):
+            raise HTTPException(400, "payment_on_time 仅允许 0（逾期/异常）、1（按时回款）或 null")
         after = {f: getattr(payload, f) for f in QUOTE_FIELDS
                  if f not in {"reason", "opportunity_id"} and getattr(payload, f) is not None}
         if "event_id" in after and after["event_id"] and not conn.execute(

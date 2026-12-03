@@ -65,7 +65,11 @@ def load_signals(conn, customer_ids: Iterable[str], *, now: datetime.datetime) -
     out: dict[str, dict] = {cid: {"open_opportunity": 0, "active_sample": 0, "quotes": 0,
                                   "last_quote_at": None, "replies": 0, "last_reply_at": None,
                                   "clicks": 0, "open_windows": 0, "touches_30d": 0,
-                                  "bounced_contacts": 0, "best_role": None, "role_points": 0}
+                                  "sent_touches": 0, "bounced_contacts": 0,
+                                  "best_role": None, "role_points": 0,
+                                  "has_verified_whatsapp": False, "whatsapp_number": None,
+                                  "payment_on_time_count": 0, "payment_overdue_count": 0,
+                                  "actual_payment_terms": None}
                             for cid in ids}
     since = (now - datetime.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
     for chunk in _chunks(ids):
@@ -98,8 +102,36 @@ def load_signals(conn, customer_ids: Iterable[str], *, now: datetime.datetime) -
                 WHERE customer_id IN ({marks}) AND status='sent' AND COALESCE(sent_at,'')>=?
                 GROUP BY customer_id""", (*chunk, since)):
             out[r[0]]["touches_30d"] = int(r[1])
+        for r in _safe_rows(conn, f"""SELECT customer_id,COUNT(*) n FROM email_outbox
+                WHERE customer_id IN ({marks}) AND status='sent'
+                GROUP BY customer_id""", tuple(chunk)):
+            out[r[0]]["sent_touches"] = int(r[1])
+        for r in _safe_rows(conn, f"""SELECT customer_id,payment_on_time,actual_payment_terms
+                FROM quotes WHERE customer_id IN ({marks})
+                  AND (payment_on_time IS NOT NULL OR COALESCE(actual_payment_terms,'')<>'')""",
+                            tuple(chunk)):
+            sig = out[r[0]]
+            if r[1] is not None:
+                if int(r[1]) == 1:
+                    sig["payment_on_time_count"] += 1
+                elif int(r[1]) == 0:
+                    sig["payment_overdue_count"] += 1
+            if r[2] and not sig["actual_payment_terms"]:
+                sig["actual_payment_terms"] = str(r[2]).strip()
+        for r in _safe_rows(conn, f"""SELECT customer_id,payment_on_time,actual_payment_terms
+                FROM sales_opportunities WHERE customer_id IN ({marks})
+                  AND (payment_on_time IS NOT NULL OR COALESCE(actual_payment_terms,'')<>'')""",
+                            tuple(chunk)):
+            sig = out[r[0]]
+            if r[1] is not None:
+                if int(r[1]) == 1:
+                    sig["payment_on_time_count"] += 1
+                elif int(r[1]) == 0:
+                    sig["payment_overdue_count"] += 1
+            if r[2] and not sig["actual_payment_terms"]:
+                sig["actual_payment_terms"] = str(r[2]).strip()
         for r in _safe_rows(conn, f"""SELECT customer_id,role_class,role,email_status,
-                       COALESCE(is_do_not_send,0) dns FROM contacts
+                       COALESCE(is_do_not_send,0) dns,whatsapp,verify_result FROM contacts
                 WHERE customer_id IN ({marks})""", tuple(chunk)):
             sig = out[r[0]]
             status = str(r[3] or "").lower()
@@ -108,6 +140,11 @@ def load_signals(conn, customer_ids: Iterable[str], *, now: datetime.datetime) -
                 continue
             if int(r[4] or 0):
                 continue
+            wa_num = str(r[5] or "").strip()
+            verify_res = str(r[6] or "").strip()
+            if wa_num and verify_res not in ("退信", "无MX", "语法非法", "封禁") and not sig["has_verified_whatsapp"]:
+                sig["has_verified_whatsapp"] = True
+                sig["whatsapp_number"] = wa_num
             text = f"{r[1] or ''} {r[2] or ''}"
             for pattern, points, label in _ROLE_POINTS:
                 if pattern.search(text) and points > sig["role_points"]:
@@ -184,6 +221,11 @@ def score(task: dict, customer: dict, sig: dict, *, now: datetime.datetime,
         p += 2  # opens are a weak signal (privacy proxies inflate them)
     if sig.get("replies"):
         p += 8; reasons.append("has_replied_before")
+    try:
+        progress_mult = min(1.15, max(0.85, float(profile.get("progress_multiplier") or 1.0)))
+    except (TypeError, ValueError):
+        progress_mult = 1.0
+    p *= progress_mult
     # U: urgency
     u = 0.0
     if lane == "L0":
@@ -204,6 +246,15 @@ def score(task: dict, customer: dict, sig: dict, *, now: datetime.datetime,
     if f:
         reasons.append("fatigue")
     q_pay = float(profile.get("q_pay") or 0.9)
+    q_pay_source = "market_default"
+    if int(sig.get("payment_overdue_count") or 0) > 0:
+        q_pay = round(max(0.55, min(q_pay, 0.7)), 3)
+        q_pay_source = "customer_payment_overdue"
+        reasons.append("customer_payment_overdue")
+    elif int(sig.get("payment_on_time_count") or 0) > 0:
+        q_pay = round(min(1.2, max(q_pay, 1.12)), 3)
+        q_pay_source = "customer_payment_on_time"
+        reasons.append("customer_payment_on_time")
     total = (v + p + u) * q_pay - f
     local_date = now.date()
     season = MARKET.seasonal_state(profile, local_date)
@@ -219,13 +270,34 @@ def score(task: dict, customer: dict, sig: dict, *, now: datetime.datetime,
         reasons.append("pre_lull_window")
     if profile.get("quote_precondition"):
         reasons.append(profile["quote_precondition"])
+    cadence_step = None
+    try:
+        import cadence_policy_v3 as CADENCE_V3
+        cadence_step = CADENCE_V3.step_from_note(task.get("note"))
+    except Exception:
+        cadence_step = None
+    if cadence_step is None and lane in ("L1", "L3"):
+        sent_n = int(sig.get("sent_touches") or 0)
+        if sent_n >= 2:
+            cadence_step = min(3, sent_n)
+    channel_rec = MARKET.recommend_channel(
+        customer.get("country"),
+        cadence_step=cadence_step,
+        has_verified_whatsapp=bool(sig.get("has_verified_whatsapp")),
+        whatsapp_number=sig.get("whatsapp_number"),
+    )
+    if channel_rec.get("recommended_channel") == "whatsapp":
+        reasons.append("recommend_whatsapp")
     return {
         "version": VERSION, "score": round(total, 2), "tier": tier, "tier_source": tier_source,
         "lane": lane, "deferred_reason": deferred_reason, "reasons": reasons,
+        "channel_recommendation": channel_rec,
         "breakdown": {"V": round(v, 1), "P": round(p, 1), "U": round(u, 1), "F": f,
-                      "q_pay": q_pay},
+                      "q_pay": q_pay, "q_pay_source": q_pay_source,
+                      "progress_multiplier": round(progress_mult, 3)},
         "market": {"iso2": profile.get("iso2"), "group": profile.get("market_group"),
                    "region": profile.get("region"), "default_terms": profile.get("default_terms"),
+                   "actual_payment_terms": sig.get("actual_payment_terms"),
                    "price_sensitivity": profile.get("price_sensitivity"),
                    "preferred_channels": profile.get("preferred_channels"),
                    "strategy_notes": profile.get("strategy_notes"), "season": season},

@@ -374,6 +374,9 @@ CREATE TABLE IF NOT EXISTS sales_opportunities (
     owner               TEXT,
     closed_reason       TEXT,
     closed_at           TEXT,
+    actual_payment_terms TEXT,
+    payment_on_time     INTEGER,
+    payment_note        TEXT,
     created_at          TEXT,
     updated_at          TEXT
 );
@@ -999,6 +1002,9 @@ CREATE TABLE IF NOT EXISTS quotes (
     packing      TEXT,
     valid_until  TEXT,
     note         TEXT,
+    actual_payment_terms TEXT,
+    payment_on_time INTEGER,
+    payment_note TEXT,
     created_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_quotes_customer ON quotes(customer_id);

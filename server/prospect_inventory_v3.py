@@ -256,8 +256,8 @@ def first_touch_candidates(conn):
     import lanjing_contact_priority as PURPOSE
     import prospect_product_readiness_v3 as PRODUCT
     import prospect_first_touch_v3 as FT
-    tasks=[];candidates=[];seen=set()
-    for row in conn.execute("""SELECT t.id,t.customer_id
+    task_rows=[];cand_rows=[];seen=set()
+    for row in conn.execute("""SELECT t.id,t.customer_id,t.due_date
            FROM tasks t JOIN customers c ON c.id=t.customer_id
            WHERE t.status='open' AND t.is_send=1
              AND COALESCE(t.task_type,t.inferred_task_type)='first_touch'
@@ -267,7 +267,7 @@ def first_touch_candidates(conn):
            ORDER BY t.due_date,t.created_at,t.id""",("agent_source=prospect:%:initial\n%",)):
         cid=row["customer_id"]
         if cid not in seen and FT.state(conn,cid,task_id=row["id"])["eligible"]:
-            tasks.append(row["id"]);seen.add(cid)
+            task_rows.append({"id":row["id"],"customer_id":cid,"due_date":row["due_date"]});seen.add(cid)
     ids,duplicates=canonical(conn)
     for row in conn.execute("""SELECT DISTINCT pc.id,pc.crm_customer_id,pc.created_at
            FROM prospect_candidates pc
@@ -284,8 +284,11 @@ def first_touch_candidates(conn):
         import prospect_procurement_first_v3 as PROCUREMENT_STAGE
         route_ready=(PROCUREMENT_STAGE.assessment(conn,cid)["ready"] if PROCUREMENT_STAGE.enabled() and PROCUREMENT_STAGE.linked(conn,cid) else bool(FT.legacy_routes(conn,candidate,cid)))
         if row["id"] not in duplicates and cid not in seen and FT.state(conn,cid)["state"]=="task_missing" and route_ready:
-            candidates.append(row["id"]);seen.add(cid)
-    return {"tasks":tasks,"candidates":candidates}
+            cand_rows.append({"id":row["id"],"customer_id":cid,"due_date":row["created_at"]});seen.add(cid)
+    import daily_outreach_planner as PLANNER
+    task_rows=PLANNER.reorder_with_country_cap(conn,task_rows,customer_key="customer_id",due_key="due_date")
+    cand_rows=PLANNER.reorder_with_country_cap(conn,cand_rows,customer_key="customer_id",due_key="due_date")
+    return {"tasks":[r["id"] for r in task_rows],"candidates":[r["id"] for r in cand_rows]}
 
 
 def touched_ids(result):

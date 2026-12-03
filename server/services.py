@@ -275,15 +275,25 @@ def tz_for(country: Optional[str], explicit: Optional[str] = None) -> Optional[s
     return zone
 
 
-def _local_ok(d: datetime.date, country: Optional[str]) -> bool:
-    if d.weekday() >= 5:                       # 周六日
-        return False
+def is_workday(d: datetime.date, country: Optional[str] = None) -> bool:
+    """Check local business day using market weekend (Fri-Sat in ME) and major holidays."""
+    try:
+        import market_profile_policy as _MPP
+        if not _MPP.is_workday(d, country):
+            return False
+    except Exception:
+        if d.weekday() >= 5:
+            return False
     if _holidays is None or not country:
         return True
     try:
         return d not in _holidays(country=None, years=[d.year])   # 仅周末兜底
     except Exception:
         return True
+
+
+def _local_ok(d: datetime.date, country: Optional[str]) -> bool:
+    return is_workday(d, country)
 
 
 def add_workdays(d: datetime.date, days: int, country: Optional[str] = None) -> datetime.date:
