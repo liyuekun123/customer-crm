@@ -12,6 +12,7 @@ All values are environment-configurable.
 """
 from __future__ import annotations
 
+import math
 import os
 import database_access as DB_ACCESS
 import account_limit_config as CONFIG
@@ -173,6 +174,44 @@ def owner_for(conn,cid):
     return CONFIG.owner_for_customer(conn,cid) if cid else None
 
 
+def hot_lead_reserve_block(conn, out: dict[str, Any], channel: str,
+                           customer_id: str | None) -> dict[str, Any] | None:
+    """Keep the last slots of the unchanged email cap for hot leads.
+
+    Daily outreach plan (owner-approved 2026-12-03): replies / RFQ / quote /
+    sample customers must never be starved by cold work. Only active when the
+    planner runs in ``on`` mode; any evaluation error fails open to the
+    previous behaviour (cap only), never to an extra block.
+    """
+    if channel != "email" or not customer_id:
+        return None
+    try:
+        import daily_outreach_planner as PLANNER
+        if PLANNER.mode() != "on":
+            return None
+        cap = (out.get("caps") or {}).get("email")
+        remaining = (out.get("remaining") or {}).get("email")
+        if cap is None or remaining is None:
+            return None
+        ratio = min(0.8, max(0.0, float(os.getenv("CRM_HOT_LEAD_RESERVE_RATIO", "0.3"))))
+        reserve = int(math.ceil(int(cap) * ratio))
+        if reserve <= 0 or int(remaining) > reserve:
+            return None
+        import outreach_priority_service as SCORE
+        now = PLANNER._now()
+        row = conn.execute(
+            "SELECT id,status,last_touch_at FROM customers WHERE id=?", (customer_id,)).fetchone()
+        if not row:
+            return None
+        customer = {"id": row[0], "status": row[1], "last_touch_at": row[2]}
+        signals = SCORE.load_signals(conn, [customer_id], now=now).get(customer_id, {})
+        if SCORE.is_hot(customer, signals, now=now):
+            return None
+        return {"reserve": reserve, "remaining": int(remaining), "ratio": ratio}
+    except Exception:
+        return None
+
+
 def check(conn, channel: str, *, acquire_write_lock: bool = False,
           owner_user_id: str | None = None, customer_id: str | None = None, repository=None) -> dict[str, Any]:
     channel = str(channel or "").strip().lower()
@@ -198,6 +237,11 @@ def check(conn, channel: str, *, acquire_write_lock: bool = False,
         reasons.append("total_pending_approval_cap")
     if out["at_cap"][channel]:
         reasons.append(f"{channel}_pending_approval_cap")
+    elif not reasons:
+        reserve = hot_lead_reserve_block(conn, out, channel, customer_id)
+        if reserve:
+            reasons.append("hot_lead_reserve")
+            out["hot_lead_reserve"] = reserve
     out.update({
         "channel": channel,
         "allowed": not bool(reasons),

@@ -188,6 +188,25 @@ def get_agent_daily_activity(date: Optional[str] = None, limit: int = 30):
         conn.close()
 
 
+@router.get("/outreach-plan")
+def get_outreach_plan(owner: Optional[str] = None):
+    """每日外联计划（只读）：按价值/市场/时效排序与车道分配，不批准、不发送。"""
+    import daily_outreach_planner as PLANNER
+    conn = get_conn()
+    try:
+        if owner:
+            plan = PLANNER.build_plan(conn, owner_user_id=owner)
+            return {"ok": True, "mode": plan["mode"], "plans": [plan]}
+        owners = [r[0] for r in conn.execute(
+            """SELECT DISTINCT owner_user_id FROM customers
+               WHERE excluded=0 AND COALESCE(merged_into,'')=''
+                 AND COALESCE(owner_user_id,'')<>'' ORDER BY owner_user_id""").fetchall()]
+        plans = [PLANNER.build_plan(conn, owner_user_id=uid) for uid in owners]
+        return {"ok": True, "mode": PLANNER.mode(), "plans": plans}
+    finally:
+        conn.close()
+
+
 @router.get("/today")
 def get_today():
     """兼容旧路径：只返回逾期待办。"""

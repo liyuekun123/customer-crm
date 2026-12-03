@@ -260,13 +260,15 @@ class CadenceOwnerTests(unittest.TestCase):
         ).fetchone()[0],'done')
         self.assertEqual(len(result['created']),1)
         self.assertEqual(result['created'][0]['stage'],3)
-        self.assertEqual(result['created'][0]['due'][:16],'2026-11-06 11:30')
+        # Cadence v3 (2026-12-03): India is a fast market, tier B -> 6/13/26.
+        self.assertEqual(result['created'][0]['due'][:16],'2026-11-04 11:30')
         nxt=self.c.execute(
             "SELECT action,note,status FROM tasks WHERE id=?",
             (result['created'][0]['task_id'],)
         ).fetchone()
         self.assertIn('第三封',nxt['action'])
         self.assertIn('step=3',nxt['note'])
+        self.assertIn('[cadence_v3:tier=B;market=IN;o=6,13,26,77;',nxt['note'])
         self.assertEqual(nxt['status'],'open')
 
 

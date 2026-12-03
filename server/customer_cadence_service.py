@@ -26,6 +26,7 @@ from db import IdGen, now_str
 from importers import common as C
 import services as SV
 import customer_followup_policy_v2_overlay as POLICY_V2_OVERLAY
+import cadence_policy_v3 as CV3
 
 VERSION = "customer-cadence-v2"
 CONTACTED_STATUSES = set(SV.CADENCE_STATUSES)
@@ -364,13 +365,19 @@ def _elapsed_workdays(customer: dict, first_at: str, current: datetime.datetime)
     return n
 
 
-def _phase_index(first_at: str, now: datetime.datetime, customer: dict | None = None) -> int:
+def _offsets(policy: dict[str, Any] | None) -> tuple[int, ...]:
+    return tuple((policy or {}).get("offsets") or CV3.LEGACY_OFFSETS)
+
+
+def _phase_index(first_at: str, now: datetime.datetime, customer: dict | None = None,
+                 policy: dict[str, Any] | None = None) -> int:
+    o = _offsets(policy)
     age = (_local_date(customer or {}, now) - _local_date(customer or {}, first_at)).days
-    if age < 7:
+    if age < o[0]:
         return 1
-    if age < 15:
+    if age < o[1]:
         return 2
-    if age < 30:
+    if age < o[2]:
         return 3
     return 4
 
@@ -393,7 +400,8 @@ def _bj_workday_target(customer: dict, anchor_bj: str, days: int) -> datetime.da
 
 
 
-def _consumed_followup_stage(history: dict[str, Any], customer: dict | None = None) -> int:
+def _consumed_followup_stage(history: dict[str, Any], customer: dict | None = None,
+                             policy: dict[str, Any] | None = None) -> int:
     """Return the latest cadence window already consumed by a real follow-up send.
 
     Historical/legacy tasks can be sent late.  Counting messages alone would treat a
@@ -407,18 +415,20 @@ def _consumed_followup_stage(history: dict[str, Any], customer: dict | None = No
     if not first or len(points) < 2:
         return 0
     consumed = 0
+    o = _offsets(policy)
     for point in points[1:]:
         sent = _dt(point.get("at"))
         if not sent:
             continue
         age = (_local_date(customer or {}, sent) - _local_date(customer or {}, history['first_at'])).days
         # A day-8 send consumed the D7 stage, not the upcoming D15 stage.
-        # Map actual unified D7/D15/D30 windows to their consumed indices.
-        if age < 15:
+        # Map actual cadence windows (legacy D7/D15/D30 or the stamped v3
+        # policy) to their consumed indices.
+        if age < o[1]:
             stage = 1
-        elif age < 30:
+        elif age < o[2]:
             stage = 2
-        elif age < 90:
+        elif age < o[3]:
             stage = 3
         else:
             stage = 4
@@ -426,15 +436,33 @@ def _consumed_followup_stage(history: dict[str, Any], customer: dict | None = No
     return consumed
 
 
-def _stage_for(history: dict[str, Any], now: datetime.datetime, customer: dict | None = None) -> dict[str, Any]:
+def stage_with_policy(index: int, policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Static stage semantics with tier/market offsets from the cadence policy."""
+    stage = dict(STAGES[int(index) - 1])
+    if not policy or not policy.get("stamped"):
+        return stage
+    offset = int(policy["offsets"][index - 1])
+    stage["offset_days"] = offset
+    stage["min_gap_days"] = int(policy["gaps"][index - 1])
+    legacy_label = stage["label"]
+    legacy_prefix = re.match(r"第\d+天", legacy_label).group(0)
+    stage["label"] = legacy_label.replace(legacy_prefix, f"第{offset}天", 1)
+    stage["action"] = stage["action"].replace(legacy_prefix, f"第{offset}天", 1)
+    stage["policy"] = {k: policy.get(k) for k in ("version", "tier", "tier_source", "market",
+                                                   "offsets", "gaps")}
+    return stage
+
+
+def _stage_for(history: dict[str, Any], now: datetime.datetime, customer: dict | None = None,
+               policy: dict[str, Any] | None = None) -> dict[str, Any]:
     # Outbound #1 is the first touch. Later sends advance by both count and the
     # cadence window in which they actually occurred. We also skip directly to the
     # current time phase after a long gap rather than replaying missed stages.
     completed_followups = max(0, int(history.get("count") or 0) - 1)
-    phase = _phase_index(str(history.get("first_at") or ""), now, customer)
-    consumed_stage = _consumed_followup_stage(history, customer)
+    phase = _phase_index(str(history.get("first_at") or ""), now, customer, policy)
+    consumed_stage = _consumed_followup_stage(history, customer, policy)
     stage_index = min(4, max(phase, completed_followups + 1, consumed_stage + 1))
-    return dict(STAGES[stage_index - 1])
+    return stage_with_policy(stage_index, policy)
 
 
 def _due_for(customer: dict, history: dict[str, Any], stage: dict[str, Any]) -> str:
@@ -585,10 +613,11 @@ def plan_customer(conn, customer_id: str, *, as_of: datetime.datetime | None = N
     if _reliable_reply_after(conn, customer_id, history.get("last_at")):
         return {"eligible": False, "reason": "real_reply_after_last_outbound"}
     now = _now(as_of)
-    stage = _stage_for(history, now, customer)
+    policy = CV3.policy_for(conn, customer)
+    stage = _stage_for(history, now, customer, policy)
     # A newer confirmed send may supersede a D7-10 task despite timezone /
     # workday rounding. Never recreate the same already-consumed stage.
-    stage = dict(STAGES[max(stage['index'], min(4,max(1,int(min_stage_index))))-1])
+    stage = stage_with_policy(max(stage['index'], min(4,max(1,int(min_stage_index)))), policy)
     due = _due_for(customer, history, stage)
     overlay = POLICY_V2_OVERLAY.decide(conn, customer_id, stage)
     # Until the feature flag is explicitly enabled this is shadow-only.
@@ -604,6 +633,7 @@ def plan_customer(conn, customer_id: str, *, as_of: datetime.datetime | None = N
         "due_date": due,
         "as_of": now.strftime("%Y-%m-%d %H:%M:%S"),
         "policy_v2": overlay,
+        "cadence_policy": policy,
     }
 
 
@@ -627,13 +657,20 @@ def ensure_customer_task(
     followup_channel = str(history.get("last_channel") or "email").lower()
     if followup_channel not in {"email", "whatsapp"}:
         followup_channel = "email"
-    note = "\n".join([
+    policy = plan.get("cadence_policy") or {}
+    note_lines = [
         f"【系统节奏任务 {VERSION}】{stage['label']} 节点。",
         f"首次触达：{history['first_at']}；最近外发：{history['last_at']}；已记录外发 {history['count']} 次。",
         f"跟进渠道：{followup_channel}（沿用最近一次真实成功外发渠道）。",
         "到期时先由 Worker 核验真实回复、退信、现有草稿/排程和新增证据；只有满足门禁时才可生成待审批草稿。",
         "系统不会自动批准、排程或发送。",
-    ])
+    ]
+    if policy.get("stamped"):
+        note_lines.append(
+            f"节奏 v3：客户等级 {policy['tier']}（{policy.get('tier_source')}），市场 {policy.get('market')}；"
+            f"本步目标：{CV3.STEP_PURPOSE.get(int(stage['index']), '')}。"
+            f"{CV3.stamp(policy)}{CV3.step_marker(stage['index'])}")
+    note = "\n".join(note_lines)
     is_send = bool(stage["is_send"])
     task_result = C.add_structured_task(
         conn,

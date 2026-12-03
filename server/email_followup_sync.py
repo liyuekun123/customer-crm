@@ -107,7 +107,11 @@ def due_candidates(conn, limit: int = 100, *,
     candidates=[
         dict(r) for r in conn.execute(sql,(now,now,*args,300))
     ]
-    return [x for x in candidates if not DEP.followup_wait(conn,x)][:cap]
+    ready=[x for x in candidates if not DEP.followup_wait(conn,x)]
+    # Daily outreach planner: value/market/urgency order when mode=on,
+    # unchanged FIFO otherwise. Ordering only; every gate still applies.
+    import daily_outreach_planner as PLANNER
+    return PLANNER.reorder(conn,ready)[:cap]
 
 
 def generate_due(*, limit: int | None = None,

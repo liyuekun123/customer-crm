@@ -29,6 +29,10 @@ def _expected(conn, task, customer):
             match = re.search(re.escape(field) + r"：([^；\n]+)", note)
             if not match or match.group(1).strip() != str(actual):
                 return None
+        v3_policy = CCS.CV3.from_note(note)
+        v3_step = CCS.CV3.step_from_note(note)
+        if v3_policy and v3_step:
+            return CCS._due_for(customer, history, CCS.stage_with_policy(v3_step, v3_policy))
         stage = next((x for x in CCS.STAGES if x['label'] in note), None)
         if stage is None and '第3-5天' in note:
             stage = CCS.STAGES[0]
@@ -51,7 +55,8 @@ def _expected(conn, task, customer):
         step = int(matched.group(2))
         if step not in (2,3,4):
             return None
-        first = CCS._bj_workday_target(customer, initial["sent_at"], LJ.OFFSETS[step-2])
+        policy = CCS.CV3.policy_for_task(note, customer)
+        first = CCS._bj_workday_target(customer, initial["sent_at"], policy["offsets"][step-2])
         if step > 2:
             prev = f"[first_touch={initial['id']};step={step-1}]"
             last = conn.execute(
@@ -62,7 +67,7 @@ def _expected(conn, task, customer):
                 (task["customer_id"],LJ.TYPE,"%"+prev+"%")).fetchone()
             if not last:
                 return None
-            first = max(first, CCS._bj_workday_target(customer,last["sent_at"],CCS.STAGES[step-2]['min_gap_days']))
+            first = max(first, CCS._bj_workday_target(customer,last["sent_at"],policy["gaps"][step-2]))
         return first.strftime("%Y-%m-%d %H:%M")
     return None
 

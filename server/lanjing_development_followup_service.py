@@ -80,9 +80,11 @@ def _stage_expected_due(conn, task, stage, sends=None,*,repository=None):
         return None
     customer=store.country(task['customer_id'])
     customer=dict(customer) if customer else {}
-    policy=CCS.STAGES[stage-2]
-    first=CCS._bj_workday_target(customer,sends[0]['sent_at'],policy['offset_days'])
-    previous=CCS._bj_workday_target(customer,sends[stage-2]['sent_at'],policy['min_gap_days'])
+    # Stamped v3 tasks keep the tier x market policy that created them;
+    # unstamped (pre-v3) tasks keep the legacy D7/D15/D30 offsets.
+    policy=CCS.CV3.policy_for_task(task.get('note'),customer)
+    first=CCS._bj_workday_target(customer,sends[0]['sent_at'],policy['offsets'][stage-2])
+    previous=CCS._bj_workday_target(customer,sends[stage-2]['sent_at'],policy['gaps'][stage-2])
     return max(first,previous).strftime('%Y-%m-%d %H:%M')
 
 
@@ -539,7 +541,13 @@ def reconcile(conn=None):
                 } for p in cross_engine['protected']
             ):
                 continue
-            for step,offset in enumerate(OFFSETS,start=2):
+            import customer_cadence_service as CCS
+            policy_row=conn.execute(
+                "SELECT * FROM customers WHERE id=?",
+                (customer_id,)).fetchone()
+            cadence_policy=CCS.CV3.policy_for(conn,dict(policy_row) if policy_row else {"id":customer_id})
+            policy_stamp=CCS.CV3.stamp(cadence_policy) if cadence_policy.get("stamped") else ""
+            for step,offset in enumerate(cadence_policy["offsets"][:3],start=2):
                 suffix=f"[first_touch={initial['id']};step={step}]"
                 already=conn.execute(
                     "SELECT 1 FROM tasks WHERE customer_id=? AND task_type=? AND note LIKE ? LIMIT 1",
@@ -558,7 +566,7 @@ def reconcile(conn=None):
                 due_dt=CCS._bj_workday_target(customer,initial["sent_at"],offset)
                 if step>2:
                     # Minimum stage-specific customer business days since the previous real send.
-                    due_dt=max(due_dt,CCS._bj_workday_target(customer,progressed["sent_at"],CCS.STAGES[step-2]['min_gap_days']))
+                    due_dt=max(due_dt,CCS._bj_workday_target(customer,progressed["sent_at"],cadence_policy["gaps"][step-2]))
                 due=due_dt.strftime("%Y-%m-%d %H:%M:%S")
                 tid=IdGen(conn,"tasks","TSK").next()
                 step_names={2:"第二封",3:"第三封",4:"第四封"}
@@ -570,9 +578,13 @@ def reconcile(conn=None):
                               'follow_up','A','open',0,?,'awaiting_sent_followup_review',
                               1,?,?,?)""",
                     (tid,customer_id,"核查回复退信并审批澜晶"+step_names[step]+"跟进邮件",due,TYPE,
-                     "原澜晶首封已真实发送，后续按第7、15、30天分段执行。"
-                     "到期先核对客户回复和退信，起草后必须人工审批，禁止自动发信。"
-                     +suffix,now_str(),now_str())
+                     ("原澜晶首封已真实发送，后续按节奏 v3（客户等级 "+cadence_policy["tier"]
+                      +"，市场 "+str(cadence_policy.get("market"))+"）第"
+                      +"、".join(str(x) for x in cadence_policy["offsets"][:3])+"天分段执行。"
+                      if policy_stamp else
+                      "原澜晶首封已真实发送，后续按第7、15、30天分段执行。")
+                     +"到期先核对客户回复和退信，起草后必须人工审批，禁止自动发信。"
+                     +policy_stamp+suffix,now_str(),now_str())
                 )
                 started.append({"task_id":tid,"customer_id":customer_id,
                                 "stage":step,"due":due})
@@ -949,14 +961,16 @@ def prepare_due_approval(conn=None, *, limit=2, today=None):
                     "retry_deferred":0,"blocked":{},"sent":False,"approved":False}
         # No candidate LIMIT: an ineligible first/second customer must not
         # starve every later, eligible retained account in each worker cycle.
-        for r in conn.execute(
+        import daily_outreach_planner as PLANNER
+        due_rows=[dict(x) for x in conn.execute(
             """SELECT * FROM tasks WHERE task_type=? AND status='open'
                AND processing_state='awaiting_sent_followup_review'
                AND due_date<=?
                AND (next_worker_at IS NULL OR next_worker_at<=?)
                ORDER BY due_date,id""",
             (TYPE,today,today)
-        ).fetchall():
+        ).fetchall()]
+        for r in PLANNER.reorder(conn,due_rows):
             if len(prepared)>=budget:
                 break
             scanned+=1

@@ -800,3 +800,16 @@ Message-ID；临时失败不写永久禁联，不重发旧邮件，不重复调�
 ## Owner 2026-11-27: mandatory Git version control
 
 For every CRM source change, inspect Git status/diff, preserve unrelated changes, run relevant isolated tests, review the staged diff for secrets and real customer data, create a descriptive commit, and push to the owner-approved PRIVATE GitHub repository. Verify the remote branch SHA equals the intended commit and report commit SHA, branch, tests, and push result. If remote is absent, inaccessible or diverged, report the blocker; never claim a push succeeded without verification, force-push, expose credentials, or upload business databases, mail, customer records, logs, backups or runtime configuration. Do not deploy or restart merely to commit. Code and deployment are separate operations.
+
+## Owner 2026-12-03: daily outreach planner + cadence v3
+The per-account pending-approval cap (25) is unchanged. The daily outreach
+planner (`daily_outreach_planner.py`, `outreach_priority_service.py`,
+`market_profile_policy.py`) only orders and times due work: hot leads first,
+then lane quotas, a 40% per-country cap and fair rotation inside each
+owner's own pool (no reassignment). Market payment quality only re-weights;
+never excludes. Cadence v3 (`cadence_policy_v3.py`) replaces unified
+D7/D15/D30/D90 for new tasks by tier x market; every v3 task carries an
+immutable note stamp that approval/dispatch gates, repair jobs and the stage
+projector must reuse; unstamped tasks keep legacy offsets (no mass rebasing).
+Planner modes: shadow (default) / on / off. Neither grants approval or send
+permission. See docs/DAILY_OUTREACH_PLAN_CADENCE_V3_20261203.md.

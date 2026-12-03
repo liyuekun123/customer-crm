@@ -31,10 +31,25 @@ def task_stage(task:dict) -> str | None:
         return None
     mark=re.search(r"\[first_touch=[^;\]]+;step=([234])\]",note)
     if mark:return _STAGE_BY_INDEX.get(int(mark.group(1))-1)
+    step=re.search(r"\[cadence_step=([1-3])\]",note)
+    if step:return _STAGE_BY_INDEX.get(int(step.group(1)))
     if "第7天" in note or "D7" in note:return "NO_REPLY_D7"
     if "第15天" in note or "D15" in note:return "NO_REPLY_D15"
     if "第30天" in note or "D30" in note:return "NO_REPLY_D30"
     return None
+
+
+def _task_offset(task:dict, kind:str) -> int:
+    """Calendar-day minimum from the task's own cadence v3 stamp, else legacy.
+
+    Stage names keep their historical identifiers (NO_REPLY_D7 = follow-up 1,
+    etc.); v3 tier x market offsets travel with the task note.
+    """
+    stamp=re.search(r"\[cadence_v3:[^\]]*;o=(\d+),(\d+),(\d+),(\d+);",
+                    str(task.get("note") or ""))
+    if stamp:
+        return int(stamp.group(_ORDER[kind]))
+    return STAGE_OFFSET[kind]
 
 
 def project(snapshot:dict, *, as_of=None) -> dict:
@@ -102,7 +117,7 @@ def project(snapshot:dict, *, as_of=None) -> dict:
             kind=task_stage(task)
             if not kind:continue
             due=_date(task.get("due_date"))
-            offset=STAGE_OFFSET[kind]
+            offset=_task_offset(task,kind)
             # Minimum time is calendar-day based. Actual customer workday
             # correction and minimum interval are enforced by the old service.
             first=last.get("first_real_send_at_bj") or real_send

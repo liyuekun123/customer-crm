@@ -2,6 +2,7 @@ import datetime
 import os
 import tempfile
 import unittest
+import unittest.mock
 
 import db
 import customer_cadence_service as CCS
@@ -82,8 +83,14 @@ class CustomerCadenceServiceTests(unittest.TestCase):
         plan = CCS.plan_customer(
             self.conn, "CUS-FRI", as_of=datetime.datetime(2026, 10, 26, 10, 0))
         self.assertTrue(plan["eligible"])
-        self.assertEqual(plan["stage"]["label"], "第7天")
-        self.assertEqual(plan["due_date"], "2026-10-30 10:00")
+        # Cadence v3: Indonesia is a fast market (tier B x0.85 -> day 6).
+        self.assertEqual(plan["stage"]["label"], "第6天")
+        self.assertEqual(plan["due_date"], "2026-10-29 10:00")
+        with unittest.mock.patch.dict(os.environ, {"CRM_CADENCE_V3": "0"}):
+            legacy = CCS.plan_customer(
+                self.conn, "CUS-FRI", as_of=datetime.datetime(2026, 10, 26, 10, 0))
+        self.assertEqual(legacy["stage"]["label"], "第7天")
+        self.assertEqual(legacy["due_date"], "2026-10-30 10:00")
         self.assertEqual(CCS._elapsed_workdays(
             plan["customer"], "2026-10-23 16:56:25",
             datetime.datetime(2026, 10, 26, 10)), 1)
