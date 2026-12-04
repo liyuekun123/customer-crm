@@ -552,11 +552,13 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     found=result.get("resolution") or {}
     proof=found.get("evidence") or {}
     domain=str(found.get("domain") or "").lower().strip()
+    import third_party_directory_policy as DIR_POLICY
     if (result.get("status")!="verified" or found.get("confidence")!="high"
             or not proof.get("homepage_match")
             or int(proof.get("website_pages_checked") or 0)<1
             or not domain or domain in ("localhost","127.0.0.1")
-            or domain.endswith((".local",".invalid",".example",".test"))):
+            or domain.endswith((".local",".invalid",".example",".test"))
+            or DIR_POLICY.is_directory_or_platform_host(domain)):
         return {"ok":False,"reason":"official_company_domain_unverified",
                 "resolver_status":result.get("status"),
                 "diagnostics":result.get("diagnostics") or {}}

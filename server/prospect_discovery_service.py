@@ -63,18 +63,15 @@ AMBIGUOUS_EXACT_CONTEXT_RADIUS = 180
 # identities.  Keep this shared with Promotion Guard so historical candidates
 # cannot cross into CRM merely because they were created before intake filters
 # became stricter.
-NON_COMPANY_PLATFORM_DOMAINS = {
-    "tradeindia.com", "indiamart.com", "chemicalbook.com", "exportersindia.com",
-    "justdial.com", "alibaba.com", "made-in-china.com", "lookchem.com",
-    "company-listing.org", "listcompany.org", "listofcompaniesin.com",
-    "tradekey.com", "tradewheel.com", "ec21.com", "ensun.io", "volza.com", "trademo.com",
-    "tradekorea.com", "chemknock.com", "buykorea.org", "kompass.com",
-    "indotrading.com", "avalinks.app", "dataforthai.com", "wlw.de",
-}
-_NON_COMPANY_HOST_MARKERS = (
-    "yellowpages", "yellow-pages", "business-directory", "b2b-directory",
-    "company-directory", "supplier-directory",
-)
+import third_party_directory_policy as DIR_POLICY
+
+NON_COMPANY_PLATFORM_DOMAINS = set(DIR_POLICY.DIRECTORY_PLATFORM_DOMAINS)
+_NON_COMPANY_HOST_MARKERS = tuple(dict.fromkeys(
+    DIR_POLICY.DIRECTORY_HOST_MARKERS + (
+        "yellowpages", "yellow-pages", "business-directory", "b2b-directory",
+        "company-directory", "supplier-directory",
+    )
+))
 _NON_COMPANY_HOST_TOKENS = {
     "expo", "exhibition", "tradefair", "tradeshow", "association", "chamber",
 }

@@ -38,14 +38,12 @@ _OFFICIAL_COUNTRY_NAMES={"poland":"波兰","germany":"德国","italy":"意大利
     "new zealand":"新西兰","belgium":"比利时","portugal":"葡萄牙"}
 _REVIEW_HISTORIC_IDS={"CUS-0096","CUS-0134","CUS-0179"}
 _RESEARCHABLE_OPEN_STATUSES=("待开发","待背调","待人工审核")
-_NON_OFFICIAL_HOSTS=("indiamart.com","tradeindia.com","alibaba.com","made-in-china.com",
-    "linkedin.com","facebook.com","yellowpages.com","whitepages.com.au",
-    "kompass.com","google.com","bing.com","wikipedia.org","panjiva.com",
-    "importyeti.com","chemdmart.com","youtube.com","instagram.com")
+import third_party_directory_policy as DIR_POLICY
+
+_NON_OFFICIAL_HOSTS = tuple(sorted(DIR_POLICY.DIRECTORY_PLATFORM_DOMAINS))
 
 def _directory_host(value: str) -> bool:
-    host=_site_host(value)
-    return any(host==d or host.endswith("."+d) for d in _NON_OFFICIAL_HOSTS)
+    return DIR_POLICY.is_directory_or_platform_host(value)
 
 
 _NEGATED_BOUNCE=re.compile(r"无退信|没有退信|未退信|no bounce|not bounced|sent successfully|成功发送",re.I)

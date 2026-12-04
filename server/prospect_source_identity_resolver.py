@@ -20,6 +20,7 @@ import prospect_public_source_crawler as PSC
 import prospect_web_search as PWS
 import prospect_website_research as PWR
 import lanjing_official_geo_evidence as GEO
+import third_party_directory_policy as DIR_POLICY
 
 MAX_IDENTITIES_PER_SOURCE = 5
 MAX_SEARCH_QUERIES_PER_IDENTITY = 2
@@ -65,13 +66,7 @@ _COUNTRY_TOKENS = {
     "korea","korean","singapore","malaysia","indonesia",
 }
 
-_KNOWN_DIRECTORY_HOSTS = {
-    "indiaindustry.biz", "thecompanycheck.com", "zaubacorp.com",
-    "dial4trade.com", "dnb.com", "emis.com", "vnbis.com", "cnverify.com",
-    "siamdir.net", "thaicompanycheck.com", "worldyellowpages.com",
-    "volza.com", "panjiva.com", "nbd.ltd", "viet-biz.com",
-    "vietnamexportdata.com", "importgenius.com", "eximpedia.app",
-}
+_KNOWN_DIRECTORY_HOSTS = set(DIR_POLICY.DIRECTORY_PLATFORM_DOMAINS)
 
 
 def _clean_name(raw: str) -> str:
@@ -353,6 +348,8 @@ def _candidate_url_ok(url: str, source_url: str, title: str) -> bool:
             host.endswith("."+generic)
             for generic in _GENERIC_REFERENCE_HOSTS):
         return False
+    if DIR_POLICY.is_directory_or_platform_host(host):
+        return False
     if host in _KNOWN_DIRECTORY_HOSTS or any(
         host.endswith("." + blocked) for blocked in _KNOWN_DIRECTORY_HOSTS
     ):
@@ -360,7 +357,7 @@ def _candidate_url_ok(url: str, source_url: str, title: str) -> bool:
     if not host or PDS.company_identity_quality(title or host, host).get("platform_signal"):
         return False
     path = (urlparse(url).path or "").lower()
-    if re.search(r"/(?:news|article|blog|press|directory|listing|search)(?:/|$)", path):
+    if re.search(r"/(?:news|article|blog|press|directory|listing|search|node/\d+)(?:/|$)", path):
         return False
     return True
 
@@ -1038,18 +1035,22 @@ def resolve_official_site(
                 "url": root, "reason": f"website_research_error:{type(exc).__name__}"
             })
             continue
-        # A search result can name an exact same-host "About/company"
-        # page even when the root is blocked or is an empty navigation shell.
-        # Retain this path for ONE extra bounded first-party probe. The site
-        # still must identify the company itself; a search snippet or a
-        # third-party directory never grants official verification.
+        # Allow deep_url detail recovery when:
+        # 1) root homepage was unreadable/empty (e.g. 403/JS shell), OR
+        # 2) host itself matches the company brand (domain_match=True).
+        # Never promote a third-party directory whose readable homepage omits
+        # the target company and whose domain is unrelated to the company.
+        root_pages_readable=bool(site.get("pages"))
         body=str(site.get("combined_text") or "").strip() or " ".join(
             str(q.get("text") or "") for q in (site.get("pages") or [])
             if isinstance(q,dict))
         root_matches=_homepage_name_evidence(company_name,body)[0]
         deep_url=str(row.get("url") or "").strip()
         deep_parts=urlsplit(deep_url)
+        deep_allowed=(not root_pages_readable) or bool(signals.get("domain_match"))
         if (not root_matches
+                and deep_allowed
+                and not re.search(r"/(?:node/\d+|listing|listings|directory|yp)(?:/|$)", (deep_parts.path or "").lower())
                 and deep_parts.scheme=="https"
                 and PSC._host(deep_url)==host
                 and (deep_parts.path not in ("","/") or deep_parts.query)
@@ -1126,6 +1127,16 @@ def resolve_official_site(
             continue
         combined = str(site.get("combined_text") or "").strip() or " ".join(
             str(x.get("text") or "") for x in pages if isinstance(x,dict))
+        dir_reason = DIR_POLICY.is_directory_page_content(
+            deep_url or root, row.get("title"), combined, emails=site.get("emails")
+        )
+        if dir_reason:
+            diagnostics["candidate_checks"].append({
+                "url": root, "decision": "directory_page_rejected",
+                "reason": dir_reason, "website_pages_checked": len(pages),
+            })
+            diagnostics["rejected"].append({"url": root, "reason": dir_reason})
+            continue
         homepage_match, homepage_ratio = _homepage_name_evidence(company_name, combined)
         country_conflict=official_country_identity_conflict(country,root,combined)
         if country_conflict:

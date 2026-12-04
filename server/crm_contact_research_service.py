@@ -541,6 +541,20 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
             skipped.append({"reason":"noncommercial_complaint_or_staff_channel",
                             "source_url":source_url})
             continue
+        if email:
+            import third_party_directory_policy as DIR_POLICY
+            candidate_domains = [d for d in [customer.get("domain"), source_url, *(allowed_domains or ())] if d]
+            if DIR_POLICY.is_directory_or_placeholder_email(email, company_domain=customer.get("domain") or source_url):
+                skipped.append({"reason":"directory_or_placeholder_email",
+                                "source_url":source_url,"email":email})
+                continue
+            if not any(
+                DIR_POLICY.email_domain_related_to_company(email, dom, customer.get("name"))
+                for dom in candidate_domains
+            ):
+                skipped.append({"reason":"unrelated_third_party_footer_email",
+                                "source_url":source_url,"email":email})
+                continue
         phone = _phone(candidate.get("phone"))
         whatsapp = _phone(candidate.get("whatsapp"))
         if not any((email, phone, whatsapp)):

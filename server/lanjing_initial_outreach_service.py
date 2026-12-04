@@ -699,6 +699,12 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
             contact=matches[0] if matches else None
             if address.endswith("@luokechem.com"):
                 errors.append("澜晶审批禁止旧洛可抄送或收件身份")
+            import third_party_directory_policy as DIR_POLICY
+            if DIR_POLICY.is_directory_or_placeholder_email(address):
+                errors.append(f"收件人属于第三方名录/平台或占位符邮箱，禁止发信：{address}")
+            if (not is_verified_reply and not sent_parent
+                    and customer and DIR_POLICY.is_directory_or_platform_host(customer.get("domain"))):
+                errors.append(f"客户记录的官网域名属于第三方名录/平台站，需先核实真实官网：{customer.get('domain')}")
             is_proven_outbound_followup = bool(
                 sent_parent and contact and
                 address == str(sent_parent.get("to_addr") or "").strip().casefold()
