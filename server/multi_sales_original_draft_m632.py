@@ -656,9 +656,10 @@ def edit(database,uid,email_id,payload:DraftPatchIn):
 
 def _next_local_plan(conn,before):
     import email_local_hours_policy as LOCAL_HOURS
-    customer=conn.execute("SELECT country,tz FROM customers WHERE id=?",
+    customer=conn.execute("SELECT id,country,tz FROM customers WHERE id=?",
                           (before["customer_id"],)).fetchone()
-    return LOCAL_HOURS.next_plan(dict(customer) if customer else None)
+    return LOCAL_HOURS.next_plan(dict(customer) if customer else None,
+                                 conn=conn,to_addr=before.get("to_addr"))
 
 
 def suggest_local_time(conn,uid,email_id):

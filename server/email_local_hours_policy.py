@@ -43,10 +43,30 @@ def owner_manual_time(row):
         return False
 
 
-def next_plan(customer, ref=None):
+def next_plan(customer, ref=None, *, conn=None, contacts=None, to_addr=None):
     if not customer:
         raise ValueError("找不到客户档案")
-    return PLAN.proposed(customer.get("country"),customer.get("tz"),ref=ref)
+    country = customer.get("country")
+    tz = customer.get("tz")
+    inferred_meta = None
+    if not SV.tz_for(country, tz):
+        import customer_timezone_inference as TZ_INFER
+        if conn is not None and customer.get("id"):
+            inferred_meta = TZ_INFER.resolve_for_customer(
+                conn, customer.get("id"), to_addr=to_addr, allow_fallback=True
+            )
+        else:
+            inferred_meta = TZ_INFER.infer_customer_geo(
+                customer, contacts=contacts, to_addr=to_addr, allow_fallback=True
+            )
+        if inferred_meta:
+            country = inferred_meta.get("country") or country
+            tz = inferred_meta.get("tz") or tz
+    plan = PLAN.proposed(country, tz, ref=ref)
+    if inferred_meta and inferred_meta.get("inferred"):
+        plan["inferred_tz"] = True
+        plan["tz_source"] = inferred_meta.get("source")
+    return plan
 
 
 def plan_errors(conn,row,action,ref=None,*,repository=None):
@@ -117,7 +137,17 @@ def plan_errors(conn,row,action,ref=None,*,repository=None):
     cust=store.country(row.get("customer_id"))
     if not cust:
         return ["开发邮件缺少客户国家/时区，禁止发送"]
+    effective_country = cust["country"]
     zone=SV.tz_for(cust["country"],cust["tz"])
+    if not zone:
+        import customer_timezone_inference as TZ_INFER
+        inferred = TZ_INFER.resolve_for_customer(
+            conn, row.get("customer_id"), to_addr=row.get("to_addr"),
+            repository=store, allow_fallback=True,
+        )
+        if inferred and inferred.get("tz"):
+            zone = inferred["tz"]
+            effective_country = inferred.get("country") or effective_country
     if not zone:
         return ["开发邮件无法确认客户时区，禁止发送；请先核实国家或时区"]
     if action in ("send_now","send_now_expired"):
@@ -129,7 +159,7 @@ def plan_errors(conn,row,action,ref=None,*,repository=None):
         localtz=ZoneInfo(zone)
         beijing=dt.datetime.fromisoformat(raw.replace("T"," ")).replace(tzinfo=BJ)
         local=beijing.astimezone(localtz)
-        if not SV.is_workday(local.date(), cust["country"]) or not (
+        if not SV.is_workday(local.date(), effective_country) or not (
            dt.time(*SV.EMAIL_LOCAL_HHMM)<=local.time()<=dt.time(*SV.EMAIL_LATEST_LOCAL_HHMM)):
             errors.append("客户开发邮件计划必须在客户当地工作日09:00–16:00内")
         current=ref or dt.datetime.now(BJ)
