@@ -30,13 +30,16 @@ class MarketProfileTests(unittest.TestCase):
         self.assertIn("预付30%", india["default_terms"])
         self.assertIn("信用保险", india["default_terms"])
         self.assertEqual(india["quote_precondition"], "confirm_payment_terms_before_first_quote")
-        self.assertLess(india["q_pay"], 1.0)
-        self.assertEqual(india["cadence_speed"], "fast")
-        for country in ("韩国", "德国", "日本"):
+        self.assertEqual(india["q_pay"], 0.50)
+        self.assertEqual(india["cadence_speed"], "low_priority")
+        self.assertEqual(india["cadence_factor"], 1.6)
+        self.assertEqual(india["strategic_tier"], "low_priority")
+        for country in ("韩国", "新加坡", "德国", "意大利", "马来西亚", "越南", "波兰"):
             profile = MARKET.profile_for(country)
-            self.assertGreater(profile["q_pay"], 1.0)
-            self.assertEqual(profile["cadence_speed"], "slow")
-            self.assertIsNone(profile["quote_precondition"])
+            self.assertGreaterEqual(profile["q_pay"], 1.15, country)
+            self.assertEqual(profile["cadence_speed"], "normal", country)
+            self.assertEqual(profile["strategic_tier"], "focus", country)
+            self.assertIsNone(profile["quote_precondition"], country)
         self.assertEqual(MARKET.profile_for(None)["market_group"], "unknown")
         self.assertEqual(MARKET.profile_for("沙特阿拉伯")["weekend"], "fri_sat")
 
@@ -56,7 +59,7 @@ class MarketProfileTests(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {"CRM_MARKET_PROFILES_FILE": handle.name}):
                 profile = MARKET.profile_for("India")
             self.assertEqual(profile["q_pay"], 1.2)
-            self.assertEqual(profile["cadence_speed"], "fast")
+            self.assertEqual(profile["cadence_speed"], "low_priority")
             self.assertEqual(profile["strategy_notes"], "x")
             self.assertNotIn("unknown_field", profile)
         finally:
@@ -136,20 +139,31 @@ class _DbCase(unittest.TestCase):
 
 
 class CadenceCreationTests(_DbCase):
-    def test_manual_tier_a_india_task_is_stamped_and_earlier(self):
-        self.customer("CUS-A", tier="A", first="2026-10-01 12:00:00")
+    def test_manual_tier_a_focus_and_low_priority_india_cadence(self):
+        # Focus market (Korea) Tier A stays crisp (D4), while low-priority India Tier A scales slower (D6).
+        self.customer("CUS-KR", country="韩国", tier="A", first="2026-10-01 12:00:00")
         self.conn.execute(
             """INSERT INTO events(id,customer_id,channel,direction,event_type,occurred_at_bj,
                    subject,body,created_at)
-               VALUES('EVT-A','CUS-A','email','out','首轮开发','2026-10-01 12:00:00','S','B',
+               VALUES('EVT-KR','CUS-KR','email','out','首轮开发','2026-10-01 12:00:00','S','B',
+                      '2026-10-01 12:00:00')""")
+        self.customer("CUS-IN", country="印度", tier="A", first="2026-10-01 12:00:00")
+        self.conn.execute(
+            """INSERT INTO events(id,customer_id,channel,direction,event_type,occurred_at_bj,
+                   subject,body,created_at)
+               VALUES('EVT-IN','CUS-IN','email','out','首轮开发','2026-10-01 12:00:00','S','B',
                       '2026-10-01 12:00:00')""")
         self.conn.commit()
-        out = CCS.ensure_customer_task(self.conn, "CUS-A",
-                                       as_of=datetime.datetime(2026, 10, 2, 9, 0))
-        self.assertTrue(out["created"])
-        self.assertEqual(out["stage"], "第3天")
-        note = self.conn.execute("SELECT note FROM tasks WHERE id=?", (out["task_id"],)).fetchone()[0]
-        self.assertIn("[cadence_v3:tier=A;market=IN;o=3,9,20,51;", note)
+        out_kr = CCS.ensure_customer_task(self.conn, "CUS-KR",
+                                          as_of=datetime.datetime(2026, 10, 2, 9, 0))
+        out_in = CCS.ensure_customer_task(self.conn, "CUS-IN",
+                                          as_of=datetime.datetime(2026, 10, 2, 9, 0))
+        self.assertTrue(out_kr["created"])
+        self.assertEqual(out_kr["stage"], "第4天")
+        self.assertTrue(out_in["created"])
+        self.assertEqual(out_in["stage"], "第6天")
+        note = self.conn.execute("SELECT note FROM tasks WHERE id=?", (out_in["task_id"],)).fetchone()[0]
+        self.assertIn("[cadence_v3:tier=A;market=IN;o=6,16,38,96;", note)
         self.assertIn("[cadence_step=1]", note)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0], 0)
 
@@ -165,16 +179,28 @@ class PlannerTests(_DbCase):
         scored = ([self.item("H1", "L0", 10)]
                   + [self.item(f"I{i}", "L1", 90 - i) for i in range(10)]
                   + [self.item(f"K{i}", "L2", 50 - i, country="韩国") for i in range(5)]
+                  + [self.item(f"M{i}", "L1", 40 - i, country="马来西亚") for i in range(4)]
                   + [self.item("C1", "L3", 5, country="德国")])
         selected, deferred = PLANNER.allocate(scored, 9)
         ids = [x["task_id"] for x in selected]
         self.assertEqual(ids[0], "H1")
         self.assertEqual(len(selected), 9)
         india = sum(1 for x in selected if x["country"] == "印度" and x["lane"] != "L0")
-        self.assertLessEqual(india, 4)  # ceil(8 * 0.4)
+        self.assertLessEqual(india, 1)  # 10% low-priority cap: max(1, floor(8 * 0.10)) = 1
         self.assertIn("C1", ids)  # L3 gets its rotation slot
         self.assertTrue(any(x["task_id"].startswith("K") for x in selected))
         self.assertEqual(len(deferred), len(scored) - 9)
+
+    def test_low_priority_india_capped_at_2_of_25_when_focus_markets_exist(self):
+        scored = ([self.item(f"I{i}", "L1", 95 - i, country="印度") for i in range(15)]
+                  + [self.item(f"K{i}", "L1", 80 - i, country="韩国") for i in range(8)]
+                  + [self.item(f"M{i}", "L2", 75 - i, country="马来西亚") for i in range(8)]
+                  + [self.item(f"V{i}", "L2", 70 - i, country="越南") for i in range(8)]
+                  + [self.item(f"D{i}", "L1", 85 - i, country="德国") for i in range(8)])
+        selected, _ = PLANNER.allocate(scored, 25)
+        self.assertEqual(len(selected), 25)
+        india = sum(1 for x in selected if x["country"] == "印度")
+        self.assertEqual(india, 2)  # floor(25 * 0.10) = 2
 
     def test_country_cap_relaxes_instead_of_idling(self):
         scored = [self.item(f"I{i}", "L1", 50 - i) for i in range(6)]

@@ -23,7 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-VERSION = "market-profile-v1-20261203"
+VERSION = "market-profile-v2-20261204"
 
 # Canonical CRM (Chinese) names plus common English / alias spellings -> ISO2.
 _NAME_TO_ISO = {
@@ -114,11 +114,11 @@ _TERMS_TT = "T/T（可协商短账期）"
 
 _REGION_DEFAULTS: dict[str, dict[str, Any]] = {
     "south_asia": {
-        "region": "南亚", "payment_reliability": "medium_low", "q_pay": 0.8,
+        "region": "南亚", "payment_reliability": "medium_low", "q_pay": 0.50,
         "price_sensitivity": 5, "default_terms": _TERMS_ADVANCE,
         "quote_precondition": "confirm_payment_terms_before_first_quote",
-        "preferred_channels": ("email", "whatsapp"), "cadence_speed": "fast",
-        "strategy_notes": "价格领先；尽早确认年用量、目标价与付款方式；报价前先确认付款条件",
+        "preferred_channels": ("email", "whatsapp"), "cadence_speed": "low_priority",
+        "strategy_notes": "降权低频培育；热线索仍优先，报价前先确认预付30%+见提单副本余款或即期L/C",
     },
     "se_asia": {
         "region": "东南亚", "payment_reliability": "medium", "q_pay": 0.9,
@@ -163,25 +163,25 @@ _REGION_DEFAULTS: dict[str, dict[str, Any]] = {
         "strategy_notes": "价格与整柜物流；付款先确认",
     },
     "eu_core": {
-        "region": "西欧/北欧", "payment_reliability": "high", "q_pay": 1.1,
+        "region": "西欧/北欧", "payment_reliability": "high", "q_pay": 1.20,
         "price_sensitivity": 3, "default_terms": _TERMS_TT,
         "quote_precondition": None,
-        "preferred_channels": ("email",), "cadence_speed": "slow",
-        "strategy_notes": "REACH/合规文件、供应稳定、第二供应商定位；触达少而精",
+        "preferred_channels": ("email",), "cadence_speed": "normal",
+        "strategy_notes": "核心重点市场；REACH/合规文件、供应稳定、第二供应商定位；触达精准",
     },
     "eu_east": {
-        "region": "中东欧", "payment_reliability": "medium_high", "q_pay": 1.0,
+        "region": "中东欧", "payment_reliability": "medium_high", "q_pay": 1.15,
         "price_sensitivity": 4, "default_terms": _TERMS_TT,
         "quote_precondition": None,
-        "preferred_channels": ("email",), "cadence_speed": "slow",
-        "strategy_notes": "价格与 REACH 文件兼顾",
+        "preferred_channels": ("email",), "cadence_speed": "normal",
+        "strategy_notes": "核心重点市场；价格与 REACH 文件兼顾",
     },
     "developed_apac": {
-        "region": "日韩及发达亚太", "payment_reliability": "high", "q_pay": 1.1,
+        "region": "日韩及发达亚太", "payment_reliability": "high", "q_pay": 1.20,
         "price_sensitivity": 3, "default_terms": _TERMS_TT,
         "quote_precondition": None,
-        "preferred_channels": ("email",), "cadence_speed": "slow",
-        "strategy_notes": "正式语气；COA 一致性、资料齐全、响应快",
+        "preferred_channels": ("email",), "cadence_speed": "normal",
+        "strategy_notes": "核心重点市场；正式语气；COA 一致性、资料齐全、响应快",
     },
     "north_america": {
         "region": "北美", "payment_reliability": "high", "q_pay": 1.05,
@@ -216,7 +216,18 @@ for _group, _codes in (("south_asia", _SOUTH_ASIA), ("se_asia", _SE_ASIA),
         _REGION_BY_ISO[_code] = _group
 _REGION_BY_ISO.update({"TR": "turkey", "CN": "china"})
 
-CADENCE_SPEED_FACTOR = {"fast": 0.85, "normal": 1.0, "slow": 1.2}
+# Per-ISO strategic tilt (owner-approved 2026-12-04): elevate MY/VN alongside KR/SG/EU.
+_ISO_DEFAULTS: dict[str, dict[str, Any]] = {
+    "MY": {"q_pay": 1.15, "cadence_speed": "normal",
+           "strategy_notes": "重点东南亚市场；价格+稳定交期+合规资料；WhatsApp与邮件双线配合"},
+    "VN": {"q_pay": 1.15, "cadence_speed": "normal",
+           "strategy_notes": "重点东南亚市场；母粒与改性厂集中，强调现货交期与稳定供货"},
+}
+
+LOW_PRIORITY_MARKETS = frozenset(_SOUTH_ASIA)
+FOCUS_MARKETS = frozenset({"KR", "MY", "SG", "VN"} | set(_EU_CORE) | set(_EU_EAST))
+
+CADENCE_SPEED_FACTOR = {"fast": 0.85, "normal": 1.0, "slow": 1.2, "low_priority": 1.6}
 LULL_START = (12, 20)
 LULL_END = (1, 5)
 PRE_LULL_START = (12, 1)
@@ -304,10 +315,14 @@ def default_profile_for(country: Any) -> dict[str, Any]:
     code = iso2(country)
     group = _REGION_BY_ISO.get(code or "", "unknown")
     base = dict(_REGION_DEFAULTS[group])
+    if code in _ISO_DEFAULTS:
+        base.update(_ISO_DEFAULTS[code])
     base["preferred_channels"] = list(base.get("preferred_channels") or ())
     base.setdefault("progress_multiplier", 1.0)
     base.update({
         "version": VERSION, "iso2": code, "market_group": group,
+        "strategic_tier": ("focus" if code in FOCUS_MARKETS
+                           else "low_priority" if code in LOW_PRIORITY_MARKETS else "standard"),
         "weekend": "fri_sat" if code in _FRI_SAT_WEEKEND else "sat_sun",
         "christmas_lull_market": code in _CHRISTMAS_LULL,
         "cadence_factor": CADENCE_SPEED_FACTOR.get(base.get("cadence_speed"), 1.0),

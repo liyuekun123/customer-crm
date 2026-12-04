@@ -252,9 +252,9 @@ class Phase2OutreachTests(unittest.TestCase):
         in_m = rep["by_market"]["IN"]
         self.assertEqual(in_m["sent_emails"], 4)
         self.assertEqual(in_m["per_100"]["quotes"], 50.0)
-        # Shrunk q_pay must be below default 0.8 but still >= 0.65 (not overreacting to 2 samples)
-        self.assertLess(in_m["calibrated_q_pay"], 0.8)
-        self.assertGreaterEqual(in_m["calibrated_q_pay"], 0.65)
+        # Shrunk q_pay stays bounded near low-priority baseline 0.50 (not overreacting to 2 samples)
+        self.assertLessEqual(in_m["calibrated_q_pay"], 0.65)
+        self.assertGreaterEqual(in_m["calibrated_q_pay"], 0.50)
         # Atomic apply + weekly idempotency
         with tempfile.TemporaryDirectory() as tmpdir:
             target = Path(tmpdir) / "market_profiles.json"

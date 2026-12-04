@@ -162,6 +162,20 @@ AUTOMATIC_SQLITE = """SELECT c.* FROM customers c
                  SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id
                    AND m.status IN ('draft','awaiting_approval')
                ) THEN 1 ELSE 2 END,
+             CASE
+               WHEN LOWER(COALESCE(c.country,'')) IN (
+                 '韩国','south korea','korea','马来西亚','malaysia','新加坡','singapore',
+                 '越南','vietnam','viet nam','德国','germany','意大利','italy','法国','france',
+                 '西班牙','spain','葡萄牙','portugal','荷兰','netherlands','比利时','belgium',
+                 '波兰','poland','捷克','czech republic','czechia','罗马尼亚','romania',
+                 '英国','united kingdom','uk','奥地利','austria','瑞士','switzerland',
+                 '瑞典','sweden','芬兰','finland','丹麦','denmark','挪威','norway',
+                 '爱尔兰','ireland','匈牙利','hungary','保加利亚','bulgaria','希腊','greece'
+               ) THEN 0
+               WHEN LOWER(COALESCE(c.country,'')) IN (
+                 '印度','india','巴基斯坦','pakistan','孟加拉','bangladesh','斯里兰卡','sri lanka'
+               ) THEN 2
+               ELSE 1 END,
              c.created_at DESC
            LIMIT 1"""
 
@@ -329,5 +343,19 @@ AUTOMATIC_POSTGRES = """SELECT c.* FROM customers c
                  SELECT 1 FROM email_outbox m WHERE m.customer_id=c.id
                    AND m.status IN ('draft','awaiting_approval')
                ) THEN 1 ELSE 2 END,
+             CASE
+               WHEN LOWER(COALESCE(c.country,'')) IN (
+                 '韩国','south korea','korea','马来西亚','malaysia','新加坡','singapore',
+                 '越南','vietnam','viet nam','德国','germany','意大利','italy','法国','france',
+                 '西班牙','spain','葡萄牙','portugal','荷兰','netherlands','比利时','belgium',
+                 '波兰','poland','捷克','czech republic','czechia','罗马尼亚','romania',
+                 '英国','united kingdom','uk','奥地利','austria','瑞士','switzerland',
+                 '瑞典','sweden','芬兰','finland','丹麦','denmark','挪威','norway',
+                 '爱尔兰','ireland','匈牙利','hungary','保加利亚','bulgaria','希腊','greece'
+               ) THEN 0
+               WHEN LOWER(COALESCE(c.country,'')) IN (
+                 '印度','india','巴基斯坦','pakistan','孟加拉','bangladesh','斯里兰卡','sri lanka'
+               ) THEN 2
+               ELSE 1 END,
              c.created_at DESC NULLS LAST
            LIMIT 1"""

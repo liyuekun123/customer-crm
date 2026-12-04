@@ -29,12 +29,21 @@ from typing import Any, Iterable
 import market_profile_policy as MARKET
 import outreach_priority_service as SCORE
 
-VERSION = "daily-outreach-planner-v2-20261203"
+VERSION = "daily-outreach-planner-v3-20261204"
 LANE_SHARE = {"L1": 0.5, "L2": 0.375, "L3": 0.125}
 COUNTRY_SHARE = 0.4
+LOW_PRIORITY_COUNTRY_SHARE = 0.10
 HORIZON_HOURS = 24
 LANE_LABEL = {"L0": "热线索", "L1": "重点跟进", "L2": "新开发", "L3": "培育/激活"}
-DEFAULT_ACTIVATE_DATE = "2026-12-05"
+DEFAULT_ACTIVATE_DATE = "2026-12-04"
+
+
+def _country_cap_for(iso: str, slots: int) -> int:
+    """Single-country daily cap; low-priority markets (e.g. India) are capped at 10% (max ~2/25)."""
+    n = max(1, int(slots))
+    if iso in MARKET.LOW_PRIORITY_MARKETS:
+        return max(1, math.floor(n * LOW_PRIORITY_COUNTRY_SHARE))
+    return max(2, math.ceil(n * COUNTRY_SHARE))
 
 
 def configured_mode() -> str:
@@ -171,12 +180,14 @@ def allocate(scored: list[dict], capacity: int) -> tuple[list[dict], list[dict]]
         deferred.extend({**x, "defer": "capacity"} for x in cold)
         return selected, deferred
     quota = {lane: math.ceil(remaining * share) for lane, share in LANE_SHARE.items()}
-    country_cap = max(2, math.ceil(remaining * COUNTRY_SHARE))
     by_country: dict[str, int] = {}
     taken: set[str] = set()
 
     def country_key(item):
         return MARKET.iso2(item.get("country")) or "--"
+
+    def country_limit(item):
+        return _country_cap_for(country_key(item), remaining)
 
     def take(item):
         selected.append(item)
@@ -184,12 +195,12 @@ def allocate(scored: list[dict], capacity: int) -> tuple[list[dict], list[dict]]
         key = country_key(item)
         by_country[key] = by_country.get(key, 0) + 1
 
-    # Pass 1: lane quotas with the country cap.
+    # Pass 1: lane quotas with the per-country cap (10% for low-priority markets, 40% default).
     for item in cold:
         if len(selected) >= capacity:
             break
         lane = item["lane"]
-        if quota.get(lane, 0) <= 0 or by_country.get(country_key(item), 0) >= country_cap:
+        if quota.get(lane, 0) <= 0 or by_country.get(country_key(item), 0) >= country_limit(item):
             continue
         quota[lane] -= 1
         take(item)
@@ -197,7 +208,7 @@ def allocate(scored: list[dict], capacity: int) -> tuple[list[dict], list[dict]]
     for item in cold:
         if len(selected) >= capacity:
             break
-        if item["task_id"] in taken or by_country.get(country_key(item), 0) >= country_cap:
+        if item["task_id"] in taken or by_country.get(country_key(item), 0) >= country_limit(item):
             continue
         take(item)
     # Pass 3: no alternatives left -> relax the country cap rather than idle.
@@ -332,7 +343,7 @@ def reorder_with_country_cap(
             str(r.get(due_key) or "") if due_key else "",
         ),
     )
-    cap = max(2, math.ceil(max(2, int(batch_slots)) * COUNTRY_SHARE))
+    slots = max(2, int(batch_slots))
     primary: list[dict] = []
     overflow: list[dict] = []
     counts: dict[tuple[str, str], int] = {}
@@ -342,6 +353,7 @@ def reorder_with_country_cap(
         owner = str(cust.get("owner_user_id") or "")
         iso = MARKET.iso2(cust.get("country")) or "--"
         key = (owner, iso)
+        cap = _country_cap_for(iso, slots)
         if counts.get(key, 0) < cap:
             primary.append(item)
             counts[key] = counts.get(key, 0) + 1
