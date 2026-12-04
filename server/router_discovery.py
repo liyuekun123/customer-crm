@@ -1859,6 +1859,13 @@ class HunterDiscoverIn(BaseModel):
     product_codes: list[str] | None = None
 
 
+class HunterDomainSearchIn(BaseModel):
+    domain: str
+    customer_id: str | None = None
+    candidate_id: str | None = None
+    limit: int = 10
+
+
 @router.get("/discovery/hunter/quota")
 def get_hunter_quota(refresh: bool = False):
     import hunter_discover_ai_service as HDAI
@@ -1883,6 +1890,29 @@ def run_hunter_discover(payload: HunterDiscoverIn):
                 industry=payload.industry,
                 limit=payload.limit,
                 product_codes=payload.product_codes,
+            )
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            conn.rollback()
+            raise HTTPException(502, str(exc))
+    finally:
+        conn.close()
+
+
+@router.post("/discovery/hunter/domain-search")
+def run_hunter_domain_search(payload: HunterDomainSearchIn):
+    import hunter_discover_ai_service as HDAI
+    conn = get_conn()
+    try:
+        try:
+            return HDAI.enrich_domain_contacts(
+                conn,
+                domain=payload.domain,
+                customer_id=payload.customer_id,
+                candidate_id=payload.candidate_id,
+                limit=payload.limit,
             )
         except ValueError as exc:
             conn.rollback()

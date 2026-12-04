@@ -20,7 +20,47 @@ def _seed_db(path: Path):
         CREATE TABLE customers (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
-            domain TEXT
+            domain TEXT,
+            country TEXT,
+            notes TEXT,
+            updated_at TEXT
+        );
+        CREATE TABLE contacts (
+            id TEXT PRIMARY KEY,
+            customer_id TEXT NOT NULL,
+            name TEXT,
+            role TEXT,
+            role_class TEXT,
+            email TEXT,
+            email_type TEXT,
+            phone TEXT,
+            email_status TEXT,
+            is_primary INTEGER DEFAULT 0,
+            is_fallback INTEGER DEFAULT 0,
+            is_do_not_send INTEGER DEFAULT 0,
+            source TEXT,
+            verified_at TEXT,
+            email_mx INTEGER DEFAULT 0,
+            verify_result TEXT,
+            verify_note TEXT,
+            notes TEXT
+        );
+        CREATE TABLE email_verification_cache (
+            email TEXT PRIMARY KEY,
+            domain TEXT,
+            status TEXT,
+            verdict TEXT,
+            reason TEXT,
+            did_you_mean TEXT,
+            role INTEGER,
+            free INTEGER,
+            disposable INTEGER,
+            accept_all INTEGER,
+            safe_to_send INTEGER,
+            provider TEXT,
+            raw_json TEXT,
+            checked_at TEXT,
+            expires_at TEXT
         );
         CREATE TABLE discovery_runs (
             id TEXT PRIMARY KEY,
@@ -127,7 +167,7 @@ class HunterDiscoverAiTests(unittest.TestCase):
     def test_discover_ai_dedupes_filters_persists_and_tracks_quota(self):
         with tempfile.TemporaryDirectory() as tmp:
             conn = _seed_db(Path(tmp) / "test.db")
-            conn.execute("INSERT INTO customers VALUES ('CUS-1','Existing Korea Co','existing.co.kr')")
+            conn.execute("INSERT INTO customers(id, name, domain) VALUES ('CUS-1','Existing Korea Co','existing.co.kr')")
             conn.execute(
                 "INSERT INTO prospect_candidates(id, company_name, normalized_name, domain) VALUES ('PRO-1','Already Candidate','already candidate','already.co.kr')"
             )
@@ -161,6 +201,12 @@ class HunterDiscoverAiTests(unittest.TestCase):
             self.assertEqual(res["new_candidates"], 2)
             self.assertEqual(res["skipped_existing_customer"], 1)
             self.assertEqual(res["skipped_existing_candidate"], 1)
+            self.assertEqual(res["enriched_existing_customers"], 1)
+            self.assertEqual(res["enriched_existing_candidates"], 1)
+            self.assertEqual(len(res["existing_customer_matches"]), 1)
+            self.assertEqual(res["existing_customer_matches"][0]["customer_id"], "CUS-1")
+            self.assertTrue(res["existing_customer_matches"][0]["needs_personal_email"])
+            self.assertEqual(len(res["existing_candidate_matches"]), 1)
             self.assertEqual(res["skipped_filtered"], 2)
 
             # Check quota counters accurately reflect 1 used / 29 remaining out of 30
@@ -178,7 +224,7 @@ class HunterDiscoverAiTests(unittest.TestCase):
             self.assertEqual(rows[0]["total_score"], 55)
             self.assertEqual(rows[0]["country"], "South Korea")
             evs = conn.execute("SELECT COUNT(*) FROM prospect_evidence WHERE provenance='hunter_discover_ai'").fetchone()[0]
-            self.assertEqual(evs, 2)
+            self.assertEqual(evs, 3)  # 2 new candidates + 1 enriched existing candidate
             conn.close()
 
     def test_blocks_russia_and_iran_queries(self):
@@ -252,6 +298,124 @@ class HunterDiscoverAiTests(unittest.TestCase):
             HDAI._infer_country_from_company_signals("mahachem.com", "Maha Chemicals"),
             "",
         )
+
+    def test_domain_search_enriches_existing_customer_and_dedups_contacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            conn = _seed_db(db_path)
+            conn.execute("INSERT INTO customers(id, name, domain, country, notes) VALUES ('CUS-10','Existing Korea Co','existing.co.kr','', '')")
+            conn.execute(
+                "INSERT INTO contacts(id, customer_id, name, role, role_class, email, email_type, is_primary, notes) "
+                "VALUES ('CON-1','CUS-10','Minho Lee','', '未分类', 'minho.lee@existing.co.kr','personal',0,'')"
+            )
+            conn.execute(
+                "INSERT INTO contacts(id, customer_id, name, role, role_class, email, email_type, is_primary, notes) "
+                "VALUES ('CON-2','CUS-10','Minji Park','Purchasing Manager','采购','','personal',0,'')"
+            )
+            conn.execute(
+                "INSERT INTO prospect_candidates(id, company_name, normalized_name, domain, description) "
+                "VALUES ('PRO-10','Sun Ace Kakoh','sun ace kakoh','sunace.com.sg','Initial')"
+            )
+            conn.commit()
+
+            def open_conn():
+                c = sqlite3.connect(str(db_path))
+                c.row_factory = sqlite3.Row
+                return c
+
+            def fake_domain_search(dom, _limit, _key):
+                if dom == "existing.co.kr":
+                    return {
+                        "data": {
+                            "domain": "existing.co.kr",
+                            "organization": "Existing Korea Co",
+                            "country": "KR",
+                            "industry": "Plastics Manufacturing",
+                            "pattern": "{first}.{last}",
+                            "emails": [
+                                {"value": "minho.lee@existing.co.kr", "type": "personal", "confidence": 95, "first_name": "Minho", "last_name": "Lee", "position": "R&D Director", "phone_number": "+82-10-1111", "linkedin": "https://www.linkedin.com/in/minholee", "verification": {"status": "valid"}},
+                                {"value": "minji.park@existing.co.kr", "type": "personal", "confidence": 98, "first_name": "Minji", "last_name": "Park", "position": "Purchasing Manager", "verification": {"status": "valid"}},
+                                {"value": "jisoo.kim@existing.co.kr", "type": "personal", "confidence": 92, "first_name": "Jisoo", "last_name": "Kim", "position": "Supply Chain Specialist", "verification": {"status": "valid"}},
+                                {"value": "bad@existing.co.kr", "type": "personal", "confidence": 80, "first_name": "Bad", "last_name": "User", "verification": {"status": "invalid"}},
+                                {"value": "info@existing.co.kr", "type": "generic", "confidence": 99, "verification": {"status": "valid"}},
+                            ],
+                        }
+                    }
+                return {
+                    "data": {
+                        "domain": "sunace.com.sg",
+                        "organization": "Sun Ace Kakoh",
+                        "country": "SG",
+                        "emails": [
+                            {"value": "wei.tan@sunace.com.sg", "type": "personal", "confidence": 96, "first_name": "Wei", "last_name": "Tan", "position": "Procurement Manager", "verification": {"status": "valid"}},
+                        ],
+                    }
+                }
+
+            def fake_qev(email, _key):
+                return {
+                    "success": "true",
+                    "email": email,
+                    "result": "valid",
+                    "reason": "accepted_email",
+                    "accept_all": "false",
+                    "disposable": "false",
+                    "safe_to_send": "true",
+                }
+
+            old_qev_key = os.environ.get("CRM_QEV_API_KEY")
+            os.environ["CRM_QEV_API_KEY"] = "test_qev_key"
+            try:
+                r_cust = HDAI.enrich_domain_contacts(
+                    conn,
+                    domain="existing.co.kr",
+                    customer_id="CUS-10",
+                    domain_transport=fake_domain_search,
+                    account_transport=_fake_account,
+                    qev_transport=fake_qev,
+                    mx_resolver=lambda _e: ("ok", 1),
+                    conn_factory=open_conn,
+                )
+            finally:
+                if old_qev_key is None:
+                    os.environ.pop("CRM_QEV_API_KEY", None)
+                else:
+                    os.environ["CRM_QEV_API_KEY"] = old_qev_key
+            self.assertTrue(r_cust["ok"])
+            self.assertEqual(r_cust["target_type"], "customer")
+            self.assertEqual(len(r_cust["added_contacts"]), 1)
+            self.assertEqual(r_cust["added_contacts"][0]["email"], "jisoo.kim@existing.co.kr")
+            self.assertEqual(len(r_cust["updated_contacts"]), 2)
+            self.assertEqual(len(r_cust["rejected_invalid_contacts"]), 1)
+            self.assertIn("country=South Korea", r_cust["company_backfilled"])
+            # Verify Minji Park (existing named buyer without email) got email + promoted!
+            con2 = dict(conn.execute("SELECT * FROM contacts WHERE id='CON-2'").fetchone())
+            self.assertEqual(con2["email"], "minji.park@existing.co.kr")
+            self.assertEqual(con2["is_primary"], 1)
+            # Verify Minho Lee got missing role + LinkedIn without duplicate row
+            con1 = dict(conn.execute("SELECT * FROM contacts WHERE id='CON-1'").fetchone())
+            self.assertEqual(con1["role"], "R&D Director")
+            self.assertIn("linkedin.com/in/minholee", con1["notes"])
+            total_cons = conn.execute("SELECT COUNT(*) FROM contacts WHERE customer_id='CUS-10'").fetchone()[0]
+            self.assertEqual(total_cons, 3)
+
+            # Verify prospect candidate enrichment too
+            r_cand = HDAI.enrich_domain_contacts(
+                conn,
+                domain="sunace.com.sg",
+                candidate_id="PRO-10",
+                domain_transport=fake_domain_search,
+                account_transport=_fake_account,
+                qev_transport=fake_qev,
+                mx_resolver=lambda _e: ("ok", 1),
+                conn_factory=open_conn,
+            )
+            self.assertTrue(r_cand["ok"])
+            self.assertEqual(r_cand["target_type"], "candidate")
+            pro10 = dict(conn.execute("SELECT * FROM prospect_candidates WHERE id='PRO-10'").fetchone())
+            self.assertEqual(pro10["email"], "wei.tan@sunace.com.sg")
+            self.assertEqual(pro10["country"], "Singapore")
+            conn.close()
 
 
 if __name__ == "__main__":

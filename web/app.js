@@ -6565,7 +6565,8 @@ async function selectCustomer(id, opts = {}) {
          <button class="mini" id="btnAddContact">＋ 添加联系人</button>
          <button class="mini" id="btnCustomerTrackingSwitch" title="客户关闭优先于全局开启">客户邮件追踪开关</button>
          <button class="mini" id="btnVerifyAll">全部核验邮箱</button>
-         <button class="mini" id="btnResearchBuyers" title="适用于所有客户及个人联系人，不要求先发送或暂停邮件">重新背调采购／供应商合作联系人</button></div>
+         <button class="mini" id="btnResearchBuyers" title="适用于所有客户及个人联系人，不要求先发送或暂停邮件">重新背调采购／供应商合作联系人</button>
+         ${c.domain ? `<button class="mini ghost" id="btnHunterEnrichCustomerContacts" title="调用 Hunter Domain Search（消耗 1 Credit）拉取该域名公开联系人，自动与现有联系人去重，仅补充新联系人及缺失信息">Hunter 补联系人 (1 Credit)</button>` : ""}</div>
        ${c.manual_buyer_research ?
           `<div class="faint" style="margin:4px 0 10px">人工发起的联系人研究：
             ${esc(({budget_wait:"今日额度耗尽",queued:"排队中",running:"研究中",provider_wait:"等待 Provider 恢复",owner_wait:"研究权限待确认",deferred:"等待重试",retry:"等待重试",done:"本轮已完成",done_no_buyer:"本轮暂无合格采购联系人"})[c.manual_buyer_research.research_worker?.display_status]||c.manual_buyer_research.state||"research")} ·
@@ -6697,7 +6698,7 @@ function applyEmployeeCustomerPermissions(c) {
     "[data-email-approve]", "[data-email-del]",
   ];
   if (!policy.can_edit_customer) blocked.push(
-    "#btnAdd", "#btnEmailDraft", "#statusSel", "#btnQuote", "#btnAddContact", "#btnCustomerLocation",
+    "#btnAdd", "#btnEmailDraft", "#statusSel", "#btnQuote", "#btnAddContact", "#btnHunterEnrichCustomerContacts", "#btnCustomerLocation",
     "#btnCustomerTrackingSwitch",
     "#btnProfileAdd", "#btnProfileEdit", "#btnAddOpportunity",
     "[data-edelete]",
@@ -6749,6 +6750,9 @@ function bindDetail(id, c) {
   $("#btnRefresh").addEventListener("click", (ev) => refreshDetail(ev.currentTarget));
   $("#btnCustomerLocation")?.addEventListener("click", () => openCustomerLocationForm(c));
   $("#btnAddContact").addEventListener("click", () => openContactForm(null));
+  $("#btnHunterEnrichCustomerContacts")?.addEventListener("click", async (ev) => {
+    await runHunterDomainSearch(c.domain, { customerId: c.id }, ev.currentTarget, { reloadCustomerDetail: true });
+  });
   $("#btnCustomerTrackingSwitch")?.addEventListener("click", () => openCustomerTrackingSwitch(c));
   $("#btnAddOpportunity")?.addEventListener("click", () => openOpportunityCreateForm(id));
   $$("#detail [data-edit-opportunity]").forEach((b) => b.addEventListener("click", () => openOpportunityEditForm(b.dataset.editOpportunity)));
@@ -15298,6 +15302,43 @@ async function loadHunterQuota(forceRefresh = false) {
     if (bar) { bar.innerHTML = ""; bar.style.display = "none"; }
   }
 }
+async function runHunterDomainSearch(domain, { customerId = null, candidateId = null } = {}, btnEl = null, { reloadCustomerDetail = false, resultSlot = null } = {}) {
+  const cleanDom = String(domain || "").trim();
+  if (!cleanDom) { toast("缺少公司域名，无法拉取 Hunter 联系人", "bad"); return; }
+  const origText = btnEl ? btnEl.textContent : "";
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = "拉取中…"; }
+  try {
+    const r = await post("/api/discovery/hunter/domain-search", {
+      domain: cleanDom,
+      customer_id: customerId || null,
+      candidate_id: candidateId || null,
+      limit: 10,
+    });
+    if (r.quota) renderHunterQuota(r.quota);
+    const added = Array.isArray(r.added_contacts) ? r.added_contacts : [];
+    const updated = Array.isArray(r.updated_contacts) ? r.updated_contacts : [];
+    const skipped = Array.isArray(r.skipped_existing_contacts) ? r.skipped_existing_contacts : [];
+    const summaryText = `新增 ${added.length} 位 · 补充 ${updated.length} 位 · 已有跳过 ${skipped.length} 位`;
+    toast(`Hunter 补联系人完成（${cleanDom}）：${summaryText}`, "ok");
+    if (btnEl) {
+      btnEl.textContent = `已完成（+${added.length}/补${updated.length}）`;
+    }
+    if (resultSlot) {
+      const lines = [...added, ...updated].slice(0, 6).map((ct) =>
+        `<span style="display:inline-block;margin-right:10px">${esc(ct.name || "-")} ${ct.role ? "(" + esc(ct.role) + ")" : ""} &lt;${esc(ct.email)}&gt;${ct.promoted ? " ✅已升级主联系人" : ""}</span>`
+      ).join("");
+      resultSlot.innerHTML = lines
+        ? `<div style="margin-top:3px;color:#137333;font-size:11px">已入库：${lines}</div>`
+        : `<div class="faint" style="margin-top:3px;font-size:11px">Hunter 返回 ${esc(r.returned_emails || 0)} 条，均已存在或未通过校验（${esc(summaryText)}）。</div>`;
+    }
+    if (reloadCustomerDetail && customerId) {
+      await loadCustomer(customerId);
+    }
+  } catch (e) {
+    toast("Hunter 拉取联系人失败：" + (e.message || e), "bad");
+    if (btnEl) { btnEl.disabled = false; btnEl.textContent = origText || "拉取联系人 (1 Credit)"; }
+  }
+}
 async function runHunterDiscoverAi() {
   const query = ($("#hunterDiscoverQuery")?.value || "").trim();
   const multiCountries = getSelectedHunterMultiCountries();
@@ -15318,26 +15359,86 @@ async function runHunterDiscoverAi() {
       limit,
     });
     if (r.quota) renderHunterQuota(r.quota);
+    const existingCusts = Array.isArray(r.existing_customer_matches) ? r.existing_customer_matches : [];
+    const existingCands = Array.isArray(r.existing_candidate_matches) ? r.existing_candidate_matches : [];
     if (status) {
-      status.textContent = `完成 ${r.run_id}：返回 ${r.found_companies} 家，新增潜客 ${r.new_candidates} 家（已有客户跳过 ${r.skipped_existing_customer}，已有潜客跳过 ${r.skipped_existing_candidate}）`;
+      status.textContent = `完成 ${r.run_id}：返回 ${r.found_companies} 家，新增潜客 ${r.new_candidates} 家，命中 CRM 已有客户 ${existingCusts.length} 家（已 0 消耗补充线索）、已有潜客 ${existingCands.length} 家`;
     }
     if (resultEl) {
       resultEl.dataset.hasFreshRun = "1";
-      const rows = (r.items || []).slice(0, 12).map((item) => {
+      const newRows = (r.items || []).slice(0, 15).map((item, idx) => {
         const ec = item.emails_count || {};
-        return `<div style="padding:4px 0;border-bottom:1px solid #eee;font-size:12px">
-          <b>${esc(item.company_name)}</b> (${esc(item.domain)}) · ${esc(item.country || "-")} ·
-          Hunter 邮箱：个人 <b>${esc(ec.personal || 0)}</b> / 通用 ${esc(ec.generic || 0)} / 合计 ${esc(ec.total || 0)} · <code>${esc(item.id)}</code>
+        const enrichBtn = (ec.total || 0) > 0
+          ? `<button type="button" class="mini ghost" data-hunter-ds-btn="cand-${idx}" data-domain="${esc(item.domain)}" data-candidate-id="${esc(item.id)}" style="margin-left:6px">拉取联系人 (1 Credit)</button>`
+          : "";
+        return `<div style="padding:5px 0;border-bottom:1px solid #eee;font-size:12px">
+          <b>${esc(item.company_name)}</b> (${esc(item.domain)}) · ${esc(item.country || "待官网确认")} ·
+          Hunter 邮箱：个人 <b>${esc(ec.personal || 0)}</b> / 通用 ${esc(ec.generic || 0)} · <code>${esc(item.id)}</code>${enrichBtn}
+          <div data-hunter-ds-slot="cand-${idx}"></div>
         </div>`;
       }).join("");
-      resultEl.innerHTML = rows
-        ? `<div style="margin-top:6px;padding:8px 10px;background:#fafcff;border:1px solid #dde8fb;border-radius:6px">
-            <div style="font-size:12px;margin-bottom:4px"><b>本次新增潜客（前 ${Math.min(12, (r.items || []).length)} 家，已进入潜客池待深研）</b></div>
-            <div class="faint" style="font-size:11px;margin-bottom:4px">实际发往 Hunter AI 检索词：${esc(r.query || "")}</div>${rows}
-          </div>`
-        : `<div class="faint" style="font-size:12px">本次返回的 ${esc(r.found_companies)} 家均已在 CRM 客户/潜客库中或被过滤（检索词：${esc(r.query || "")}）。</div>`;
+
+      const custRows = existingCusts.slice(0, 12).map((item, idx) => {
+        const ec = item.emails_count || {};
+        const tag = item.needs_personal_email
+          ? `<span class="pill" style="background:#fff4e5;color:#b25e09;border:1px solid #f7d7a8">CRM 缺个人邮箱</span>`
+          : `<span class="faint">已有 ${esc(item.contact_count || 0)} 位联系人</span>`;
+        const enrichBtn = (ec.total || 0) > 0
+          ? `<button type="button" class="mini ghost" data-hunter-ds-btn="cust-${idx}" data-domain="${esc(item.domain)}" data-customer-id="${esc(item.customer_id)}" style="margin-left:6px">补新联系人 (1 Credit)</button>`
+          : "";
+        return `<div style="padding:5px 0;border-bottom:1px solid #eee;font-size:12px">
+          <b>${esc(item.company_name)}</b> (${esc(item.domain)}) · <code>${esc(item.customer_id)}</code> · ${tag} ·
+          Hunter 邮箱：个人 <b>${esc(ec.personal || 0)}</b> / 通用 ${esc(ec.generic || 0)}${enrichBtn}
+          <div data-hunter-ds-slot="cust-${idx}"></div>
+        </div>`;
+      }).join("");
+
+      const candRows = existingCands.slice(0, 8).map((item, idx) => {
+        const ec = item.emails_count || {};
+        const enrichBtn = (ec.total || 0) > 0
+          ? `<button type="button" class="mini ghost" data-hunter-ds-btn="excand-${idx}" data-domain="${esc(item.domain)}" data-candidate-id="${esc(item.candidate_id)}" style="margin-left:6px">拉取联系人 (1 Credit)</button>`
+          : "";
+        return `<div style="padding:4px 0;border-bottom:1px solid #eee;font-size:12px">
+          <b>${esc(item.company_name)}</b> (${esc(item.domain)}) · <code>${esc(item.candidate_id)}</code> ·
+          Hunter 邮箱：个人 <b>${esc(ec.personal || 0)}</b> / 通用 ${esc(ec.generic || 0)}${enrichBtn}
+          <div data-hunter-ds-slot="excand-${idx}"></div>
+        </div>`;
+      }).join("");
+
+      let blocks = `<div class="faint" style="font-size:11px;margin:4px 0">实际发往 Hunter AI 检索词：${esc(r.query || "")}</div>`;
+      if (newRows) {
+        blocks += `<div style="margin-top:6px;padding:8px 10px;background:#fafcff;border:1px solid #dde8fb;border-radius:6px">
+          <div style="font-size:12px;margin-bottom:4px"><b>本次新增潜客（前 ${Math.min(15, (r.items || []).length)} 家，已入潜客池待深研）</b></div>${newRows}
+        </div>`;
+      }
+      if (custRows) {
+        blocks += `<div style="margin-top:6px;padding:8px 10px;background:#fffcf5;border:1px solid #f0e2c2;border-radius:6px">
+          <div style="font-size:12px;margin-bottom:4px"><b>命中 CRM 已有客户（${existingCusts.length} 家 · 已 0 消耗记录邮箱覆盖线索，可按需一键补新联系人并自动去重）</b></div>${custRows}
+        </div>`;
+      }
+      if (candRows) {
+        blocks += `<div style="margin-top:6px;padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px">
+          <div style="font-size:12px;margin-bottom:4px"><b>命中已有潜客（${existingCands.length} 家 · 已自动同步升级评分与证据）</b></div>${candRows}
+        </div>`;
+      }
+      if (!newRows && !custRows && !candRows) {
+        blocks += `<div class="faint" style="font-size:12px">本次返回的 ${esc(r.found_companies)} 家未命中可入库的新目标。</div>`;
+      }
+      resultEl.innerHTML = blocks;
+      resultEl.querySelectorAll("[data-hunter-ds-btn]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const key = b.dataset.hunterDsBtn;
+          const slot = resultEl.querySelector(`[data-hunter-ds-slot="${key}"]`);
+          runHunterDomainSearch(
+            b.dataset.domain,
+            { customerId: b.dataset.customerId || null, candidateId: b.dataset.candidateId || null },
+            b,
+            { resultSlot: slot }
+          );
+        });
+      });
     }
-    toast(`Hunter AI 挖掘完成：新增 ${r.new_candidates} 家潜客`, "ok");
+    toast(`Hunter AI 挖掘完成：新增 ${r.new_candidates} 家潜客，命中已有客户 ${existingCusts.length} 家`, "ok");
     await renderProspects();
   } catch (e) {
     if (status) status.textContent = "挖掘失败：" + (e.message || e);

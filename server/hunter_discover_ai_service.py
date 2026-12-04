@@ -33,14 +33,18 @@ except Exception:  # pragma: no cover
 import market_profile_policy as MARKET
 import procurement_b2b_email_finder_service as B2B
 import procurement_email_pattern_qev_service as PQ
+import procurement_linkedin_handoff_service as LH
+import quickemailverification_service as QEV
 import services as SV
 import third_party_directory_policy as DIR_POLICY
-from db import IdGen, now_str
+from db import IdGen, get_conn, now_str
 
 VERSION = "hunter-discover-ai-v1"
 CREATED_BY = "hunter_discover_ai"
+DOMAIN_SEARCH_ACTOR = "hunter_domain_search"
 HUNTER_ACCOUNT_ENDPOINT = "https://api.hunter.io/v2/account"
 HUNTER_DISCOVER_ENDPOINT = "https://api.hunter.io/v2/discover"
+HUNTER_DOMAIN_SEARCH_ENDPOINT = "https://api.hunter.io/v2/domain-search"
 DISCOVER_AI_MONTHLY_LIMIT_ENV = "CRM_HUNTER_DISCOVER_AI_MONTHLY_LIMIT"
 DEFAULT_DISCOVER_AI_MONTHLY_LIMIT = 30
 HTTP_TIMEOUT_SECONDS = 45
@@ -678,27 +682,90 @@ def quota_snapshot(
     }
 
 
-def _existing_domain_and_name_sets(conn) -> tuple[set[str], set[str], set[str], set[str]]:
-    cust_domains: set[str] = set()
-    cust_names: set[str] = set()
-    for r in conn.execute("SELECT domain, name FROM customers").fetchall():
-        d = PQ._clean_domain(r["domain"])
-        if d:
-            cust_domains.add(d)
-        n = _normalize_company_name(r["name"])
-        if n:
-            cust_names.add(n)
+def _http_domain_search(domain: str, limit: int, api_key: str) -> dict[str, Any]:
+    params = {"domain": domain, "limit": max(1, min(int(limit or 10), 10)), "api_key": api_key}
+    if httpx is not None:
+        resp = httpx.get(
+            HUNTER_DOMAIN_SEARCH_ENDPOINT,
+            params=params,
+            headers={"Accept": "application/json", "User-Agent": "LanjingCRM/1.0"},
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    qs = urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        f"{HUNTER_DOMAIN_SEARCH_ENDPOINT}?{qs}",
+        headers={"Accept": "application/json", "User-Agent": "LanjingCRM/1.0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        return _read_json_body(resp, max_bytes=2 * 1024 * 1024)
 
-    cand_domains: set[str] = set()
-    cand_names: set[str] = set()
-    for r in conn.execute("SELECT domain, company_name, normalized_name FROM prospect_candidates").fetchall():
-        d = PQ._clean_domain(r["domain"])
-        if d:
-            cand_domains.add(d)
-        n = _normalize_company_name(r["normalized_name"] or r["company_name"])
+
+def _existing_entity_maps(conn) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Build lookup maps for existing customers (with contact stats) and prospect candidates."""
+    contact_stats: dict[str, dict[str, Any]] = {}
+    try:
+        for r in conn.execute(
+            "SELECT customer_id, email, email_type, COALESCE(is_do_not_send, 0) AS dns FROM contacts"
+        ).fetchall():
+            cid = str(r["customer_id"] or "")
+            if not cid:
+                continue
+            st = contact_stats.setdefault(cid, {"total": 0, "has_personal_email": False})
+            st["total"] += 1
+            addr = QEV.normalize(r["email"])
+            if addr and "@" in addr and not int(r["dns"] or 0):
+                local = addr.split("@", 1)[0]
+                if str(r["email_type"] or "").lower() == "personal" or not PQ._is_generic_local_part(local):
+                    st["has_personal_email"] = True
+    except Exception:
+        pass
+
+    cust_by_domain: dict[str, dict[str, Any]] = {}
+    cust_by_name: dict[str, dict[str, Any]] = {}
+    for r in conn.execute("SELECT id, name, domain, country FROM customers").fetchall():
+        d = dict(r)
+        st = contact_stats.get(d["id"], {"total": 0, "has_personal_email": False})
+        info = {
+            "id": d["id"],
+            "name": d.get("name") or "",
+            "domain": PQ._clean_domain(d.get("domain")),
+            "country": d.get("country") or "",
+            "contact_count": st["total"],
+            "has_personal_email": st["has_personal_email"],
+        }
+        if info["domain"]:
+            cust_by_domain[info["domain"]] = info
+        n = _normalize_company_name(info["name"])
         if n:
-            cand_names.add(n)
-    return cust_domains, cust_names, cand_domains, cand_names
+            cust_by_name[n] = info
+
+    cand_by_domain: dict[str, dict[str, Any]] = {}
+    cand_by_name: dict[str, dict[str, Any]] = {}
+    for r in conn.execute(
+        "SELECT id, company_name, normalized_name, domain, country, email, review_priority, review_tier, total_score "
+        "FROM prospect_candidates"
+    ).fetchall():
+        d = dict(r)
+        info = {
+            "id": d["id"],
+            "company_name": d.get("company_name") or "",
+            "domain": PQ._clean_domain(d.get("domain")),
+            "country": d.get("country") or "",
+            "email": d.get("email") or "",
+            "review_priority": int(d.get("review_priority") or 0),
+            "review_tier": d.get("review_tier") or "low",
+            "total_score": int(d.get("total_score") or 0),
+        }
+        if info["domain"]:
+            cand_by_domain[info["domain"]] = info
+        n = _normalize_company_name(d.get("normalized_name") or info["company_name"])
+        if n:
+            cand_by_name[n] = info
+
+    return cust_by_domain, cust_by_name, cand_by_domain, cand_by_name
 
 
 _ISO2_COUNTRY: dict[str, str] = {
@@ -839,14 +906,18 @@ def run_discover_ai(
         raise ValueError("Hunter 返回的目标国家命中合规排除规则（俄罗斯/伊朗）")
     run_country_scope = target_countries if target_countries else ([resolved_country] if resolved_country else [])
 
-    cust_domains, cust_names, cand_domains, cand_names = _existing_domain_and_name_sets(conn)
+    cust_by_domain, cust_by_name, cand_by_domain, cand_by_name = _existing_entity_maps(conn)
     run_id = IdGen(conn, "discovery_runs", "DRN").next()
     cand_idgen = IdGen(conn, "prospect_candidates", "PRO")
     ev_idgen = IdGen(conn, "prospect_evidence", "PEV")
 
     created_items: list[dict[str, Any]] = []
+    existing_customer_matches: list[dict[str, Any]] = []
+    existing_candidate_matches: list[dict[str, Any]] = []
     skipped_existing_customer = 0
     skipped_existing_candidate = 0
+    enriched_existing_customers = 0
+    enriched_existing_candidates = 0
     skipped_filtered = 0
     seen_batch_domains: set[str] = set()
 
@@ -902,18 +973,99 @@ def run_discover_ai(
         if clean_dom in seen_batch_domains:
             skipped_existing_candidate += 1
             continue
-        if clean_dom in cust_domains or (norm_name and norm_name in cust_names):
-            skipped_existing_customer += 1
-            continue
-        if clean_dom in cand_domains or (norm_name and norm_name in cand_names):
-            skipped_existing_candidate += 1
-            continue
-        seen_batch_domains.add(clean_dom)
-
         ec = org.get("emails_count") if isinstance(org.get("emails_count"), dict) else {}
         personal_cnt = int(ec.get("personal") or 0)
         generic_cnt = int(ec.get("generic") or 0)
         total_cnt = int(ec.get("total") or (personal_cnt + generic_cnt))
+
+        matched_cust = cust_by_domain.get(clean_dom) or (cust_by_name.get(norm_name) if norm_name else None)
+        if matched_cust:
+            skipped_existing_customer += 1
+            seen_batch_domains.add(clean_dom)
+            cust_id = matched_cust["id"]
+            # 0-credit enrichment: backfill missing domain & log Hunter personal-email signal
+            backfilled = False
+            if not matched_cust["domain"] and clean_dom:
+                conn.execute(
+                    "UPDATE customers SET domain = ?, updated_at = ? WHERE id = ?",
+                    (clean_dom, completed, cust_id),
+                )
+                SV.log_change(
+                    conn, "customers", cust_id, "domain", "", clean_dom,
+                    reason=f"Hunter Discover AI ({run_id}) 补充公司域名",
+                    actor=CREATED_BY,
+                )
+                matched_cust["domain"] = clean_dom
+                backfilled = True
+            if personal_cnt >= 1:
+                SV.log_change(
+                    conn, "customers", cust_id, "hunter_discover_signal", "",
+                    f"personal={personal_cnt},generic={generic_cnt},total={total_cnt},domain={clean_dom}",
+                    reason=f"Hunter Discover AI ({run_id}) 发现已有客户存在 {personal_cnt} 个个人企业邮箱，可按需拉取补联系人",
+                    actor=CREATED_BY,
+                )
+                backfilled = True
+            if backfilled:
+                enriched_existing_customers += 1
+            existing_customer_matches.append({
+                "customer_id": cust_id,
+                "company_name": matched_cust["name"] or raw_name,
+                "domain": matched_cust["domain"] or clean_dom,
+                "country": matched_cust["country"] or _infer_country_from_company_signals(clean_dom, raw_name),
+                "contact_count": matched_cust["contact_count"],
+                "has_personal_email": matched_cust["has_personal_email"],
+                "needs_personal_email": not matched_cust["has_personal_email"],
+                "emails_count": {"personal": personal_cnt, "generic": generic_cnt, "total": total_cnt},
+            })
+            continue
+
+        matched_cand = cand_by_domain.get(clean_dom) or (cand_by_name.get(norm_name) if norm_name else None)
+        if matched_cand:
+            skipped_existing_candidate += 1
+            seen_batch_domains.add(clean_dom)
+            cand_id = matched_cand["id"]
+            if personal_cnt >= 1:
+                new_prio = 75 if personal_cnt >= 3 else 65
+                new_score = 55 if personal_cnt >= 3 else 48
+                if new_prio > matched_cand["review_priority"] or new_score > matched_cand["total_score"]:
+                    conn.execute(
+                        "UPDATE prospect_candidates SET review_priority = ?, review_tier = 'high', "
+                        "total_score = ?, updated_at = ? WHERE id = ?",
+                        (max(new_prio, matched_cand["review_priority"]), max(new_score, matched_cand["total_score"]), completed, cand_id),
+                    )
+                ev_id = ev_idgen.next()
+                conn.execute(
+                    """INSERT INTO prospect_evidence (
+                           id, candidate_id, product_code, evidence_type, source_url,
+                           source_title, raw_text, confidence, metadata_json,
+                           provenance, observed_at, created_at
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ev_id,
+                        cand_id,
+                        codes[0] if codes else None,
+                        "hunter_discover_ai",
+                        f"https://{clean_dom}",
+                        f"Hunter Discover AI Signal: {raw_name}",
+                        f"Hunter 邮箱覆盖：个人 {personal_cnt} / 通用 {generic_cnt} / 合计 {total_cnt}",
+                        0.75,
+                        json.dumps({"run_id": run_id, "emails_count": {"personal": personal_cnt, "generic": generic_cnt, "total": total_cnt}}, ensure_ascii=False),
+                        "hunter_discover_ai",
+                        completed,
+                        completed,
+                    ),
+                )
+                enriched_existing_candidates += 1
+            existing_candidate_matches.append({
+                "candidate_id": cand_id,
+                "company_name": matched_cand["company_name"] or raw_name,
+                "domain": matched_cand["domain"] or clean_dom,
+                "country": matched_cand["country"] or _infer_country_from_company_signals(clean_dom, raw_name),
+                "has_email": bool(matched_cand["email"]),
+                "emails_count": {"personal": personal_cnt, "generic": generic_cnt, "total": total_cnt},
+            })
+            continue
+        seen_batch_domains.add(clean_dom)
 
         # Higher priority & score when Hunter already indexes personal corporate emails
         if personal_cnt >= 3:
@@ -1055,9 +1207,527 @@ def run_discover_ai(
         "new_candidates": len(created_items),
         "skipped_existing_customer": skipped_existing_customer,
         "skipped_existing_candidate": skipped_existing_candidate,
+        "enriched_existing_customers": enriched_existing_customers,
+        "enriched_existing_candidates": enriched_existing_candidates,
         "skipped_filtered": skipped_filtered,
         "items": created_items,
+        "existing_customer_matches": existing_customer_matches,
+        "existing_candidate_matches": existing_candidate_matches,
         "quota": snap_after,
         "sent": False,
         "promoted": 0,
+    }
+
+
+def _hunter_contact_sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
+    """Sort Hunter domain-search contacts: personal procurement/R&D/mgmt first, highest confidence first."""
+    is_personal = 0 if str(item.get("type") or "").lower() == "personal" else 1
+    role_text = " ".join(filter(None, [str(item.get("position") or ""), str(item.get("department") or "")]))
+    rc = PQ._inferred_role_class(role_text, None)
+    rc_rank = {"采购": 0, "供应链": 1, "技术研发": 2, "管理层": 3, "商务": 4}.get(rc, 5)
+    conf = int(item.get("confidence") or 0)
+    return (is_personal, rc_rank, -conf)
+
+
+def _norm_person_key(name: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).strip()
+
+
+def enrich_domain_contacts(
+    conn,
+    *,
+    domain: str,
+    customer_id: str | None = None,
+    candidate_id: str | None = None,
+    limit: int = 10,
+    domain_transport=None,
+    account_transport=None,
+    qev_transport=None,
+    mx_resolver=None,
+    conn_factory=None,
+) -> dict[str, Any]:
+    """On-demand Hunter Domain Search (1 Credit) to pull, dedup, QEV-check, and save new contacts.
+
+    Works for both existing CRM `customers` and `prospect_candidates`:
+    - Deduplicates by normalized email and normalized person name.
+    - Backfills missing fields (role, phone, LinkedIn, missing email, company country/notes)
+      without overwriting existing confirmed data.
+    - Never approves, schedules, or sends any communication.
+    """
+    clean_dom = PQ._clean_domain(domain)
+    if not clean_dom:
+        raise ValueError("缺少有效公司域名，无法调用 Hunter Domain Search")
+    if any(clean_dom.endswith(tld) for tld in _BANNED_TLDS):
+        raise ValueError("根据合规排除规则，禁止查寻俄罗斯或伊朗域名")
+    if DIR_POLICY.is_directory_or_platform_host(clean_dom):
+        raise ValueError("该域名属于第三方黄页或平台站，禁止拉取联系人")
+
+    key = _hunter_api_key()
+    if not key and domain_transport is None:
+        raise ValueError("尚未配置 CRM_HUNTER_API_KEY，无法调用 Hunter Domain Search")
+
+    snap_before = quota_snapshot(conn, account_transport=account_transport)
+    if snap_before.get("quota_available") and float(snap_before["credits"]["remaining"]) < 1.0:
+        raise ValueError("Hunter Credits 余额不足（< 1），无法执行 Domain Search")
+
+    # Auto-resolve customer_id or candidate_id by domain if not explicitly provided
+    target_cust = None
+    if customer_id:
+        row = conn.execute("SELECT id, name, domain, country, notes FROM customers WHERE id = ?", (customer_id,)).fetchone()
+        if row:
+            target_cust = dict(row)
+    if target_cust is None:
+        for r in conn.execute("SELECT id, name, domain, country, notes FROM customers WHERE COALESCE(TRIM(domain), '') <> ''").fetchall():
+            if PQ._clean_domain(r["domain"]) == clean_dom:
+                target_cust = dict(r)
+                break
+
+    target_cand = None
+    if candidate_id:
+        row = conn.execute(
+            "SELECT id, company_name, domain, country, email, phone, linkedin_url, description, review_priority, total_score "
+            "FROM prospect_candidates WHERE id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row:
+            target_cand = dict(row)
+    elif target_cust is None:
+        for r in conn.execute(
+            "SELECT id, company_name, domain, country, email, phone, linkedin_url, description, review_priority, total_score "
+            "FROM prospect_candidates WHERE COALESCE(TRIM(domain), '') <> ''"
+        ).fetchall():
+            if PQ._clean_domain(r["domain"]) == clean_dom:
+                target_cand = dict(r)
+                break
+
+    if target_cust is None and target_cand is None:
+        raise ValueError(f"在 CRM 客户库和潜客库中均未找到域名 {clean_dom} 对应的记录")
+
+    capped_limit = max(1, min(int(limit or 10), 10))
+    try:
+        resp = (domain_transport or _http_domain_search)(clean_dom, capped_limit, key)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read(500).decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        raise RuntimeError(f"Hunter Domain Search 请求失败 (HTTP {exc.code}): {detail[:200]}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Hunter Domain Search 调用异常: {type(exc).__name__}: {exc}") from exc
+
+    data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
+    raw_emails = data.get("emails") if isinstance(data.get("emails"), list) else []
+    org_name = str(data.get("organization") or "").strip()
+    hunter_country = _ISO2_COUNTRY.get(str(data.get("country") or "").strip().upper(), str(data.get("country") or "").strip())
+    hunter_industry = str(data.get("industry") or "").strip()
+    hunter_desc = str(data.get("description") or "").strip()
+    hunter_pattern = str(data.get("pattern") or "").strip()
+    hunter_company_li = str(data.get("linkedin") or "").strip()
+
+    if _BANNED_COUNTRY_RE.search(hunter_country):
+        raise ValueError("Hunter 返回的公司国家命中合规排除规则（俄罗斯/伊朗）")
+
+    stamp = now_str()
+    company_backfilled: list[str] = []
+    added_contacts: list[dict[str, Any]] = []
+    updated_contacts: list[dict[str, Any]] = []
+    skipped_existing_contacts: list[dict[str, Any]] = []
+    rejected_invalid_contacts: list[dict[str, Any]] = []
+
+    # Sort returned contacts: personal procurement/R&D/mgmt first
+    sorted_emails = sorted([e for e in raw_emails if isinstance(e, dict)], key=_hunter_contact_sort_key)
+
+    # Check if QEV can run (use passed qev_transport in tests, or live QEV key in prod)
+    qev_enabled = qev_transport is not None or bool(str(os.environ.get("CRM_QEV_API_KEY") or "").strip())
+    open_conn_fn = conn_factory or get_conn
+    max_qev_checks = 5
+
+    # Pre-verify top new personal emails via QEV BEFORE opening any DB write transaction
+    qev_results_by_email: dict[str, dict[str, Any]] = {}
+    if target_cust is not None and qev_enabled:
+        existing_email_set = {
+            QEV.normalize(r["email"])
+            for r in conn.execute("SELECT email FROM contacts WHERE customer_id = ?", (target_cust["id"],)).fetchall()
+            if QEV.normalize(r["email"])
+        }
+        qev_checked = 0
+        for item in sorted_emails:
+            if qev_checked >= max_qev_checks:
+                break
+            addr = QEV.normalize(item.get("value"))
+            if not addr or "@" not in addr or addr in existing_email_set:
+                continue
+            local, dom_part = addr.split("@", 1)
+            if dom_part != clean_dom:
+                continue
+            ver_obj = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+            hunter_ver = str(ver_obj.get("status") or "").lower()
+            confidence = int(item.get("confidence") or 0)
+            if hunter_ver == "invalid" or confidence < 50:
+                continue
+            is_generic = str(item.get("type") or "").lower() != "personal" or PQ._is_generic_local_part(local)
+            if is_generic:
+                continue
+            qev_checked += 1
+            try:
+                qev_results_by_email[addr] = PQ._queue_and_verify_qev(
+                    addr,
+                    conn_factory=open_conn_fn,
+                    transport=qev_transport,
+                    mx_resolver=mx_resolver,
+                )
+            except Exception:
+                qev_results_by_email[addr] = {"error": "qev_skipped"}
+
+    if target_cust is not None:
+        cid = target_cust["id"]
+        # Backfill missing company fields cleanly
+        if not PQ._clean_domain(target_cust.get("domain")):
+            conn.execute("UPDATE customers SET domain = ?, updated_at = ? WHERE id = ?", (clean_dom, stamp, cid))
+            SV.log_change(conn, "customers", cid, "domain", "", clean_dom, reason="Hunter Domain Search 补充域名", actor=DOMAIN_SEARCH_ACTOR)
+            company_backfilled.append(f"domain={clean_dom}")
+        if not str(target_cust.get("country") or "").strip() and hunter_country:
+            conn.execute("UPDATE customers SET country = ?, updated_at = ? WHERE id = ?", (hunter_country, stamp, cid))
+            SV.log_change(conn, "customers", cid, "country", "", hunter_country, reason="Hunter Domain Search 补充国家", actor=DOMAIN_SEARCH_ACTOR)
+            company_backfilled.append(f"country={hunter_country}")
+        meta_bits = []
+        if hunter_industry:
+            meta_bits.append(f"行业：{hunter_industry}")
+        if hunter_pattern:
+            meta_bits.append(f"邮箱格式：{hunter_pattern}@{clean_dom}")
+        if hunter_company_li:
+            meta_bits.append(f"公司LinkedIn：{hunter_company_li}")
+        if hunter_desc:
+            meta_bits.append(f"简介：{hunter_desc[:180]}")
+        old_cust_notes = str(target_cust.get("notes") or "")
+        if meta_bits and "【Hunter公司信息】" not in old_cust_notes:
+            note_line = f"【Hunter公司信息 {stamp[:10]}】" + "；".join(meta_bits)
+            new_cust_notes = (old_cust_notes.rstrip() + "\n" + note_line).strip()
+            conn.execute("UPDATE customers SET notes = ?, updated_at = ? WHERE id = ?", (new_cust_notes, stamp, cid))
+            SV.log_change(conn, "customers", cid, "notes", "", note_line[:160], reason="Hunter Domain Search 补充公司资料", actor=DOMAIN_SEARCH_ACTOR)
+            company_backfilled.append("company_profile_notes")
+
+        existing_rows = [dict(r) for r in conn.execute("SELECT * FROM contacts WHERE customer_id = ? ORDER BY id", (cid,)).fetchall()]
+        by_email: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        for c in existing_rows:
+            em = QEV.normalize(c.get("email"))
+            if em:
+                by_email[em] = c
+            nk = _norm_person_key(c.get("name"))
+            if nk:
+                by_name[nk] = c
+
+        con_idgen = IdGen(conn, "contacts", "CON")
+        max_new_adds = 8
+        for item in sorted_emails:
+            addr = QEV.normalize(item.get("value"))
+            if not addr or "@" not in addr:
+                continue
+            local, dom_part = addr.split("@", 1)
+            if dom_part != clean_dom:
+                continue
+            ver_obj = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+            hunter_ver = str(ver_obj.get("status") or "").lower()
+            confidence = int(item.get("confidence") or 0)
+            if hunter_ver == "invalid" or confidence < 50:
+                rejected_invalid_contacts.append({"email": addr, "reason": f"hunter({hunter_ver or 'low_conf'},{confidence})"})
+                continue
+
+            is_generic = str(item.get("type") or "").lower() != "personal" or PQ._is_generic_local_part(local)
+            # Only accept generic emails if customer currently has ZERO contacts at all
+            if is_generic and (existing_rows or added_contacts):
+                continue
+
+            first_name = str(item.get("first_name") or "").strip()
+            last_name = str(item.get("last_name") or "").strip()
+            full_name = " ".join(x for x in (first_name, last_name) if x).strip()
+            position = str(item.get("position") or "").strip()
+            department = str(item.get("department") or "").strip()
+            role_text = position or department
+            role_class = PQ._inferred_role_class(role_text, None)
+            phone = str(item.get("phone_number") or "").strip()
+            li_url = LH.extract_linkedin_profile_url(item.get("linkedin"))
+
+            # Case 1: Email already exists on a CRM contact -> backfill only missing info
+            if addr in by_email:
+                ex = by_email[addr]
+                changed_fields: list[str] = []
+                new_role = ex.get("role") or role_text
+                new_rc = ex.get("role_class") or role_class
+                new_phone = ex.get("phone") or phone
+                old_notes = str(ex.get("notes") or "")
+                new_notes = old_notes
+                if not ex.get("role") and role_text:
+                    changed_fields.append("role")
+                if (not ex.get("role_class") or ex.get("role_class") in ("未分类", "未知", "其他")) and role_class:
+                    new_rc = role_class
+                    changed_fields.append("role_class")
+                if not ex.get("phone") and phone:
+                    changed_fields.append("phone")
+                if li_url and li_url.lower() not in old_notes.lower():
+                    new_notes = (old_notes.rstrip() + f"\nLinkedIn：{li_url}").strip()
+                    changed_fields.append("linkedin")
+                if changed_fields:
+                    conn.execute(
+                        "UPDATE contacts SET role = ?, role_class = ?, phone = ?, notes = ? WHERE id = ?",
+                        (new_role, new_rc, new_phone, new_notes, ex["id"]),
+                    )
+                    SV.log_change(
+                        conn, "contacts", ex["id"], ",".join(changed_fields), "",
+                        f"Hunter补充({','.join(changed_fields)})",
+                        reason=f"Hunter Domain Search ({clean_dom}) 为已有联系人补充缺失资料",
+                        actor=DOMAIN_SEARCH_ACTOR,
+                    )
+                    updated_contacts.append({"id": ex["id"], "name": ex.get("name") or full_name, "email": addr, "role": new_role, "updated_fields": changed_fields})
+                else:
+                    skipped_existing_contacts.append({"id": ex["id"], "name": ex.get("name") or full_name, "email": addr})
+                continue
+
+            # Read pre-verified QEV result (verified before opening DB write tx)
+            qev_passed = False
+            qev_summary = ""
+            qev_invalid = False
+            vrow = qev_results_by_email.get(addr)
+            if isinstance(vrow, dict) and not vrow.get("error"):
+                verdict = str(vrow.get("verdict") or "")
+                accept_all = vrow.get("accept_all")
+                disposable = vrow.get("disposable")
+                safe_to_send = vrow.get("safe_to_send")
+                qev_summary = f"qev(verdict={verdict},accept_all={accept_all},safe={safe_to_send})"
+                if verdict == "invalid" or disposable == 1:
+                    qev_invalid = True
+                elif verdict == "valid" and accept_all == 0 and disposable == 0 and safe_to_send == 1:
+                    qev_passed = True
+            elif isinstance(vrow, dict) and vrow.get("error"):
+                qev_summary = str(vrow["error"])
+            if qev_invalid:
+                rejected_invalid_contacts.append({"email": addr, "reason": qev_summary})
+                continue
+
+            # Case 2: Same person exists without email -> enrich existing contact row
+            nk = _norm_person_key(full_name)
+            if nk and nk in by_name and not QEV.normalize(by_name[nk].get("email")):
+                ex = by_name[nk]
+                old_notes = str(ex.get("notes") or "")
+                li_line = f"\nLinkedIn：{li_url}" if li_url and li_url.lower() not in old_notes.lower() else ""
+                note_line = f"[Hunter Domain Search {stamp[:10]}] 补全邮箱 {addr} (conf={confidence}, hunter={hunter_ver or 'ok'}{', ' + qev_summary if qev_summary else ''}).{li_line}"
+                new_notes = (old_notes.rstrip() + "\n" + note_line).strip()
+                new_role = ex.get("role") or role_text
+                new_rc = PQ._inferred_role_class(new_role, ex.get("role_class"))
+                new_phone = ex.get("phone") or phone
+                email_status = "valid" if (qev_passed or hunter_ver == "valid") else "unknown"
+                verify_note = f"Hunter Domain Search(conf={confidence}) + {PQ.AUTO_UPGRADED_LABEL}" if qev_passed else f"Hunter Domain Search(conf={confidence}, status={hunter_ver or 'ok'})"
+                conn.execute(
+                    """UPDATE contacts
+                          SET email = ?, email_type = ?, email_mx = 1, email_status = ?,
+                              verify_result = ?, verify_note = ?, verified_at = ?,
+                              role = ?, role_class = ?, phone = ?, notes = ?
+                        WHERE id = ?""",
+                    (
+                        addr,
+                        "generic" if is_generic else "personal",
+                        email_status,
+                        "通过" if qev_passed else (hunter_ver or "hunter_found"),
+                        verify_note,
+                        stamp,
+                        new_role,
+                        new_rc,
+                        new_phone,
+                        new_notes,
+                        ex["id"],
+                    ),
+                )
+                promoted = False
+                if qev_passed and not is_generic:
+                    rr = PQ._role_rank({"role": new_role, "role_class": new_rc})
+                    promoted = PQ.promote_verified_contact(
+                        conn, cid, ex["id"],
+                        role=new_role, role_class=new_rc,
+                        role_rank=rr if rr is not None else 4,
+                        stamp=stamp, actor=DOMAIN_SEARCH_ACTOR,
+                    )
+                SV.log_change(conn, "contacts", ex["id"], "email", "", addr, reason=f"Hunter Domain Search 补全已有联系人邮箱 (promoted={promoted})", actor=DOMAIN_SEARCH_ACTOR)
+                by_email[addr] = {**ex, "email": addr}
+                updated_contacts.append({"id": ex["id"], "name": ex.get("name") or full_name, "email": addr, "role": new_role, "role_class": new_rc, "qev_passed": qev_passed, "promoted": promoted, "updated_fields": ["email"]})
+                continue
+
+            # Case 3: Brand-new contact -> insert cleanly
+            if len(added_contacts) >= max_new_adds:
+                continue
+            new_cid = con_idgen.next()
+            display_name = full_name or local.replace(".", " ").replace("_", " ").title()
+            li_line = f"\nLinkedIn：{li_url}" if li_url else ""
+            note_text = f"[Hunter Domain Search {stamp[:10]}] 来源域名 {clean_dom} (conf={confidence}, hunter={hunter_ver or 'ok'}{', ' + qev_summary if qev_summary else ''}).{li_line}"
+            email_status = "valid" if (qev_passed or hunter_ver == "valid") else "unknown"
+            verify_note = f"Hunter Domain Search(conf={confidence}) + {PQ.AUTO_UPGRADED_LABEL}" if qev_passed else f"Hunter Domain Search(conf={confidence}, status={hunter_ver or 'ok'})"
+            conn.execute(
+                """INSERT INTO contacts (
+                       id, customer_id, name, role, role_class, email, email_type,
+                       phone, email_status, is_primary, is_fallback, is_do_not_send,
+                       source, verified_at, email_mx, verify_result, verify_note, notes
+                   ) VALUES (?,?,?,?,?,?,?,?,?,0,0,0,?,?,1,?,?,?)""",
+                (
+                    new_cid,
+                    cid,
+                    display_name[:120],
+                    role_text[:120] or None,
+                    role_class,
+                    addr,
+                    "generic" if is_generic else "personal",
+                    phone[:60] or None,
+                    email_status,
+                    DOMAIN_SEARCH_ACTOR,
+                    stamp,
+                    "通过" if qev_passed else (hunter_ver or "hunter_found"),
+                    verify_note,
+                    note_text,
+                ),
+            )
+            promoted = False
+            if qev_passed and not is_generic:
+                rr = PQ._role_rank({"role": role_text, "role_class": role_class})
+                promoted = PQ.promote_verified_contact(
+                    conn, cid, new_cid,
+                    role=role_text, role_class=role_class,
+                    role_rank=rr if rr is not None else 4,
+                    stamp=stamp, actor=DOMAIN_SEARCH_ACTOR,
+                )
+            SV.log_change(conn, "contacts", new_cid, "email", "", addr, reason=f"Hunter Domain Search 新增联系人 ({display_name}, {role_class}, promoted={promoted})", actor=DOMAIN_SEARCH_ACTOR)
+            by_email[addr] = {"id": new_cid, "name": display_name, "email": addr}
+            added_contacts.append({
+                "id": new_cid,
+                "name": display_name,
+                "email": addr,
+                "role": role_text,
+                "role_class": role_class,
+                "linkedin_url": li_url,
+                "qev_passed": qev_passed,
+                "promoted": promoted,
+            })
+
+    if target_cand is not None:
+        pid = target_cand["id"]
+        cand_contacts: list[dict[str, Any]] = []
+        best_email = QEV.normalize(target_cand.get("email"))
+        best_phone = str(target_cand.get("phone") or "").strip()
+        best_li = str(target_cand.get("linkedin_url") or "").strip()
+        for item in sorted_emails[:8]:
+            addr = QEV.normalize(item.get("value"))
+            if not addr or "@" not in addr:
+                continue
+            local, dom_part = addr.split("@", 1)
+            if dom_part != clean_dom:
+                continue
+            ver_obj = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+            hunter_ver = str(ver_obj.get("status") or "").lower()
+            confidence = int(item.get("confidence") or 0)
+            if hunter_ver == "invalid" or confidence < 50:
+                rejected_invalid_contacts.append({"email": addr, "reason": f"hunter({hunter_ver or 'low_conf'},{confidence})"})
+                continue
+            is_generic = str(item.get("type") or "").lower() != "personal" or PQ._is_generic_local_part(local)
+            full_name = " ".join(x for x in (str(item.get("first_name") or "").strip(), str(item.get("last_name") or "").strip()) if x).strip()
+            role_text = str(item.get("position") or item.get("department") or "").strip()
+            role_class = PQ._inferred_role_class(role_text, None)
+            phone = str(item.get("phone_number") or "").strip()
+            li_url = LH.extract_linkedin_profile_url(item.get("linkedin"))
+            cand_contacts.append({
+                "name": full_name or local,
+                "email": addr,
+                "role": role_text,
+                "role_class": role_class,
+                "phone": phone,
+                "linkedin_url": li_url,
+                "type": "generic" if is_generic else "personal",
+                "confidence": confidence,
+                "verification": hunter_ver or "ok",
+            })
+            if not best_email or (not is_generic and PQ._is_generic_local_part(best_email.split("@", 1)[0])):
+                best_email = addr
+            if not best_phone and phone:
+                best_phone = phone
+            if not best_li and (li_url or hunter_company_li):
+                best_li = li_url or hunter_company_li
+
+        new_country = str(target_cand.get("country") or "").strip() or hunter_country
+        if not str(target_cand.get("country") or "").strip() and hunter_country:
+            company_backfilled.append(f"country={hunter_country}")
+        lines = [
+            f"- {c['name']} ({c['role'] or c['role_class']}) <{c['email']}>" + (f" · {c['linkedin_url']}" if c['linkedin_url'] else "")
+            for c in cand_contacts
+        ]
+        summary_block = f"【Hunter Domain Search 拉取联系人 {stamp[:10]}（共 {len(cand_contacts)} 位）】\n" + "\n".join(lines) if lines else ""
+        old_desc = str(target_cand.get("description") or "").rstrip()
+        new_desc = (old_desc + "\n" + summary_block).strip() if summary_block and summary_block not in old_desc else old_desc
+        new_prio = max(int(target_cand.get("review_priority") or 0), 80 if any(c["type"] == "personal" for c in cand_contacts) else 60)
+        new_score = max(int(target_cand.get("total_score") or 0), 65 if any(c["type"] == "personal" for c in cand_contacts) else 50)
+        conn.execute(
+            """UPDATE prospect_candidates
+                  SET country = ?, email = ?, phone = ?, linkedin_url = ?,
+                      description = ?, review_priority = ?, review_tier = 'high',
+                      total_score = ?, updated_at = ?
+                WHERE id = ?""",
+            (
+                new_country or None,
+                best_email or None,
+                best_phone or None,
+                best_li or None,
+                new_desc,
+                new_prio,
+                new_score,
+                stamp,
+                pid,
+            ),
+        )
+        ev_id = IdGen(conn, "prospect_evidence", "PEV").next()
+        conn.execute(
+            """INSERT INTO prospect_evidence (
+                   id, candidate_id, product_code, evidence_type, source_url,
+                   source_title, raw_text, confidence, metadata_json,
+                   provenance, observed_at, created_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                ev_id,
+                pid,
+                None,
+                "hunter_domain_search",
+                f"https://{clean_dom}",
+                f"Hunter Domain Search: {org_name or clean_dom}",
+                summary_block or f"Hunter Domain Search 返回 0 个有效联系人 ({clean_dom})",
+                0.85 if cand_contacts else 0.5,
+                json.dumps({
+                    "domain": clean_dom,
+                    "country": hunter_country,
+                    "industry": hunter_industry,
+                    "pattern": hunter_pattern,
+                    "contacts": cand_contacts,
+                }, ensure_ascii=False),
+                DOMAIN_SEARCH_ACTOR,
+                stamp,
+                stamp,
+            ),
+        )
+        SV.log_change(conn, "prospect_candidates", pid, "email", str(target_cand.get("email") or ""), best_email or "", reason=f"Hunter Domain Search 拉取 {len(cand_contacts)} 位联系人写入潜客档案", actor=DOMAIN_SEARCH_ACTOR)
+        if target_cust is None:
+            added_contacts = cand_contacts
+
+    conn.commit()
+    _ACCOUNT_CACHE["fetched_at"] = 0.0
+    snap_after = quota_snapshot(conn, force_refresh=True, account_transport=account_transport)
+    return {
+        "ok": True,
+        "domain": clean_dom,
+        "target_type": "customer" if target_cust is not None else "candidate",
+        "customer_id": target_cust["id"] if target_cust is not None else None,
+        "candidate_id": target_cand["id"] if target_cand is not None else None,
+        "company_name": (target_cust["name"] if target_cust else target_cand["company_name"]) or org_name,
+        "returned_emails": len(raw_emails),
+        "added_contacts": added_contacts,
+        "updated_contacts": updated_contacts,
+        "skipped_existing_contacts": skipped_existing_contacts,
+        "rejected_invalid_contacts": rejected_invalid_contacts,
+        "company_backfilled": company_backfilled,
+        "quota": snap_after,
+        "sent": False,
     }
