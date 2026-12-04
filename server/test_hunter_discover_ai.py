@@ -231,6 +231,28 @@ class HunterDiscoverAiTests(unittest.TestCase):
             self.assertEqual(snap["account_error"], "RuntimeError")
             conn.close()
 
+        # Multi-country meta must NOT assign the first country (KR) to .com domains
+        meta_multi = {
+            "filters": {
+                "headquarters_location": {
+                    "include": [{"country": "KR"}, {"country": "MY"}, {"country": "VN"}, {"country": "SG"}]
+                }
+            }
+        }
+        self.assertEqual(HDAI._infer_country_from_meta(meta_multi, None), "")
+        self.assertEqual(
+            HDAI._infer_country_from_company_signals("belgesmalaysia.com", "Belges Materials Supply Sdn Bhd"),
+            "Malaysia",
+        )
+        self.assertEqual(
+            HDAI._infer_country_from_company_signals("vietmasterbatch.com", "Vietmasterbatch| Vietnam Filler Masterbatch"),
+            "Vietnam",
+        )
+        self.assertEqual(
+            HDAI._infer_country_from_company_signals("mahachem.com", "Maha Chemicals"),
+            "",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

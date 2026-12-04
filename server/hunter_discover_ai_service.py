@@ -701,15 +701,80 @@ def _existing_domain_and_name_sets(conn) -> tuple[set[str], set[str], set[str], 
     return cust_domains, cust_names, cand_domains, cand_names
 
 
+_ISO2_COUNTRY: dict[str, str] = {
+    "KR": "South Korea",
+    "MY": "Malaysia",
+    "VN": "Vietnam",
+    "SG": "Singapore",
+    "DE": "Germany",
+    "IT": "Italy",
+    "FR": "France",
+    "ES": "Spain",
+    "NL": "Netherlands",
+    "BE": "Belgium",
+    "PL": "Poland",
+    "PT": "Portugal",
+    "CZ": "Czech Republic",
+    "GB": "United Kingdom",
+    "UK": "United Kingdom",
+    "RO": "Romania",
+    "TH": "Thailand",
+    "ID": "Indonesia",
+    "PH": "Philippines",
+    "JP": "Japan",
+    "TW": "Taiwan",
+    "US": "United States",
+    "CA": "Canada",
+    "MX": "Mexico",
+    "BR": "Brazil",
+    "AR": "Argentina",
+    "CL": "Chile",
+    "AU": "Australia",
+    "TR": "Turkey",
+    "AE": "UAE",
+    "SA": "Saudi Arabia",
+    "EG": "Egypt",
+    "ZA": "South Africa",
+}
+
+
+def _infer_country_from_company_signals(domain: str, company_name: str) -> str:
+    by_tld = _infer_country_from_domain(domain)
+    if by_tld:
+        return by_tld
+    hay = f"{domain} {company_name}".lower()
+    if re.search(r"\bsdn\.?\s*bhd\.?\b|malaysia", hay):
+        return "Malaysia"
+    if re.search(r"công ty tnhh|\bvietnam\b|vietmasterbatch|tungviet|hoachat", hay):
+        return "Vietnam"
+    if re.search(r"\bpte\.?\s*ltd\.?\b|singapore", hay):
+        return "Singapore"
+    if re.search(r"\bkorea\b|[\uac00-\ud7a3]", hay):
+        return "South Korea"
+    if re.search(r"\bgmbh\b|\bag\b.*\bgermany\b", hay):
+        return "Germany"
+    if re.search(r"\bs\.p\.a\.?\b|\bs\.r\.l\.?\b", hay):
+        return "Italy"
+    return ""
+
+
 def _infer_country_from_meta(meta: dict[str, Any], explicit_country: str | None) -> str:
     if explicit_country and str(explicit_country).strip():
-        return str(explicit_country).strip()
+        c = str(explicit_country).strip()
+        return _ISO2_COUNTRY.get(c.upper(), c)
     filters = meta.get("filters") if isinstance(meta.get("filters"), dict) else {}
     hq = filters.get("headquarters_location") if isinstance(filters.get("headquarters_location"), dict) else {}
     inc = hq.get("include") if isinstance(hq.get("include"), list) else []
+    countries_found: list[str] = []
     for item in inc:
         if isinstance(item, dict) and item.get("country"):
-            return str(item["country"]).strip()
+            raw_c = str(item["country"]).strip()
+            norm_c = _ISO2_COUNTRY.get(raw_c.upper(), raw_c)
+            if norm_c not in countries_found:
+                countries_found.append(norm_c)
+    # Only assign a meta-level country when Hunter filtered by exactly ONE country
+    if len(countries_found) == 1:
+        return countries_found[0]
     return ""
 
 
@@ -867,7 +932,11 @@ def run_discover_ai(
         )
         cid = cand_idgen.next()
         website = f"https://{clean_dom}"
-        cand_country = single_target_country or _infer_country_from_domain(clean_dom) or (resolved_country if resolved_country not in ("Europe",) else "")
+        cand_country = (
+            single_target_country
+            or _infer_country_from_company_signals(clean_dom, raw_name)
+            or (resolved_country if resolved_country not in ("Europe",) else "")
+        )
         cand_target_country = cand_country or (run_country_scope[0] if len(run_country_scope) == 1 else "")
         conn.execute(
             """INSERT INTO prospect_candidates (
