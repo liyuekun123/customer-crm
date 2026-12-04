@@ -120,6 +120,8 @@ def inspect_row(conn,uid,row,expected_content_hash="",*,repository=None,identity
     for title,check in checks:
         try:append(check())
         except Exception:
+            import logging
+            logging.getLogger(__name__).exception("approval preflight check failed: %s (%s)", title, email_id)
             append([title+"无法完成可靠验证，邮件保持待审核"])
     if row.get("contact_id"):
         from approval_evidence_repository import EvidenceRepository
