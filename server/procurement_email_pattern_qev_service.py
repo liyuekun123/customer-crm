@@ -35,9 +35,10 @@ import third_party_directory_policy as DIR_POLICY
 from db import get_conn, now_str
 from qev_repository import QEVRepository
 
-VERSION = "procurement-pattern-qev-v1"
+VERSION = "procurement-pattern-qev-v2"
 INFERRED_MARKER = "【企业邮箱推断+QEV验证】"
-HUMAN_REVIEW_LABEL = "推断待人工审核收件人"
+AUTO_UPGRADED_LABEL = "QEV实测通过(valid, 非accept_all, 已自动升级联系人)"
+HUMAN_REVIEW_LABEL = AUTO_UPGRADED_LABEL
 
 # Never starve outbound/approval QEV verification (QEV.MAX_CALLS_PER_DAY = 100).
 RESERVE_OUTBOUND_QEV_CALLS = 30
@@ -423,6 +424,106 @@ def is_corroborated_target_contact(contact: dict[str, Any]) -> tuple[bool, str]:
     return False, "missing_corroborated_source"
 
 
+def _inferred_role_class(role: str | None, existing_role_class: str | None) -> str:
+    rc = str(existing_role_class or "").strip()
+    low = str(role or "").strip().lower()
+    if any(k in low for k in ("purchas", "procur", "buyer", "sourc", "compra", "achat", "einkauf")):
+        return "采购"
+    if rc and rc not in ("未分类", "未知", "其他"):
+        return rc
+    if any(k in low for k in ("supply chain", "logist", "raw material")):
+        return "供应链"
+    if any(k in low for k in ("r&d", "technical", "formulat", "chemist", "lab")):
+        return "技术研发"
+    if any(k in low for k in ("founder", "owner", "ceo", "managing director", "president", "general manager")):
+        return "管理层"
+    return rc or "商务"
+
+
+def promote_verified_contact(
+    conn,
+    customer_id: str,
+    contact_id: str,
+    *,
+    role: str | None,
+    role_class: str | None,
+    role_rank: int,
+    stamp: str,
+    actor: str,
+) -> bool:
+    """Automatically promote a QEV-verified personal contact to primary when appropriate.
+
+    Never overwrites an existing higher-or-equal-priority verified personal buyer/R&D
+    primary contact; demotes generic/fallback desks cleanly. Never approves or sends emails.
+    """
+    import database_access as DB_ACCESS
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        cols = {"is_primary", "is_fallback", "role_class"}
+    else:
+        cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(contacts)").fetchall()
+        }
+    if "is_primary" not in cols:
+        return False
+
+    new_rc = _inferred_role_class(role, role_class)
+    others = [dict(r) for r in conn.execute(
+        "SELECT id, email, role, role_class, is_primary, verify_result, is_do_not_send "
+        "FROM contacts WHERE customer_id = ? AND id <> ?",
+        (customer_id, contact_id),
+    ).fetchall()]
+
+    # Keep an existing verified personal primary contact if its role is strictly better or equal.
+    for o in others:
+        if not o.get("is_primary") or o.get("is_do_not_send"):
+            continue
+        o_email = QEV.normalize(o.get("email"))
+        if not o_email or "@" not in o_email:
+            continue
+        if _is_generic_local_part(o_email.split("@", 1)[0]):
+            continue
+        if str(o.get("verify_result") or "") != "通过":
+            continue
+        o_rank = _role_rank(o)
+        if o_rank is not None and o_rank <= role_rank:
+            # Still normalize role_class on the newly verified contact even if peer stays primary.
+            if new_rc and new_rc != str(role_class or "").strip():
+                conn.execute("UPDATE contacts SET role_class = ? WHERE id = ?", (new_rc, contact_id))
+            return False
+
+    # Demote previous primaries (e.g., generic desk or lower-priority sales contact).
+    for o in others:
+        if o.get("is_primary"):
+            o_email = QEV.normalize(o.get("email"))
+            is_gen = bool(o_email and "@" in o_email and _is_generic_local_part(o_email.split("@", 1)[0]))
+            if "is_fallback" in cols and is_gen:
+                conn.execute("UPDATE contacts SET is_primary = 0, is_fallback = 1 WHERE id = ?", (o["id"],))
+            else:
+                conn.execute("UPDATE contacts SET is_primary = 0 WHERE id = ?", (o["id"],))
+            SV.log_change(
+                conn, "contacts", o["id"], "is_primary", 1, 0,
+                reason=f"已自动升级更优的QEV实测直联联系人({contact_id})为主联系人",
+                actor=actor,
+            )
+
+    if "is_fallback" in cols:
+        conn.execute(
+            "UPDATE contacts SET is_primary = 1, is_fallback = 0, role_class = ? WHERE id = ?",
+            (new_rc, contact_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE contacts SET is_primary = 1, role_class = ? WHERE id = ?",
+            (new_rc, contact_id),
+        )
+    SV.log_change(
+        conn, "contacts", contact_id, "is_primary", 0, 1,
+        reason="QEV实测valid且非accept_all，自动升级为主联系人",
+        actor=actor,
+    )
+    return True
+
+
 def _domain_cached_accept_all(conn, domain: str) -> bool:
     """Return True if ANY verified email on @domain is already known to be catch-all (accept_all=1)."""
     row = conn.execute(
@@ -747,12 +848,12 @@ def run_batch(
                 exemplar = matched_cand["exemplar"]
                 verify_note = (
                     f"企业邮箱格式推断({matched_cand['template']}, 依据:{exemplar['email']}) + "
-                    f"QEV实测valid且非accept_all(safe_to_send=1)；{HUMAN_REVIEW_LABEL}"
+                    f"{AUTO_UPGRADED_LABEL}"
                 )
                 audit_line = (
                     f"{INFERRED_MARKER}{stamp}：按同域实名模板 {matched_cand['template']} "
                     f"（参考 {exemplar['name']} <{exemplar['email']}>）推导出 {matched_cand['email']}，"
-                    f"经 QEV 实测 valid / accept_all=0 / safe_to_send=1；{HUMAN_REVIEW_LABEL}。"
+                    f"经 {AUTO_UPGRADED_LABEL}。"
                 )
                 new_notes = (old_notes + "\n" + audit_line).strip()
                 conn.execute(
@@ -763,15 +864,25 @@ def run_batch(
                         WHERE id = ? AND COALESCE(TRIM(email), '') = ''""",
                     (matched_cand["email"], stamp, verify_note, new_notes, item["contact_id"]),
                 )
+                promote_verified_contact(
+                    conn,
+                    item["customer_id"],
+                    item["contact_id"],
+                    role=item.get("role"),
+                    role_class=item.get("role_class"),
+                    role_rank=item["role_rank"],
+                    stamp=stamp,
+                    actor="procurement_pattern_qev",
+                )
                 SV.log_change(
                     conn, "contacts", item["contact_id"], "email", "", matched_cand["email"],
-                    reason=f"受控企业邮箱格式推断+QEV实测valid且非accept_all({HUMAN_REVIEW_LABEL})",
+                    reason=f"受控企业邮箱格式推断+{AUTO_UPGRADED_LABEL}",
                     actor="procurement_pattern_qev",
                 )
                 SV.log_change(
                     conn, "contacts", item["contact_id"], "verify_note",
                     current["verify_note"], verify_note,
-                    reason="记录推断来源与待人工审核收件人标记",
+                    reason="记录推断来源与QEV实测自动升级状态",
                     actor="procurement_pattern_qev",
                 )
                 # If customer was stuck in done_no_buyer, upgrade procurement status to done

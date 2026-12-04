@@ -504,11 +504,11 @@ def run_batch(
             )
             if qev_passed and found_email:
                 verify_note = (
-                    f"B2B邮箱查寻({found_meta}) + QEV实测valid且非accept_all(safe_to_send=1)；{HUMAN_REVIEW_LABEL}"
+                    f"B2B邮箱查寻({found_meta}) + {PQ.AUTO_UPGRADED_LABEL}"
                 )
                 audit_line = (
                     f"{B2B_FINDER_MARKER}{stamp}：经 {found_meta} 查得 {found_email}，"
-                    f"QEV 实测 {qev_summary}；{HUMAN_REVIEW_LABEL}。{li_line}"
+                    f"QEV 实测 {qev_summary}，已自动升级为正式联系人。{li_line}"
                 )
                 new_notes = (old_notes + "\n" + audit_line).strip()
                 conn.execute(
@@ -519,15 +519,25 @@ def run_batch(
                         WHERE id = ? AND COALESCE(TRIM(email), '') = ''""",
                     (found_email, stamp, verify_note, new_notes, item["contact_id"]),
                 )
+                PQ.promote_verified_contact(
+                    conn,
+                    item["customer_id"],
+                    item["contact_id"],
+                    role=item.get("role"),
+                    role_class=item.get("role_class"),
+                    role_rank=item["role_rank"],
+                    stamp=stamp,
+                    actor="procurement_b2b_finder",
+                )
                 SV.log_change(
                     conn, "contacts", item["contact_id"], "email", "", found_email,
-                    reason=f"B2B邮箱查寻({found_meta})+QEV实测valid且非accept_all({HUMAN_REVIEW_LABEL})",
+                    reason=f"B2B邮箱查寻({found_meta})+{PQ.AUTO_UPGRADED_LABEL}",
                     actor="procurement_b2b_finder",
                 )
                 SV.log_change(
                     conn, "contacts", item["contact_id"], "verify_note",
                     current["verify_note"], verify_note,
-                    reason="记录B2B查寻来源与待人工审核收件人标记",
+                    reason="记录B2B查寻来源与QEV实测自动升级状态",
                     actor="procurement_b2b_finder",
                 )
                 pr_row = conn.execute(
