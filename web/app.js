@@ -14351,6 +14351,7 @@ async function renderProspects({focusId=null}={}) {
     : loadCategoryReviewReadyIds();
   if(!targetId){
     void loadDiscoveryProducts().catch(()=>{});
+    void loadHunterQuota(false).catch(()=>{});
     if($("#prospectRunScope")?.value==="current"&&!latestDiscoveryRunId)await ensureLatestDiscoveryRun();
     else void ensureLatestDiscoveryRun();
   }
@@ -15091,6 +15092,117 @@ async function resumeDiscoveryIfNeeded() {
     if (watchedDiscoveryRunId !== run.id) watchDiscoveryRun(run.id);
   } catch (_) {}
 }
+let hunterQuotaState = null;
+function renderHunterQuota(data) {
+  hunterQuotaState = data || null;
+  const badge = $("#hunterPlanBadge");
+  const bar = $("#hunterQuotaBar");
+  const presetRow = $("#hunterPresetRow");
+  const btn = $("#btnRunHunterDiscover");
+  if (!badge || !bar) return;
+  if (!data || !data.configured) {
+    badge.textContent = "未配置 Hunter API Key";
+    bar.innerHTML = `<span class="faint">请先在服务端配置 CRM_HUNTER_API_KEY（0600 密钥文件）后刷新额度。</span>`;
+    if (btn) btn.disabled = true;
+    return;
+  }
+  const reset = data.reset_date ? ` · 重置日 ${esc(data.reset_date)}` : "";
+  badge.textContent = `套餐：${data.plan_name || "Free"}${reset}${data.account_error ? " · 账户读取异常(" + data.account_error + ")" : ""}`;
+  const ai = data.discover_ai || {};
+  const cr = data.credits || {};
+  const ef = data.email_finder_searches || {};
+  const aiRemain = Number(ai.remaining ?? 0);
+  const aiColor = aiRemain <= 3 ? "color:#c9382b;font-weight:600" : "color:#137333;font-weight:600";
+  const crRemain = Number(cr.remaining ?? 0);
+  const crColor = crRemain <= 5 ? "color:#c9382b;font-weight:600" : "color:#137333;font-weight:600";
+  bar.innerHTML = `
+    <span class="pill" style="background:#f3f7ff;border:1px solid #d2e3fc">
+      <b>Discover AI 潜客搜索</b>：剩余 <span style="${aiColor}">${esc(ai.remaining ?? 0)}</span> / ${esc(ai.available ?? 30)} 次（本月已用 ${esc(ai.used ?? 0)} 次）
+    </span>
+    <span class="pill" style="background:#f3faf5;border:1px solid #ccebd7">
+      <b>邮箱查寻 Credits</b>：剩余 <span style="${crColor}">${esc(cr.remaining ?? 0)}</span> / ${esc(cr.available ?? 0)}（已用 ${esc(cr.used ?? 0)} · 今日CRM自动补邮 ${esc(ef.crm_daily_used ?? 0)}/${esc(ef.crm_daily_cap ?? 15)}）
+    </span>
+  `;
+  if (btn) btn.disabled = aiRemain <= 0;
+  if (presetRow && Array.isArray(data.presets) && data.presets.length) {
+    presetRow.innerHTML = `<span class="faint">重点市场快捷模板：</span>` + data.presets.map((p, idx) =>
+      `<button type="button" class="mini ghost" data-hunter-preset="${idx}">${esc(p.label)}</button>`
+    ).join("");
+    presetRow.querySelectorAll("[data-hunter-preset]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const p = data.presets[Number(b.dataset.hunterPreset)];
+        if (!p) return;
+        const cSel = $("#hunterDiscoverCountry");
+        const qInp = $("#hunterDiscoverQuery");
+        if (cSel) cSel.value = p.country || "";
+        if (qInp) qInp.value = p.query || "";
+      });
+    });
+    const qInp = $("#hunterDiscoverQuery");
+    if (qInp && !qInp.value.trim()) {
+      qInp.value = data.presets[0].query || "";
+      const cSel = $("#hunterDiscoverCountry");
+      if (cSel && data.presets[0].country) cSel.value = data.presets[0].country;
+    }
+  }
+  const resultEl = $("#hunterDiscoverResult");
+  if (resultEl && !resultEl.dataset.hasFreshRun && Array.isArray(data.recent_runs) && data.recent_runs.length) {
+    resultEl.innerHTML = `<div class="faint" style="font-size:12px">最近 Hunter AI 挖掘记录：` +
+      data.recent_runs.slice(0, 4).map((r) =>
+        `<span style="margin-right:10px">${esc(r.id)} ${esc(r.country || "多国")}（返回${esc(r.found_companies)}/新增<b>${esc(r.new_candidates)}</b>）</span>`
+      ).join("") + `</div>`;
+  }
+}
+async function loadHunterQuota(forceRefresh = false) {
+  try {
+    const data = await api("/api/discovery/hunter/quota" + (forceRefresh ? "?refresh=1" : ""));
+    renderHunterQuota(data);
+  } catch (e) {
+    const bar = $("#hunterQuotaBar");
+    if (bar) bar.innerHTML = `<span class="faint">读取 Hunter 额度失败：${esc(e.message || e)}</span>`;
+  }
+}
+async function runHunterDiscoverAi() {
+  const query = ($("#hunterDiscoverQuery")?.value || "").trim();
+  const country = ($("#hunterDiscoverCountry")?.value || "").trim();
+  const limit = Number($("#hunterDiscoverLimit")?.value || 25);
+  if (query.length < 5) { toast("请输入更具体的目标客户描述（至少 5 个字符）", "bad"); return; }
+  const btn = $("#btnRunHunterDiscover");
+  const status = $("#hunterDiscoverStatus");
+  const resultEl = $("#hunterDiscoverResult");
+  if (btn) { btn.disabled = true; btn.textContent = "Hunter AI 挖掘中…"; }
+  if (status) status.textContent = "正在调用 Hunter Discover AI 并去重入库…";
+  try {
+    const r = await post("/api/discovery/hunter/discover", { query, country: country || null, limit });
+    if (r.quota) renderHunterQuota(r.quota);
+    if (status) {
+      status.textContent = `完成 ${r.run_id}：返回 ${r.found_companies} 家，新增潜客 ${r.new_candidates} 家（已有客户跳过 ${r.skipped_existing_customer}，已有潜客跳过 ${r.skipped_existing_candidate}）`;
+    }
+    if (resultEl) {
+      resultEl.dataset.hasFreshRun = "1";
+      const rows = (r.items || []).slice(0, 12).map((item) => {
+        const ec = item.emails_count || {};
+        return `<div style="padding:4px 0;border-bottom:1px solid #eee;font-size:12px">
+          <b>${esc(item.company_name)}</b> (${esc(item.domain)}) · ${esc(item.country || "-")} ·
+          Hunter 邮箱：个人 <b>${esc(ec.personal || 0)}</b> / 通用 ${esc(ec.generic || 0)} / 合计 ${esc(ec.total || 0)} · <code>${esc(item.id)}</code>
+        </div>`;
+      }).join("");
+      resultEl.innerHTML = rows
+        ? `<div style="margin-top:6px;padding:8px 10px;background:#fafcff;border:1px solid #dde8fb;border-radius:6px">
+            <div style="font-size:12px;margin-bottom:4px"><b>本次新增潜客（前 ${Math.min(12, (r.items || []).length)} 家，已进入潜客池待深研）</b></div>${rows}
+          </div>`
+        : `<div class="faint" style="font-size:12px">本次返回的 ${esc(r.found_companies)} 家均已在 CRM 客户/潜客库中或被过滤。</div>`;
+    }
+    toast(`Hunter AI 挖掘完成：新增 ${r.new_candidates} 家潜客`, "ok");
+    await renderProspects();
+  } catch (e) {
+    if (status) status.textContent = "挖掘失败：" + (e.message || e);
+    toast("Hunter AI 挖掘失败：" + (e.message || e), "bad");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Hunter AI 挖掘潜客"; }
+  }
+}
+
 async function startDiscovery() {
   const products = Array.from($("#prospectProducts").selectedOptions).map((o) => o.value);
   const country = $("#prospectCountry").value;
@@ -15147,6 +15259,8 @@ function bind() {
   $("#btnNewCustomer").addEventListener("click", openCustomerForm);
   $("#btnCustomerIntakeGuide")?.addEventListener("click", () => openCustomerIntakeGuide("overview"));
   $("#btnStartDiscovery").addEventListener("click", startDiscovery);
+  $("#btnRefreshHunterQuota")?.addEventListener("click", () => loadHunterQuota(true));
+  $("#btnRunHunterDiscover")?.addEventListener("click", runHunterDiscoverAi);
   $("#discoverySettingsPanel")?.addEventListener("toggle",e=>{if(e.currentTarget.open)loadDiscoverySettings();});
   $("#prospectBuyerFitFilter")?.addEventListener("change", renderProspects);
   $("#prospectWorkView")?.addEventListener("change", renderProspects);

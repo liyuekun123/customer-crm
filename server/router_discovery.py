@@ -1848,3 +1848,43 @@ def get_promotion_guard(candidate_id: str):
             raise HTTPException(404, str(exc))
     finally:
         conn.close()
+
+
+class HunterDiscoverIn(BaseModel):
+    query: str
+    country: str | None = None
+    limit: int = 25
+    product_codes: list[str] | None = None
+
+
+@router.get("/discovery/hunter/quota")
+def get_hunter_quota(refresh: bool = False):
+    import hunter_discover_ai_service as HDAI
+    conn = get_conn()
+    try:
+        return HDAI.quota_snapshot(conn, force_refresh=bool(refresh))
+    finally:
+        conn.close()
+
+
+@router.post("/discovery/hunter/discover")
+def run_hunter_discover(payload: HunterDiscoverIn):
+    import hunter_discover_ai_service as HDAI
+    conn = get_conn()
+    try:
+        try:
+            return HDAI.run_discover_ai(
+                conn,
+                query=payload.query,
+                country=payload.country,
+                limit=payload.limit,
+                product_codes=payload.product_codes,
+            )
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            conn.rollback()
+            raise HTTPException(502, str(exc))
+    finally:
+        conn.close()
