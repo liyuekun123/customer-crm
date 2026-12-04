@@ -317,6 +317,18 @@ def _review_lane(p: dict) -> str:
     return "review_triage"
 
 
+def _market_priority_rank(item: dict) -> int:
+    import market_profile_policy as MARKET
+    iso = MARKET.iso2(item.get("country") or item.get("target_country"))
+    if iso in ("KR", "MY", "VN", "SG"):
+        return 0
+    if iso in MARKET.FOCUS_MARKETS:
+        return 1
+    if iso in MARKET.LOW_PRIORITY_MARKETS:
+        return 3
+    return 2
+
+
 def _priority_key(item: dict) -> tuple:
     order = {"provider_retry": 0, "cached_channel_verification": 1,
              "recommended": 2, "gateway": 3, "contacts": 4,
@@ -326,6 +338,7 @@ def _priority_key(item: dict) -> tuple:
         -int(item.get("qg08_priority") or 0),
         -RESEARCH_CONTINUITY.quality_priority(item),
         -QG06.research_priority(item),
+        _market_priority_rank(item),
         -int(item.get("review_priority") or 0),
         -float((item.get("v2_score") or {}).get("total_score") or 0),
         str(item.get("company_name") or ""),
