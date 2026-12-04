@@ -4833,9 +4833,7 @@ function bindApprovalActions() {
           try { await refreshApprovalsAfterAction(m.id); } catch (_) {}
         } else {
           toast("审批失败，未发送邮件：" + String(err?.message || err), "bad");
-          if (/版本.*变化|已变化|版本.*改变|重新加载最新版本/.test(String(err?.message || ""))) {
-            try { await refreshApprovalsAfterAction(m.id); } catch (_) {}
-          }
+          try { await refreshApprovalsAfterAction(m.id); } catch (_) {}
         }
       } finally {
         b.disabled = false;
@@ -7034,6 +7032,9 @@ function bindDetail(id, c) {
       selectCustomer(id, { keepScroll: true });
     } catch (err) {
       toast("审批失败，未发送邮件：" + String(err?.message || err), "bad");
+      if (personal) {
+        try { selectCustomer(id, { keepScroll: true }); } catch (_) {}
+      }
     } finally {
       b.disabled = false;
     }
@@ -12490,25 +12491,74 @@ function openCustomerLocationForm(customer, options = {}) {
     ["Europe/Berlin", "德国"],
     ["America/Sao_Paulo", "巴西 · 圣保罗"],
     ["America/Mexico_City", "墨西哥 · 墨西哥城"],
+    ["America/Lima", "秘鲁 · 利马"],
+    ["America/Bogota", "哥伦比亚 · 波哥大"],
+    ["America/Santiago", "智利 · 圣地亚哥"],
+    ["America/Argentina/Buenos_Aires", "阿根廷 · 布宜诺斯艾利斯"],
     ["America/New_York", "美国／加拿大 · 东部"],
     ["America/Chicago", "美国 · 中部"],
     ["America/Denver", "美国 · 山区"],
     ["America/Los_Angeles", "美国 · 西部"],
     ["Asia/Dubai", "阿联酋"],
+    ["Asia/Riyadh", "沙特阿拉伯"],
+    ["Asia/Seoul", "韩国"],
+    ["Asia/Tokyo", "日本"],
+    ["Asia/Ho_Chi_Minh", "越南"],
+    ["Asia/Tashkent", "乌兹别克斯坦"],
+    ["Asia/Beirut", "黎巴嫩"],
+    ["Africa/Algiers", "阿尔及利亚"],
+    ["Africa/Cairo", "埃及"],
+    ["Africa/Johannesburg", "南非"],
+    ["Europe/Rome", "意大利"],
+    ["Europe/Paris", "法国"],
+    ["Europe/Madrid", "西班牙"],
+    ["Europe/Warsaw", "波兰"],
+    ["Europe/Stockholm", "瑞典"],
+    ["Europe/Minsk", "白俄罗斯"],
   ];
+  const foldCountry = value => String(value || "").trim().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const oneZone = {
-    "中国": "Asia/Shanghai", "China": "Asia/Shanghai",
-    "中国台湾": "Asia/Taipei", "台湾": "Asia/Taipei", "Taiwan": "Asia/Taipei",
-    "中国香港": "Asia/Hong_Kong", "香港": "Asia/Hong_Kong", "Hong Kong": "Asia/Hong_Kong",
-    "印度": "Asia/Kolkata", "India": "Asia/Kolkata",
-    "土耳其": "Europe/Istanbul", "Turkey": "Europe/Istanbul",
-    "泰国": "Asia/Bangkok", "Thailand": "Asia/Bangkok",
-    "越南": "Asia/Ho_Chi_Minh", "Vietnam": "Asia/Ho_Chi_Minh",
-    "马来西亚": "Asia/Kuala_Lumpur", "Malaysia": "Asia/Kuala_Lumpur",
-    "英国": "Europe/London", "United Kingdom": "Europe/London",
-    "荷兰": "Europe/Amsterdam", "Netherlands": "Europe/Amsterdam",
-    "德国": "Europe/Berlin", "Germany": "Europe/Berlin",
-    "阿联酋": "Asia/Dubai", "UAE": "Asia/Dubai",
+    "中国": "Asia/Shanghai", "china": "Asia/Shanghai",
+    "中国台湾": "Asia/Taipei", "台湾": "Asia/Taipei", "taiwan": "Asia/Taipei",
+    "中国香港": "Asia/Hong_Kong", "香港": "Asia/Hong_Kong", "hong kong": "Asia/Hong_Kong",
+    "印度": "Asia/Kolkata", "india": "Asia/Kolkata",
+    "韩国": "Asia/Seoul", "south korea": "Asia/Seoul", "korea": "Asia/Seoul",
+    "日本": "Asia/Tokyo", "japan": "Asia/Tokyo",
+    "土耳其": "Europe/Istanbul", "turkey": "Europe/Istanbul", "turkiye": "Europe/Istanbul",
+    "泰国": "Asia/Bangkok", "thailand": "Asia/Bangkok",
+    "越南": "Asia/Ho_Chi_Minh", "vietnam": "Asia/Ho_Chi_Minh", "viet nam": "Asia/Ho_Chi_Minh",
+    "马来西亚": "Asia/Kuala_Lumpur", "malaysia": "Asia/Kuala_Lumpur",
+    "新加坡": "Asia/Singapore", "singapore": "Asia/Singapore",
+    "菲律宾": "Asia/Manila", "philippines": "Asia/Manila",
+    "巴基斯坦": "Asia/Karachi", "pakistan": "Asia/Karachi",
+    "孟加拉": "Asia/Dhaka", "bangladesh": "Asia/Dhaka",
+    "乌兹别克斯坦": "Asia/Tashkent", "uzbekistan": "Asia/Tashkent",
+    "黎巴嫩": "Asia/Beirut", "lebanon": "Asia/Beirut",
+    "英国": "Europe/London", "united kingdom": "Europe/London", "uk": "Europe/London",
+    "荷兰": "Europe/Amsterdam", "netherlands": "Europe/Amsterdam",
+    "德国": "Europe/Berlin", "germany": "Europe/Berlin", "deutschland": "Europe/Berlin",
+    "法国": "Europe/Paris", "france": "Europe/Paris",
+    "意大利": "Europe/Rome", "italy": "Europe/Rome", "italia": "Europe/Rome",
+    "西班牙": "Europe/Madrid", "spain": "Europe/Madrid", "espana": "Europe/Madrid",
+    "波兰": "Europe/Warsaw", "poland": "Europe/Warsaw", "polska": "Europe/Warsaw",
+    "瑞典": "Europe/Stockholm", "sweden": "Europe/Stockholm",
+    "瑞士": "Europe/Zurich", "switzerland": "Europe/Zurich",
+    "比利时": "Europe/Brussels", "belgium": "Europe/Brussels",
+    "白俄罗斯": "Europe/Minsk", "belarus": "Europe/Minsk", "беларусь": "Europe/Minsk",
+    "科索沃": "Europe/Belgrade", "kosovo": "Europe/Belgrade",
+    "阿联酋": "Asia/Dubai", "uae": "Asia/Dubai", "united arab emirates": "Asia/Dubai",
+    "沙特": "Asia/Riyadh", "沙特阿拉伯": "Asia/Riyadh", "saudi arabia": "Asia/Riyadh",
+    "秘鲁": "America/Lima", "peru": "America/Lima",
+    "哥伦比亚": "America/Bogota", "colombia": "America/Bogota",
+    "智利": "America/Santiago", "chile": "America/Santiago",
+    "阿根廷": "America/Argentina/Buenos_Aires", "argentina": "America/Argentina/Buenos_Aires",
+    "厄瓜多尔": "America/Guayaquil", "ecuador": "America/Guayaquil",
+    "墨西哥": "America/Mexico_City", "mexico": "America/Mexico_City",
+    "巴西": "America/Sao_Paulo", "brazil": "America/Sao_Paulo", "brasil": "America/Sao_Paulo",
+    "阿尔及利亚": "Africa/Algiers", "algeria": "Africa/Algiers", "algerie": "Africa/Algiers",
+    "埃及": "Africa/Cairo", "egypt": "Africa/Cairo",
+    "摩洛哥": "Africa/Casablanca", "morocco": "Africa/Casablanca",
+    "南非": "Africa/Johannesburg", "south africa": "Africa/Johannesburg",
   };
   const russian = value => /^(?:俄罗斯|russia|russian federation)$/i.test(value.trim());
   const recommend = (country, region) => {
@@ -12522,7 +12572,8 @@ function openCustomerLocationForm(customer, options = {}) {
       if (/海参崴|vladivostok/i.test(region)) return "Asia/Vladivostok";
       return "";
     }
-    return oneZone[country.trim()] || "";
+    const key = foldCountry(country);
+    return oneZone[key] || oneZone[key.split("/")[0].trim()] || "";
   };
   $("#modal").className = "modal";
   $("#modal").innerHTML = `
@@ -12581,11 +12632,13 @@ function openCustomerLocationForm(customer, options = {}) {
   $("#locCancel").addEventListener("click",closeModal);
   $("#modal").addEventListener("click",e=>{if(e.target.id==="modal")closeModal();});
   $("#locSave").addEventListener("click",async()=>{
-    const countryValue=country.value.trim(), regionValue=region.value.trim(), tzValue=zone.value.trim();
+    const countryValue=country.value.trim(), regionValue=region.value.trim();
+    const tzValue=zone.value.trim() || recommend(countryValue, regionValue);
     if (!countryValue) { toast("请填写客户国家","bad");return; }
     if (options.afterSave && !tzValue) {
       toast("为确保邮件可以正确重排，请选择客户所在的 IANA 时区","bad");return;
     }
+    if (tzValue && !zone.value.trim()) zone.value = tzValue;
     if (russian(countryValue) && !tzValue) {
       toast("俄罗斯有多个时区，请先选择客户所在城市的时区","bad");return;
     }
@@ -12611,7 +12664,8 @@ function openCustomerLocationForm(customer, options = {}) {
       save.disabled=false;
     }
   });
-  showHint();
+  if (!zone.value.trim() && country.value.trim()) infer();
+  else showHint();
 }
 
 function openCustomerForm() {

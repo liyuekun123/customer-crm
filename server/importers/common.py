@@ -5,6 +5,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 
 LEGAL_TOKENS = {
     "co", "ltd", "limited", "llc", "llp", "inc", "incorporated", "gmbh", "gmbhco",
@@ -34,28 +35,36 @@ PLACEHOLDER_DOMAINS = {"none", "null", "n a", "na", "n", "-", "www", "无", "web
 COUNTRY_MAP = {
     "india": "印度", "italy": "意大利", "italia": "意大利", "turkey": "土耳其",
     "türkiye": "土耳其", "turkiye": "土耳其", "thailand": "泰国", "south korea": "韩国",
-    "korea": "韩国", "germany": "德国", "poland": "波兰", "spain": "西班牙",
-    "france": "法国", "vietnam": "越南", "indonesia": "印度尼西亚", "portugal": "葡萄牙",
+    "korea": "韩国", "republic of korea": "韩国", "germany": "德国", "deutschland": "德国",
+    "poland": "波兰", "polska": "波兰", "spain": "西班牙", "espana": "西班牙",
+    "france": "法国", "vietnam": "越南", "viet nam": "越南", "indonesia": "印度尼西亚",
+    "portugal": "葡萄牙", "china": "中国", "prc": "中国",
+    "taiwan": "中国台湾", "hong kong": "中国香港",
     "usa": "美国", "united states": "美国", "canada": "加拿大", "mexico": "墨西哥",
-    "guinea": "几内亚", "switzerland": "瑞士", "japan": "日本", "netherlands": "荷兰",
+    "guinea": "几内亚", "switzerland": "瑞士", "schweiz": "瑞士", "suisse": "瑞士",
+    "japan": "日本", "netherlands": "荷兰", "nederland": "荷兰",
     "romania": "罗马尼亚", "greece": "希腊", "united kingdom": "英国", "uk": "英国",
     "brazil": "巴西", "brasil": "巴西", "venezuela": "委内瑞拉", "palestine": "巴勒斯坦地区",
     "iran": "伊朗", "russia": "俄罗斯", "u.s. united states": "美国",
     "malaysia": "马来西亚", "singapore": "新加坡", "philippines": "菲律宾",
     "pakistan": "巴基斯坦", "bangladesh": "孟加拉", "sri lanka": "斯里兰卡",
-    "egypt": "埃及", "south africa": "南非", "morocco": "摩洛哥",
-    "nigeria": "尼日利亚", "kenya": "肯尼亚", "tunisia": "突尼斯",
-    "uganda": "乌干达",
+    "egypt": "埃及", "south africa": "南非", "morocco": "摩洛哥", "maroc": "摩洛哥",
+    "algeria": "阿尔及利亚", "algerie": "阿尔及利亚",
+    "nigeria": "尼日利亚", "kenya": "肯尼亚", "tunisia": "突尼斯", "tunisie": "突尼斯",
+    "uganda": "乌干达", "lebanon": "黎巴嫩", "liban": "黎巴嫩",
+    "uzbekistan": "乌兹别克斯坦", "kazakhstan": "哈萨克斯坦",
+    "belarus": "白俄罗斯", "беларусь": "白俄罗斯", "kosovo": "科索沃",
     "argentina": "阿根廷", "chile": "智利", "colombia": "哥伦比亚", "peru": "秘鲁",
-    "ecuador": "厄瓜多尔", "uruguay": "乌拉圭", "paraguay": "巴拉圭",
+    "ecuador": "厄瓜多尔", "uruguay": "乌拉圭", "paraguay": "巴拉圭", "panama": "巴拿马",
     "australia": "澳大利亚", "new zealand": "新西兰",
     "united arab emirates": "阿联酋", "uae": "阿联酋",
-    "saudi arabia": "沙特阿拉伯", "israel": "以色列",
-    "belgium": "比利时", "austria": "奥地利", "sweden": "瑞典",
+    "saudi arabia": "沙特阿拉伯", "israel": "以色列", "jordan": "约旦", "kuwait": "科威特",
+    "belgium": "比利时", "belgique": "比利时", "belgie": "比利时",
+    "austria": "奥地利", "osterreich": "奥地利", "sweden": "瑞典", "sverige": "瑞典",
     "denmark": "丹麦", "finland": "芬兰", "norway": "挪威", "ireland": "爱尔兰",
-    "czech republic": "捷克", "czechia": "捷克", "slovakia": "斯洛伐克",
-    "slovenia": "斯洛文尼亚", "serbia": "塞尔维亚", "croatia": "克罗地亚",
-    "hungary": "匈牙利", "bulgaria": "保加利亚", "ukraine": "乌克兰",
+    "czech republic": "捷克", "czechia": "捷克", "cesko": "捷克",
+    "slovakia": "斯洛伐克", "slovenia": "斯洛文尼亚", "serbia": "塞尔维亚",
+    "croatia": "克罗地亚", "hungary": "匈牙利", "bulgaria": "保加利亚", "ukraine": "乌克兰",
 }
 
 # 仅当号码带显式国际前缀（+ 或 "CC-" / "CC " 分隔）时才据此前推国家，避免误判
@@ -67,11 +76,25 @@ PHONE_CC = {"91": "印度", "82": "韩国", "86": "中国", "62": "印度尼西�
             "55": "巴西", "58": "委内瑞拉", "41": "瑞士", "971": "阿联酋", "972": "以色列"}
 
 
+def _fold_diacritics(text: str) -> str:
+    raw = str(text or "").replace("Đ", "D").replace("đ", "d")
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", raw)
+        if unicodedata.category(ch) != "Mn"
+    )
+
+
 def normalize_country(s) -> str | None:
     if not s:
         return None
     t = str(s).strip()
-    return COUNTRY_MAP.get(t.lower(), t) or None
+    low = t.lower()
+    if low in COUNTRY_MAP:
+        return COUNTRY_MAP[low]
+    folded = " ".join(_fold_diacritics(t).lower().split())
+    if folded in COUNTRY_MAP:
+        return COUNTRY_MAP[folded]
+    return t or None
 
 
 def infer_country_phone(phone) -> str | None:

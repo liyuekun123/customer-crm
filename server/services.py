@@ -182,6 +182,9 @@ COUNTRY_TZ: Dict[str, str] = {
     "智利": "America/Santiago", "哥伦比亚": "America/Bogota", "秘鲁": "America/Lima",
     "澳大利亚": "Australia/Sydney", "新西兰": "Pacific/Auckland",
     "南非": "Africa/Johannesburg", "埃及": "Africa/Cairo", "摩洛哥": "Africa/Casablanca",
+    "阿尔及利亚": "Africa/Algiers", "黎巴嫩": "Asia/Beirut",
+    "乌兹别克斯坦": "Asia/Tashkent", "哈萨克斯坦": "Asia/Almaty",
+    "白俄罗斯": "Europe/Minsk", "科索沃": "Europe/Belgrade", "巴拿马": "America/Panama",
     "尼日利亚": "Africa/Lagos", "肯尼亚": "Africa/Nairobi", "突尼斯": "Africa/Tunis",
     # Additional single-zone countries resolve from installed IANA zone.tab.
     "几内亚": "Africa/Conakry",
@@ -255,24 +258,43 @@ def tz_for(country: Optional[str], explicit: Optional[str] = None) -> Optional[s
     zone = COUNTRY_TZ.get(raw)
     if zone:
         return zone
-    # CRM historical/imported data contains both Chinese and English country
-    # names. Reuse the canonical import normalization rather than silently
-    # treating an English country such as Brazil/UAE as "missing timezone".
+    import unicodedata
+    folded = " ".join(
+        "".join(
+            ch for ch in unicodedata.normalize("NFKD", raw.replace("Đ", "D").replace("đ", "d"))
+            if unicodedata.category(ch) != "Mn"
+        ).split()
+    )
+    candidates = [raw]
+    if folded and folded != raw:
+        candidates.append(folded)
+    # Handle composite labels such as "瑞典/全球集团" or "波兰 / 德国"
+    if "/" in raw:
+        head = raw.split("/", 1)[0].strip()
+        if head and head not in candidates:
+            candidates.append(head)
     try:
         from importers import common as _C
-        normalized = _C.normalize_country(raw)
     except Exception:
-        normalized = None
-    zone=(COUNTRY_TZ.get(normalized or "")
-          or _iana_country_zone(raw)
-          or _iana_country_zone(normalized or ""))
-    if not zone and normalized:
-        try:
-            aliases=(k for k,v in _C.COUNTRY_MAP.items() if v==normalized)
-            zone=next((z for a in aliases if (z:=_iana_country_zone(a))),None)
-        except (NameError,AttributeError):
-            pass
-    return zone
+        _C = None
+    for cand in candidates:
+        zone = COUNTRY_TZ.get(cand)
+        if zone:
+            return zone
+        normalized = _C.normalize_country(cand) if _C is not None else None
+        zone = (
+            COUNTRY_TZ.get(normalized or "")
+            or _iana_country_zone(cand)
+            or _iana_country_zone(normalized or "")
+        )
+        if zone:
+            return zone
+        if normalized and _C is not None:
+            aliases = (k for k, v in _C.COUNTRY_MAP.items() if v == normalized)
+            zone = next((z for a in aliases if (z := _iana_country_zone(a))), None)
+            if zone:
+                return zone
+    return None
 
 
 def is_workday(d: datetime.date, country: Optional[str] = None) -> bool:
