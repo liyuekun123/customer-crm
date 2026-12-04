@@ -497,7 +497,7 @@ def run_discover_ai(
                 norm_name[:160],
                 resolved_country or None,
                 resolved_country or None,
-                "validated" if resolved_country else "unknown",
+                "likely" if resolved_country else "unknown",
                 "Hunter Discover AI 国家筛选匹配" if resolved_country else "未指定国家",
                 json.dumps([f"hunter_discover_ai:{resolved_country or 'global'}"], ensure_ascii=False),
                 website,
