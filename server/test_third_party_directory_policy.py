@@ -152,6 +152,110 @@ class ThirdPartyDirectoryPolicyTests(unittest.TestCase):
         self.assertEqual(out["created"][0]["email"], "info@hu-innovation.com")
         conn.close()
 
+    def test_media_dictionaries_chemical_dirs_and_placeholder_names_blocked(self):
+        for bad in (
+            "economictimes.indiatimes.com",
+            "timesinternet.in",
+            "dictionary.cambridge.org",
+            "tracxn.com",
+            "chemicalregister.com",
+            "cnchemshop.com",
+            "traderknows.com",
+            "sourcezon.com",
+            "khoysb.newpages.com.my",
+            "backoffice.s-group.io",
+        ):
+            self.assertTrue(DIR_POLICY.is_directory_or_platform_host(bad), bad)
+
+        for placeholder in ("[No company written]", "N/A", "Unknown", "33.0", ""):
+            self.assertTrue(DIR_POLICY.is_placeholder_company_name(placeholder), placeholder)
+        for real_name in ("BAJAJ SUPERPACK", "COL HUELLAS S. A.", "3R Polymers", "UL Japan, Inc"):
+            self.assertFalse(DIR_POLICY.is_placeholder_company_name(real_name), real_name)
+
+        res = RESOLVER.resolve_official_site(
+            {"company_name": "[No company written]", "source_url": "", "profile_url": ""},
+            country="India",
+            search_fn=lambda q, limit=5: (_ for _ in ()).throw(AssertionError("should not search")),
+        )
+        self.assertEqual(res["status"], "invalid_identity")
+
+    def test_unrelated_org_association_domain_rejected_for_commercial_company(self):
+        search_fn = lambda q, limit=5: [
+            {
+                "url": "https://acicam.org/",
+                "title": "ACICAM - COL HUELLAS S. A.",
+                "description": "COL HUELLAS S. A. afiliados",
+                "provider": "test",
+            }
+        ]
+        research_fn = lambda url, products: {
+            "pages": [{"url": url, "text": "Asociación Colombiana de Industriales del Calzado. Directorio de afiliados: COL HUELLAS S. A."}],
+            "combined_text": "Asociación Colombiana de Industriales del Calzado. Directorio de afiliados: COL HUELLAS S. A.",
+            "emails": ["acicam@acicam.org"],
+        }
+        res = RESOLVER.resolve_official_site(
+            {"company_name": "COL HUELLAS S. A.", "source_url": "", "profile_url": ""},
+            country="Colombia",
+            search_fn=search_fn,
+            research_fn=research_fn,
+        )
+        self.assertNotEqual(res.get("status"), "verified", res)
+
+    def test_noncommercial_and_malformed_emails_blocked_without_false_positives(self):
+        for bad in (
+            "notificacionesjudiciales@esenttia.co",
+            "investors@kakaprofile.com",
+            "etawards@timesinternet.in",
+            "awards@example.co",
+            "legal@example.co",
+            ".jyheo@waps.com",
+            "a..b@waps.com",
+            "ir@company.co",
+            "ir.team@company.co",
+            "hr@company.co",
+            "press@company.co",
+        ):
+            self.assertTrue(DIR_POLICY.is_noncommercial_or_malformed_email(bad), bad)
+
+        for good in (
+            "iris@lanjingchemical.com",
+            "alex@lanjingchemical.com",
+            "hrithik@bajajsuperpack.com",
+            "mediaplast@mediaplast.co",
+            "info@esenttia.co",
+            "purchasing@kakaprofile.com",
+            "jyheo@waps.com",
+        ):
+            self.assertFalse(DIR_POLICY.is_noncommercial_or_malformed_email(good), good)
+
+    def test_intake_trial_candidate_blocks_cross_domain_footer_and_noncommercial_emails(self):
+        from pathlib import Path
+        import lanjing_intake_trial_service as TRIAL
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript((Path(__file__).with_name("schema.sql")).read_text(encoding="utf-8"))
+        conn.execute(
+            "INSERT INTO customers(id, name, domain, country, status, source_primary) VALUES ('CUS-B1', 'BAJAJ SUPERPACK', 'bajajsuperpack.com', '印度', '待背调', 'Customer Intake')"
+        )
+        conn.execute(
+            """INSERT INTO contacts(id, customer_id, email, email_type, source, verify_result, email_mx, verified_at, is_do_not_send)
+               VALUES ('CON-BAD1', 'CUS-B1', 'etawards@timesinternet.in', 'general', 'Agent官网研究:https://bajajsuperpack.com/awards', '通过', 1, '2026-12-04 10:00:00', 0),
+                      ('CON-BAD2', 'CUS-B1', 'notificacionesjudiciales@bajajsuperpack.com', 'general', 'Agent官网研究:https://bajajsuperpack.com/', '通过', 1, '2026-12-04 10:00:00', 0),
+                      ('CON-BAD3', 'CUS-B1', 'investors@bajajsuperpack.com', 'general', 'Agent官网研究:https://bajajsuperpack.com/', '通过', 1, '2026-12-04 10:00:00', 0),
+                      ('CON-BAD4', 'CUS-B1', '.jyheo@bajajsuperpack.com', 'named', 'Agent官网研究:https://bajajsuperpack.com/', '通过', 1, '2026-12-04 10:00:00', 0)"""
+        )
+        customer = dict(conn.execute("SELECT * FROM customers WHERE id='CUS-B1'").fetchone())
+        self.assertIsNone(TRIAL._candidate(conn, customer))
+        # Adding a genuine same-company email should be selected
+        conn.execute(
+            """INSERT INTO contacts(id, customer_id, email, email_type, source, verify_result, email_mx, verified_at, is_do_not_send)
+               VALUES ('CON-OK', 'CUS-B1', 'purchase@bajajsuperpack.com', 'general', 'Agent官网研究:https://bajajsuperpack.com/contact', '通过', 1, '2026-12-04 10:00:00', 0)"""
+        )
+        chosen = TRIAL._candidate(conn, customer)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen["id"], "CON-OK")
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

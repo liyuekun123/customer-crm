@@ -705,6 +705,18 @@ def approval_errors(conn, row, *, confirmed_country_exception=False,
             if (not is_verified_reply and not sent_parent
                     and customer and DIR_POLICY.is_directory_or_platform_host(customer.get("domain"))):
                 errors.append(f"客户记录的官网域名属于第三方名录/平台站，需先核实真实官网：{customer.get('domain')}")
+            if (not is_verified_reply and not sent_parent
+                    and address not in manually_selected
+                    and DIR_POLICY.is_noncommercial_or_malformed_email(address)):
+                errors.append(f"收件人属于非商用职能或格式畸形邮箱，禁止开发发信：{address}")
+            if (not is_verified_reply and not sent_parent
+                    and address not in manually_selected
+                    and contact and str(contact.get("source") or "").startswith("Agent官网研究:")
+                    and str(contact.get("role_class") or "") != "采购"
+                    and customer and not DIR_POLICY.email_domain_related_to_company(
+                        address, customer.get("domain"), customer.get("name"),
+                        allow_free_webmail=False)):
+                errors.append(f"官网抓取邮箱域名与客户官网/公司名无关联（疑似页脚第三方邮箱），禁止发信：{address}")
             is_proven_outbound_followup = bool(
                 sent_parent and contact and
                 address == str(sent_parent.get("to_addr") or "").strip().casefold()

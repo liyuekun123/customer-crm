@@ -1265,6 +1265,12 @@ def _candidate(conn,customer,*,repository=None):
         import lanjing_contact_priority as PRIORITY
         if not PRIORITY.cold_referral_eligible(c):
             continue  # sales/export/Product Sales Inquiries are NOT buyer referrals
+        import third_party_directory_policy as DIR_POLICY
+        if DIR_POLICY.is_directory_or_placeholder_email(
+                c.get("email"), company_domain=company_domain):
+            continue
+        if DIR_POLICY.is_noncommercial_or_malformed_email(c.get("email")):
+            continue
         source=str(c.get("source") or "")
         official=source.startswith(CONTACT.SOURCE_PREFIX+":")
         official_url=(source[len(CONTACT.SOURCE_PREFIX)+1:] if official else "")
@@ -1273,8 +1279,18 @@ def _candidate(conn,customer,*,repository=None):
             official_url,re.I))
         if employment_page:
             continue  # do not relabel an HR/recruiting site email as personal
-        official=(official and
-                  PROGRESS._same_official(official_url,customer.get("domain")))
+        explicit_procurement_route=(_contact_commercial_route_rank(c)==0)
+        official=(
+            official
+            and not DIR_POLICY.is_directory_or_platform_host(customer.get("domain"))
+            and PROGRESS._same_official(official_url,customer.get("domain"))
+            and (
+                explicit_procurement_route
+                or DIR_POLICY.email_domain_related_to_company(
+                    c.get("email"), customer.get("domain"), customer.get("name"),
+                    allow_free_webmail=False)
+            )
+        )
         same_company=(str(c.get("email") or "").strip().lower()
                       .rsplit("@",1)[-1]==company_domain)
         card_claim=_card_contact(conn,customer,c,repository=evidence)
@@ -1388,9 +1404,24 @@ def _hard_errors(conn,c,contact,history,*,ignore_active_email_id=None,repository
             blockers.append("official_email_mx_not_verified")
     domain=PROGRESS._host(c.get("domain"))
     card_first=bool(contact and _card_contact(conn,c,contact,**card_options))
+    import third_party_directory_policy as DIR_POLICY
     if (not domain or domain.endswith((".local",".invalid",".example",".test"))
             ) and not card_first:
         blockers.append("company_domain_invalid")
+    if domain and not card_first and DIR_POLICY.is_directory_or_platform_host(domain):
+        blockers.append("company_domain_third_party_directory_or_media")
+    if contact:
+        if DIR_POLICY.is_directory_or_placeholder_email(contact.get("email"), company_domain=domain):
+            blockers.append("recipient_third_party_directory_or_placeholder")
+        if DIR_POLICY.is_noncommercial_or_malformed_email(contact.get("email")):
+            blockers.append("recipient_noncommercial_or_malformed")
+        if (str(contact.get("source") or "").startswith(CONTACT.SOURCE_PREFIX+":")
+                and not card_first
+                and _contact_commercial_route_rank(contact)!=0
+                and not DIR_POLICY.email_domain_related_to_company(
+                    contact.get("email"), c.get("domain"), c.get("name"),
+                    allow_free_webmail=False)):
+            blockers.append("official_scraped_email_domain_unrelated")
     rows=repository.trial_duplicate(c) if repository else conn.execute(
         """SELECT id FROM customers WHERE id<>? AND COALESCE(merged_into,'')=''
            AND (lower(trim(coalesce(domain,'')))=lower(trim(?))

@@ -548,6 +548,10 @@ def persist_candidates(conn, customer: dict, research: dict, *, allowed_domains:
                 skipped.append({"reason":"directory_or_placeholder_email",
                                 "source_url":source_url,"email":email})
                 continue
+            if DIR_POLICY.is_noncommercial_or_malformed_email(email):
+                skipped.append({"reason":"noncommercial_or_malformed_email",
+                                "source_url":source_url,"email":email})
+                continue
             if not any(
                 DIR_POLICY.email_domain_related_to_company(email, dom, customer.get("name"))
                 for dom in candidate_domains

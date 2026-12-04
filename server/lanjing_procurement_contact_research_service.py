@@ -881,14 +881,20 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
         # Explicit previously identified source URLs outrank guessed page
         # slugs. One original association lead is more useful than four
         # 404s when the research request is budget- and time-bounded.
+        import third_party_directory_policy as DIR_POLICY
         source_urls=list(dict.fromkeys(official_home+known+cdp_retry_urls+official_fallbacks))[:8+len(cdp_retry_urls)]
         checked=0;matches=0;failures=0
         for url in source_urls:
             if checked>=5+len(cdp_retry_urls):break
             if not _safe_url(url) or url in seen:continue
+            if DIR_POLICY.is_directory_or_platform_host(url):
+                continue
             seen.add(url);checked+=1
             try:
                 body=fetcher(url)
+                if DIR_POLICY.is_directory_page_content(
+                        url, "", body, company_name=customer.get("name")):
+                    continue
                 if (RESEARCH_CONTEXT.domain_match(url,domain) and
                     (_company_mentioned(body,customer.get("name") or "") or
                      any(_company_mentioned(body,alias) for alias in customer.get("research_aliases") or []))):

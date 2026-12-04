@@ -60,9 +60,20 @@ DIRECTORY_PLATFORM_DOMAINS: frozenset[str] = frozenset({
     "chemicalbook.com", "lookchem.com", "chemnet.com", "guidechem.com",
     "molbase.com", "echemi.com", "chemknock.com", "chemdmart.com",
     "specialchem.com", "ulprospector.com", "knowde.com", "matweb.com",
-    # Social, search, encyclopedias
+    "chemicalregister.com", "cnchemshop.com", "traderknows.com",
+    "sourcezon.com", "tracxn.com", "newpages.com.my", "s-group.io",
+    # News, financial media & publishing portals
+    "indiatimes.com", "timesinternet.in", "timesofindia.com",
+    "moneycontrol.com", "livemint.com", "business-standard.com",
+    "financialexpress.com", "hindustantimes.com", "thehindu.com",
+    "ndtv.com", "businesstoday.in", "reuters.com", "forbes.com",
+    "bbc.com", "bbc.co.uk", "cnn.com", "theguardian.com",
+    "nytimes.com", "wsj.com", "ft.com", "economist.com", "cnbc.com",
+    # Social, search, encyclopedias & dictionaries
     "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com",
     "youtube.com", "tiktok.com", "wikipedia.org", "britannica.com",
+    "cambridge.org", "merriam-webster.com", "oxfordlearnersdictionaries.com",
+    "dictionary.com", "wiktionary.org", "collinsdictionary.com",
     "google.com", "bing.com", "yahoo.com", "baidu.com",
 })
 
@@ -72,6 +83,8 @@ DIRECTORY_HOST_MARKERS: tuple[str, ...] = (
     "business-directory", "b2b-directory", "company-directory",
     "supplier-directory", "businesslist",
     "europages", "kompass", "hotfrog", "cylex", "tuugo", "infobel",
+    "economictimes", "timesinternet", "chemicalregister",
+    "cnchemshop", "traderknows", "sourcezon", "newpages.com", "dictionary.",
 )
 
 PLACEHOLDER_OR_PLATFORM_EMAIL_DOMAINS: frozenset[str] = frozenset({
@@ -97,7 +110,9 @@ _DIRECTORY_PATH_RE = re.compile(
     r"/(?:node/\d+|company(?:/|$)|companies(?:/|$)|business(?:/|$)|businesses(?:/|$)|"
     r"firm(?:/|$)|firms(?:/|$)|supplier(?:/|$)|suppliers(?:/|$)|profile(?:/|$)|"
     r"profiles(?:/|$)|listing(?:/|$)|listings(?:/|$)|directory(?:/|$)|"
-    r"yp(?:/|$)|biz(?:/|$)|organization(?:/|$)|entity(?:/|$))",
+    r"yp(?:/|$)|biz(?:/|$)|organization(?:/|$)|entity(?:/|$)|"
+    r"awards(?:/|$)|stocks?(?:/|$)|markets?(?:/|$)|dictionary(?:/|$)|"
+    r"horoscope(?:/|$)|news(?:/|$)|articles?(?:/|$))",
     re.I,
 )
 
@@ -114,6 +129,45 @@ _DIRECTORY_CONTENT_SIGNALS: tuple[re.Pattern, ...] = (
     re.compile(r"\bbizdirlib\b", re.I),
     re.compile(r"名录集|企业名录|黄页查询"),
     re.compile(r"\b(?:yellow\s*pages|b2b\s+marketplace|supplier\s+directory)\b", re.I),
+)
+
+_MEDIA_NEWS_CONTENT_SIGNALS: tuple[re.Pattern, ...] = (
+    re.compile(r"\bbreaking\s+news\b", re.I),
+    re.compile(r"\blatest\s+(?:business\s+)?news\b", re.I),
+    re.compile(r"\bstock\s+market\s+(?:live|today|news)\b", re.I),
+    re.compile(r"\b(?:daily\s+)?horoscope\b", re.I),
+    re.compile(r"\bproduct\s+of\s+the\s+year\s+awards\b", re.I),
+    re.compile(r"\b(?:e-?paper|epaper|subscribe\s+to\s+(?:et|news|prime))\b", re.I),
+)
+
+_ASSOCIATION_CONTENT_SIGNALS: tuple[re.Pattern, ...] = (
+    re.compile(r"\basociaci[oó]n\s+(?:colombiana|nacional|de\s+industriales|empresarial)\b", re.I),
+    re.compile(r"\b(?:trade|industry|manufacturers'?)\s+association\b", re.I),
+    re.compile(r"\bchamber\s+of\s+commerce\b", re.I),
+    re.compile(r"\b(?:member\s+directory|directorio\s+de\s+afiliados|nuestros\s+afiliados)\b", re.I),
+)
+
+_COMPANY_IS_ASSOCIATION_RE = re.compile(
+    r"\b(?:association|asociaci[oó]n|chamber|federation|institute|instituto|"
+    r"council|guild|society|foundation|consortium|alliance)\b|协会|商会|联合会|研究院",
+    re.I,
+)
+
+_PLACEHOLDER_COMPANY_RE = re.compile(
+    r"^(?:\[.*\]|no\s+company(?:\s+written)?|unknown|n/?a|none|null|tbd|unnamed|"
+    r"未填写|无公司名|未知|待补充|[\d.,\s\-_/]+)$",
+    re.I,
+)
+
+_NONCOMMERCIAL_EMAIL_LOCAL_RE = re.compile(
+    r"^(?:notificaciones[-_.]?judiciales|judiciales|juridico|grievance(?:cell)?|"
+    r"complaints?|ombudsman|ethics|whistleblow(?:er|ing)?|privacy|dpo|gdpr|"
+    r"legal|compliance|abuse|postmaster|webmaster|hostmaster|"
+    r"noreply|no-reply|donotreply|do-not-reply|mailer-daemon|unsubscribe|"
+    r"investors?|investorrelations|ir|etawards|awards?|press|media|"
+    r"editorial|editor|newsroom|recruit(?:ment|ing)?|careers?|jobs?|hr|humanresources)"
+    r"(?:[._-].*)?$",
+    re.I,
 )
 
 _GENERIC_NAME_TOKENS: frozenset[str] = frozenset({
@@ -209,13 +263,48 @@ def is_directory_url_path(url: str | None) -> bool:
     return bool(_DIRECTORY_PATH_RE.search(path))
 
 
+def is_placeholder_company_name(name: str | None) -> bool:
+    raw = " ".join(str(name or "").split()).strip()
+    if not raw or len(raw) < 2:
+        return True
+    return bool(_PLACEHOLDER_COMPANY_RE.fullmatch(raw))
+
+
+def is_noncommercial_or_malformed_email(email: str | None) -> bool:
+    addr = str(email or "").strip().lower()
+    if not addr or "@" not in addr:
+        return True
+    local, _, domain = addr.partition("@")
+    if not local or not domain or "." not in domain:
+        return True
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return True
+    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return True
+    return bool(_NONCOMMERCIAL_EMAIL_LOCAL_RE.match(local))
+
+
+def is_org_domain_for_commercial_company(host: str | None, company_name: str | None = None) -> bool:
+    """Reject .org/.gov/.edu as official site for an ordinary commercial company
+    unless the domain brand itself matches or the company name is an organization."""
+    norm = extract_host(host)
+    if not norm:
+        return False
+    if not norm.endswith((".org", ".gov", ".edu")) and ".org." not in norm and ".gov." not in norm and ".edu." not in norm:
+        return False
+    if company_name and _COMPANY_IS_ASSOCIATION_RE.search(str(company_name)):
+        return False
+    return True
+
+
 def is_directory_page_content(
     url: str | None,
     title: str | None = "",
     text: str | None = "",
     emails: list[str] | None = None,
+    company_name: str | None = None,
 ) -> str | None:
-    """Detect whether a fetched candidate page is a third-party directory/yellow-page."""
+    """Detect whether a fetched candidate page is a third-party directory, media portal, or trade association."""
     host = extract_host(url)
     if is_directory_or_platform_host(host):
         return "known_directory_or_platform_host"
@@ -230,6 +319,13 @@ def is_directory_page_content(
         return "directory_page_content_signals"
     if len(hits) == 1 and is_directory_url_path(url):
         return "directory_path_and_content_signal"
+    media_hits = [pat.pattern for pat in _MEDIA_NEWS_CONTENT_SIGNALS if pat.search(sample)]
+    if len(media_hits) >= 2:
+        return "media_or_news_portal_signals"
+    if company_name and not _COMPANY_IS_ASSOCIATION_RE.search(str(company_name)):
+        assoc_hits = [pat.pattern for pat in _ASSOCIATION_CONTENT_SIGNALS if pat.search(sample)]
+        if len(assoc_hits) >= 2 or (len(assoc_hits) == 1 and is_org_domain_for_commercial_company(host, company_name)):
+            return "third_party_trade_association_signals"
     return None
 
 

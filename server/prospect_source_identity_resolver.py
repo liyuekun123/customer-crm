@@ -357,7 +357,7 @@ def _candidate_url_ok(url: str, source_url: str, title: str) -> bool:
     if not host or PDS.company_identity_quality(title or host, host).get("platform_signal"):
         return False
     path = (urlparse(url).path or "").lower()
-    if re.search(r"/(?:news|article|blog|press|directory|listing|search|node/\d+)(?:/|$)", path):
+    if re.search(r"/(?:news|article|articles|blog|press|directory|listing|search|awards|stocks?|markets?|dictionary|horoscope|node/\d+)(?:/|$)", path):
         return False
     return True
 
@@ -756,7 +756,7 @@ def resolve_official_site(
         "candidate_checks": [],
         "rejected": [],
     }
-    if not company_name:
+    if not company_name or DIR_POLICY.is_placeholder_company_name(company_name):
         return {"status": "invalid_identity", "identity": identity, "diagnostics": diagnostics}
 
     # Persisted country-mismatch domains must not be rediscovered by the
@@ -1128,7 +1128,8 @@ def resolve_official_site(
         combined = str(site.get("combined_text") or "").strip() or " ".join(
             str(x.get("text") or "") for x in pages if isinstance(x,dict))
         dir_reason = DIR_POLICY.is_directory_page_content(
-            deep_url or root, row.get("title"), combined, emails=site.get("emails")
+            deep_url or root, row.get("title"), combined, emails=site.get("emails"),
+            company_name=company_name,
         )
         if dir_reason:
             diagnostics["candidate_checks"].append({
@@ -1136,6 +1137,17 @@ def resolve_official_site(
                 "reason": dir_reason, "website_pages_checked": len(pages),
             })
             diagnostics["rejected"].append({"url": root, "reason": dir_reason})
+            continue
+        if (not signals.get("domain_match")
+                and DIR_POLICY.is_org_domain_for_commercial_company(host, company_name)):
+            diagnostics["candidate_checks"].append({
+                "url": root, "decision": "noncommercial_org_domain_rejected",
+                "reason": "unrelated_org_domain_for_commercial_company",
+                "website_pages_checked": len(pages),
+            })
+            diagnostics["rejected"].append({
+                "url": root, "reason": "unrelated_org_domain_for_commercial_company",
+            })
             continue
         homepage_match, homepage_ratio = _homepage_name_evidence(company_name, combined)
         country_conflict=official_country_identity_conflict(country,root,combined)
