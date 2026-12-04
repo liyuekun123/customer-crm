@@ -15093,60 +15093,156 @@ async function resumeDiscoveryIfNeeded() {
   } catch (_) {}
 }
 let hunterQuotaState = null;
+function getSelectedHunterMultiCountries() {
+  const box = $("#hunterMultiCountryBox");
+  if (!box) return [];
+  return Array.from(box.querySelectorAll("input[name='hunterMultiCountry']:checked"))
+    .map((el) => String(el.value || "").trim())
+    .filter(Boolean);
+}
+function updateHunterMultiCountryBtnLabel() {
+  const btn = $("#btnToggleHunterMultiCountry");
+  if (!btn) return;
+  const picked = getSelectedHunterMultiCountries();
+  btn.textContent = picked.length ? `已多选 ${picked.length} 国` : "多国勾选";
+}
 function renderHunterQuota(data) {
   hunterQuotaState = data || null;
   const badge = $("#hunterPlanBadge");
   const bar = $("#hunterQuotaBar");
   const presetRow = $("#hunterPresetRow");
+  const cSel = $("#hunterDiscoverCountry");
+  const indSel = $("#hunterDiscoverIndustry");
+  const multiBox = $("#hunterMultiCountryBox");
   const btn = $("#btnRunHunterDiscover");
-  if (!badge || !bar) return;
-  if (!data || !data.configured) {
-    badge.textContent = "未配置 Hunter API Key";
-    bar.innerHTML = `<span class="faint">请先在服务端配置 CRM_HUNTER_API_KEY（0600 密钥文件）后刷新额度。</span>`;
-    if (btn) btn.disabled = true;
-    return;
+
+  // 额度：能获取到官方实时额度才展示，获取不到则直接隐藏，不显示报错或占位
+  const canShowQuota = Boolean(data && data.configured && data.quota_available);
+  if (badge) {
+    if (canShowQuota) {
+      const reset = data.reset_date ? ` · 重置日 ${data.reset_date}` : "";
+      badge.textContent = `套餐：${data.plan_name || "Free"}${reset}`;
+      badge.style.display = "";
+    } else {
+      badge.textContent = "";
+      badge.style.display = "none";
+    }
   }
-  const reset = data.reset_date ? ` · 重置日 ${esc(data.reset_date)}` : "";
-  badge.textContent = `套餐：${data.plan_name || "Free"}${reset}${data.account_error ? " · 账户读取异常(" + data.account_error + ")" : ""}`;
-  const ai = data.discover_ai || {};
-  const cr = data.credits || {};
-  const ef = data.email_finder_searches || {};
-  const aiRemain = Number(ai.remaining ?? 0);
-  const aiColor = aiRemain <= 3 ? "color:#c9382b;font-weight:600" : "color:#137333;font-weight:600";
-  const crRemain = Number(cr.remaining ?? 0);
-  const crColor = crRemain <= 5 ? "color:#c9382b;font-weight:600" : "color:#137333;font-weight:600";
-  bar.innerHTML = `
-    <span class="pill" style="background:#f3f7ff;border:1px solid #d2e3fc">
-      <b>Discover AI 潜客搜索</b>：剩余 <span style="${aiColor}">${esc(ai.remaining ?? 0)}</span> / ${esc(ai.available ?? 30)} 次（本月已用 ${esc(ai.used ?? 0)} 次）
-    </span>
-    <span class="pill" style="background:#f3faf5;border:1px solid #ccebd7">
-      <b>邮箱查寻 Credits</b>：剩余 <span style="${crColor}">${esc(cr.remaining ?? 0)}</span> / ${esc(cr.available ?? 0)}（已用 ${esc(cr.used ?? 0)} · 今日CRM自动补邮 ${esc(ef.crm_daily_used ?? 0)}/${esc(ef.crm_daily_cap ?? 15)}）
-    </span>
-  `;
-  if (btn) btn.disabled = aiRemain <= 0;
-  if (presetRow && Array.isArray(data.presets) && data.presets.length) {
-    presetRow.innerHTML = `<span class="faint">重点市场快捷模板：</span>` + data.presets.map((p, idx) =>
+  if (bar) {
+    if (canShowQuota) {
+      const ai = data.discover_ai || {};
+      const cr = data.credits || {};
+      const ef = data.email_finder_searches || {};
+      const aiRemain = Number(ai.remaining ?? 0);
+      const aiColor = aiRemain <= 3 ? "color:#c9382b;font-weight:600" : "color:#137333;font-weight:600";
+      const crRemain = Number(cr.remaining ?? 0);
+      const crColor = crRemain <= 5 ? "color:#c9382b;font-weight:600" : "color:#137333;font-weight:600";
+      bar.innerHTML = `
+        <span class="pill" style="background:#f3f7ff;border:1px solid #d2e3fc">
+          <b>Discover AI 潜客搜索</b>：剩余 <span style="${aiColor}">${esc(ai.remaining ?? 0)}</span> / ${esc(ai.available ?? 30)} 次（CRM 本月已用 ${esc(ai.used ?? 0)} 次）
+        </span>
+        <span class="pill" style="background:#f3faf5;border:1px solid #ccebd7">
+          <b>邮箱查寻 Credits</b>：剩余 <span style="${crColor}">${esc(cr.remaining ?? 0)}</span> / ${esc(cr.available ?? 0)}（已用 ${esc(cr.used ?? 0)} · 今日CRM自动补邮 ${esc(ef.crm_daily_used ?? 0)}/${esc(ef.crm_daily_cap ?? 15)}）
+        </span>
+      `;
+      bar.style.display = "";
+      if (btn) btn.disabled = aiRemain <= 0;
+    } else {
+      bar.innerHTML = "";
+      bar.style.display = "none";
+      if (btn) btn.disabled = Boolean(data && data.configured === false);
+    }
+  }
+
+  // 动态同步 CRM 启用的国家列表 + 多国区域组合
+  if (cSel && data && (Array.isArray(data.region_groups) || Array.isArray(data.countries))) {
+    const prevVal = cSel.value;
+    const regions = Array.isArray(data.region_groups) ? data.region_groups : [];
+    const countries = Array.isArray(data.countries) ? data.countries : [];
+    const highCountries = countries.filter((c) => c.priority === "high");
+    const otherCountries = countries.filter((c) => c.priority !== "high");
+    let html = "";
+    if (regions.length) {
+      html += `<optgroup label="多国 / 区域组合">` + regions.map((rg) =>
+        `<option value="${esc(rg.id)}">${esc(rg.label)}</option>`
+      ).join("") + `</optgroup>`;
+    }
+    if (highCountries.length) {
+      html += `<optgroup label="重点开发国家（${highCountries.length}国）">` + highCountries.map((c) =>
+        `<option value="${esc(c.country)}">${esc(c.label)}</option>`
+      ).join("") + `</optgroup>`;
+    }
+    if (otherCountries.length) {
+      html += `<optgroup label="其他已启用国家（${otherCountries.length}国）">` + otherCountries.map((c) =>
+        `<option value="${esc(c.country)}">${esc(c.label)}</option>`
+      ).join("") + `</optgroup>`;
+    }
+    if (html) {
+      cSel.innerHTML = html;
+      if (prevVal && Array.from(cSel.options).some((o) => o.value === prevVal)) {
+        cSel.value = prevVal;
+      }
+    }
+  }
+
+  // 多国自由勾选区（同步自 CRM 全部已启用国家）
+  if (multiBox && data && Array.isArray(data.countries) && data.countries.length && !multiBox.dataset.rendered) {
+    multiBox.dataset.rendered = "1";
+    const chips = data.countries.map((c) =>
+      `<label style="display:inline-flex;align-items:center;gap:4px;margin:2px 8px 2px 0;cursor:pointer">
+        <input type="checkbox" name="hunterMultiCountry" value="${esc(c.country)}" />
+        <span>${esc(c.label)}</span>
+      </label>`
+    ).join("");
+    multiBox.innerHTML = `
+      <div class="row-flex" style="justify-content:space-between;align-items:center;margin-bottom:6px">
+        <span class="faint">自由勾选多个国家一次挖掘（勾选后优先生效；共 ${data.countries.length} 个 CRM 已启用国家，俄/伊及低优南亚已排除）：</span>
+        <button type="button" class="mini ghost" id="btnClearHunterMultiCountry">清空勾选</button>
+      </div>
+      <div>${chips}</div>
+    `;
+    multiBox.querySelectorAll("input[name='hunterMultiCountry']").forEach((el) => {
+      el.addEventListener("change", updateHunterMultiCountryBtnLabel);
+    });
+    multiBox.querySelector("#btnClearHunterMultiCountry")?.addEventListener("click", () => {
+      multiBox.querySelectorAll("input[name='hunterMultiCountry']:checked").forEach((el) => { el.checked = false; });
+      updateHunterMultiCountryBtnLabel();
+    });
+  }
+
+  // 动态同步行业下拉
+  if (indSel && data && Array.isArray(data.industries) && data.industries.length && !indSel.dataset.rendered) {
+    indSel.dataset.rendered = "1";
+    const prevInd = indSel.value;
+    indSel.innerHTML = data.industries.map((ind) =>
+      `<option value="${esc(ind.id)}">${esc(ind.label)}</option>`
+    ).join("");
+    if (prevInd && Array.from(indSel.options).some((o) => o.value === prevInd)) indSel.value = prevInd;
+  }
+
+  // 快捷模板按钮
+  if (presetRow && data && Array.isArray(data.presets) && data.presets.length) {
+    presetRow.style.display = "";
+    presetRow.innerHTML = `<span class="faint">一键快捷模板：</span>` + data.presets.map((p, idx) =>
       `<button type="button" class="mini ghost" data-hunter-preset="${idx}">${esc(p.label)}</button>`
     ).join("");
     presetRow.querySelectorAll("[data-hunter-preset]").forEach((b) => {
       b.addEventListener("click", () => {
         const p = data.presets[Number(b.dataset.hunterPreset)];
         if (!p) return;
-        const cSel = $("#hunterDiscoverCountry");
+        // 清空多国手选，切换至模板对应国家/区域与行业
+        $("#hunterMultiCountryBox")?.querySelectorAll("input[name='hunterMultiCountry']:checked").forEach((el) => { el.checked = false; });
+        updateHunterMultiCountryBtnLabel();
+        if (cSel && p.country) cSel.value = p.country;
+        if (indSel && p.industry) indSel.value = p.industry;
         const qInp = $("#hunterDiscoverQuery");
-        if (cSel) cSel.value = p.country || "";
         if (qInp) qInp.value = p.query || "";
       });
     });
-    const qInp = $("#hunterDiscoverQuery");
-    if (qInp && !qInp.value.trim()) {
-      qInp.value = data.presets[0].query || "";
-      const cSel = $("#hunterDiscoverCountry");
-      if (cSel && data.presets[0].country) cSel.value = data.presets[0].country;
-    }
   }
+
   const resultEl = $("#hunterDiscoverResult");
-  if (resultEl && !resultEl.dataset.hasFreshRun && Array.isArray(data.recent_runs) && data.recent_runs.length) {
+  if (resultEl && !resultEl.dataset.hasFreshRun && data && Array.isArray(data.recent_runs) && data.recent_runs.length) {
     resultEl.innerHTML = `<div class="faint" style="font-size:12px">最近 Hunter AI 挖掘记录：` +
       data.recent_runs.slice(0, 4).map((r) =>
         `<span style="margin-right:10px">${esc(r.id)} ${esc(r.country || "多国")}（返回${esc(r.found_companies)}/新增<b>${esc(r.new_candidates)}</b>）</span>`
@@ -15158,22 +15254,32 @@ async function loadHunterQuota(forceRefresh = false) {
     const data = await api("/api/discovery/hunter/quota" + (forceRefresh ? "?refresh=1" : ""));
     renderHunterQuota(data);
   } catch (e) {
+    // 获取不到额度则静默隐藏额度栏，不展示报错占位
+    const badge = $("#hunterPlanBadge");
     const bar = $("#hunterQuotaBar");
-    if (bar) bar.innerHTML = `<span class="faint">读取 Hunter 额度失败：${esc(e.message || e)}</span>`;
+    if (badge) { badge.textContent = ""; badge.style.display = "none"; }
+    if (bar) { bar.innerHTML = ""; bar.style.display = "none"; }
   }
 }
 async function runHunterDiscoverAi() {
   const query = ($("#hunterDiscoverQuery")?.value || "").trim();
-  const country = ($("#hunterDiscoverCountry")?.value || "").trim();
+  const multiCountries = getSelectedHunterMultiCountries();
+  const country = multiCountries.length ? "" : ($("#hunterDiscoverCountry")?.value || "").trim();
+  const industry = ($("#hunterDiscoverIndustry")?.value || "").trim();
   const limit = Number($("#hunterDiscoverLimit")?.value || 25);
-  if (query.length < 5) { toast("请输入更具体的目标客户描述（至少 5 个字符）", "bad"); return; }
   const btn = $("#btnRunHunterDiscover");
   const status = $("#hunterDiscoverStatus");
   const resultEl = $("#hunterDiscoverResult");
   if (btn) { btn.disabled = true; btn.textContent = "Hunter AI 挖掘中…"; }
   if (status) status.textContent = "正在调用 Hunter Discover AI 并去重入库…";
   try {
-    const r = await post("/api/discovery/hunter/discover", { query, country: country || null, limit });
+    const r = await post("/api/discovery/hunter/discover", {
+      query,
+      country: country || null,
+      countries: multiCountries.length ? multiCountries : null,
+      industry: industry || null,
+      limit,
+    });
     if (r.quota) renderHunterQuota(r.quota);
     if (status) {
       status.textContent = `完成 ${r.run_id}：返回 ${r.found_companies} 家，新增潜客 ${r.new_candidates} 家（已有客户跳过 ${r.skipped_existing_customer}，已有潜客跳过 ${r.skipped_existing_candidate}）`;
@@ -15189,9 +15295,10 @@ async function runHunterDiscoverAi() {
       }).join("");
       resultEl.innerHTML = rows
         ? `<div style="margin-top:6px;padding:8px 10px;background:#fafcff;border:1px solid #dde8fb;border-radius:6px">
-            <div style="font-size:12px;margin-bottom:4px"><b>本次新增潜客（前 ${Math.min(12, (r.items || []).length)} 家，已进入潜客池待深研）</b></div>${rows}
+            <div style="font-size:12px;margin-bottom:4px"><b>本次新增潜客（前 ${Math.min(12, (r.items || []).length)} 家，已进入潜客池待深研）</b></div>
+            <div class="faint" style="font-size:11px;margin-bottom:4px">实际发往 Hunter AI 检索词：${esc(r.query || "")}</div>${rows}
           </div>`
-        : `<div class="faint" style="font-size:12px">本次返回的 ${esc(r.found_companies)} 家均已在 CRM 客户/潜客库中或被过滤。</div>`;
+        : `<div class="faint" style="font-size:12px">本次返回的 ${esc(r.found_companies)} 家均已在 CRM 客户/潜客库中或被过滤（检索词：${esc(r.query || "")}）。</div>`;
     }
     toast(`Hunter AI 挖掘完成：新增 ${r.new_candidates} 家潜客`, "ok");
     await renderProspects();
@@ -15261,6 +15368,10 @@ function bind() {
   $("#btnStartDiscovery").addEventListener("click", startDiscovery);
   $("#btnRefreshHunterQuota")?.addEventListener("click", () => loadHunterQuota(true));
   $("#btnRunHunterDiscover")?.addEventListener("click", runHunterDiscoverAi);
+  $("#btnToggleHunterMultiCountry")?.addEventListener("click", () => {
+    const box = $("#hunterMultiCountryBox");
+    if (box) box.style.display = box.style.display === "none" ? "" : "none";
+  });
   $("#discoverySettingsPanel")?.addEventListener("toggle",e=>{if(e.currentTarget.open)loadDiscoverySettings();});
   $("#prospectBuyerFitFilter")?.addEventListener("change", renderProspects);
   $("#prospectWorkView")?.addEventListener("change", renderProspects);

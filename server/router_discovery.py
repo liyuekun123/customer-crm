@@ -1851,8 +1851,10 @@ def get_promotion_guard(candidate_id: str):
 
 
 class HunterDiscoverIn(BaseModel):
-    query: str
+    query: str = ""
     country: str | None = None
+    countries: list[str] | None = None
+    industry: str | None = None
     limit: int = 25
     product_codes: list[str] | None = None
 
@@ -1877,6 +1879,8 @@ def run_hunter_discover(payload: HunterDiscoverIn):
                 conn,
                 query=payload.query,
                 country=payload.country,
+                countries=payload.countries,
+                industry=payload.industry,
                 limit=payload.limit,
                 product_codes=payload.product_codes,
             )

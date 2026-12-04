@@ -202,6 +202,35 @@ class HunterDiscoverAiTests(unittest.TestCase):
                 )
             conn.close()
 
+    def test_multi_country_empty_and_chinese_query_builder_and_quota_unavailable(self):
+        q_empty, clist, _ = HDAI.build_discover_query(
+            query="",
+            industry="masterbatch_compounding",
+            countries=["South Korea", "Malaysia", "Vietnam"],
+        )
+        self.assertIn("masterbatch", q_empty.lower())
+        self.assertIn("South Korea, Malaysia, and Vietnam", q_empty)
+        self.assertEqual(clist, ["South Korea", "Malaysia", "Vietnam"])
+
+        q_zh, clist_zh, _ = HDAI.build_discover_query(
+            query="农膜色母粒和抗紫外线工厂",
+            industry="film_packaging_pipe",
+            country="region:asia_focus",
+        )
+        self.assertIn("color masterbatch", q_zh)
+        self.assertIn("agricultural greenhouse film", q_zh)
+        self.assertIn("South Korea, Malaysia, Vietnam, and Singapore", q_zh)
+        self.assertEqual(clist_zh, ["South Korea", "Malaysia", "Vietnam", "Singapore"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = _seed_db(Path(tmp) / "test.db")
+            def failing_account(_key):
+                raise RuntimeError("network_down")
+            snap = HDAI.quota_snapshot(conn, force_refresh=True, account_transport=failing_account)
+            self.assertFalse(snap["quota_available"])
+            self.assertEqual(snap["account_error"], "RuntimeError")
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

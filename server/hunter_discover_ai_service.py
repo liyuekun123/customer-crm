@@ -48,15 +48,209 @@ ACCOUNT_CACHE_TTL_SECONDS = 30
 
 _BANNED_COUNTRY_RE = re.compile(r"\b(?:russia|russian|iran|iranian)\b|俄罗斯|伊朗", re.I)
 _BANNED_TLDS = (".ru", ".su", ".ir")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_COUNTRY_ZH: dict[str, str] = {
+    "South Korea": "韩国",
+    "Malaysia": "马来西亚",
+    "Vietnam": "越南",
+    "Singapore": "新加坡",
+    "Germany": "德国",
+    "Italy": "意大利",
+    "France": "法国",
+    "Spain": "西班牙",
+    "Netherlands": "荷兰",
+    "Belgium": "比利时",
+    "Poland": "波兰",
+    "Portugal": "葡萄牙",
+    "Czech Republic": "捷克",
+    "United Kingdom": "英国",
+    "Romania": "罗马尼亚",
+    "Thailand": "泰国",
+    "Indonesia": "印度尼西亚",
+    "Philippines": "菲律宾",
+    "Japan": "日本",
+    "Taiwan": "中国台湾",
+    "United States": "美国",
+    "Canada": "加拿大",
+    "Mexico": "墨西哥",
+    "Brazil": "巴西",
+    "Argentina": "阿根廷",
+    "Chile": "智利",
+    "Australia": "澳大利亚",
+    "Turkey": "土耳其",
+    "UAE": "阿联酋",
+    "Saudi Arabia": "沙特阿拉伯",
+    "Egypt": "埃及",
+    "South Africa": "南非",
+    "India": "印度",
+    "Pakistan": "巴基斯坦",
+    "Bangladesh": "孟加拉国",
+}
+
+_CCTLD_COUNTRY: dict[str, str] = {
+    ".kr": "South Korea",
+    ".my": "Malaysia",
+    ".vn": "Vietnam",
+    ".sg": "Singapore",
+    ".de": "Germany",
+    ".it": "Italy",
+    ".fr": "France",
+    ".es": "Spain",
+    ".nl": "Netherlands",
+    ".be": "Belgium",
+    ".pl": "Poland",
+    ".pt": "Portugal",
+    ".cz": "Czech Republic",
+    ".uk": "United Kingdom",
+    ".ro": "Romania",
+    ".th": "Thailand",
+    ".id": "Indonesia",
+    ".ph": "Philippines",
+    ".jp": "Japan",
+    ".tw": "Taiwan",
+    ".us": "United States",
+    ".ca": "Canada",
+    ".mx": "Mexico",
+    ".br": "Brazil",
+    ".ar": "Argentina",
+    ".cl": "Chile",
+    ".au": "Australia",
+    ".tr": "Turkey",
+    ".ae": "UAE",
+    ".sa": "Saudi Arabia",
+    ".eg": "Egypt",
+    ".za": "South Africa",
+}
+
+REGION_GROUPS: list[dict[str, Any]] = [
+    {
+        "id": "region:asia_focus",
+        "label": "重点亚太 4 国（韩/马/越/新）",
+        "countries": ["South Korea", "Malaysia", "Vietnam", "Singapore"],
+        "query_location": "South Korea, Malaysia, Vietnam, and Singapore",
+    },
+    {
+        "id": "region:europe_focus",
+        "label": "重点欧洲 11 国（德/意/法/西/荷/比/波/葡/捷/英/罗）",
+        "countries": [
+            "Germany", "Italy", "France", "Spain", "Netherlands", "Belgium",
+            "Poland", "Portugal", "Czech Republic", "United Kingdom", "Romania",
+        ],
+        "query_location": "Germany, Italy, France, Spain, Netherlands, Belgium, Poland, and United Kingdom",
+    },
+    {
+        "id": "region:sea",
+        "label": "东南亚 5 国（马/越/新/泰/印尼）",
+        "countries": ["Malaysia", "Vietnam", "Singapore", "Thailand", "Indonesia"],
+        "query_location": "Malaysia, Vietnam, Singapore, Thailand, and Indonesia",
+    },
+    {
+        "id": "region:europe",
+        "label": "整个欧洲 (Europe)",
+        "countries": ["Europe"],
+        "query_location": "Europe",
+    },
+    {
+        "id": "region:global",
+        "label": "不限国家（全球按行业匹配）",
+        "countries": [],
+        "query_location": "",
+    },
+]
+
+INDUSTRY_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "masterbatch_compounding",
+        "label": "塑料母粒与聚合物改性厂",
+        "en_phrase": "Plastic masterbatch, polymer compounding and plastic additives manufacturers",
+        "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-326"],
+    },
+    {
+        "id": "film_packaging_pipe",
+        "label": "农膜 / 包装膜 / 塑料管材厂",
+        "en_phrase": "Plastic film, agricultural film, packaging film and plastic pipe manufacturers",
+        "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-531"],
+    },
+    {
+        "id": "cable_flame_retardant",
+        "label": "线缆料与阻燃改性厂",
+        "en_phrase": "Flame retardant polymer compounding, wire and cable compound manufacturers",
+        "product_codes": ["AO-1010", "AO-1024", "FR-972", "DBDPE"],
+    },
+    {
+        "id": "chemical_distributor",
+        "label": "聚合物助剂 / 化工经销商",
+        "en_phrase": "Polymer additives, specialty chemicals and plastic masterbatch distributors",
+        "product_codes": ["AO-1010", "AO-168", "HALS-770", "UV-326"],
+    },
+    {
+        "id": "engineering_plastics",
+        "label": "工程塑料 / 汽车电子改性厂",
+        "en_phrase": "Engineering plastics, thermoplastic compounding and automotive plastic manufacturers",
+        "product_codes": ["AO-1010", "AO-168", "AO-1098", "UV-326"],
+    },
+    {
+        "id": "recycled_plastics",
+        "label": "再生塑料与造粒厂",
+        "en_phrase": "Recycled plastics, PCR polymer compounding and plastic pelletizing manufacturers",
+        "product_codes": ["AO-1010", "AO-168", "HALS-944"],
+    },
+]
+
+_ZH_TERM_MAP: list[tuple[str, str]] = [
+    ("色母粒", "color masterbatch"),
+    ("填充母粒", "filler masterbatch"),
+    ("功能母粒", "functional masterbatch"),
+    ("母粒", "plastic masterbatch"),
+    ("改性塑料", "modified plastics and polymer compounding"),
+    ("改性", "polymer compounding"),
+    ("造粒", "plastic pelletizing and compounding"),
+    ("抗氧剂", "polymer antioxidants"),
+    ("光稳定剂", "HALS light stabilizers"),
+    ("抗紫外", "UV absorbers and UV stabilizers"),
+    ("紫外线吸收剂", "UV absorbers"),
+    ("阻燃", "flame retardant plastics"),
+    ("线缆", "wire and cable compound"),
+    ("电缆", "wire and cable compound"),
+    ("农膜", "agricultural greenhouse film"),
+    ("包装膜", "plastic packaging film"),
+    ("包装", "plastic packaging"),
+    ("薄膜", "plastic film"),
+    ("管材", "plastic pipes"),
+    ("注塑", "plastic injection molding"),
+    ("吹塑", "blow molding plastics"),
+    ("挤出", "plastic extrusion"),
+    ("工程塑料", "engineering plastics"),
+    ("再生塑料", "recycled plastics"),
+    ("回收塑料", "recycled plastics"),
+    ("助剂", "plastic additives"),
+    ("经销商", "chemical distributors"),
+    ("贸易商", "chemical distributors and trading companies"),
+    ("工厂", "manufacturers"),
+    ("生产商", "manufacturers"),
+    ("厂家", "manufacturers"),
+]
 
 _ACCOUNT_CACHE: dict[str, Any] = {"fetched_at": 0.0, "data": None}
 
 # Ready-to-use high-ROI presets aligned with 2026-12-04 focus market strategy
 DISCOVER_PRESETS: list[dict[str, Any]] = [
     {
+        "id": "asia_focus_all",
+        "label": "亚太重点 4 国 · 母粒与助剂厂",
+        "country": "region:asia_focus",
+        "countries": ["South Korea", "Malaysia", "Vietnam", "Singapore"],
+        "industry": "masterbatch_compounding",
+        "query": "Plastic masterbatch, polymer compounding and plastic additives manufacturers in South Korea, Malaysia, Vietnam, and Singapore",
+        "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-326"],
+    },
+    {
         "id": "kr_masterbatch",
         "label": "韩国 · 母粒与聚合物改性厂",
         "country": "South Korea",
+        "countries": ["South Korea"],
+        "industry": "masterbatch_compounding",
         "query": "Plastic masterbatch, polymer compounding and plastic additives manufacturers in South Korea",
         "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-326"],
     },
@@ -64,6 +258,8 @@ DISCOVER_PRESETS: list[dict[str, Any]] = [
         "id": "my_masterbatch",
         "label": "马来西亚 · 母粒/包装/改性厂",
         "country": "Malaysia",
+        "countries": ["Malaysia"],
+        "industry": "masterbatch_compounding",
         "query": "Plastic masterbatch, polymer compounding and plastic film packaging manufacturers in Malaysia",
         "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-326"],
     },
@@ -71,6 +267,8 @@ DISCOVER_PRESETS: list[dict[str, Any]] = [
         "id": "vn_masterbatch",
         "label": "越南 · 母粒/管材/包装厂",
         "country": "Vietnam",
+        "countries": ["Vietnam"],
+        "industry": "film_packaging_pipe",
         "query": "Plastic masterbatch, filler masterbatch, polymer compounding and plastic packaging manufacturers in Vietnam",
         "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-326"],
     },
@@ -78,6 +276,8 @@ DISCOVER_PRESETS: list[dict[str, Any]] = [
         "id": "sg_polymers",
         "label": "新加坡 · 聚合物助剂与化工贸易/生产商",
         "country": "Singapore",
+        "countries": ["Singapore"],
+        "industry": "chemical_distributor",
         "query": "Polymer additives, specialty chemicals, masterbatch and plastic compounding companies in Singapore",
         "product_codes": ["AO-1010", "AO-168", "HALS-770", "UV-326"],
     },
@@ -85,6 +285,8 @@ DISCOVER_PRESETS: list[dict[str, Any]] = [
         "id": "de_masterbatch",
         "label": "德国 · 母粒与工程塑料改性厂",
         "country": "Germany",
+        "countries": ["Germany"],
+        "industry": "engineering_plastics",
         "query": "Plastic masterbatch, polymer compounding and flame retardant plastics manufacturers in Germany",
         "product_codes": ["AO-1010", "AO-168", "HALS-944", "FR-972"],
     },
@@ -92,13 +294,17 @@ DISCOVER_PRESETS: list[dict[str, Any]] = [
         "id": "it_masterbatch",
         "label": "意大利 · 母粒与塑料助剂厂商",
         "country": "Italy",
+        "countries": ["Italy"],
+        "industry": "masterbatch_compounding",
         "query": "Plastic masterbatch, thermoplastic compounding and polymer additive manufacturers in Italy",
         "product_codes": ["AO-1010", "AO-168", "HALS-944", "UV-531"],
     },
     {
         "id": "eu_cable_fr",
         "label": "欧洲 · 线缆料与阻燃改性厂",
-        "country": "Europe",
+        "country": "region:europe",
+        "countries": ["Europe"],
+        "industry": "cable_flame_retardant",
         "query": "Flame retardant polymer compounding, wire and cable compound and masterbatch manufacturers in Europe",
         "product_codes": ["AO-1010", "AO-1024", "FR-972", "DBDPE"],
     },
@@ -244,7 +450,7 @@ def _recent_runs(conn, limit: int = 8) -> list[dict[str, Any]]:
         out.append({
             "id": d["id"],
             "status": d["status"],
-            "country": countries[0] if countries else "",
+            "country": ", ".join(countries[:4]) + ("…" if len(countries) > 4 else "") if countries else "",
             "query": query_text,
             "found_companies": int(d.get("found_companies") or 0),
             "new_candidates": int(d.get("new_candidates") or 0),
@@ -255,13 +461,137 @@ def _recent_runs(conn, limit: int = 8) -> list[dict[str, Any]]:
     return out
 
 
+def _list_enabled_countries(conn) -> list[dict[str, Any]]:
+    """Read enabled discovery_countries from CRM DB, ordered by priority."""
+    try:
+        rows = conn.execute(
+            "SELECT country, region, priority, is_enabled FROM discovery_countries "
+            "WHERE COALESCE(is_enabled, 1) = 1 "
+            "ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, country"
+        ).fetchall()
+    except Exception:
+        rows = []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        name = str(d.get("country") or "").strip()
+        if not name or _BANNED_COUNTRY_RE.search(name):
+            continue
+        zh = _COUNTRY_ZH.get(name, name)
+        out.append({
+            "country": name,
+            "label": f"{zh} ({name})" if zh != name else name,
+            "region": d.get("region") or "",
+            "priority": d.get("priority") or "normal",
+        })
+    if not out:
+        for name in ("South Korea", "Malaysia", "Vietnam", "Singapore", "Germany", "Italy", "France", "Spain"):
+            zh = _COUNTRY_ZH.get(name, name)
+            out.append({"country": name, "label": f"{zh} ({name})", "region": "", "priority": "high"})
+    return out
+
+
+def _resolve_region_and_countries(
+    country: str | None,
+    countries: list[str] | None,
+) -> tuple[list[str], str]:
+    """Resolve country/region selector + multi-select into (country_list, english_location_phrase)."""
+    cleaned: list[str] = []
+    if countries:
+        for item in countries:
+            c = str(item or "").strip()
+            if c and c not in cleaned:
+                cleaned.append(c)
+    raw_c = str(country or "").strip()
+    if raw_c.startswith("region:"):
+        for rg in REGION_GROUPS:
+            if rg["id"] == raw_c:
+                return list(rg["countries"]), str(rg["query_location"] or "")
+    elif raw_c and raw_c not in cleaned:
+        cleaned.insert(0, raw_c)
+
+    if not cleaned:
+        return [], ""
+    if len(cleaned) == 1:
+        return cleaned, cleaned[0]
+    if len(cleaned) == 2:
+        return cleaned, f"{cleaned[0]} and {cleaned[1]}"
+    return cleaned, ", ".join(cleaned[:-1]) + f", and {cleaned[-1]}"
+
+
+def _translate_zh_hint(text: str) -> str:
+    """Convert common Chinese plastics/additives keywords to English phrases for Hunter Discover AI."""
+    s = " ".join(str(text or "").split()).strip()
+    if not s or not _CJK_RE.search(s):
+        return s
+    matched: list[str] = []
+    for zh, en in _ZH_TERM_MAP:
+        if zh in s and en not in matched:
+            matched.append(en)
+    # Also preserve any ASCII tokens (e.g., PE, PP, PVC, AO-1010, HALS, UV-326)
+    ascii_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/+]{1,24}", s)
+    parts: list[str] = []
+    if matched:
+        parts.append(", ".join(matched))
+    if ascii_tokens:
+        parts.append(" ".join(ascii_tokens))
+    return " ".join(parts).strip()
+
+
+def build_discover_query(
+    *,
+    query: str | None = None,
+    industry: str | None = None,
+    country: str | None = None,
+    countries: list[str] | None = None,
+) -> tuple[str, list[str], list[str]]:
+    """Build clean English Hunter Discover AI query + (country_list, default_product_codes)."""
+    raw_q = " ".join(str(query or "").split()).strip()
+    ind_id = str(industry or "").strip()
+    ind_obj = next((x for x in INDUSTRY_PRESETS if x["id"] == ind_id), None)
+    default_codes = list(ind_obj["product_codes"]) if ind_obj else ["AO-1010", "AO-168", "HALS-944", "UV-326"]
+
+    country_list, loc_phrase = _resolve_region_and_countries(country, countries)
+
+    # Check Russia/Iran across all inputs before building query
+    joined_check = " ".join([raw_q, str(country or ""), " ".join(country_list)])
+    if _BANNED_COUNTRY_RE.search(joined_check):
+        raise ValueError("根据合规排除规则，禁止挖掘俄罗斯或伊朗客户")
+
+    if not raw_q:
+        base = ind_obj["en_phrase"] if ind_obj else INDUSTRY_PRESETS[0]["en_phrase"]
+    elif _CJK_RE.search(raw_q):
+        translated = _translate_zh_hint(raw_q)
+        base_ind = ind_obj["en_phrase"] if ind_obj else "Plastic masterbatch and polymer compounding manufacturers"
+        base = f"{translated}, {base_ind}" if translated else base_ind
+    else:
+        base = raw_q
+
+    # Append location phrase if caller picked country/region and query doesn't already mention it
+    if loc_phrase:
+        low_base = base.lower()
+        already_has_loc = any(c.lower() in low_base for c in country_list if c)
+        if not already_has_loc:
+            base = f"{base} in {loc_phrase}"
+
+    return base.strip(), country_list, default_codes
+
+
+def _infer_country_from_domain(domain: str) -> str:
+    dom = str(domain or "").strip().lower()
+    for tld, cname in _CCTLD_COUNTRY.items():
+        if dom.endswith(tld):
+            return cname
+    return ""
+
+
 def quota_snapshot(
     conn,
     *,
     force_refresh: bool = False,
     account_transport=None,
 ) -> dict[str, Any]:
-    """Return live Hunter credits + Discover AI usage/remaining + presets (never leaks key)."""
+    """Return live Hunter credits + Discover AI usage/remaining + presets + countries (never leaks key)."""
     key = _hunter_api_key()
     configured = bool(key or account_transport is not None)
     account_data: dict[str, Any] = {}
@@ -289,6 +619,7 @@ def quota_snapshot(
             except Exception as exc:
                 account_error = type(exc).__name__
 
+    quota_available = bool(configured and not account_error and account_data)
     reqs = account_data.get("requests") if isinstance(account_data.get("requests"), dict) else {}
     credits_raw = reqs.get("credits") if isinstance(reqs.get("credits"), dict) else {}
     searches_raw = reqs.get("searches") if isinstance(reqs.get("searches"), dict) else {}
@@ -310,6 +641,7 @@ def quota_snapshot(
         "ok": True,
         "version": VERSION,
         "configured": configured,
+        "quota_available": quota_available,
         "plan_name": account_data.get("plan_name") or ("未配置" if not configured else "Unknown"),
         "reset_date": reset_date,
         "account_error": account_error,
@@ -336,8 +668,11 @@ def quota_snapshot(
             "remaining": discover_remaining,
             "all_time_runs": discover_all_time,
             "reset_date": reset_date,
-            "note": "CRM 侧按月周期审计（不消耗上方邮箱查寻 Credits）",
+            "note": "CRM 本月已调用统计（不消耗上方邮箱 Credits）",
         },
+        "countries": _list_enabled_countries(conn),
+        "region_groups": REGION_GROUPS,
+        "industries": INDUSTRY_PRESETS,
         "presets": DISCOVER_PRESETS,
         "recent_runs": _recent_runs(conn),
     }
@@ -381,19 +716,24 @@ def _infer_country_from_meta(meta: dict[str, Any], explicit_country: str | None)
 def run_discover_ai(
     conn,
     *,
-    query: str,
+    query: str = "",
     country: str | None = None,
+    countries: list[str] | None = None,
+    industry: str | None = None,
     limit: int = 25,
     product_codes: list[str] | None = None,
     discover_transport=None,
     account_transport=None,
 ) -> dict[str, Any]:
     """Execute one Hunter Discover AI search and ingest deduplicated prospects into CRM."""
-    clean_query = " ".join(str(query or "").split()).strip()
+    clean_query, target_countries, default_codes = build_discover_query(
+        query=query,
+        industry=industry,
+        country=country,
+        countries=countries,
+    )
     if len(clean_query) < 5:
-        raise ValueError("请输入更具体的行业/地区潜客描述（至少 5 个字符）")
-    if _BANNED_COUNTRY_RE.search(clean_query) or _BANNED_COUNTRY_RE.search(str(country or "")):
-        raise ValueError("根据合规排除规则，禁止挖掘俄罗斯或伊朗客户")
+        raise ValueError("请先选择客户行业或输入更具体的潜客描述")
 
     key = _hunter_api_key()
     if not key and discover_transport is None:
@@ -406,7 +746,7 @@ def run_discover_ai(
         )
 
     capped_limit = max(1, min(int(limit or 25), 50))
-    codes = [str(x).strip() for x in (product_codes or ["AO-1010", "AO-168", "HALS-944", "UV-326"]) if str(x).strip()]
+    codes = [str(x).strip() for x in (product_codes or default_codes) if str(x).strip()]
     started = now_str()
 
     # Perform live Hunter Discover AI HTTP call BEFORE opening write mutations
@@ -424,9 +764,15 @@ def run_discover_ai(
 
     orgs = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), list) else []
     meta = resp.get("meta") if isinstance(resp, dict) and isinstance(resp.get("meta"), dict) else {}
-    resolved_country = _infer_country_from_meta(meta, country)
+    single_target_country = (
+        target_countries[0]
+        if len(target_countries) == 1 and target_countries[0] not in ("Europe", "Asia", "Global")
+        else ""
+    )
+    resolved_country = _infer_country_from_meta(meta, single_target_country or None)
     if _BANNED_COUNTRY_RE.search(resolved_country):
         raise ValueError("Hunter 返回的目标国家命中合规排除规则（俄罗斯/伊朗）")
+    run_country_scope = target_countries if target_countries else ([resolved_country] if resolved_country else [])
 
     cust_domains, cust_names, cand_domains, cand_names = _existing_domain_and_name_sets(conn)
     run_id = IdGen(conn, "discovery_runs", "DRN").next()
@@ -457,7 +803,7 @@ def run_discover_ai(
         (
             run_id,
             json.dumps(codes, ensure_ascii=False),
-            json.dumps([resolved_country] if resolved_country else [], ensure_ascii=False),
+            json.dumps(run_country_scope, ensure_ascii=False),
             CREATED_BY,
             json.dumps(queries_payload, ensure_ascii=False),
             json.dumps({"hunter_discover_ai": {"returned": len(orgs)}}, ensure_ascii=False),
@@ -521,6 +867,8 @@ def run_discover_ai(
         )
         cid = cand_idgen.next()
         website = f"https://{clean_dom}"
+        cand_country = single_target_country or _infer_country_from_domain(clean_dom) or (resolved_country if resolved_country not in ("Europe",) else "")
+        cand_target_country = cand_country or (run_country_scope[0] if len(run_country_scope) == 1 else "")
         conn.execute(
             """INSERT INTO prospect_candidates (
                    id, discovery_run_id, company_name, normalized_name,
@@ -537,11 +885,11 @@ def run_discover_ai(
                 run_id,
                 raw_name[:160],
                 norm_name[:160],
-                resolved_country or None,
-                resolved_country or None,
-                "likely" if resolved_country else "unknown",
-                "Hunter Discover AI 国家筛选匹配" if resolved_country else "未指定国家",
-                json.dumps([f"hunter_discover_ai:{resolved_country or 'global'}"], ensure_ascii=False),
+                cand_country or None,
+                cand_target_country or None,
+                "likely" if cand_country else "unknown",
+                "Hunter Discover AI 国家筛选匹配" if cand_country else "多国/区域检索，待官网确认国家",
+                json.dumps([f"hunter_discover_ai:{cand_country or ','.join(run_country_scope) or 'global'}"], ensure_ascii=False),
                 website,
                 clean_dom,
                 "manufacturer_or_compounder",
@@ -592,7 +940,7 @@ def run_discover_ai(
             "company_name": raw_name,
             "domain": clean_dom,
             "website": website,
-            "country": resolved_country,
+            "country": cand_country or resolved_country,
             "emails_count": {"personal": personal_cnt, "generic": generic_cnt, "total": total_cnt},
             "total_score": score,
         })
@@ -633,7 +981,7 @@ def run_discover_ai(
         "ok": True,
         "run_id": run_id,
         "query": clean_query,
-        "country": resolved_country,
+        "country": ", ".join(run_country_scope) if run_country_scope else resolved_country,
         "found_companies": len(orgs),
         "new_candidates": len(created_items),
         "skipped_existing_customer": skipped_existing_customer,

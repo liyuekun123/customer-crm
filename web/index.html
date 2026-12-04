@@ -232,33 +232,31 @@
             <div>
               <b>Hunter AI 潜客挖掘</b>
               <span class="pill">Hunter Discover AI</span>
-              <span class="faint" id="hunterPlanBadge" style="margin-left:6px">加载额度中…</span>
+              <span class="faint" id="hunterPlanBadge" style="margin-left:6px;display:none"></span>
             </div>
             <button type="button" class="mini ghost" id="btnRefreshHunterQuota">刷新额度</button>
           </div>
-          <div id="hunterQuotaBar" class="row-flex" style="margin-top:8px;gap:12px;flex-wrap:wrap;font-size:13px">
-            <span class="faint">正在读取 Hunter 额度…</span>
-          </div>
-          <div id="hunterPresetRow" class="discovery-product-presets" style="margin-top:8px">
-            <span class="faint">重点市场快捷模板：</span>
-          </div>
+          <div id="hunterQuotaBar" class="row-flex" style="margin-top:8px;gap:12px;flex-wrap:wrap;font-size:13px;display:none"></div>
+          <div id="hunterPresetRow" class="discovery-product-presets" style="margin-top:8px;display:none"></div>
           <div class="row-flex" style="margin-top:8px;gap:8px;flex-wrap:wrap;align-items:center">
-            <select id="hunterDiscoverCountry" style="min-width:140px">
+            <select id="hunterDiscoverCountry" style="min-width:190px">
+              <option value="region:asia_focus">重点亚太 4 国（韩/马/越/新）</option>
               <option value="South Korea">韩国 (South Korea)</option>
               <option value="Malaysia">马来西亚 (Malaysia)</option>
               <option value="Vietnam">越南 (Vietnam)</option>
               <option value="Singapore">新加坡 (Singapore)</option>
-              <option value="Germany">德国 (Germany)</option>
-              <option value="Italy">意大利 (Italy)</option>
-              <option value="France">法国 (France)</option>
-              <option value="Spain">西班牙 (Spain)</option>
-              <option value="Poland">波兰 (Poland)</option>
-              <option value="Netherlands">荷兰 (Netherlands)</option>
-              <option value="United Kingdom">英国 (United Kingdom)</option>
-              <option value="Europe">欧洲 (Europe)</option>
-              <option value="">不限国家</option>
+              <option value="region:europe_focus">重点欧洲 11 国</option>
+              <option value="region:global">不限国家（全球按行业匹配）</option>
             </select>
-            <input id="hunterDiscoverQuery" type="text" style="flex:1;min-width:260px" placeholder="英文自然语言描述目标客户，例如：Plastic masterbatch and polymer compounding manufacturers in South Korea" />
+            <button type="button" class="mini ghost" id="btnToggleHunterMultiCountry">多国勾选</button>
+            <select id="hunterDiscoverIndustry" style="min-width:190px">
+              <option value="masterbatch_compounding">塑料母粒与聚合物改性厂</option>
+              <option value="film_packaging_pipe">农膜 / 包装膜 / 塑料管材厂</option>
+              <option value="cable_flame_retardant">线缆料与阻燃改性厂</option>
+              <option value="chemical_distributor">聚合物助剂 / 化工经销商</option>
+              <option value="engineering_plastics">工程塑料 / 汽车电子改性厂</option>
+              <option value="recycled_plastics">再生塑料与造粒厂</option>
+            </select>
             <select id="hunterDiscoverLimit" style="width:96px">
               <option value="15">最多15家</option>
               <option value="25" selected>最多25家</option>
@@ -266,6 +264,13 @@
             </select>
             <button type="button" class="primary" id="btnRunHunterDiscover">Hunter AI 挖掘潜客</button>
             <span class="muted" id="hunterDiscoverStatus"></span>
+          </div>
+          <div id="hunterMultiCountryBox" style="display:none;margin-top:8px;padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12px"></div>
+          <div class="row-flex" style="margin-top:8px;gap:8px;flex-wrap:wrap;align-items:center">
+            <input id="hunterDiscoverQuery" type="text" style="flex:1;min-width:260px" placeholder="补充说明（可选，支持中文或英文，例如：找做农膜色母粒或抗紫外线助剂的工厂；留空则自动按上方国家+行业挖掘）" />
+          </div>
+          <div class="faint" style="margin-top:4px;font-size:12px">
+            不会写英文没关系：① 直接点上方「重点市场快捷模板」一键填好；② 或选好「国家/多国区域 + 目标行业」直接点右侧挖掘（补充说明可留空，也可直接打中文）。国家列表同步自 CRM 已启用的潜客国家库。
           </div>
           <div id="hunterDiscoverResult" style="margin-top:8px"></div>
         </section>
@@ -454,7 +459,7 @@
   <script src="/admin_mailbox_m677.js?v=15"></script>
   <script src="/smtp_settings_m736.js?v=4"></script>
   <script src="/login_password_m683.js?v=2"></script>
-  <script src="/app.js?v=384"></script>
+  <script src="/app.js?v=385"></script>
   <script src="/mail-rules-nav.js?v=1"></script>
 </body>
 </html>
