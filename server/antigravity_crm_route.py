@@ -31,7 +31,7 @@ OPTIONAL_CONTEXT_ONLY=frozenset({"analyze_customer_reply_v1","generate_customer_
 
 # Wall-clock allowance, not a reasoning-token cap or a retry.
 SEMANTIC_TIMEOUT_SECONDS=180
-RESEARCH_TIMEOUT_SECONDS=300
+RESEARCH_TIMEOUT_SECONDS=480
 
 def execution_timeout(task):
     return RESEARCH_TIMEOUT_SECONDS if RESEARCH.enabled(task) else SEMANTIC_TIMEOUT_SECONDS
