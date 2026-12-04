@@ -1169,6 +1169,13 @@ def _step_intake_research(_limit: int) -> dict:
             generic_named_mx["pattern_qev"]=PATTERN_QEV.run_batch(limit=2)
         except Exception as exc:
             generic_named_mx["pattern_qev"]={"ok":False,"error":type(exc).__name__,"verified":0,"sent":False}
+        # Optional Hunter.io / Apollo.io B2B Email Finder + strict QEV gate
+        # (fail-closed zero-call until CRM_HUNTER_API_KEY or CRM_APOLLO_API_KEY is configured).
+        try:
+            import procurement_b2b_email_finder_service as B2B_FINDER
+            generic_named_mx["b2b_email_finder"]=B2B_FINDER.run_batch(limit=2)
+        except Exception as exc:
+            generic_named_mx["b2b_email_finder"]={"ok":False,"error":type(exc).__name__,"verified":0,"sent":False}
         # Auto-seed deduplicated, rate-capped manual LinkedIn outreach tasks for
         # verified named buyers/R&D contacts who have a LinkedIn /in/ profile
         # and no direct verified buyer email yet.

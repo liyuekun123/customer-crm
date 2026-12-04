@@ -123,6 +123,10 @@ NON_PERSON_TOKENS = frozenset({
     "annual", "financial", "legal", "terms", "cookies", "cookie", "sitemap",
     "career", "jobs", "apply", "join", "follow", "subscribe", "newsletter",
     "get", "touch", "quote", "request", "sample", "samples", "order", "orders",
+    "market", "markets", "trend", "trends", "excellence", "stable", "stability",
+    "layer", "layers", "nano", "furniture", "cover", "covers", "customised",
+    "customized", "custom", "flexible", "rigid", "barrier", "stretch", "shrink",
+    "blown", "cast", "sheet", "pipe", "pipes", "cable", "cables", "wire", "wires",
 })
 
 SURNAME_PARTICLES = frozenset({"van", "von", "de", "den", "der", "del", "della", "da", "di", "du", "la", "le", "ten", "ter"})
