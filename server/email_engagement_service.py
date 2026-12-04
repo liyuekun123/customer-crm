@@ -254,6 +254,7 @@ def _forbid_test_on_formal_db(conn: sqlite3.Connection) -> None:
 def _valid_primary_external_recipient(conn, row: dict) -> None:
     # Tokens belong to an email, not to a person. CC/BCC must not silently
     # disable globally enabled tracking: any recipient may trigger requests.
+    import email_reply_all_recipients as REPLY_ALL
     if not row.get("contact_id"):
         raise EngagementError("A named CRM contact is required")
     target = str(row.get("to_addr") or "").strip().casefold()
@@ -261,12 +262,29 @@ def _valid_primary_external_recipient(conn, row: dict) -> None:
         "SELECT email,is_do_not_send FROM contacts WHERE id=? AND customer_id=?",
         (row["contact_id"], row["customer_id"]),
     ).fetchone()
-    if not contact or target != str(contact[0] or "").strip().casefold():
+    is_reply = bool(row.get("reply_to_inbound_id"))
+    if not contact or not REPLY_ALL.contact_matches_to_addr(
+        contact[0], target, is_reply=is_reply
+    ):
         raise EngagementError("Recipient does not match this customer contact")
-    if not target or "," in target or ";" in target or "@" not in target:
-        raise EngagementError("Exactly one external recipient required")
-    if target.endswith("@lanjingchemical.com"):
-        raise EngagementError("Internal recipients are not client signals")
+    if is_reply:
+        addrs = REPLY_ALL.parse_address_list(target)
+        if not addrs or any("@" not in a for a in addrs):
+            raise EngagementError("At least one valid external recipient required")
+        if any(a.endswith("@lanjingchemical.com") for a in addrs):
+            raise EngagementError("Internal recipients are not client signals")
+        for a in addrs:
+            dnc = conn.execute(
+                "SELECT 1 FROM contacts WHERE customer_id=? AND lower(trim(email))=? AND is_do_not_send=1 LIMIT 1",
+                (row["customer_id"], a),
+            ).fetchone()
+            if dnc:
+                raise EngagementError("Do-not-send contact cannot be tracked")
+    else:
+        if not target or "," in target or ";" in target or "@" not in target:
+            raise EngagementError("Exactly one external recipient required")
+        if target.endswith("@lanjingchemical.com"):
+            raise EngagementError("Internal recipients are not client signals")
     if contact[1]:
         raise EngagementError("Do-not-send contact cannot be tracked")
 

@@ -125,6 +125,33 @@ class Rfc5322ReplyAllTests(unittest.TestCase):
             )
             self.assertEqual(to_addr, "boss@buyer.com, coo@buyer.com")
             self.assertEqual(cc_addr, "buyer@buyer.com")
+
+            # Verify tracking engagement validator allows RFC 5322 multi-To Reply-All
+            # while still blocking non-reply multi-To and DNC recipients
+            import email_engagement_service as ENG
+            conn.execute("INSERT INTO contacts VALUES ('CON-2','CUS-1','boss@buyer.com',0,'通过')")
+            conn.execute("INSERT INTO contacts VALUES ('CON-3','CUS-1','coo@buyer.com',0,'通过')")
+            conn.commit()
+            ENG._valid_primary_external_recipient(conn, {
+                "customer_id": "CUS-1",
+                "contact_id": "CON-2",
+                "reply_to_inbound_id": "INB-1",
+                "to_addr": "boss@buyer.com, coo@buyer.com",
+            })
+            with self.assertRaises(ENG.EngagementError):
+                ENG._valid_primary_external_recipient(conn, {
+                    "customer_id": "CUS-1",
+                    "contact_id": "CON-2",
+                    "reply_to_inbound_id": None,
+                    "to_addr": "boss@buyer.com, coo@buyer.com",
+                })
+            with self.assertRaises(ENG.EngagementError):
+                ENG._valid_primary_external_recipient(conn, {
+                    "customer_id": "CUS-1",
+                    "contact_id": "CON-2",
+                    "reply_to_inbound_id": "INB-1",
+                    "to_addr": "boss@buyer.com, dnc@buyer.com",
+                })
             conn.close()
 
 
