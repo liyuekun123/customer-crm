@@ -89,14 +89,15 @@ def inspect_row(conn,uid,row,expected_content_hash="",*,repository=None,identity
     if BRAND.PUBLIC_BRAND!="lanjing":
         append(["正式运行环境不是澜晶品牌配置，禁止邮箱审批"])
 
-    try:MAIL.validate_outbox_account(conn,row,repository=identity_repository)
+    validated_mailbox = None
+    try:
+        validated_mailbox = MAIL.validate_outbox_account(conn,row,repository=identity_repository)
     except MAIL.MailboxIdentityError as exc:
         append(["独立发信邮箱/负责人/签名冻结校验未通过："+str(exc)])
     try:
         snapshot=MAIL.signature_snapshot(conn,row["mailbox_account_id"],repository=identity_repository)
-        if (snapshot["signature_text"] not in (row.get("body_text") or "") or
-            snapshot["signature_html"] not in (row.get("body_html") or "")):
-            append(["正文未包含当前员工独立签名的完整纯文本及 HTML 版本"])
+        if validated_mailbox and not MAIL.signature_belongs_to_mailbox(row, validated_mailbox, snapshot):
+            append(["正文签名与当前本人邮箱身份不一致"])
     except MAIL.MailboxIdentityError as exc:
         append(["员工独立签名不可用："+str(exc)])
     if not row.get("sender_identity_hash") or not row.get("signature_snapshot_hash"):

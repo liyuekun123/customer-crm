@@ -501,6 +501,62 @@ class PersonalSignatureThreadSyncTest(unittest.TestCase):
                 "deny",
             )
 
+    def test_older_or_reformatted_same_owner_signature_passes_while_cross_employee_blocked(self):
+        # Create an approved/scheduled email using Alex's v1 signature, then upgrade Alex to v2
+        old_plain = "Dear Buyer A,\n\nQuick note.\n\nBest regards,\n\n" + self.old_alex_text
+        old_html = "<div>Dear Buyer A,<br><br>Quick note.<br><br>Best regards,<br><br>" + self.old_alex_html + "</div>"
+        sched = self._insert_outbox(
+            id="EML-SCHED-V1",
+            customer_id="CUS-A",
+            contact_id="CON-A",
+            to_addr="buyer@alpha.test",
+            subject="Polymer additives",
+            body_text=old_plain,
+            body_html=old_html,
+            references_json="[]",
+            status="scheduled",
+            approval_status="approved",
+            scheduled_at="2026-12-07 13:00:00",
+            email_mcp_msgid="<sched-v1@lanjingchemical.com>",
+            transport_job_account_id="mail_alex_lanjing",
+            created_at="2026-12-03 10:00:00",
+            sales_owner_user_id="usr_alex",
+            mailbox_account_id="mail_alex_lanjing",
+            sender_identity_hash=self.alex_sender_hash,
+            signature_snapshot_hash=self.alex_snap["snapshot_hash"],
+        )
+        # Upgrade Alex to v2 signature (different title/phone/hash)
+        PERSONAL_SIG.save(
+            self.conn,
+            "usr_alex",
+            "mail_alex_lanjing",
+            signature_text=(
+                "Alex Li | Sales Director\n"
+                "Qingdao Lanjing Chemical Co., Ltd.\n"
+                "Email: alex@lanjingchemical.com\n"
+                "Tel: +86 131-5326-8158\n"
+                "Web: www.lanjingchemical.com"
+            ),
+            show_logo=True,
+        )
+        self.conn.commit()
+        # Same-owner v1 scheduled email MUST still pass validate_outbox_account & approval/closing gates
+        mbx = MAIL.validate_outbox_account(self.conn, sched)
+        self.assertEqual(mbx["address_normalized"], "alex@lanjingchemical.com")
+        self.assertEqual(MULTI_EMAIL.approval_identity_errors(self.conn, sched), [])
+        self.assertTrue(EOS.signature_payload_consistent(sched, self.conn))
+        self.assertEqual(EOS.outbound_closing_errors(sched, self.conn), [])
+
+        # Cross-employee signature (Iris email inside Alex's mailbox draft) MUST fail closed!
+        cross = {
+            **sched,
+            "body_text": "Dear Buyer A,\n\nBest regards,\n\n" + self.iris_text,
+            "body_html": "<div>Dear Buyer A,<br><br>Best regards,<br><br>" + self.iris_html + "</div>",
+        }
+        with self.assertRaises(MAIL.MailboxIdentityError):
+            MAIL.validate_outbox_account(self.conn, cross)
+        self.assertTrue(MULTI_EMAIL.approval_identity_errors(self.conn, cross))
+
 
 if __name__ == "__main__":
     unittest.main()

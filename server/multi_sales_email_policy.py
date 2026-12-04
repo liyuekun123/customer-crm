@@ -313,7 +313,7 @@ def approval_identity_errors(conn: sqlite3.Connection, row: dict,*,identity_repo
     if not row.get("sales_owner_user_id") or not row.get("mailbox_account_id"):
         return ["邮件缺少已冻结的销售负责人或本人邮箱账号；不可批准或发送"]
     try:
-        MAIL.validate_outbox_account(conn, row,repository=identity_repository)
+        mailbox = MAIL.validate_outbox_account(conn, row,repository=identity_repository)
         signature = MAIL.signature_snapshot(conn, row["mailbox_account_id"],repository=identity_repository)
     except MAIL.MailboxIdentityError as exc:
         return [f"发送身份未通过校验：{exc}"]
@@ -322,12 +322,8 @@ def approval_identity_errors(conn: sqlite3.Connection, row: dict,*,identity_repo
     html = str(row.get("body_html") or "")
     if not plain and not html:
         return ["邮件正文为空"]
-    if plain and (not signature["signature_text"].strip()
-                  or signature["signature_text"] not in plain):
-        return ["邮件纯文本尚未使用该员工独立签名，需更新草稿后重新审核"]
-    if html and (not signature["signature_html"].strip()
-                 or signature["signature_html"] not in html):
-        return ["邮件 HTML 尚未使用该员工独立签名，需更新草稿后重新审核"]
+    if not MAIL.signature_belongs_to_mailbox(row, mailbox, signature):
+        return ["邮件签名与当前本人邮箱身份不一致，请核对签名后再审核"]
     # The generic approval endpoint protects also orphan Provider-generated
     # follow-ups whose email_followup_generation pointer did not commit.
     # In-Reply-To alone is not proof of a same-recipient RFC conversation.

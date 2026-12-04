@@ -99,7 +99,8 @@ def _valid(conn,stored,row,uid):
         and stored["sender_identity_hash"]==row["sender_identity_hash"]
         and stored["sender_identity_hash"]==MAIL.sender_snapshot_hash(active)
         and stored["signature_snapshot_hash"]==row["signature_snapshot_hash"]
-        and stored["signature_snapshot_hash"]==signature["snapshot_hash"]
+        and (stored["signature_snapshot_hash"]==signature["snapshot_hash"]
+             or MAIL.signature_belongs_to_mailbox(row, active, signature))
     )
 
 
@@ -127,13 +128,8 @@ def _check(conn,uid,email_id,expected_hash):
         add("发件账号身份锁定已失效")
     try:
         sig=MAIL.signature_snapshot(conn,mailbox["id"])
-        if row.get("signature_snapshot_hash")!=sig["snapshot_hash"]:
-            add("签名已更新，请重新生成或编辑草稿")
-        if (not sig["signature_text"].strip()
-                or sig["signature_text"].strip() not in (row.get("body_text") or "")
-                or not sig["signature_html"].strip()
-                or sig["signature_html"].strip() not in (row.get("body_html") or "")):
-            add("正文未包含当前账号的完整个人签名")
+        if not MAIL.signature_belongs_to_mailbox(row, mailbox, sig):
+            add("正文签名与当前本人邮箱身份不一致")
     except MAIL.MailboxIdentityError:
         add("尚未设置本人独立邮件签名")
     if BRAND.PUBLIC_BRAND!="lanjing":

@@ -115,6 +115,19 @@ def signature_payload_consistent(row: Mapping[str, Any], conn=None,*,identity_re
                     and html.strip() in html_authored)
     if matches(signature_text, signature_html):
         return True
+    if conn is not None and LBC.PUBLIC_BRAND == "lanjing" and row.get("mailbox_account_id"):
+        import multi_sales_mailbox as MAILBOX
+        try:
+            owner_id = row.get("sales_owner_user_id")
+            if owner_id:
+                mbx = MAILBOX.bound_mailbox(
+                    conn, owner_id, row["mailbox_account_id"], for_send=False,
+                    **({"repository": identity_repository} if identity_repository is not None else {}),
+                )
+                if MAILBOX.signature_belongs_to_mailbox(row, mbx):
+                    return True
+        except MAILBOX.MailboxIdentityError:
+            pass
     if conn is None or LBC.PUBLIC_BRAND != "lanjing" or row.get("mailbox_account_id"):
         return False
     # Historical account-less drafts retain their original template. Restrict
@@ -181,12 +194,24 @@ def outbound_closing_errors(row: Mapping[str, Any], conn=None,*,identity_reposit
         except PERSONAL_MAIL.MailboxIdentityError:
             return ["本人独立邮件签名不存在"]
     if personal_sender:
-        if not plain.rstrip().endswith(signature):
-            return ["邮件正文没有以本人独立纯文本签名结尾"]
-        if not html_signature or html_signature not in html:
-            return ["邮件 HTML 没有本人独立签名"]
-        plain=plain.rstrip()[:-len(signature)]
-        html=html.replace(html_signature,"",1)
+        if plain.rstrip().endswith(signature) and html_signature and html_signature in html:
+            plain=plain.rstrip()[:-len(signature)]
+            html=html.replace(html_signature,"",1)
+        else:
+            import multi_sales_mailbox as PERSONAL_MAIL
+            try:
+                owner_id = row.get("sales_owner_user_id")
+                mbx = (PERSONAL_MAIL.bound_mailbox(
+                    conn, owner_id, row["mailbox_account_id"], for_send=False,
+                    **({"repository": identity_repository} if identity_repository is not None else {}),
+                ) if owner_id else None)
+            except PERSONAL_MAIL.MailboxIdentityError:
+                mbx = None
+            if mbx and PERSONAL_MAIL.signature_belongs_to_mailbox(row, mbx):
+                return []
+            if not plain.rstrip().endswith(signature):
+                return ["邮件正文没有本人签名身份"]
+            return ["邮件 HTML 没有本人签名身份"]
     else:
         if signature and signature in plain:
             plain = plain.split(signature, 1)[0]
@@ -475,7 +500,8 @@ def pre_send_errors(conn, row: Mapping[str, Any], action: str) -> list[str]:
         legacy_terms=bool(re.search(r"\b(?:luokechem\.com|qingdao\s+luoke\s+chemical)\b", authored)
                           or "洛可化工" in authored)
         authorized_transition=(legacy_terms
-             and LJ_INITIAL.verified_personal_transition(conn,row)
+             and (LJ_INITIAL.verified_personal_transition(conn,row)
+                  or LJ_INITIAL.alex_factual_transition_permitted(row, authored))
              and permitted_transition_wording(authored))
         if legacy_terms and not authorized_transition:
             errors.append(

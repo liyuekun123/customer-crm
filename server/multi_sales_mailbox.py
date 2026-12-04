@@ -10,9 +10,13 @@ import hashlib
 import httpx
 import json
 import os
+import re
 import sqlite3
 from mailbox_identity_repository import IdentityRepository
 from urllib.parse import urlparse
+
+_LANJING_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@lanjingchemical\.com\b", re.I)
+_LUOKE_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@luokechem\.com\b", re.I)
 
 
 class MailboxIdentityError(RuntimeError):
@@ -94,8 +98,41 @@ def sender_snapshot_hash(mailbox: dict) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def signature_belongs_to_mailbox(row: dict, mailbox: dict, signature: dict | None = None) -> bool:
+    """Verify the authored signature identifies THIS mailbox owner, not another employee.
+
+    Version/format differences (title, phone hyphens, HTML styling) are allowed
+    once the authored body carries this owner's own mailbox address and never
+    mixes in a colleague's or Luoke's email address.
+    """
+    owner_email = str(mailbox.get("address_normalized") or "").strip().lower()
+    if not owner_email or "@" not in owner_email:
+        return False
+    plain = str(row.get("body_text") or "").split(
+        "------------------ Original Message ------------------", 1
+    )[0]
+    html = re.split(
+        r"(?is)<(?:blockquote\b|div\b[^>]*class\s*=\s*['\"][^'\"]*gmail_quote)",
+        str(row.get("body_html") or ""),
+        maxsplit=1,
+    )[0]
+    if not plain.strip() and not html.strip():
+        return False
+    if _LUOKE_EMAIL_RE.search(plain) or _LUOKE_EMAIL_RE.search(html):
+        return False
+    plain_addrs = {m.group(0).lower() for m in _LANJING_EMAIL_RE.finditer(plain)}
+    html_addrs = {m.group(0).lower() for m in _LANJING_EMAIL_RE.finditer(html)}
+    if plain.strip():
+        if owner_email not in plain_addrs or any(a != owner_email for a in plain_addrs):
+            return False
+    if html.strip():
+        if owner_email not in html_addrs or any(a != owner_email for a in html_addrs):
+            return False
+    return True
+
+
 def validate_outbox_account(conn: sqlite3.Connection, row: dict,*,repository=None) -> dict:
-    """Owner -> frozen mailbox -> signature gate. Never switch sender at dispatch."""
+    """Owner -> frozen mailbox -> owner-signature gate. Never switch sender at dispatch."""
     store=repository or IdentityRepository(conn)
     cust=store.owner(row.get("customer_id"))
     if not cust or not cust[0]:
@@ -108,8 +145,10 @@ def validate_outbox_account(conn: sqlite3.Connection, row: dict,*,repository=Non
         raise MailboxIdentityError("Outbox missing immutable sender account")
     mailbox = bound_mailbox(conn, owner, account_id, for_send=True,repository=store)
     signature = signature_snapshot(conn, account_id,repository=store)
-    if row.get("signature_snapshot_hash") != signature["snapshot_hash"]:
-        raise MailboxIdentityError("Email signature changed; new human approval required")
+    if (row.get("signature_snapshot_hash") != signature["snapshot_hash"]
+            and not (row.get("signature_snapshot_hash")
+                     and signature_belongs_to_mailbox(row, mailbox, signature))):
+        raise MailboxIdentityError("Email signature does not belong to this mailbox owner")
     if row.get("sender_identity_hash") != sender_snapshot_hash(mailbox):
         raise MailboxIdentityError("Sender identity snapshot does not match verified mailbox")
     return mailbox
