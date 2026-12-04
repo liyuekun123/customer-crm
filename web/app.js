@@ -15100,11 +15100,44 @@ function getSelectedHunterMultiCountries() {
     .map((el) => String(el.value || "").trim())
     .filter(Boolean);
 }
+function buildDefaultHunterQueryText() {
+  const industries = Array.isArray(hunterQuotaState?.industries) ? hunterQuotaState.industries : [];
+  const regions = Array.isArray(hunterQuotaState?.region_groups) ? hunterQuotaState.region_groups : [];
+  const indId = ($("#hunterDiscoverIndustry")?.value || "masterbatch_compounding").trim();
+  const indObj = industries.find((x) => x.id === indId);
+  const basePhrase = indObj?.en_phrase || "Plastic masterbatch, polymer compounding and plastic additives manufacturers";
+
+  const multi = getSelectedHunterMultiCountries();
+  let locPhrase = "";
+  if (multi.length) {
+    if (multi.length === 1) locPhrase = multi[0];
+    else if (multi.length === 2) locPhrase = `${multi[0]} and ${multi[1]}`;
+    else locPhrase = `${multi.slice(0, -1).join(", ")}, and ${multi[multi.length - 1]}`;
+  } else {
+    const cVal = ($("#hunterDiscoverCountry")?.value || "").trim();
+    if (cVal.startsWith("region:")) {
+      const rg = regions.find((x) => x.id === cVal);
+      locPhrase = rg?.query_location || "";
+    } else if (cVal) {
+      locPhrase = cVal;
+    }
+  }
+  return locPhrase ? `${basePhrase} in ${locPhrase}` : basePhrase;
+}
+function syncDefaultHunterQuery(force = false) {
+  const qInp = $("#hunterDiscoverQuery");
+  if (!qInp) return;
+  if (force || qInp.dataset.autoFilled === "1" || !qInp.value.trim()) {
+    qInp.value = buildDefaultHunterQueryText();
+    qInp.dataset.autoFilled = "1";
+  }
+}
 function updateHunterMultiCountryBtnLabel() {
   const btn = $("#btnToggleHunterMultiCountry");
   if (!btn) return;
   const picked = getSelectedHunterMultiCountries();
   btn.textContent = picked.length ? `已多选 ${picked.length} 国` : "多国勾选";
+  syncDefaultHunterQuery(false);
 }
 function renderHunterQuota(data) {
   hunterQuotaState = data || null;
@@ -15236,10 +15269,14 @@ function renderHunterQuota(data) {
         if (cSel && p.country) cSel.value = p.country;
         if (indSel && p.industry) indSel.value = p.industry;
         const qInp = $("#hunterDiscoverQuery");
-        if (qInp) qInp.value = p.query || "";
+        if (qInp) {
+          qInp.value = p.query || "";
+          qInp.dataset.autoFilled = "1";
+        }
       });
     });
   }
+  syncDefaultHunterQuery(false);
 
   const resultEl = $("#hunterDiscoverResult");
   if (resultEl && !resultEl.dataset.hasFreshRun && data && Array.isArray(data.recent_runs) && data.recent_runs.length) {
@@ -15372,6 +15409,12 @@ function bind() {
     const box = $("#hunterMultiCountryBox");
     if (box) box.style.display = box.style.display === "none" ? "" : "none";
   });
+  $("#hunterDiscoverCountry")?.addEventListener("change", () => syncDefaultHunterQuery(false));
+  $("#hunterDiscoverIndustry")?.addEventListener("change", () => syncDefaultHunterQuery(false));
+  $("#hunterDiscoverQuery")?.addEventListener("input", (e) => {
+    e.currentTarget.dataset.autoFilled = e.currentTarget.value.trim() ? "0" : "1";
+  });
+  $("#btnResetHunterDefaultQuery")?.addEventListener("click", () => syncDefaultHunterQuery(true));
   $("#discoverySettingsPanel")?.addEventListener("toggle",e=>{if(e.currentTarget.open)loadDiscoverySettings();});
   $("#prospectBuyerFitFilter")?.addEventListener("change", renderProspects);
   $("#prospectWorkView")?.addEventListener("change", renderProspects);
