@@ -315,10 +315,12 @@ class ProcurementEmailPatternQevTests(unittest.TestCase):
             ai_allowed=True,
             research_context=research_context,
         )
-        self.assertEqual(captured["research_budget"]["max_search_rounds"], 5)
+        self.assertEqual(captured["research_budget"]["max_search_rounds"], 4)
+        self.assertEqual(captured["research_budget"]["max_sources"], 6)
         self.assertEqual(len(captured["stage2_named_email_targets"]), 1)
         scope = ROUTE.build_scope("discover_procurement_contacts_v1", captured)
-        self.assertEqual(scope["max_searches"], 5)
+        self.assertEqual(scope["max_searches"], 4)
+        self.assertEqual(scope["max_reads"], 6)
 
 
 if __name__ == "__main__":

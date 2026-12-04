@@ -1063,7 +1063,7 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 stage2_targets=_stage2_named_email_targets(customer,research_context,findings)
                 payload={
                     "customer_id": (research_context or {}).get("customer_id"),
-                    "research_budget":{"max_search_rounds":5,"max_sources":MAX_DOCUMENT_FETCH},
+                    "research_budget":{"max_search_rounds":4,"max_sources":min(6,MAX_DOCUMENT_FETCH)},
                     "public_company":{"name":customer.get("name"),
                         "domain":customer.get("domain"),
                         "country":customer.get("country"),
