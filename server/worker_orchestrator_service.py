@@ -1161,6 +1161,22 @@ def _step_intake_research(_limit: int) -> dict:
         except Exception as exc:
             department_mx={"verified":0,"error":type(exc).__name__,"sent":False}
             generic_named_mx={"verified":0,"error":type(exc).__name__,"sent":False}
+        # Controlled same-domain corporate email pattern inference + QEV live
+        # verification (strict 3-gate: observed real peer template, corroborated
+        # person, non-catch-all valid+safe_to_send; never starves outbound QEV).
+        try:
+            import procurement_email_pattern_qev_service as PATTERN_QEV
+            generic_named_mx["pattern_qev"]=PATTERN_QEV.run_batch(limit=2)
+        except Exception as exc:
+            generic_named_mx["pattern_qev"]={"ok":False,"error":type(exc).__name__,"verified":0,"sent":False}
+        # Auto-seed deduplicated, rate-capped manual LinkedIn outreach tasks for
+        # verified named buyers/R&D contacts who have a LinkedIn /in/ profile
+        # and no direct verified buyer email yet.
+        try:
+            import procurement_linkedin_handoff_service as LINKEDIN_HANDOFF
+            generic_named_mx["linkedin_handoff"]=LINKEDIN_HANDOFF.run_batch(limit=3)
+        except Exception as exc:
+            generic_named_mx["linkedin_handoff"]={"ok":False,"error":type(exc).__name__,"created":0,"sent":False}
         # Newly researched buyer leads can now re-enter the SAME persisted
         # recovery task rather than being stranded behind the original
         # invalid recipient. No extra research budget is granted.

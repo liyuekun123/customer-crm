@@ -198,8 +198,11 @@ def gateway_instructions(task_name: str, tools) -> str:
     if "read_skill" in available:
         common+="Use read_skill for relevant authorized business guidance and reference sections as needed; an empty skill_id lists available section identifiers. "
     if task_name=="discover_procurement_contacts_v1":
-        common+=("Resolve the specific company first. Investigate current named purchasing or sourcing decision makers, "
-                 "then relevant technical, production or management leads if needed. Preserve a sourced name and role even "
+        common+=("Resolve the specific company first. Stage 1: investigate current named purchasing or sourcing decision makers, "
+                 "then relevant technical, production or management leads if needed. Stage 2: when a real purchasing/technical/leadership "
+                 "person is known or discovered without an email, spend remaining search rounds specifically searching for that person's "
+                 "literally printed corporate email (e.g. '\"<Name>\" \"@<domain>\"', exhibitor PDFs, association rosters, press releases) "
+                 "and exact public linkedin.com/in/ profile URL. Preserve a sourced name, role, and linkedin.com/in/ URL even "
                  "without email; distinguish employment, mailbox association and mailbox validity. "
                  "A shared sales inbox is not an individual's mailbox. Check current original evidence, dates and conflicts. ")
     elif task_name=="research_prospect_business_v2":

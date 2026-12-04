@@ -818,6 +818,49 @@ def _extract(text,customer,source_url,category,*,fetched):
     return candidates[:12]
 
 
+def _stage2_named_email_targets(customer, research_context, findings):
+    """Build Stage-2 targeted public-email & LinkedIn lookup hints for known named contacts."""
+    import procurement_email_pattern_qev_service as PQ
+    company = str(customer.get("name") or "").strip()
+    domain = str(customer.get("domain") or "").strip().lower().removeprefix("www.")
+    seen = set()
+    targets = []
+
+    def _consider(name, role, role_class, email):
+        if str(email or "").strip():
+            return
+        clean_name = " ".join(str(name or "").split()).strip()
+        if not clean_name or PQ.parse_person_name(clean_name) is None:
+            return
+        key = clean_name.casefold()
+        if key in seen:
+            return
+        rank = PQ._role_rank({"role": role, "role_class": role_class})
+        if rank is None or rank > 4:
+            return
+        seen.add(key)
+        suggested = []
+        if domain:
+            suggested.append(f'"{clean_name}" "@{domain}"')
+        if company:
+            suggested.append(f'"{clean_name}" "{company}" email')
+            suggested.append(f'"{clean_name}" "{company}" site:linkedin.com/in')
+        targets.append((rank, {
+            "name": clean_name,
+            "role": str(role or role_class or ""),
+            "suggested_queries": suggested[:3],
+        }))
+
+    for item in findings or []:
+        if isinstance(item, dict):
+            _consider(item.get("name"), item.get("role"), item.get("role_class"), item.get("email"))
+    for item in ((research_context or {}).get("known_contacts") or []):
+        if isinstance(item, dict):
+            _consider(item.get("name"), item.get("role"), item.get("role_class"), item.get("email"))
+    targets.sort(key=lambda x: (x[0], x[1]["name"]))
+    return [row for _, row in targets[:4]]
+
+
 def _sourced_buyer_route(item):
     """Completion means a verified same-domain procurement or direct decision-maker route."""
     email=str(item.get("email") or "").strip().lower()
@@ -1017,14 +1060,17 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
             ai_status="provider_quota_wait" if AIP.quota_wait_state("discover_procurement_contacts_v1") else "not_configured_or_mock_search"
         else:
             try:
+                stage2_targets=_stage2_named_email_targets(customer,research_context,findings)
                 payload={
                     "customer_id": (research_context or {}).get("customer_id"),
+                    "research_budget":{"max_search_rounds":5,"max_sources":MAX_DOCUMENT_FETCH},
                     "public_company":{"name":customer.get("name"),
                         "domain":customer.get("domain"),
                         "country":customer.get("country"),
                         "official_identity_aliases":customer.get("research_aliases") or [],
                         "stored_domain_identity_corroborated":not customer.get("research_domain_unconfirmed",True)},
                     "known_contacts":(research_context or {}).get("known_contacts") or [],
+                    "stage2_named_email_targets":stage2_targets,
                     "prior_prospect_contact_hints":(research_context or {}).get("prior_prospect_contact_hints") or [],
                     "existing_source_urls":(research_context or {}).get("existing_source_urls") or [],
                     "unresolved_questions":(research_context or {}).get("unresolved_questions") or [],
@@ -1064,12 +1110,17 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                         (research_context or {}).get("prior_unopened_leads") or [])[:12],
                     "keyless_search_degraded":keyless_backend_degraded,
                     "research_objective":(
-                        "Verify known leads first. Find the BEST relevant buyers, "
+                        "Stage 1: Verify known leads first and find the BEST relevant buyers, "
                         "supplier-onboarding decision-makers and category/portfolio "
                         "managers for this specific company's polymer-additives "
                         "business, then adjacent technical/R&D and management "
-                        "referrals only where supported. Evaluate role, business "
-                        "vertical, Lanjing fit and supplier-introduction evidence. "
+                        "referrals only where supported. "
+                        "Stage 2: For any named purchasing, R&D or leadership contact lacking an email "
+                        "(including stage2_named_email_targets), use remaining search rounds to run "
+                        "targeted person-email lookups ('\"<Name>\" \"@<domain>\"', '\"<Name>\" \"<Company>\" email', "
+                        "exhibitor PDFs, association rosters, press releases) and capture their exact public "
+                        "linkedin.com/in/ profile URL if printed publicly. "
+                        "Evaluate role, business vertical, Lanjing fit and supplier-introduction evidence. "
                         "An unrelated named employee is not a buyer. A distributor's "
                         "supplier-relationship market manager may be relevant even "
                         "without a literal Procurement title."),
