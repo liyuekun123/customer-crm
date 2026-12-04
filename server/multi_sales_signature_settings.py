@@ -6,11 +6,17 @@ but still unsent drafts are sent back to review when signature changes.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 
 import email_signature_service as LEGACY_SIGNATURES
 import multi_sales_mailbox as MAIL
 from db import now_str
+
+_TEXT_QUOTE_MARKER = "------------------ Original Message ------------------"
+_HTML_QUOTE_RE = re.compile(
+    r'(?is)(?:<br\s*/?>\s*)?<div\b[^>]*class\s*=\s*["\'][^"\']*\bgmail_quote\b|<blockquote\b'
+)
 
 
 class PersonalSignatureError(ValueError):
@@ -63,18 +69,90 @@ def preview(conn: sqlite3.Connection, actor_user_id: str, account_id: str,
             "saved":False}
 
 
+def _replace_signature_safely(
+    plain: str,
+    rendered: str,
+    old_text: str,
+    old_html: str,
+    new_text: str,
+    new_html: str,
+    *,
+    is_thread: bool,
+) -> tuple[str, str] | None:
+    """Replace a proven signature block without ever modifying quoted history.
+
+    For non-threaded drafts, the old signature must be the exact trailing block
+    of both plain text and HTML (single occurrence). For threaded follow-ups or
+    replies, replacement is strictly bounded BEFORE the first visible quote
+    marker in both MIME alternatives, and the entire quoted suffix must stay
+    byte-for-byte identical.
+    """
+    if not old_text or not old_html:
+        return None
+    if not is_thread:
+        if _TEXT_QUOTE_MARKER in plain or _HTML_QUOTE_RE.search(rendered):
+            return None
+        if not plain.endswith("\n\n" + old_text):
+            return None
+        if rendered.count(old_html) != 1:
+            return None
+        if rendered.endswith(old_html):
+            styled = rendered[:-len(old_html)] + new_html
+        elif rendered.endswith(old_html + "</div>"):
+            styled = rendered[:-(len(old_html) + len("</div>"))] + new_html + "</div>"
+        else:
+            return None
+        return plain[:-len(old_text)] + new_text, styled
+
+    if _TEXT_QUOTE_MARKER not in plain:
+        return None
+    text_head, text_tail = plain.split(_TEXT_QUOTE_MARKER, 1)
+    text_head_stripped = text_head.rstrip()
+    text_sep = text_head[len(text_head_stripped):]
+    if not text_head_stripped.endswith("\n\n" + old_text) or text_head_stripped.count(old_text) != 1:
+        return None
+    match = _HTML_QUOTE_RE.search(rendered)
+    if not match:
+        return None
+    html_head = rendered[:match.start()]
+    html_tail = rendered[match.start():]
+    if html_head.count(old_html) != 1:
+        return None
+    if html_head.endswith(old_html):
+        styled_head = html_head[:-len(old_html)] + new_html
+    elif html_head.endswith(old_html + "</div>"):
+        styled_head = html_head[:-(len(old_html) + len("</div>"))] + new_html + "</div>"
+    else:
+        return None
+    rewritten_plain = (
+        text_head_stripped[:-len(old_text)]
+        + new_text
+        + text_sep
+        + _TEXT_QUOTE_MARKER
+        + text_tail
+    )
+    styled = styled_head + html_tail
+    if rewritten_plain.split(_TEXT_QUOTE_MARKER, 1)[1] != text_tail:
+        return None
+    if not styled.endswith(html_tail):
+        return None
+    return rewritten_plain, styled
+
+
 def _restyle_unsent_drafts(conn, account_id: str, previous: dict,
                           new_text: str, new_html: str,
-                          new_hash: str) -> tuple[int,int]:
-    """Synchronize old, PROVEN signature suffixes, not buyer-authored text.
+                          new_hash: str) -> tuple[int,int,int]:
+    """Synchronize old, PROVEN signature blocks, never touching quoted history.
 
     This also repairs a previous signature-version drift: if a staff member
-    changed the wording instead of just its CSS, all 11 otherwise safe,
-    unapproved drafts were previously left at version N-1. Historical version
-    candidates are reconstructed from the account-scoped signature change
-    audit, but only accepted when their computed exact HTML+version snapshot
-    hash matches the draft. Unknown, edited, held, or handed-off drafts are
-    NEVER automatically rewritten or approved.
+    changed the wording instead of just its CSS, all otherwise safe, unapproved
+    drafts (including threaded follow-ups and replies whose signature sits
+    strictly before the visible quote boundary) are kept in sync without
+    altering quoted parent text, quoted HTML, or RFC thread headers. Historical
+    version candidates are reconstructed from the account-scoped signature
+    change audit, and only accepted when their computed exact HTML+version
+    snapshot hash matches the draft. Unknown, edited, held, or handed-off
+    drafts are NEVER automatically rewritten or approved.
     """
     import email_outbox_service as EOS
     import hashlib
@@ -110,7 +188,7 @@ def _restyle_unsent_drafts(conn, account_id: str, previous: dict,
                 logo_url=LEGACY_SIGNATURES.LANJING_LOGO_URL)
             candidates[snapshot_hash(cursor_text,candidate_html,cursor_version,show)]=(
                 cursor_text,candidate_html)
-    updated=invalidated=0
+    updated=invalidated=threaded_updated=0
     for raw in conn.execute(
         """SELECT * FROM email_outbox WHERE mailbox_account_id=?
            AND status IN ('draft','awaiting_approval','approved')
@@ -124,9 +202,6 @@ def _restyle_unsent_drafts(conn, account_id: str, previous: dict,
         plain=str(row.get("body_text") or "")
         rendered=str(row.get("body_html") or "")
         if (not old_text or not old_html
-            or not plain.endswith("\n\n"+old_text)
-            or not rendered.endswith(old_html)
-            or rendered.count(old_html)!=1
             or row.get("content_hash")!=EOS.compute_content_hash(row)
             or row.get("review_held_at") or row.get("scheduled_at")
             or any(row.get(k) for k in
@@ -135,10 +210,35 @@ def _restyle_unsent_drafts(conn, account_id: str, previous: dict,
             continue
         if row["status"]=="approved" and not EOS.approval_valid(row):
             continue
-        rewritten_plain=plain[:-len(old_text)]+new_text
-        styled=rendered[:-len(old_html)]+new_html
+        is_thread=bool(row.get("in_reply_to") or row.get("reply_to_inbound_id"))
+        replaced=_replace_signature_safely(
+            plain,rendered,old_text,old_html,new_text,new_html,is_thread=is_thread)
+        if replaced is None:
+            continue
+        rewritten_plain,styled=replaced
         after={**row,"body_text":rewritten_plain,
                "body_html":styled,"signature_snapshot_hash":new_hash}
+        if is_thread:
+            import email_reply_builder as ERB
+            if not ERB.has_visible_reply_quote(rewritten_plain,styled):
+                continue
+            if row.get("in_reply_to") and not row.get("reply_to_inbound_id"):
+                import multi_sales_sent_parent_proof as PARENT
+                before_parent=PARENT.exact_parent(conn,row)
+                if before_parent is not None:
+                    after_parent=PARENT.exact_parent(conn,after)
+                    if after_parent is None or after_parent["id"]!=before_parent["id"]:
+                        continue
+            elif row.get("reply_to_inbound_id"):
+                inbound=conn.execute(
+                    "SELECT * FROM email_inbound WHERE id=?",
+                    (row["reply_to_inbound_id"],),
+                ).fetchone()
+                if inbound is not None:
+                    inbound_dict=dict(inbound)
+                    if (ERB.has_matching_parent_quote(plain,rendered,inbound_dict)
+                            and not ERB.has_matching_parent_quote(rewritten_plain,styled,inbound_dict)):
+                        continue
         digest=EOS.compute_content_hash(after)
         altered=conn.execute(
             """UPDATE email_outbox SET body_text=?,body_html=?,signature_snapshot_hash=?,
@@ -149,16 +249,20 @@ def _restyle_unsent_drafts(conn, account_id: str, previous: dict,
                  approved_by_user_id=NULL,updated_at=?
                WHERE id=? AND mailbox_account_id=? AND status=?
                  AND content_hash=? AND signature_snapshot_hash=?
+                 AND COALESCE(in_reply_to,'')=COALESCE(?,'')
+                 AND COALESCE(references_json,'')=COALESCE(?,'')
                  AND scheduled_at IS NULL AND email_mcp_msgid IS NULL
                  AND smtp_message_id IS NULL AND sent_at IS NULL""",
             (rewritten_plain,styled,new_hash,digest,now_str(),row["id"],account_id,
-             row["status"],row["content_hash"],row["signature_snapshot_hash"]),
+             row["status"],row["content_hash"],row["signature_snapshot_hash"],
+             row.get("in_reply_to"),row.get("references_json")),
         ).rowcount
         if altered!=1:
             raise RuntimeError("邮件签名同步时检测到并发编辑，事务必须回滚")
         updated+=1
+        threaded_updated+=int(is_thread)
         invalidated+=int(row["approval_status"]=="approved")
-    return updated,invalidated
+    return updated,invalidated,threaded_updated
 
 
 def save(conn: sqlite3.Connection, actor_user_id: str, account_id: str,
@@ -180,7 +284,7 @@ def save(conn: sqlite3.Connection, actor_user_id: str, account_id: str,
         # never-dispatched drafts. Users should not have to alter their saved
         # signature just to make older awaiting_approval messages current.
         actual=MAIL.signature_snapshot(conn,account_id)
-        synced,invalidated=_restyle_unsent_drafts(
+        synced,invalidated,threaded_synced=_restyle_unsent_drafts(
             conn,account_id,previous,text,html,actual["snapshot_hash"])
         if synced:
             import services as SV
@@ -190,7 +294,8 @@ def save(conn: sqlite3.Connection, actor_user_id: str, account_id: str,
                        "matched, never-dispatched drafts; no send or approval",
                 actor=audit_actor or actor_user_id)
         return {"changed":False,"account_id":account_id,"version":previous["version"],
-                "drafts_restyled":synced,"approvals_revoked":invalidated}
+                "drafts_restyled":synced,"threaded_drafts_restyled":threaded_synced,
+                "approvals_revoked":invalidated}
     version=int(previous["version"] if previous else 0)+1
     conn.execute(
         """INSERT INTO email_account_signatures(
@@ -207,10 +312,11 @@ def save(conn: sqlite3.Connection, actor_user_id: str, account_id: str,
     # its entire older signature suffix, version snapshot, and content hash
     # are byte-proven; approval is always revoked for changed content.
     drafts_restyled=0
+    threaded_drafts_restyled=0
     style_approvals_revoked=0
     if previous:
         snapshot=MAIL.signature_snapshot(conn,account_id)
-        drafts_restyled,style_approvals_revoked=_restyle_unsent_drafts(
+        drafts_restyled,style_approvals_revoked,threaded_drafts_restyled=_restyle_unsent_drafts(
             conn,account_id,previous,text,html,snapshot["snapshot_hash"])
     # Explicitly revoke approval only for *not yet dispatched* drafts.
     # Historical, scheduled and uncertain emails retain immutable payloads.
@@ -238,4 +344,5 @@ def save(conn: sqlite3.Connection, actor_user_id: str, account_id: str,
     )
     return {"changed":True,"account_id":account_id,"version":version,
             "drafts_restyled":drafts_restyled,
+            "threaded_drafts_restyled":threaded_drafts_restyled,
             "approvals_revoked":revoked+style_approvals_revoked}

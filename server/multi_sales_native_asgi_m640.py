@@ -75,13 +75,16 @@ def _admin_personal_route(identity_db:str,person:dict,scope:dict)->str:
     account_match=None if match else _PERSONAL_ACCOUNT.fullmatch(path)
     personal_upload=(scope.get("method","").upper()=="POST" and
         path=="/api/email-attachments/upload")
-    if not match and not account_match and path!="/api/email-accounts/mine" and not personal_upload:
+    personal_inbound_read=(scope.get("method","").upper()=="GET" and
+        path in ("/api/email-inbound/assigned","/api/email-inbound/transfer-users"))
+    if (not match and not account_match and path!="/api/email-accounts/mine"
+            and not personal_upload and not personal_inbound_read):
         return "legacy"
     try:
         with closing(SQLITE.read_only(Path(identity_db).resolve(),timeout=5)) as conn:
             conn.row_factory=sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
-            if path=="/api/email-accounts/mine":
+            if path=="/api/email-accounts/mine" or personal_inbound_read:
                 return "scoped"
             if personal_upload:
                 # A personal 4193 draft can only reference files staged below

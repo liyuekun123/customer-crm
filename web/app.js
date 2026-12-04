@@ -10719,7 +10719,7 @@ async function loadToolCountryAdmission() {
 }
 
 async function loadSalesOnboardingAdminPanel(body, session) {
-  if (session?.user?.role !== "admin") return;
+  if (session?.user?.role !== "admin" || !session?.multi_user_enabled) return;
   const report = await guard(() => api("/api/sales-onboarding/readiness"));
   if (!report) return;
   const prior = body.querySelector("#salesOnboardingPanel");
@@ -10937,7 +10937,7 @@ async function loadToolPersonalEmailSignature(session) {
           <div id="selfMailboxConnectionStatus" class="faint" style="margin-top:8px">当前已连接的邮箱不会被新配置覆盖；旧的 Iris 4193 端口不允许自助抢占。</div>
         </div>` : ""}
         ${verified ? "" : '<div class="alert warn">当前邮箱尚未完成真实身份或连接验收。可编辑签名，但不得使用此邮箱发信。</div>'}
-        <div class="alert warn">公司统一管理左侧 Logo、白色背景及整体排版。你只能修改右侧的个人签名文字。已排程和已发送邮件不会改变；未发送草稿的变更需重新审批。</div>
+        <div class="alert warn">公司统一管理左侧 Logo、白色背景及整体排版。每位员工都在此维护自己发件邮箱的个人签名文字。保存后将用于后续新邮件，并安全同步至本人尚未排程/发送的待审核草稿（原线程跟进与回复的引用原文及线程头保持字节不变）；已排程和已发送邮件不会改变。</div>
         <label class="full" style="margin-top:12px">Logo 右侧文字
           <textarea id="personalSignatureText" rows="8" maxlength="5000" style="width:100%;margin-top:5px">${esc(signature.signature_text || "")}</textarea>
         </label>
@@ -11038,7 +11038,9 @@ async function loadToolPersonalEmailSignature(session) {
         showSignaturePreview(fresh.signature?.signature_html,
                              fresh.signature?.signature_text,
                              "已保存版本 " + Number(fresh.signature?.version || 0));
-        $("#personalSignatureNotice").innerHTML = `<div class="alert ok">已保存。安全同步签名排版：${Number(saved.drafts_restyled || 0)} 封；旧批准撤销：${Number(saved.approvals_revoked || 0)} 封；已排程邮件不变。</div>`;
+        const threadedCount = Number(saved.threaded_drafts_restyled || 0);
+        const threadedNote = threadedCount ? `（含原线程跟进/回复 ${threadedCount} 封，引用已完整保留）` : "";
+        $("#personalSignatureNotice").innerHTML = `<div class="alert ok">已保存。安全同步签名：${Number(saved.drafts_restyled || 0)} 封${threadedNote}；旧批准撤销：${Number(saved.approvals_revoked || 0)} 封；已排程和已发送邮件不变。</div>`;
         const readyAfterSave = await api(`/api/email-accounts/${encodeURIComponent(current.id)}/commissioning-dossier`);
         const readinessCard = $("#personalMailboxReadiness");
         if (readinessCard) readinessCard.innerHTML = formatReadiness(readyAfterSave);
@@ -11125,7 +11127,7 @@ async function loadToolEmailSignature() {
   const body = $("#toolsBody");
   const session = await guard(() => api("/api/session/me"));
   if (!session) return;
-  if (session.multi_user_enabled) return loadToolPersonalEmailSignature(session);
+  if (session.multi_user_enabled || session.personal_email_signature_enabled) return loadToolPersonalEmailSignature(session);
   const data = await guard(() => api("/api/email-signature-settings"));
   if (!data) return;
   body.innerHTML = `

@@ -266,8 +266,25 @@ def crm_session_identity(request: Request):
                WHERE b.user_id=? AND b.active=1 ORDER BY c.channel,c.id""",
             (user_id,),
         )]
+    import multi_sales_email_policy as MULTI_EMAIL
+    personal_email_signature_enabled = bool(
+        SALES_AUTH.enabled()
+        or (
+            getattr(request.state, "crm_native_signed_admin", False)
+            and MULTI_EMAIL.native_employee_drafts_enabled()
+            and os.environ.get("LANJING_4193_SINGLE_WRITER_CUTOVER_ENABLED") == "1"
+            and os.environ.get("LANJING_4193_STEP4_UNIFIED_CLIENT_ENABLED") == "1"
+            and any(
+                c.get("channel") == "email"
+                and c.get("verification_status") == "verified"
+                and c.get("enabled")
+                for c in channels
+            )
+        )
+    )
     return {"user": person, "channels": channels,
-            "multi_user_enabled": bool(SALES_AUTH.enabled())}
+            "multi_user_enabled": bool(SALES_AUTH.enabled()),
+            "personal_email_signature_enabled": personal_email_signature_enabled}
 
 
 @app.middleware("http")
