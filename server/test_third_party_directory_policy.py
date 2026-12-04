@@ -256,6 +256,107 @@ class ThirdPartyDirectoryPolicyTests(unittest.TestCase):
         self.assertEqual(chosen["id"], "CON-OK")
         conn.close()
 
+    def test_ambiguous_non_brand_domain_requires_ai_second_opinion_and_fails_closed(self):
+        from pathlib import Path
+        import customer_intake as INTAKE
+        import lanjing_intake_research_service as RESEARCH
+
+        def make_db(company_name: str, country: str = "India"):
+            import db
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            db.init_db(conn)
+            conn.execute(
+                """INSERT INTO customers(id, name, domain, country, tz, status, excluded, exclude_reason, source_primary)
+                   VALUES ('CUS-AI1', ?, NULL, ?, 'Asia/Kolkata', '待背调', 1, ?, 'Customer Intake')""",
+                (company_name, country, INTAKE.HOLD),
+            )
+            conn.commit()
+            return conn
+
+        def fake_resolver(domain: str, domain_match: bool):
+            return lambda identity, country="", **kw: {
+                "status": "verified",
+                "resolution": {
+                    "domain": domain,
+                    "website": f"https://{domain}/",
+                    "confidence": "high",
+                    "evidence": {
+                        "domain_match": domain_match,
+                        "homepage_match": True,
+                        "website_pages_checked": 1,
+                        "search_title": f"{identity['company_name']} - Site",
+                        "homepage_excerpt": f"Welcome to {identity['company_name']}",
+                        "scraped_emails": [f"info@{domain}"],
+                    },
+                },
+                "diagnostics": {},
+            }
+
+        # 1) Brand-matching domain bypasses AI (0 AI calls)
+        c1 = make_db("BAJAJ SUPERPACK")
+        cust1 = dict(c1.execute("SELECT * FROM customers WHERE id='CUS-AI1'").fetchone())
+        ai_calls = []
+        r1 = RESEARCH.resolve_missing_domain(
+            c1, cust1,
+            resolver=fake_resolver("bajajsuperpack.com", True),
+            domain_verifier=lambda ctx: ai_calls.append(ctx) or {"is_official_site": False, "site_type": "uncertain", "confidence": 0.0, "reason": "should not run"},
+        )
+        self.assertTrue(r1["ok"], r1)
+        self.assertEqual(r1["domain"], "bajajsuperpack.com")
+        self.assertEqual(ai_calls, [])
+        c1.close()
+
+        # 2) Ambiguous domain rejected by AI -> fails closed, domain stays NULL
+        c2 = make_db("NOBEL EXPO", country="Turkey")
+        cust2 = dict(c2.execute("SELECT * FROM customers WHERE id='CUS-AI1'").fetchone())
+        r2 = RESEARCH.resolve_missing_domain(
+            c2, cust2,
+            resolver=fake_resolver("kuexpo.com", False),
+            domain_verifier=lambda ctx: {
+                "is_official_site": False,
+                "site_type": "exhibition",
+                "confidence": 0.95,
+                "reason": "该域名是另一家展会平台，并非 NOBEL EXPO 官网",
+            },
+        )
+        self.assertFalse(r2["ok"])
+        self.assertEqual(r2["reason"], "ai_domain_verification_rejected:exhibition")
+        self.assertIsNone(c2.execute("SELECT domain FROM customers WHERE id='CUS-AI1'").fetchone()[0])
+        c2.close()
+
+        # 3) Ambiguous domain confirmed by AI (high confidence official_company) -> accepted & audited
+        c3 = make_db("Alpha Plastics Ltd")
+        cust3 = dict(c3.execute("SELECT * FROM customers WHERE id='CUS-AI1'").fetchone())
+        r3 = RESEARCH.resolve_missing_domain(
+            c3, cust3,
+            resolver=fake_resolver("b-group.com", False),
+            domain_verifier=lambda ctx: {
+                "is_official_site": True,
+                "site_type": "official_company",
+                "confidence": 0.92,
+                "reason": "官网明确写明 Alpha Plastics Ltd 为 B-Group 旗下正式官网",
+            },
+        )
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(c3.execute("SELECT domain FROM customers WHERE id='CUS-AI1'").fetchone()[0], "b-group.com")
+        reason_log = c3.execute("SELECT reason FROM change_log WHERE entity_id='CUS-AI1' AND field='domain'").fetchone()[0]
+        self.assertIn("ai_domain_verified", reason_log)
+        c3.close()
+
+        # 4) Ambiguous domain with AI error or low confidence -> fails closed
+        c4 = make_db("Alpha Plastics Ltd")
+        cust4 = dict(c4.execute("SELECT * FROM customers WHERE id='CUS-AI1'").fetchone())
+        r4 = RESEARCH.resolve_missing_domain(
+            c4, cust4,
+            resolver=fake_resolver("b-group.com", False),
+            domain_verifier=lambda ctx: (_ for _ in ()).throw(RuntimeError("provider timeout")),
+        )
+        self.assertFalse(r4["ok"])
+        self.assertIn("ai_domain_verification_error", r4["reason"])
+        self.assertIsNone(c4.execute("SELECT domain FROM customers WHERE id='CUS-AI1'").fetchone()[0])
+        c4.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,8 @@ WEB_TOOLS = frozenset(("web_search", "open_webpage", "find_official_website",
 KNOWLEDGE_TOOLS = frozenset(("read_customer_context", "read_communication_history",
                              "search_product_catalog", "read_product_details", "read_skill"))
 SEMANTIC_TASKS = frozenset(("classify_inbound_inquiry_v1", "classify_prospect_relevance_v1",
-                            "extract_bounce_replacement_contacts_v1"))
+                            "extract_bounce_replacement_contacts_v1",
+                            "verify_official_domain_v1"))
 TASK_TOOLS = {**{t: WEB_TOOLS | KNOWLEDGE_TOOLS for t in WRITING_TASKS},
               **{t: WEB_TOOLS | (KNOWLEDGE_TOOLS - {"read_communication_history"})
                  for t in PROCUREMENT_RESEARCH_TASKS},

@@ -23,6 +23,7 @@ NEON_PROFILE={"id":NEON_ID,"kind":"antigravity","name":"Gemini 4 Neon（Ultra �
 NEON_TASK_MODELS={
     "classify_inbound_inquiry_v1":"gemini-4-neon-low",
     "extract_bounce_replacement_contacts_v1":"gemini-4-neon-low",
+    "verify_official_domain_v1":"gemini-4-neon-low",
     "classify_prospect_relevance_v1":"gemini-4-neon-medium",
     "generate_customer_followup_v1":"gemini-4-neon-high",
     "generate_linkedin_outreach_v1":"gemini-4-neon-medium",
@@ -55,7 +56,8 @@ MODEL_RE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$")
 TASK_GROUPS={
     "simple":{"label":"基础提取与分类","tasks":{
         "classify_inbound_inquiry_v1":"入站邮件 / 询盘初筛",
-        "extract_bounce_replacement_contacts_v1":"退信原文联系人提取"}},
+        "extract_bounce_replacement_contacts_v1":"退信原文联系人提取",
+        "verify_official_domain_v1":"模糊官网归属复核"}},
     "reasoning":{"label":"重要推理与商务决策","tasks":{
         "classify_prospect_relevance_v1":"潜客价值 / 买家相关性判断",
         "research_prospect_business_v2":"企业业务深度背调及选品",

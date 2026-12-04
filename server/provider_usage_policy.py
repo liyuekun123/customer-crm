@@ -31,6 +31,10 @@ _ALLOWED = {
         "category": "semantic_judgment",
         "purpose": "classify prospect business-role relevance from supplied evidence",
     },
+    "verify_official_domain_v1": {
+        "category": "semantic_judgment",
+        "purpose": "verify whether an ambiguous non-brand-matching website belongs to the target company rather than a directory, news portal, association, or unrelated firm",
+    },
     "analyze_customer_reply_v1": {
         "category": "semantic_analysis_and_draft",
         "purpose": "understand a real customer reply and suggest response language",

@@ -60,6 +60,8 @@ _GENERIC_TOKENS = {
     "industry","industries","industrial","packaging","material","materials",
     "masterbatch","resin","resins","additive","additives","colour","color",
     "compound","compounds","cable","wire","international","global",
+    "expo","exhibition","fair","trade","trading","news","media","times",
+    "awards","directory","shop","portal",
 }
 _COUNTRY_TOKENS = {
     "india","indian","vietnam","vietnamese","thai","thailand","china","chinese",
@@ -1178,6 +1180,8 @@ def resolve_official_site(
             "search_provider": row.get("provider"),
             "search_title": row.get("title"),
             "search_description": row.get("description"),
+            "homepage_excerpt": " ".join(combined.split())[:2400],
+            "scraped_emails": list(site.get("emails") or [])[:8],
             "website_pages_checked": len(pages),
         }
         if accepted:

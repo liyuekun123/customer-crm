@@ -43,6 +43,7 @@ BACKGROUND_RESEARCH_TASKS=frozenset({
     "classify_prospect_relevance_v1",
     "research_prospect_business_v2",
     "discover_procurement_contacts_v1",
+    "verify_official_domain_v1",
 })
 LANE_CAPACITIES={
     "interactive":2,

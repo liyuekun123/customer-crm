@@ -445,8 +445,67 @@ def original_official_options(marker):
                 "official_fakeip_doh_retry","official_chromium_coldstart_retry")}
 
 
+AI_DOMAIN_VERIFY_MIN_CONFIDENCE = 0.8
+
+
+def _verify_ambiguous_domain_with_ai(customer: dict, domain: str, found: dict,
+                                     proof: dict, country: str, *,
+                                     verifier=None) -> dict:
+    """Fail-closed AI second-opinion check when a candidate domain has no
+    brand/acronym match and no business-card email domain corroboration."""
+    import email_ai_provider as AIP
+    if verifier is None:
+        if AIP.quota_wait_state("verify_official_domain_v1"):
+            return {"ok": False, "reason": "ai_domain_verification_quota_wait"}
+        status = AIP.provider_status()
+        if not status.get("configured") or status.get("paused"):
+            return {"ok": False, "reason": "ai_domain_verification_unavailable"}
+    context = {
+        "company_name": str(customer.get("name") or "").strip(),
+        "country": str(country or customer.get("country") or "").strip(),
+        "card_notes": str(customer.get("notes") or "")[:600],
+        "candidate_domain": domain,
+        "candidate_url": str(found.get("website") or ("https://" + domain + "/")),
+        "search_title": str(proof.get("search_title") or "")[:300],
+        "search_description": str(proof.get("search_description") or "")[:500],
+        "homepage_excerpt": str(proof.get("homepage_excerpt") or "")[:2400],
+        "scraped_emails": list(proof.get("scraped_emails") or [])[:8],
+    }
+    try:
+        verdict = (verifier or AIP.verify_official_domain)(context)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": f"ai_domain_verification_error:{type(exc).__name__}",
+        }
+    if not isinstance(verdict, dict):
+        return {"ok": False, "reason": "ai_domain_verification_invalid_response"}
+    is_official = verdict.get("is_official_site") is True
+    site_type = str(verdict.get("site_type") or "uncertain").strip().lower()
+    try:
+        confidence = float(verdict.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    reason_text = str(verdict.get("reason") or "").strip()[:240]
+    if is_official and site_type == "official_company" and confidence >= AI_DOMAIN_VERIFY_MIN_CONFIDENCE:
+        return {
+            "ok": True,
+            "site_type": site_type,
+            "confidence": round(confidence, 3),
+            "reason": reason_text,
+        }
+    return {
+        "ok": False,
+        "reason": f"ai_domain_verification_rejected:{site_type}",
+        "site_type": site_type,
+        "confidence": round(confidence, 3),
+        "ai_reason": reason_text,
+    }
+
+
 def resolve_missing_domain(conn, customer: dict, *, resolver=None,
-                           strategy: str | None = None,repository=None) -> dict:
+                           strategy: str | None = None, repository=None,
+                           domain_verifier=None) -> dict:
     """Owner-neutral, strong first-party verification for name-only intakes.
 
     Search results are candidate URLs, not evidence. The website content must
@@ -612,6 +671,31 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
         return {"ok":False,"reason":"official_domain_conflicts_with_existing_customer",
                 "diagnostics":result.get("diagnostics") or {},
                 "candidate_domain":domain}
+    domain_brand_matched=(
+        bool(proof["domain_match"])
+        if "domain_match" in proof
+        else bool(RESOLVER._domain_brand_evidence(name,domain))
+    )
+    ai_domain_note=""
+    if not card_domain and not domain_brand_matched:
+        import email_ai_provider as AIP
+        # In production (resolver is None) or whenever a verifier/provider is
+        # present, ALWAYS run the fail-closed AI second-opinion check before
+        # persisting a non-brand-matching domain. Only skip in synthetic unit
+        # tests that inject a fake resolver with no AI configured.
+        if domain_verifier is not None or resolver is None or AIP.provider_status().get("configured"):
+            ai_check=_verify_ambiguous_domain_with_ai(
+                customer,domain,found,proof,country,verifier=domain_verifier)
+            if not ai_check.get("ok"):
+                return {"ok":False,"reason":ai_check.get("reason") or "ai_domain_verification_rejected",
+                        "resolver_status":result.get("status"),
+                        "candidate_domain":domain,
+                        "ai_domain_check":ai_check,
+                        "diagnostics":result.get("diagnostics") or {}}
+            ai_domain_note=(
+                f"; ai_domain_verified(conf={ai_check.get('confidence')}, "
+                f"reason={ai_check.get('reason') or 'official_company'})"
+            )
     geo_marker=geo_country or None
     updated=repository.save_domain(customer,domain,geo_country,geo_tz,now_str()) if repository else conn.execute(
         """UPDATE customers SET domain=?,
@@ -647,8 +731,9 @@ def resolve_missing_domain(conn, customer: dict, *, resolver=None,
     SV.log_change(
         conn,"customers",customer["id"],"domain",None,domain,
         reason=(DOMAIN_SEARCH_VERSION+
-                "; matching company name in first-party website HTML; "+
-                "not buyer demand or a verified mailbox"),
+                "; matching company name in first-party website HTML"+
+                ai_domain_note+
+                "; not buyer demand or a verified mailbox"),
         actor="lanjing_intake_research_worker",write_row=repository.audit_row if repository else None)
     if geo_country and was_country_missing:
         SV.log_change(
@@ -3168,12 +3253,45 @@ def _persist_official_result(conn,job,customer,result,domain_resolution_history,
     report=_summary_md(result,job_id=job["id"],
                        date=current.strftime("%Y-%m-%d %H:%M"))
     old=str(customer.get("profile_md") or "").strip()
+    merged_profile = (old+"\n\n" if old else "")+report if REPORT_MARKER not in old else old
     if REPORT_MARKER not in old:
-        if repository:repository.save_profile(job,customer,(old+"\n\n" if old else "")+report,now_str())
+        if repository:repository.save_profile(job,customer,merged_profile,now_str())
         else:conn.execute("""UPDATE customers SET profile_md=?,updated_at=?
             WHERE id=? AND excluded=1 AND status='待背调' AND exclude_reason=?""",
-            ((old+"\n\n" if old else "")+report,now_str(),
+            (merged_profile,now_str(),
              job["customer_id"],INTAKE.HOLD))
+    # Auto-populate blank country/tz from freshly scraped official website & contact evidence
+    if (not str(customer.get("country") or "").strip() or not str(customer.get("tz") or "").strip()) and not repository:
+        try:
+            import customer_timezone_inference as TZ_INFER
+            import services as SV
+            c_rows = [dict(r) for r in conn.execute(
+                "SELECT email, phone FROM contacts WHERE customer_id=?", (job["customer_id"],)
+            ).fetchall()]
+            inferred = TZ_INFER.infer_customer_geo(
+                {**customer, "profile_md": merged_profile},
+                contacts=c_rows,
+                allow_fallback=False,
+            )
+            if inferred and inferred.get("tz"):
+                inferred_country = inferred.get("country") or None
+                inferred_tz = inferred.get("tz") or None
+                conn.execute(
+                    """UPDATE customers
+                          SET country=CASE WHEN trim(COALESCE(country,''))='' AND ? IS NOT NULL THEN ? ELSE country END,
+                              tz=CASE WHEN trim(COALESCE(tz,''))='' AND ? IS NOT NULL THEN ? ELSE tz END,
+                              updated_at=?
+                        WHERE id=?""",
+                    (inferred_country, inferred_country, inferred_tz, inferred_tz, now_str(), job["customer_id"]),
+                )
+                SV.log_change(
+                    conn, "customers", job["customer_id"], "tz", None,
+                    f"{inferred_country or ''}|{inferred_tz or ''}",
+                    reason=f"官网研究自动推断客户国家与时区 ({inferred.get('source')})",
+                    actor="lanjing_intake_research_worker",
+                )
+        except Exception:
+            pass
     summary={
         "status":result.get("status"),
         "created_contacts":result.get("created_count",0),
