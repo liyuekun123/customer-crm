@@ -91,9 +91,11 @@ def _preflight(conn,actor,email_id,expected_hash,*,attempt=False):
     mid,refs=THREAD.reply_thread_fields(inbound)
     try: frozen_refs=json.loads(row.get("references_json") or "[]")
     except (TypeError,ValueError): frozen_refs=[]
+    import email_reply_all_recipients as REPLY_ALL
     if (inbound.get("mailbox_account_id")!=row["mailbox_account_id"]
         or inbound.get("customer_id")!=row["customer_id"]
-        or inbound.get("from_addr","").casefold()!=str(row.get("to_addr") or "").casefold()
+        or not REPLY_ALL.reply_to_addresses_match_parent(
+            inbound, row.get("to_addr"))
         or mid!=row.get("in_reply_to") or refs!=frozen_refs
         or not THREAD.has_matching_parent_quote(row.get("body_text"),
                                                 row.get("body_html"),inbound)):

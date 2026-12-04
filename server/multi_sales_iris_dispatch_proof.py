@@ -158,6 +158,7 @@ def verify(conn:sqlite3.Connection,request:dict,*,mode:str,
             raise ApprovalProofError(
                 'Reply does not match a verified outbound parent in the same sender thread')
     if row.get("reply_to_inbound_id"):
+        import email_reply_all_recipients as REPLY_ALL
         inbound=conn.execute("SELECT * FROM email_inbound WHERE id=?",
                              (row["reply_to_inbound_id"],)).fetchone()
         if not inbound:raise ApprovalProofError("Missing direct parent inbound")
@@ -165,8 +166,20 @@ def verify(conn:sqlite3.Connection,request:dict,*,mode:str,
         if (parent.get("mailbox_account_id")!=row["mailbox_account_id"]
                 or parent.get("customer_id")!=row["customer_id"]
                 or parent.get("message_id")!=row.get("in_reply_to")
-                or parent.get("from_addr","").casefold()!=(row.get("to_addr") or "").casefold()):
+                or not REPLY_ALL.reply_to_addresses_match_parent(
+                    parent, row.get("to_addr"), self_email=sender)):
             raise ApprovalProofError("Parent reply was received in another mailbox")
+        # Ensure none of the Reply-All To recipients is blocked/bounced in contacts
+        for addr in REPLY_ALL.parse_address_list(row.get("to_addr") or ""):
+            bad = conn.execute(
+                """SELECT 1 FROM contacts
+                    WHERE customer_id=? AND lower(trim(email))=?
+                      AND (is_do_not_send=1 OR verify_result IN ('退信','无MX','语法非法','封禁'))
+                    LIMIT 1""",
+                (row["customer_id"], addr),
+            ).fetchone()
+            if bad:
+                raise ApprovalProofError("Recipient contact is not valid for dispatch")
         targets=_list(parent.get("to_json"))+_list(parent.get("cc_json"))
         actual={addr.casefold() for _,addr in getaddresses([str(x) for x in targets])}
         if sender not in actual:
@@ -260,8 +273,19 @@ def verify_physical_send(crm_db:Path,queue_db:Path,message:EmailMessage,*,employ
     cc_actual=[addr.casefold() for _,addr in getaddresses(message.get_all("Cc",[])) if addr]
     to_job=[addr.casefold() for _,addr in getaddresses([job.get("to_addr") or ""]) if addr]
     cc_job=[addr.casefold() for _,addr in getaddresses([job.get("cc") or ""]) if addr]
+    expected_subject=job.get("subject") or ""
+    actual_subject=str(message.get("Subject") or "")
+    subject_ok=(actual_subject==expected_subject)
+    if not subject_ok and expected_subject:
+        from email import policy as _email_policy
+        from email.parser import BytesParser as _BytesParser
+        _probe=EmailMessage()
+        _probe["Subject"]=expected_subject
+        _roundtripped=str(_BytesParser(policy=_email_policy.default).parsebytes(
+            _probe.as_bytes(policy=_email_policy.SMTP)).get("Subject") or "")
+        subject_ok=(actual_subject==_roundtripped)
     if (to_actual!=to_job or cc_actual!=cc_job
-            or str(message.get("Subject") or "")!=(job.get("subject") or "")
+            or not subject_ok
             or str(message.get("In-Reply-To") or "")!=(job.get("in_reply_to") or "")):
         raise ApprovalProofError("SMTP MIME headers differ from stored personal job")
     references=_list(job.get("references_json"))

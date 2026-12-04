@@ -70,16 +70,19 @@ def _valid(conn,stored,row,uid):
         return False
     # Some historical drafts have no contact_id.  An address-level DNC is
     # still binding and must invalidate the saved review immediately.
-    if conn.execute("""SELECT 1 FROM contacts
-         WHERE customer_id=? AND lower(trim(email))=lower(trim(?))
-           AND is_do_not_send=1 LIMIT 1""",
-        (row["customer_id"],row.get("to_addr") or "")).fetchone():
-        return False
+    import email_reply_all_recipients as REPLY_ALL
+    to_addrs = REPLY_ALL.parse_address_list(row.get("to_addr") or "")
+    for addr in to_addrs:
+        if conn.execute("""SELECT 1 FROM contacts
+             WHERE customer_id=? AND lower(trim(email))=?
+               AND is_do_not_send=1 LIMIT 1""",
+            (row["customer_id"], addr)).fetchone():
+            return False
     if row.get("contact_id"):
         contact=conn.execute("SELECT email,is_do_not_send FROM contacts WHERE id=? AND customer_id=?",
                              (row["contact_id"],row["customer_id"])).fetchone()
-        if not contact or contact["is_do_not_send"] or (
-                (contact["email"] or "").casefold()!=(row.get("to_addr") or "").casefold()):
+        if not contact or contact["is_do_not_send"] or not REPLY_ALL.contact_matches_to_addr(
+                contact["email"], row.get("to_addr"), is_reply=bool(row.get("reply_to_inbound_id"))):
             return False
     if row.get("task_id"):
         task=conn.execute("SELECT assigned_user_id,customer_id FROM tasks WHERE id=?",
@@ -142,11 +145,13 @@ def _check(conn,uid,email_id,expected_hash):
     if not cust or cust["owner_user_id"]!=uid or cust["excluded"] or cust["merged_into"]:
         add("客户负责人已变化、客户被排除或已合并")
     if row.get("contact_id"):
+        import email_reply_all_recipients as REPLY_ALL
         contact=conn.execute(
             "SELECT email,is_do_not_send FROM contacts WHERE id=? AND customer_id=?",
             (row["contact_id"],row["customer_id"])).fetchone()
         if (not contact or contact["is_do_not_send"]
-                or (contact["email"] or "").casefold()!=(row.get("to_addr") or "").casefold()):
+                or not REPLY_ALL.contact_matches_to_addr(
+                    contact["email"], row.get("to_addr"), is_reply=bool(row.get("reply_to_inbound_id")))):
             add("原联系人缺失、被禁联或不匹配收件邮箱")
     if conn.execute("""SELECT 1 FROM contacts WHERE customer_id=?
         AND lower(trim(email))=lower(trim(?)) AND is_do_not_send=1

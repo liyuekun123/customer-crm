@@ -1061,7 +1061,7 @@ def _create_reply_draft(
             1 if normalized.get('independent_human_confirmed_candidate') else 0)).fetchone()
         if pending:
             return pending['id']
-    to_addr = str(inbound.get("from_addr") or "").strip()
+    to_addr, reply_cc = REPLY_ALL.reply_all_recipients(conn, inbound)
     if not to_addr:
         return refused(["reply_recipient_missing"])
     attachment_auto = EAS.auto_select(normalized["reply_subject"], normalized["reply_body"], conn=conn)
@@ -1115,7 +1115,7 @@ def _create_reply_draft(
             review_warnings.append(note)
     draft = {
         "to_addr": to_addr,
-        "cc": REPLY_ALL.reply_all_cc(conn, inbound, to_addr),
+        "cc": reply_cc,
         "subject": normalized["reply_subject"],
         "body_text": ERB.build_reply_body(
             normalized["reply_body"], inbound,

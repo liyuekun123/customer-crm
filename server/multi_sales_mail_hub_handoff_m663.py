@@ -68,6 +68,7 @@ def _content_safety(conn,spec,row,*,action="schedule",ref=None):
         if not task or task["status"]!="open":
             raise HandoffProofError("Assigned task no longer open")
     if row.get("reply_to_inbound_id"):
+        import email_reply_all_recipients as REPLY_ALL
         parent=conn.execute("SELECT * FROM email_inbound WHERE id=?",
                             (row["reply_to_inbound_id"],)).fetchone()
         if not parent:
@@ -76,8 +77,8 @@ def _content_safety(conn,spec,row,*,action="schedule",ref=None):
         if (original.get("mailbox_account_id")!=spec.account_id
             or original.get("customer_id")!=row["customer_id"]
             or original.get("message_id")!=row.get("in_reply_to")
-            or str(original.get("from_addr") or "").casefold()!=str(
-                row.get("to_addr") or "").casefold()):
+            or not REPLY_ALL.reply_to_addresses_match_parent(
+                original, row.get("to_addr"), self_email=spec.sender)):
             raise HandoffProofError("Reply parent cross mailbox or thread")
         targets=_json_list(original.get("to_json"))+_json_list(original.get("cc_json"))
         addressed={s.casefold() for _,s in getaddresses(targets)}
