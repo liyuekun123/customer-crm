@@ -234,6 +234,20 @@ def status_snapshot(conn) -> dict[str, Any]:
     }
 
 
+def _read_json_body(resp, max_bytes: int = 1048576) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"B2B finder response exceeded {max_bytes} bytes")
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
 def _http_hunter_finder(first_name: str, last_name: str, domain: str, api_key: str) -> dict[str, Any]:
     qs = urllib.parse.urlencode({
         "domain": domain,
@@ -247,7 +261,7 @@ def _http_hunter_finder(first_name: str, last_name: str, domain: str, api_key: s
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read(131072).decode("utf-8"))
+        return _read_json_body(resp, max_bytes=524288)
 
 
 def _http_apollo_match(
@@ -273,7 +287,7 @@ def _http_apollo_match(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read(131072).decode("utf-8"))
+        return _read_json_body(resp, max_bytes=524288)
 
 
 def _parse_hunter_response(body: dict[str, Any], domain: str) -> dict[str, Any]:

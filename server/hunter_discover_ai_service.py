@@ -25,6 +25,11 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+try:
+    import httpx
+except Exception:  # pragma: no cover
+    httpx = None
+
 import market_profile_policy as MARKET
 import procurement_b2b_email_finder_service as B2B
 import procurement_email_pattern_qev_service as PQ
@@ -38,7 +43,7 @@ HUNTER_ACCOUNT_ENDPOINT = "https://api.hunter.io/v2/account"
 HUNTER_DISCOVER_ENDPOINT = "https://api.hunter.io/v2/discover"
 DISCOVER_AI_MONTHLY_LIMIT_ENV = "CRM_HUNTER_DISCOVER_AI_MONTHLY_LIMIT"
 DEFAULT_DISCOVER_AI_MONTHLY_LIMIT = 30
-HTTP_TIMEOUT_SECONDS = 25
+HTTP_TIMEOUT_SECONDS = 45
 ACCOUNT_CACHE_TTL_SECONDS = 30
 
 _BANNED_COUNTRY_RE = re.compile(r"\b(?:russia|russian|iran|iranian)\b|俄罗斯|伊朗", re.I)
@@ -111,7 +116,30 @@ def _discover_monthly_limit() -> int:
         return DEFAULT_DISCOVER_AI_MONTHLY_LIMIT
 
 
+def _read_json_body(resp, max_bytes: int = 4 * 1024 * 1024) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Hunter API response exceeded {max_bytes} bytes")
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
 def _http_fetch_account(api_key: str) -> dict[str, Any]:
+    if httpx is not None:
+        resp = httpx.get(
+            HUNTER_ACCOUNT_ENDPOINT,
+            params={"api_key": api_key},
+            headers={"Accept": "application/json", "User-Agent": "LanjingCRM/1.0"},
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        return resp.json()
     qs = urllib.parse.urlencode({"api_key": api_key})
     req = urllib.request.Request(
         f"{HUNTER_ACCOUNT_ENDPOINT}?{qs}",
@@ -119,10 +147,24 @@ def _http_fetch_account(api_key: str) -> dict[str, Any]:
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read(65536).decode("utf-8"))
+        return _read_json_body(resp, max_bytes=262144)
 
 
 def _http_discover(query: str, limit: int, api_key: str) -> dict[str, Any]:
+    if httpx is not None:
+        resp = httpx.post(
+            HUNTER_DISCOVER_ENDPOINT,
+            json={"query": query, "limit": limit},
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-API-KEY": api_key,
+                "User-Agent": "LanjingCRM/1.0",
+            },
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        return resp.json()
     payload = json.dumps({"query": query, "limit": limit}).encode("utf-8")
     req = urllib.request.Request(
         HUNTER_DISCOVER_ENDPOINT,
@@ -136,7 +178,7 @@ def _http_discover(query: str, limit: int, api_key: str) -> dict[str, Any]:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read(524288).decode("utf-8"))
+        return _read_json_body(resp, max_bytes=4 * 1024 * 1024)
 
 
 def _cycle_start_from_reset(reset_date: str | None) -> str:
