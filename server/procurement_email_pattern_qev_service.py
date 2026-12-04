@@ -471,14 +471,20 @@ def _queue_and_verify_qev(
     finally:
         conn.close()
 
-    run_res = QEV.run_background(
-        limit=1,
-        transport=transport,
-        mx_resolver=mx_resolver,
-        only_email=candidate,
-        conn_factory=open_conn,
-        skip_seed=True,
-    )
+    try:
+        run_res = QEV.run_background(
+            limit=1,
+            transport=transport,
+            mx_resolver=mx_resolver,
+            only_email=candidate,
+            conn_factory=open_conn,
+            skip_seed=True,
+        )
+    except RuntimeError as exc:
+        if "claim" in str(exc).lower():
+            run_res = {"ok": False, "skipped": "concurrent_qev_claim", "api_calls": 0}
+        else:
+            raise
     conn = open_conn()
     try:
         repo = QEVRepository(conn)
