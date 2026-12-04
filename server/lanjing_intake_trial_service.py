@@ -108,8 +108,39 @@ IMPORT_DNC_REPAIR_REASON="Correct audited exhibition import technical hold; veri
 SOURCE_CLEAR_ACTOR="human_requested_20261118"
 SOURCE_CLEAR_REASON="澜晶禁联清理：仅保留已证实收件人不存在永久退信；洛可历史限制、待核验、无MX、临时/策略性退信不作为澜晶禁联"
 
+_CARD_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _card_secondary_emails_from_notes(notes: str | None, primary_email: str | None = None) -> list[str]:
+    """Extract additional emails preserved on an original business card note.
+
+    Skips OCR typo originals when an explicit spelling-correction section is
+    present, and filters directory/placeholder/noncommercial/malformed emails.
+    """
+    raw = str(notes or "")
+    if not raw or "【邮箱拼写更正" in raw:
+        return []
+    import third_party_directory_policy as DIR_POLICY
+    primary = str(primary_email or "").strip().lower()
+    found: list[str] = []
+    for line in raw.splitlines():
+        if "其他邮箱" not in line and "原始邮箱全部字符串" not in line:
+            continue
+        for match in _CARD_EMAIL_RE.findall(line):
+            addr = match.strip().lower()
+            if not addr or addr == primary or addr in found:
+                continue
+            if DIR_POLICY.is_directory_or_placeholder_email(addr):
+                continue
+            if DIR_POLICY.is_noncommercial_or_malformed_email(addr):
+                continue
+            found.append(addr)
+    return found
+
+
 def _intake_card_leads(conn,cid,*,repository=None):
-    """Only explicit named+email card rows in the original saved intake.
+    """Only explicit named+email card rows in the original saved intake
+    (including secondary emails recorded on the same original card).
 
     This is a card CLAIM, not verified employment or present buyer intent.
     Never synthesize an address or harvest an unlabeled free-mail candidate.
@@ -125,27 +156,68 @@ def _intake_card_leads(conn,cid,*,repository=None):
             if "候选联系人：" not in line:
                 continue
             name=re.search(r"姓名[：:]\s*([^；;\n]{2,90})",line)
-            address=re.search(
-                r"邮箱[：:]\s*([^\s；;<>@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
-                line,re.I)
-            if not name or not address:
+            if not name:
                 continue
             person=name.group(1).strip()
-            email=address.group(1).strip().lower()
-            if (len(person)<2 or "@" in person or
-                    not re.fullmatch(
-                        r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+",email)):
+            if len(person)<2 or "@" in person:
+                continue
+            emails=[m.strip().lower() for m in _CARD_EMAIL_RE.findall(line)]
+            if not emails:
                 continue
             role=re.search(r"岗位[：:]\s*([^；;\n]{2,70})",line)
             phone=re.search(r"电话[：:]\s*([^；;\n]{6,35})",line)
-            if any(x["email"]==email for x in out):
+            for idx, email in enumerate(emails):
+                if not re.fullmatch(
+                        r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+",email):
+                    continue
+                if any(x["email"]==email for x in out):
+                    continue
+                out.append({
+                    "intake_id":row["id"],"name":person,"email":email,
+                    "role":role.group(1).strip() if role else "",
+                    "phone":phone.group(1).strip() if phone else "",
+                    "source":CARD_SOURCE_PREFIX+row["id"],
+                    "secondary_card_email": idx > 0})
+                if len(out)>=10:return out
+    # Also preserve secondary emails explicitly recorded on existing card contacts'
+    # notes (e.g. "其他邮箱：dipesh@sunplast.in" when primary was sales@sunplast.in).
+    isolated_pg=bool(repository is not None and (
+        getattr(repository,"_p3_role",False)
+        or (getattr(repository,"index",0) and not getattr(conn,"_is_pg_compat",False))
+    ))
+    if not isolated_pg and DB_ACCESS.table_exists(conn,"contacts"):
+        for crow in conn.execute(
+            """SELECT name,role,phone,email,source,notes FROM contacts
+               WHERE customer_id=? AND name IS NOT NULL AND trim(name)<>''
+                 AND (notes LIKE '%其他邮箱%' OR notes LIKE '%原始邮箱全部字符串%')
+                 AND (COALESCE(source,'') LIKE 'Customer Intake business card:%'
+                      OR notes LIKE '%历史展会名片%')
+               ORDER BY id""",
+            (cid,),
+        ).fetchall():
+            cdict=dict(crow)
+            person=str(cdict.get("name") or "").strip()
+            if len(person)<2 or "@" in person:
                 continue
-            out.append({
-                "intake_id":row["id"],"name":person,"email":email,
-                "role":role.group(1).strip() if role else "",
-                "phone":phone.group(1).strip() if phone else "",
-                "source":CARD_SOURCE_PREFIX+row["id"]})
-            if len(out)>=6:return out
+            src=str(cdict.get("source") or "").strip()
+            if not src.startswith((CARD_SOURCE_PREFIX,LEDGER_CARD_PREFIX)):
+                if rows:
+                    src=CARD_SOURCE_PREFIX+rows[0]["id"]
+                else:
+                    continue
+            for sec_email in _card_secondary_emails_from_notes(cdict.get("notes"),cdict.get("email")):
+                if any(x["email"]==sec_email for x in out):
+                    continue
+                out.append({
+                    "intake_id":rows[0]["id"] if rows else None,
+                    "name":person,"email":sec_email,
+                    "role":str(cdict.get("role") or "").strip(),
+                    "phone":str(cdict.get("phone") or "").strip(),
+                    "source":src,
+                    "secondary_card_email":True,
+                    "parent_card_notes":str(cdict.get("notes") or "")[:1500],
+                })
+                if len(out)>=10:return out
     return out
 
 
@@ -318,14 +390,25 @@ def normalize_original_contacts(conn,cid,*,normalized_ids=None,repository=None):
     for lead in _intake_original_leads(conn,cid,repository=repository):
         row=repository.original_contact(cid,lead["email"]) if repository else conn.execute("SELECT * FROM contacts WHERE customer_id=? AND lower(trim(email))=?",(cid,lead['email'])).fetchone()
         if not row:
-            if not lead['source'].startswith(ORIGINAL_MATERIAL_PREFIX):continue
+            is_orig_material=lead['source'].startswith(ORIGINAL_MATERIAL_PREFIX)
+            is_secondary_card=bool(lead.get("secondary_card_email")) and lead['source'].startswith((CARD_SOURCE_PREFIX,LEDGER_CARD_PREFIX))
+            if not (is_orig_material or is_secondary_card):continue
             if not P.cold_referral_eligible(lead):continue
             if (repository.bounced(lead["email"]) if repository else conn.execute("SELECT 1 FROM events WHERE lower(trim(COALESCE(bounce_addr,'')))=? LIMIT 1",(lead['email'],)).fetchone()):continue
             contact_id=repository.allocate_original_contact() if repository else IdGen(conn,"contacts","CON").next()
+            note_text=(
+                "【历史展会名片附加邮箱自动拆分】原名片含多个邮箱，已保留完整原始名片信息；待独立 MX/QEV 核验。\n"
+                +str(lead.get("parent_card_notes") or "")
+                if is_secondary_card else
+                "Exact original supplied material; identity and role unverified."
+            )
             if repository:repository.insert_original_contact(contact_id,cid,lead,CARD_PENDING_NOTE)
-            else:conn.execute("INSERT INTO contacts(id,customer_id,name,role,email,source,verify_result,verify_note,is_do_not_send,notes) VALUES(?,?,?,?,?,?,'待核验',?,0,?)",
-                (contact_id,cid,lead['name'],lead['role'],lead['email'],lead['source'],CARD_PENDING_NOTE,"Exact original supplied material; identity and role unverified."))
-            SV.log_change(conn,"contacts",contact_id,"source",None,lead['source'],reason="Structured original supplied contact, not verified",actor="lanjing_intake_trial_worker",write_row=repository.original_contact_audit if repository else None)
+            else:conn.execute(
+                "INSERT INTO contacts(id,customer_id,name,role,phone,email,email_type,source,verify_result,verify_note,is_do_not_send,notes) VALUES(?,?,?,?,?,?,'named',?,'待核验',?,0,?)",
+                (contact_id,cid,lead['name'],lead['role'] or None,lead.get('phone') or None,lead['email'],lead['source'],CARD_PENDING_NOTE,note_text))
+            SV.log_change(conn,"contacts",contact_id,"source",None,lead['source'],
+                reason=("原名片多邮箱自动拆分入库；待独立核验" if is_secondary_card else "Structured original supplied contact, not verified"),
+                actor="lanjing_intake_trial_worker",write_row=repository.original_contact_audit if repository else None)
             n+=1
             if normalized_ids is not None:normalized_ids.append(contact_id)
             continue

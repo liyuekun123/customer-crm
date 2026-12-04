@@ -26,9 +26,10 @@ def mailbox_kind(address: str, *, contact: dict | None = None) -> str:
     if contact is not None:
         purpose=PRIORITY.classification(contact)
         if purpose=="sales_department":return "sales"
-        if purpose=="general_inquiry":return "info"
+        if purpose in ("general_inquiry","other_department","uncategorized"):
+            return "info"
     local = str(address or "").strip().lower().partition("@")[0]
-    if local in PRIORITY.GENERIC_INFO:
+    if local in PRIORITY.GENERIC_INFO or local in PRIORITY.OTHER_GENERIC:
         return "info"
     if PRIORITY.classification({"email":address})=="sales_department":
         return "sales"

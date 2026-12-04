@@ -357,6 +357,80 @@ class ThirdPartyDirectoryPolicyTests(unittest.TestCase):
         self.assertIsNone(c4.execute("SELECT domain FROM customers WHERE id='CUS-AI1'").fetchone()[0])
         c4.close()
 
+    def test_unnamed_uncategorized_mailbox_is_treated_as_generic_and_card_secondary_email_preserved(self):
+        import db
+        import customer_intake as INTAKE
+        import lanjing_generic_recipient_review as GENERIC
+        import lanjing_intake_trial_service as TRIAL
+
+        # 1) Un-named generic/uncategorized mailbox must trigger generic prewrite review
+        self.assertEqual(
+            GENERIC.mailbox_kind("pharmapack@sun-plast.com", contact={
+                "email": "pharmapack@sun-plast.com", "email_type": "general",
+                "name": None, "role": None, "role_class": None,
+            }),
+            "info",
+        )
+        # Named person and explicit procurement mailbox remain non-generic ("other")
+        self.assertEqual(
+            GENERIC.mailbox_kind("dipesh@sunplast.in", contact={
+                "email": "dipesh@sunplast.in", "email_type": "named",
+                "name": "Dipesh Sheth", "role": None, "role_class": None,
+            }),
+            "other",
+        )
+        self.assertEqual(
+            GENERIC.mailbox_kind("purchase@sun-plast.com", contact={
+                "email": "purchase@sun-plast.com", "email_type": "general",
+                "name": None, "role": None, "role_class": "采购",
+            }),
+            "other",
+        )
+
+        # 2) Secondary email buried in card notes is automatically split and prioritized
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        db.init_db(conn)
+        conn.execute(
+            """INSERT INTO customers(id, name, domain, country, tz, status, excluded, exclude_reason, source_primary)
+               VALUES ('CUS-SP', 'Sun Plast', 'sun-plast.com', '印度', 'Asia/Kolkata', '待背调', 1, ?, 'Customer Intake')""",
+            (INTAKE.HOLD,),
+        )
+        conn.execute(
+            """INSERT INTO crm_customer_intake(id, owner_user_id, source, request_key, name, country, notes, status, customer_id, created_at, updated_at)
+               VALUES ('INT-SP', 'usr_alex', 'manual_quick', 'key:sp', 'Sun Plast', 'India',
+                       '历史展会名片\n- 候选联系人：P3；姓名：Dipesh Sheth；邮箱：sales@sunplast.in；电话：91-22-61372400',
+                       'created_hold', 'CUS-SP', '2026-11-15 08:00:00', '2026-11-15 08:00:00')"""
+        )
+        conn.execute(
+            """INSERT INTO contacts(id, customer_id, name, email, email_type, source, verify_result, verify_note, is_do_not_send, notes)
+               VALUES ('CON-SP1', 'CUS-SP', 'Dipesh Sheth', 'sales@sunplast.in', 'named',
+                       'Customer Intake business card:INT-SP', '待核验', ?, 0,
+                       '历史展会名片\n原始邮箱全部字符串：sales@sunplast.in / dipesh@sunplast.in\n其他邮箱（未单独核验，未发信）：dipesh@sunplast.in'),
+                      ('CON-SP2', 'CUS-SP', NULL, 'pharmapack@sun-plast.com', 'general',
+                       'Agent官网研究:https://sun-plast.com/contact.html', '通过', 'MX', 0, '官网通用邮箱')""",
+            (TRIAL.CARD_PENDING_NOTE,),
+        )
+        conn.execute("UPDATE contacts SET email_mx=1, verified_at='2026-11-18 10:00:00' WHERE id='CON-SP2'")
+        conn.commit()
+
+        added = TRIAL.normalize_original_contacts(conn, "CUS-SP")
+        self.assertEqual(added, 1)
+        sec = conn.execute("SELECT * FROM contacts WHERE customer_id='CUS-SP' AND email='dipesh@sunplast.in'").fetchone()
+        self.assertIsNotNone(sec)
+        self.assertEqual(sec["name"], "Dipesh Sheth")
+        self.assertIn("历史展会名片", sec["notes"])
+
+        # OCR typo notes with explicit spelling correction must NOT be split
+        self.assertEqual(
+            TRIAL._card_secondary_emails_from_notes(
+                "原始邮箱全部字符串：typo@co.it\n【邮箱拼写更正 · 2026-11-26】\n更正为 real@co.it",
+                "real@co.it",
+            ),
+            [],
+        )
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

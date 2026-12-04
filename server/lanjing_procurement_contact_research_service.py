@@ -1804,7 +1804,18 @@ def _admission_and_context(conn,customer,now,*,repository=None,budget_for_owner=
     import lanjing_intake_dependency_recovery as DEP
     if DEP.enabled() and not manual and customer.get("excluded") and customer.get("source_primary")=="Customer Intake":
         e=DEP.business_evidence(conn,customer["id"],**kw,**({"receipt_root":receipt_root} if (repo.index and not getattr(conn,"_is_pg_compat",False)) else {}))
-        if not e["ready"]:
+        # If the generic-mailbox prewrite gate is actively holding a generic
+        # first-touch waiting for procurement research, do NOT deadlock it on
+        # a missing industry label when the trial lane already accepted the
+        # company (e.g. via exhibition card business notes).
+        generic_waiting=False
+        if not e["ready"] and not (repo.index and not getattr(conn,"_is_pg_compat",False)):
+            import database_access as _DBA
+            if _DBA.table_exists(conn,"lanjing_generic_prewrite_reviews"):
+                generic_waiting=bool(conn.execute(
+                    "SELECT 1 FROM lanjing_generic_prewrite_reviews WHERE customer_id=? AND state='research' LIMIT 1",
+                    (customer["id"],)).fetchone())
+        if not e["ready"] and not generic_waiting:
             # Existing independently approved card route remains a draft-only
             # exception, not a grant to spend procurement AI without evidence.
             SCHED.defer(conn,customer["id"],now,e["reason"],SCHED.next_day(now),**kw)
