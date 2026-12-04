@@ -29,12 +29,30 @@ GENERAL={"info","contact","office","sales","support","admin","marketing","mktg",
          "grievance","grievancecell","complaint","complaints","privacy","legal",
          "hr","recruitment","career","careers","jobs"}
 
+_GENERIC_TITLE_SAFE_RE = re.compile(
+    r"\b(?:deputy\s+general\s+manager|assistant\s+general\s+manager|"
+    r"general\s+manager|director\s+general|general\s+director|general\s+counsel|"
+    r"general\s+superintendent)\b",
+    re.I,
+)
+_GENERIC_NAME_ROLE_RE = re.compile(
+    r"\b(?:general\s+(?:inquiry|enquiry|mailbox|contact|info|desk|email)|"
+    r"department|mailbox|not\s+proven\s+personal|not\s+personal)\b|"
+    r"^(?:general|generic|info|contact|office|admin|sales|support)$|公共|部门|通用邮箱",
+    re.I,
+)
+_NAMED_ROLE_CLASSES = frozenset({
+    "采购", "R&D", "老板", "管理层", "管理", "技术研发", "技术",
+    "procurement", "management", "technical", "Management",
+})
+
 def _named(c):
     email=str(c.get("email") or "").lower()
     local=email.partition("@")[0]
-    role=str(c.get("role_class") or "").lower()
+    role=str(c.get("role_class") or "").strip().lower()
     name=str(c.get("name") or "").strip().lower()
-    generic=("general", "department", "mailbox", "not proven personal", "not personal", "公共", "部门")
+    name_scrubbed=_GENERIC_TITLE_SAFE_RE.sub(" ", name).strip()
+    role_scrubbed=_GENERIC_TITLE_SAFE_RE.sub(" ", role).strip()
     departmental = bool(re.match(
         r"^(?:purchase|purchasing|procurement|sourcing|buyer|buying|"
         r"supply[._-]?chain|technical|formulation|lab|rnd|r[._-]?d|"
@@ -42,8 +60,9 @@ def _named(c):
         r"(?:[._-].*)?$",local))
     return (local not in GENERAL and not departmental
             and not any(x in local for x in ("request", "inquiry", "enquiry"))
-            and not any(x in role or x in name for x in generic)
-            and bool(name or c.get("role_class") in {"采购","R&D","老板"}))
+            and not _GENERIC_NAME_ROLE_RE.search(role_scrubbed)
+            and not _GENERIC_NAME_ROLE_RE.search(name_scrubbed)
+            and bool(name or c.get("role_class") in _NAMED_ROLE_CLASSES))
 
 def _eligible(conn,a,c,*,pending=False,allow_general=False):
     addr=str(c.get("email") or "").strip().lower()

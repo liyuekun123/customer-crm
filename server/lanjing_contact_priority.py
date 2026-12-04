@@ -21,7 +21,11 @@ SALES_MAILBOX_ALIAS = re.compile(
 OTHER_GENERIC = frozenset(("support", "admin", "service", "mail"))
 BUYER = re.compile(r"procure|purchas|sourc|buyer|buying|supply.chain|采购|購買|구매|satın.?alma|satinalma|compras|achats?|acquisti|zakupy|achizi[tț]ii|pengadaan|مشتريات", re.I)
 RELATED = re.compile(r"technical|r.?&.?d|research|product.develop|engineer|quality|production|manufacturing|研发|技术|生产|质量", re.I)
-MANAGEMENT = re.compile(r"manag|director|chief|ceo|founder|owner|总经理|老板", re.I)
+MANAGEMENT = re.compile(
+    r"\b(?:ceo|cfo|coo|cto|vp|vice.president|president|managing|director|chief|"
+    r"founder|owner|gm|general.manager|head.of)\b|manag|总经理|老板|管理层|管理|董事|总裁|副总|主管",
+    re.I,
+)
 BUYER_ALIAS = re.compile(
     r"(?:purchase|purchasing|procurement|sourcing|buyer|buying|"
     r"supply[._-]?chain)(?:[._-].*)?\Z",re.I)
@@ -109,10 +113,11 @@ def classification(contact: dict) -> str:
     # never a named purchasing employee or a proven demand signal.
     if BUYER_ALIAS.fullmatch(local):return "procurement_department"
     if TECH_ALIAS.fullmatch(local):return "technical_department"
-    if BUYER.search(role) or role_type in ("procurement","supply_chain"):
+    role_or_name = f"{role} {name}" if (named and not role.strip()) else role
+    if BUYER.search(role_or_name) or role_type in ("procurement","supply_chain"):
         return "named_procurement" if named else "procurement_department"
-    if named and (RELATED.search(role) or role_type in ("technical","rd","product")):return "named_technical"
-    if named and (MANAGEMENT.search(role) or role_type=="management"):return "named_management"
+    if named and (MANAGEMENT.search(role_or_name) or role_type=="management"):return "named_management"
+    if named and (RELATED.search(role_or_name) or role_type in ("technical","rd","product")):return "named_technical"
     if named:return "named_business"
     if RELATED.search(role) or role_type in ("technical","rd","product"):return "technical_department"
     return "uncategorized"
@@ -121,9 +126,10 @@ def classification(contact: dict) -> str:
 def priority(contact: dict) -> tuple[int, str]:
     email = str(contact.get("email") or "").strip().lower()
     ranks={
-        "named_procurement":0,"procurement_department":2,
+        "named_procurement":0,"named_management":1,
+        "procurement_department":2,
         "named_technical":3,"technical_department":5,
-        "named_management":6,"named_business":8,
+        "named_business":6,
         "general_inquiry":12,"other_department":18,
         "uncategorized":20,"sales_department":30,
         "unsuitable":90,

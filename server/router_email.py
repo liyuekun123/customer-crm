@@ -4239,7 +4239,25 @@ def delete_email_draft(email_id: str):
         row = _need(conn, "email_outbox", email_id)
         if row.get("status") not in _PRE_SEND_STATUSES:
             raise HTTPException(409, "邮件已进入发送流程，不能直接删除")
+        import database_access as DB_ACCESS
         import lanjing_deleted_first_touch_recovery as RECOVERY
+        # Clean up NO ACTION child FK references before deleting the draft so
+        # PostgreSQL foreign-key checks never fail with HTTP 500 on held/generic drafts.
+        for tbl, col in (
+            ("lanjing_generic_draft_reviews", "email_id"),
+            ("personal_email_content_reviews", "email_id"),
+            ("email_suspended_outbox_reviews", "email_id"),
+            ("lanjing_manual_info_followup_requests", "email_id"),
+        ):
+            if DB_ACCESS.table_exists(conn, tbl):
+                conn.execute(f"DELETE FROM {tbl} WHERE {col}=?", (email_id,))
+        for tbl, col in (
+            ("lanjing_manual_info_followup_targets", "new_email_id"),
+            ("email_bounce_contact_recovery", "replacement_draft_id"),
+            ("ai_reply_clarifications", "resumed_outbox_id"),
+        ):
+            if DB_ACCESS.table_exists(conn, tbl):
+                conn.execute(f"UPDATE {tbl} SET {col}=NULL WHERE {col}=?", (email_id,))
         conn.execute("DELETE FROM email_outbox WHERE id=?", (email_id,))
         recovery = RECOVERY.on_deleted(conn, row)
         SV.log_change(

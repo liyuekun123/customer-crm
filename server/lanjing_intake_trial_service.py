@@ -1316,10 +1316,11 @@ def _contact_commercial_route_rank(c):
     # mailbox in the company contact page.
     return {
         "named_procurement":0,"procurement_department":0,
-        "named_technical":1,"technical_department":1,
-        "named_management":2,"named_business":2,"general_inquiry":3,
-        "other_department":4,"uncategorized":5,
-        "sales_department":4,"unsuitable":9,
+        "named_management":1,
+        "named_technical":2,"technical_department":2,
+        "named_business":3,"general_inquiry":4,
+        "other_department":5,"uncategorized":6,
+        "sales_department":7,"unsuitable":9,
     }[kind]
 
 
@@ -1376,10 +1377,16 @@ def _candidate(conn,customer,*,repository=None):
         )
         same_company=(str(c.get("email") or "").strip().lower()
                       .rsplit("@",1)[-1]==company_domain)
+        related_company=(
+            same_company
+            or DIR_POLICY.email_domain_related_to_company(
+                c.get("email"), customer.get("domain"), customer.get("name"),
+                allow_free_webmail=False)
+        )
         card_claim=_card_contact(conn,customer,c,repository=evidence)
         original_claim=bool(_original_claim(conn,customer["id"],c,repository=repository) and str(c.get("source") or "").startswith((CARD_SOURCE_PREFIX,ORIGINAL_MATERIAL_PREFIX,"External Agent API:")))
         card_personal=(original_claim and PERSON._named(c))
-        personal=(card_personal or (same_company and PERSON._named(c) and
+        personal=(card_personal or (related_company and PERSON._named(c) and
                   (official or source.startswith(PERSON.PREFIX))))
         # Public association/import rosters can establish a departmental
         # purchasing ROUTE but not a person. Allow only same-company-domain
@@ -1449,11 +1456,20 @@ def _candidate(conn,customer,*,repository=None):
     # The original business card's named route takes precedence over newly
     # found company mailboxes of similar role; procurement roles still outrank
     # unrelated named business contacts outside the card context.
-    results.sort(key=lambda c:(
-        0 if c["_original_first"] else 1,
-        _contact_commercial_route_rank(c),
-        not c["_personal_priority"],
-        c["id"]))
+    # Named procurement > procurement dept > CEO/management > technical > named business
+    # ALWAYS outrank generic/branch/uncategorized fallback mailboxes (even if a generic
+    # inbox appeared on an original card or was MX-checked earlier).
+    def _candidate_sort_key(c):
+        rank = _contact_commercial_route_rank(c)
+        is_generic_fallback = 1 if rank >= 4 else 0
+        return (
+            is_generic_fallback,
+            rank,
+            not c["_personal_priority"],
+            0 if c["_original_first"] else 1,
+            c["id"],
+        )
+    results.sort(key=_candidate_sort_key)
     return results[0] if results else None
 
 
@@ -3166,6 +3182,25 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
             conn.commit()
             return {"ok":True,"action":state,"reason":"official_contact_missing",
                     "sent":False}
+
+        # Never jump the gun with a generic/shared fallback mailbox (info@/contact@/office@)
+        # before full-time AI procurement contact research completes for this customer.
+        if (not card_first and not named_redraft and not manually_authorized
+                and _contact_commercial_route_rank(contact) >= 4
+                and DB_ACCESS.table_exists(conn, "crm_procurement_research")):
+            pr_row = conn.execute(
+                "SELECT status FROM crm_procurement_research WHERE customer_id=?",
+                (cid,),
+            ).fetchone()
+            pr_status = str(pr_row["status"] or "") if pr_row else ""
+            if pr_status not in ("done", "done_no_buyer"):
+                _mark(conn, cid, "contact_research_pending",
+                      "waiting_procurement_research_before_generic_fallback",
+                      contact["id"], delay=60)
+                conn.commit()
+                return {"ok": True, "action": "contact_research_pending",
+                        "reason": "waiting_procurement_research_before_generic_fallback",
+                        "sent": False}
 
         contact,mx_result=_verify_trial_mx(conn,cid,contact,card_first=card_first,
             named_redraft=named_redraft,named_old_ref=named_old_ref,check_fn=check_fn)
