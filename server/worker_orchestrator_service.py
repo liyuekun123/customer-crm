@@ -2476,12 +2476,13 @@ def run_once(
                 duration = int((time.monotonic() - started) * 1000)
                 partial=partial_failures(result)
                 step_state="failed" if partial else "completed"
+                stored_result = LOG_CODEC.trim_step_result_for_storage(name, result)
                 _step_finish(
                     conn,
                     sid,
                     status_value=step_state,
                     duration_ms=duration,
-                    result=result,
+                    result=stored_result,
                     error="partial_failure:"+",".join(x["path"] for x in partial) if partial else None,
                 )
                 results.append({
@@ -2490,7 +2491,7 @@ def run_once(
                     "status": "partial_failure" if partial else "completed",
                     "partial_failures":partial,
                     "duration_ms": duration,
-                    "result": result,
+                    "result": stored_result,
                 })
                 conn.execute(
                     """UPDATE worker_orchestrator_runs

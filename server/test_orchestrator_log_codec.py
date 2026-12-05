@@ -80,3 +80,41 @@ class CodecTests(unittest.TestCase):
         self.conn.execute("UPDATE worker_orchestrator_steps SET result_json=?",(codec.encode_step(name,raw),))
         self.assertEqual(codec.decode(self.conn,"ORC-SYN",ref),self.payload)
         self.assertEqual(codec.decode(self.conn,"ORC-SYN",codec.encode(self.conn,"ORC-SYN",self.payload)),self.payload)
+
+    def test_trim_step_result_shrinks_bloat_and_preserves_required_fields(self):
+        daily = {
+            "ok": True,
+            "discovery_run_id": "DRN-5555",
+            "daily_run": {"id": "DAR-5555", "business_date": "2026-12-05", "status": "completed", "huge": "x" * 6000},
+            "preview": {"run": {"id": "DAR-5555", "huge": "y" * 12000}, "metrics": {"qualified": 3}, "inventory": {"promotable_backlog": 2}},
+            "supply_recovery": {"overlay": {"mode": "normal"}, "snapshot_state": "fresh", "plan": {f"k{i}": "v" * 200 for i in range(60)}},
+            "scope": {"country": "KR", "learning_overlay": {f"m{i}": "z" * 200 for i in range(60)}},
+            "result": {"run_id": "WRK-5555", "summary": {"ok": 1}, "results": [{"i": i, "d": "a" * 300} for i in range(25)]},
+            "p3_budget": {"enabled": True, "selected": ["x"], "executed": False, "deferred": [{"reason": "soft_time_budget"}]},
+            "supply_alerts": {"source_roi_observation": {"error": ""}},
+        }
+        before = len(json.dumps(daily, ensure_ascii=False))
+        trimmed = codec.trim_step_result_for_storage("daily_acquisition", daily)
+        after = len(json.dumps(trimmed, ensure_ascii=False))
+        self.assertLess(after, before / 10)
+        self.assertEqual(trimmed["discovery_run_id"], "DRN-5555")
+        self.assertEqual(trimmed["daily_run"]["id"], "DAR-5555")
+        self.assertEqual(trimmed["result"]["run_id"], "WRK-5555")
+        self.assertEqual(trimmed["p3_budget"], daily["p3_budget"])
+        self.assertEqual(trimmed["supply_alerts"], daily["supply_alerts"])
+
+        stale = {
+            "ok": True,
+            "p1_auto_verification": {
+                "ok": True,
+                "checked": 80,
+                "counts": {"ok": 79, "flagged": 1},
+                "items": [{"id": f"C-{i}", "status": "ok", "blob": "b" * 300} for i in range(79)]
+                + [{"id": "C-ERR", "status": "flagged", "reason": "check"}],
+            },
+        }
+        trimmed_stale = codec.trim_step_result_for_storage("resolve_stale_drafts", stale)
+        self.assertLess(len(json.dumps(trimmed_stale)), 1500)
+        self.assertEqual(trimmed_stale["p1_auto_verification"]["counts"], {"ok": 79, "flagged": 1})
+        self.assertEqual(trimmed_stale["p1_auto_verification"]["items"]["count"], 80)
+        self.assertEqual(trimmed_stale["p1_auto_verification"]["items"]["non_ok_sample"][0]["id"], "C-ERR")
