@@ -46,9 +46,14 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
             policy_errors=LOCAL_HOURS.plan_errors(conn,row,"approve",ref=now)
             if not policy_errors:
                 raise ValueError("当前计划仍处于有效的客户工作时间，无需重新计算")
-    customer=conn.execute("SELECT id,country,tz FROM customers WHERE id=?",(row["customer_id"],)).fetchone()
+    customer=conn.execute("SELECT id,country,tz,owner_user_id FROM customers WHERE id=?",(row["customer_id"],)).fetchone()
     if not customer:raise ValueError("缺少客户所在地")
-    plan=LOCAL_HOURS.next_plan(dict(customer),ref=now,conn=conn,to_addr=row.get("to_addr"))
+    plan=LOCAL_HOURS.next_plan(
+        dict(customer), ref=now, conn=conn, to_addr=row.get("to_addr"),
+        mailbox_account_id=row.get("mailbox_account_id"),
+        owner_user_id=row.get("sales_owner_user_id") or customer["owner_user_id"],
+        exclude_email_id=email_id,
+    )
     new_time=plan["send_at_beijing"]
     if new_time==when:
         raise ValueError("新时间与旧时间相同，未修改")

@@ -43,7 +43,8 @@ def owner_manual_time(row):
         return False
 
 
-def next_plan(customer, ref=None, *, conn=None, contacts=None, to_addr=None):
+def next_plan(customer, ref=None, *, conn=None, contacts=None, to_addr=None,
+              mailbox_account_id=None, owner_user_id=None, exclude_email_id=None, rng=None):
     if not customer:
         raise ValueError("找不到客户档案")
     country = customer.get("country")
@@ -62,7 +63,14 @@ def next_plan(customer, ref=None, *, conn=None, contacts=None, to_addr=None):
         if inferred_meta:
             country = inferred_meta.get("country") or country
             tz = inferred_meta.get("tz") or tz
-    plan = PLAN.proposed(country, tz, ref=ref)
+    eff_owner = owner_user_id or customer.get("owner_user_id")
+    plan = PLAN.proposed(
+        country, tz, ref=ref, conn=conn,
+        mailbox_account_id=mailbox_account_id,
+        owner_user_id=eff_owner,
+        exclude_email_id=exclude_email_id,
+        rng=rng,
+    )
     if inferred_meta and inferred_meta.get("inferred"):
         plan["inferred_tz"] = True
         plan["tz_source"] = inferred_meta.get("source")

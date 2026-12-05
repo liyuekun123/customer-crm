@@ -154,11 +154,12 @@ class Phase2OutreachTests(unittest.TestCase):
         # Chinese New Year 2026-02-16..21 in Vietnam
         self.assertEqual(MARKET.key_holiday(datetime.date(2026, 2, 17), "越南"), "Chinese New Year")
         self.assertFalse(SV.is_workday(datetime.date(2026, 2, 17), "越南"))
-        # AQ04 proposed skips Saudi Friday -> lands on Sunday 09:00 Riyadh (14:00 Beijing)
+        # AQ04 proposed skips Saudi Friday -> lands on Sunday 09:30-10:00 Riyadh
         ref_fri = datetime.datetime(2026, 12, 4, 15, 0)  # Friday 10:00 Riyadh
         plan = AQ04.proposed("沙特", "Asia/Riyadh", ref=ref_fri)
         self.assertEqual(plan["local_date"], "2026-12-06")
-        self.assertEqual(plan["send_local"], "2026-12-06 09:00")
+        self.assertGreaterEqual(plan["send_local"], "2026-12-06 09:30")
+        self.assertLessEqual(plan["send_local"], "2026-12-06 10:00")
         # Email local hours policy accepts Sunday 10:00 Riyadh for Saudi Arabia, rejects Friday 10:00
         self._add_customer("CUS-SA", country="沙特", tz="Asia/Riyadh")
         self.conn.commit()

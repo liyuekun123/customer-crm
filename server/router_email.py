@@ -1653,7 +1653,7 @@ def create_email_draft(cid: str, payload: EmailDraftIn):
         send_at_beijing = _clean_text(payload.send_at_beijing)
         if not send_at_beijing and LBC.PUBLIC_BRAND == "lanjing":
             # Task-less new outbound drafts are still development messages.
-            plan = LOCAL_HOURS.next_plan(customer)
+            plan = LOCAL_HOURS.next_plan(customer, conn=conn, owner_user_id=customer.get("owner_user_id"))
             send_at_beijing = plan["send_at_beijing"]
 
         body_text = payload.body_text

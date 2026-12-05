@@ -195,10 +195,17 @@ COUNTRY_TZ: Dict[str, str] = {
 }
 
 # 客户当地默认发送时刻（SOP §8.2）
-EMAIL_LOCAL_HHMM = (9, 0)
+EMAIL_LOCAL_HHMM = (9, 0)           # 允许工作窗口起点（09:00–16:00）
 EMAIL_LATEST_LOCAL_HHMM = (16, 0)   # 尽量至少早于 17:00 下班 1 小时
-EMAIL_MIN_LEAD_MINUTES = 15       # 给审批/派发留最小缓冲
-EMAIL_ROUND_MINUTES = 5           # 推荐时间向上取整到 5 分钟
+EMAIL_PREOPEN_START_HHMM = (9, 30)  # 提前排程随机窗口起点
+EMAIL_PREOPEN_END_HHMM = (10, 0)    # 提前排程随机窗口终点
+EMAIL_INWINDOW_LEAD_MIN = 6         # 窗口内最小提前分钟
+EMAIL_INWINDOW_LEAD_MAX = 15        # 窗口内最大提前分钟
+EMAIL_COLLISION_WINDOW_MINUTES = 2  # 同邮箱防撞车判定间隔（±2 分钟）
+EMAIL_COLLISION_STEP_MIN = 3        # 同邮箱撞车后最小错开分钟
+EMAIL_COLLISION_STEP_MAX = 8        # 同邮箱撞车后最大错开分钟
+EMAIL_MIN_LEAD_MINUTES = 6          # 给审批/派发留最小缓冲
+EMAIL_ROUND_MINUTES = 1             # 自然分钟，不强制凑整 5 分钟
 WA_LOCAL_HHMM = (10, 30)
 WA_MIN_GAP_MINUTES = 90          # WhatsApp 不得早于邮件后 90 分钟
 
@@ -361,8 +368,142 @@ def _as_bj(ref: Optional[datetime.datetime]) -> Optional[datetime.datetime]:
     return ref
 
 
+def _ceil_to_minute(value: datetime.datetime) -> datetime.datetime:
+    base = value.replace(second=0, microsecond=0)
+    if base < value:
+        base += datetime.timedelta(minutes=1)
+    return base
+
+
+def pick_natural_local_send_time(
+    country: Optional[str],
+    zone: str,
+    base_local: datetime.datetime,
+    *,
+    rng=None,
+) -> datetime.datetime:
+    """Compute natural-minute client-local send time inside [09:00, 16:00].
+
+    - Scenario A (before local 09:30, or weekend/after-hours next workday):
+      random minute in [09:30, 10:00] (respecting >= 6 min lead time).
+    - Scenario B (inside local [09:30, 16:00]):
+      current time + random(6, 15) minutes; if > 16:00, clamp if >= 6 min left,
+      otherwise move to next workday Scenario A [09:30, 10:00].
+    """
+    import random as _random
+    rand = rng if rng is not None else _random
+    zoneinfo = ZoneInfo(zone)
+    base_min = _ceil_to_minute(base_local)
+    day = next_workday(base_local.date(), country)
+    pre_start = datetime.datetime.combine(day, datetime.time(*EMAIL_PREOPEN_START_HHMM), zoneinfo)
+    pre_end = datetime.datetime.combine(day, datetime.time(*EMAIL_PREOPEN_END_HHMM), zoneinfo)
+    cutoff = datetime.datetime.combine(day, datetime.time(*EMAIL_LATEST_LOCAL_HHMM), zoneinfo)
+
+    if day != base_local.date() or base_local < pre_start:
+        earliest = max(pre_start, base_min + datetime.timedelta(minutes=EMAIL_INWINDOW_LEAD_MIN))
+        if earliest > pre_end:
+            return earliest
+        span = int((pre_end - earliest).total_seconds() // 60)
+        return earliest + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
+
+    min_target = base_min + datetime.timedelta(minutes=EMAIL_INWINDOW_LEAD_MIN)
+    if min_target > cutoff:
+        next_day = next_workday(day + datetime.timedelta(days=1), country)
+        next_start = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_START_HHMM), zoneinfo)
+        next_end = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_END_HHMM), zoneinfo)
+        span = int((next_end - next_start).total_seconds() // 60)
+        return next_start + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
+
+    max_allowed = min(
+        base_min + datetime.timedelta(minutes=EMAIL_INWINDOW_LEAD_MAX),
+        cutoff,
+    )
+    span = int((max_allowed - min_target).total_seconds() // 60)
+    return min_target + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
+
+
+def avoid_mailbox_collisions(
+    conn,
+    email_local: datetime.datetime,
+    country: Optional[str],
+    zone: str,
+    *,
+    mailbox_account_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+    exclude_email_id: Optional[str] = None,
+    rng=None,
+) -> datetime.datetime:
+    """Stagger same-mailbox queued drafts by rand(3, 8) min to avoid burst collisions."""
+    if conn is None or ZoneInfo is None:
+        return email_local
+    import random as _random
+    rand = rng if rng is not None else _random
+    zoneinfo = ZoneInfo(zone)
+    bj_tz = ZoneInfo(CN)
+    try:
+        where = [
+            "status IN ('awaiting_approval','approved','scheduled','sending')",
+            "COALESCE(send_at_beijing,'') != ''",
+        ]
+        params: list = []
+        if exclude_email_id:
+            where.append("id != ?")
+            params.append(exclude_email_id)
+        if mailbox_account_id:
+            where.append("mailbox_account_id = ?")
+            params.append(mailbox_account_id)
+        elif owner_user_id:
+            if owner_user_id == "usr_alex":
+                where.append("(sales_owner_user_id = ? OR sales_owner_user_id IS NULL OR mailbox_account_id = 'mail_alex_lanjing')")
+                params.append(owner_user_id)
+            else:
+                where.append("sales_owner_user_id = ?")
+                params.append(owner_user_id)
+        rows = conn.execute(
+            f"SELECT send_at_beijing FROM email_outbox WHERE {' AND '.join(where)}",
+            params,
+        ).fetchall()
+    except Exception:
+        return email_local
+
+    existing_bj: list[datetime.datetime] = []
+    for r in rows:
+        raw = str(r[0] or "").strip().replace("T", " ")
+        if not raw:
+            continue
+        try:
+            dt_val = datetime.datetime.fromisoformat(raw[:16])
+            if dt_val.tzinfo is None:
+                dt_val = dt_val.replace(tzinfo=bj_tz)
+            existing_bj.append(dt_val)
+        except ValueError:
+            continue
+    if not existing_bj:
+        return email_local
+
+    cand = email_local
+    threshold = EMAIL_COLLISION_WINDOW_MINUTES * 60
+    for _ in range(120):
+        cand_bj = cand.astimezone(bj_tz)
+        if not any(abs((cand_bj - ex).total_seconds()) <= threshold for ex in existing_bj):
+            return cand
+        step = rand.randint(EMAIL_COLLISION_STEP_MIN, EMAIL_COLLISION_STEP_MAX)
+        cand = cand + datetime.timedelta(minutes=step)
+        cutoff = datetime.datetime.combine(cand.date(), datetime.time(*EMAIL_LATEST_LOCAL_HHMM), zoneinfo)
+        if cand > cutoff:
+            next_day = next_workday(cand.date() + datetime.timedelta(days=1), country)
+            pre_start = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_START_HHMM), zoneinfo)
+            pre_end = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_END_HHMM), zoneinfo)
+            span = int((pre_end - pre_start).total_seconds() // 60)
+            cand = pre_start + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
+    return cand
+
+
 def send_plan(country: Optional[str], tz: Optional[str] = None,
-              ref: Optional[datetime.datetime] = None) -> dict:
+              ref: Optional[datetime.datetime] = None, *,
+              conn=None, mailbox_account_id: Optional[str] = None,
+              owner_user_id: Optional[str] = None,
+              exclude_email_id: Optional[str] = None, rng=None) -> dict:
     """算出推荐邮件 / WhatsApp 的客户当地时间与北京时间（自动处理夏令时）。"""
     zone = tz_for(country, tz)
     out = {
@@ -383,31 +524,16 @@ def send_plan(country: Optional[str], tz: Optional[str] = None,
     base = _as_bj(ref)
     base = base.astimezone(ZoneInfo(zone)) if base else now_local
     zoneinfo = ZoneInfo(zone)
-    day = next_workday(base.date(), country)
 
-    e_h, e_m = EMAIL_LOCAL_HHMM
-    start = datetime.datetime.combine(day, datetime.time(e_h, e_m), zoneinfo)
-    end_h, end_m = EMAIL_LATEST_LOCAL_HHMM
-    cutoff = datetime.datetime.combine(day, datetime.time(end_h, end_m), zoneinfo)
-
-    if day != base.date() or base < start:
-        email_local = start
-    elif base >= cutoff:
-        day = next_workday(day + datetime.timedelta(days=1), country)
-        email_local = datetime.datetime.combine(day, datetime.time(e_h, e_m), zoneinfo)
-    else:
-        # 用户规则：如果当前仍在客户工作窗口，不因为默认 09:00 已过而顺延到明天；
-        # 给审批/系统派发留一点缓冲后，取今天最早可执行时间。
-        target = base + datetime.timedelta(minutes=EMAIL_MIN_LEAD_MINUTES)
-        remainder = target.minute % EMAIL_ROUND_MINUTES
-        if remainder:
-            target += datetime.timedelta(minutes=EMAIL_ROUND_MINUTES - remainder)
-        target = target.replace(second=0, microsecond=0)
-        if target > cutoff:
-            day = next_workday(day + datetime.timedelta(days=1), country)
-            email_local = datetime.datetime.combine(day, datetime.time(e_h, e_m), zoneinfo)
-        else:
-            email_local = target
+    email_local = pick_natural_local_send_time(country, zone, base, rng=rng)
+    if conn is not None:
+        email_local = avoid_mailbox_collisions(
+            conn, email_local, country, zone,
+            mailbox_account_id=mailbox_account_id,
+            owner_user_id=owner_user_id,
+            exclude_email_id=exclude_email_id,
+            rng=rng,
+        )
 
     w_h, w_m = WA_LOCAL_HHMM
     wa_local = datetime.datetime.combine(email_local.date(), datetime.time(w_h, w_m), zoneinfo)
@@ -419,8 +545,8 @@ def send_plan(country: Optional[str], tz: Optional[str] = None,
     out["email_bj"] = _to_bj(email_local, zone)
     out["wa_bj"] = _to_bj(wa_local, zone)
     out["note"] = (
-        f"按 {zone} 当地工作日计算，已含夏令时；工作窗口内取当前最早安全时刻，"
-        "超过当地16:00才顺延下一工作日09:00"
+        f"按 {zone} 当地工作日 09:00–16:00 计算（含夏令时）；提前排程随机 09:30–10:00，"
+        "工作窗口内取当前+6~15分钟自然时刻，同邮箱自动错开3~8分钟"
     )
     return out
 

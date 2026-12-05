@@ -26,32 +26,28 @@ def _ceil_minutes(value:dt.datetime,round_minutes:int)->dt.datetime:
     return rounded+dt.timedelta(minutes=extra)
 
 
-def proposed(country,tz=None,ref=None):
+def proposed(country,tz=None,ref=None,*,conn=None,mailbox_account_id=None,owner_user_id=None,exclude_email_id=None,rng=None):
     zone=SV.tz_for(country,tz)
     if not zone:raise ValueError("国家或时区无法核实，暂停安排首次开发信")
     local_tz=ZoneInfo(zone)
     now=ref or dt.datetime.now(ZONE_BJ)
     if now.tzinfo is None:now=now.replace(tzinfo=ZONE_BJ)
     local_now=now.astimezone(local_tz)
-    earliest=local_now+MIN_LEAD
-    start_hour,start_min=SV.EMAIL_LOCAL_HHMM
-    cutoff_hour,cutoff_min=SV.EMAIL_LATEST_LOCAL_HHMM
-    for delta in range(15):
-        day=local_now.date()+dt.timedelta(days=delta)
-        if SV.next_workday(day,country)!=day:
-            continue
-        opening=dt.datetime.combine(day,dt.time(start_hour,start_min),local_tz)
-        cutoff=dt.datetime.combine(day,dt.time(cutoff_hour,cutoff_min),local_tz)
-        target=_ceil_minutes(max(opening,earliest),SV.EMAIL_ROUND_MINUTES)
-        if target>cutoff:
-            continue
-        return {"tz":zone,"country":country,
-                "send_local":target.strftime("%Y-%m-%d %H:%M"),
-                "send_at_beijing":target.astimezone(ZONE_BJ).strftime("%Y-%m-%d %H:%M"),
-                "local_date":target.date().isoformat(),
-                "reason":"客户当地工作日09:00起取最早可执行时段（不晚于16:00），留至少15分钟缓冲；自动处理周末与夏令时",
-                "policy":POLICY}
-    raise ValueError("无法找到合适的工作日发送时间")
+    target=SV.pick_natural_local_send_time(country,zone,local_now,rng=rng)
+    if conn is not None:
+        target=SV.avoid_mailbox_collisions(
+            conn,target,country,zone,
+            mailbox_account_id=mailbox_account_id,
+            owner_user_id=owner_user_id,
+            exclude_email_id=exclude_email_id,
+            rng=rng,
+        )
+    return {"tz":zone,"country":country,
+            "send_local":target.strftime("%Y-%m-%d %H:%M"),
+            "send_at_beijing":target.astimezone(ZONE_BJ).strftime("%Y-%m-%d %H:%M"),
+            "local_date":target.date().isoformat(),
+            "reason":"客户当地工作日09:00–16:00；提前排程随机09:30–10:00，窗口内当前+6~15分钟自然分钟，同邮箱错开3~8分钟",
+            "policy":POLICY}
 
 
 def is_pilot_meta(metadata):

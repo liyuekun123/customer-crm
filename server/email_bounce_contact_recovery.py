@@ -812,7 +812,7 @@ def _create_replacement_draft(conn, rec: dict, contact: dict, kind: str) -> str:
             raise ValueError("bounce_recovery_sender_owner_not_verified")
         mailbox=MAIL.bound_employee_identity_mailbox(
             conn,sender["user_id"],sender["mailbox_account_id"])
-    timing=LOCAL_HOURS.next_plan(dict(customer))
+    timing=LOCAL_HOURS.next_plan(dict(customer), conn=conn, owner_user_id=customer.get("owner_user_id"))
     authoring={"subject":old["subject"],"body_text":old["body_text"],
                "body_html":old["body_html"],"ai_mode":old.get("ai_provider"),
                "ai_model":old.get("ai_model")}

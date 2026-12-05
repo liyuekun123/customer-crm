@@ -1365,11 +1365,16 @@ def _create_draft(
     attachments_json = json.dumps(attachment_items, ensure_ascii=False)
     initial_status = "draft" if attachment_auto.get("unresolved") else "awaiting_approval"
     customer = conn.execute(
-        "SELECT country,tz FROM customers WHERE id=?", (task["customer_id"],)
+        "SELECT country,tz,owner_user_id FROM customers WHERE id=?", (task["customer_id"],)
     ).fetchone()
     send_at_beijing = None
     if customer:
-        send_at_beijing = SV.send_plan(customer["country"], customer["tz"]).get("email_bj")
+        send_at_beijing = SV.send_plan(
+            customer["country"],
+            customer["tz"],
+            conn=conn,
+            owner_user_id=customer["owner_user_id"],
+        ).get("email_bj")
     if not_before_beijing:
         floor = str(not_before_beijing).strip()[:16]
         if floor and (not send_at_beijing or send_at_beijing < floor):
