@@ -182,6 +182,22 @@ def grant_converged_roles(
             schema_ident, readonly_ident
         )
     )
+    has_alloc_fn = raw.execute(
+        """SELECT 1
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+           WHERE n.nspname = %s AND p.proname = 'allocate_display_id'""",
+        (schema,),
+    ).fetchone()
+    if has_alloc_fn:
+        fn = sql.Identifier(schema, "allocate_display_id")
+        raw.execute(sql.SQL("ALTER FUNCTION {}(text) OWNER TO {}").format(fn, migrator_ident))
+        raw.execute(sql.SQL("REVOKE ALL ON FUNCTION {}(text) FROM PUBLIC").format(fn))
+        raw.execute(
+            sql.SQL("GRANT EXECUTE ON FUNCTION {}(text) TO {}, {}").format(
+                fn, migrator_ident, app_ident
+            )
+        )
 
 
 def install_schema(

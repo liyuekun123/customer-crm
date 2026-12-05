@@ -479,12 +479,79 @@ class CloseoutVerificationTests(unittest.TestCase):
                         finally:
                             chk.close()
 
-                        # Joint backup through UNIFIED make_backup(keep=2) + rotation (P1-02)
+                        # Joint backup through UNIFIED make_backup(keep=2) using least-privilege
+                        # CRM_PG_BACKUP_ENV_FILE (crm_readonly) while runtime conn is crm_app (Item 2 & 3)!
                         backup_root = Path(tmpdir) / "pg_joint_backups"
+                        status_file = Path(tmpdir) / "backup_status.json"
+                        alerts_file = Path(tmpdir) / "backup_alerts.jsonl"
+                        readonly_env_file = Path(tmpdir) / "test_readonly.env"
+                        readonly_env_file.write_text(
+                            "\n".join([
+                                f"CRM_PG_HOST={root / 'socket'}",
+                                f"CRM_PG_PORT={PG_CLUSTER.PG.PORT}",
+                                "CRM_PG_DATABASE=postgres",
+                                f"CRM_PG_SCHEMA={schema_name}",
+                                "CRM_PG_USER=crm_readonly",
+                                f"CRM_PG_PASSWORD={passwords['crm_readonly']}",
+                            ]) + "\n",
+                            encoding="utf-8",
+                        )
+                        os.chmod(readonly_env_file, 0o600)
+
                         old_pg_bkp_dir = BACKUP.PG_BACKUP_DIR
+                        old_status_file = BACKUP.BACKUP_STATUS_FILE
+                        old_alerts_file = BACKUP.BACKUP_ALERTS_FILE
                         BACKUP.PG_BACKUP_DIR = str(backup_root)
+                        BACKUP.BACKUP_STATUS_FILE = str(status_file)
+                        BACKUP.BACKUP_ALERTS_FILE = str(alerts_file)
                         try:
-                            with mock.patch.dict(os.environ, {**migrator_env, "CRM_DB": str(fake_db_file)}):
+                            # Item 3: Verify formal CRM_PG_DSN parsing & target mismatch fail-closed
+                            dsn_str = (
+                                f"host={root / 'socket'} port={PG_CLUSTER.PG.PORT} "
+                                f"dbname=postgres user=crm_readonly password={passwords['crm_readonly']}"
+                            )
+                            dsn_check_conn = open_pg_connection()
+                            try:
+                                with mock.patch.dict(
+                                    os.environ,
+                                    {
+                                        "CRM_PG_DSN": dsn_str,
+                                        "CRM_PG_SCHEMA": schema_name,
+                                        "CRM_PG_HOST": "",
+                                        "CRM_PG_DATABASE": "",
+                                        "CRM_PG_USER": "",
+                                        "CRM_PG_PASSWORD": "",
+                                    },
+                                ):
+                                    p_dsn = BACKUP._resolve_pg_params(dsn_check_conn)
+                                    self.assertEqual(p_dsn["user"], "crm_readonly")
+                                    self.assertEqual(p_dsn["database"], "postgres")
+                                    self.assertEqual(p_dsn["schema"], schema_name)
+                                with self.assertRaises(RuntimeError) as mm:
+                                    BACKUP._resolve_pg_params(dsn_check_conn, database="wrong_db")
+                                self.assertIn("database mismatch", str(mm.exception))
+                            finally:
+                                dsn_check_conn.close()
+
+                            # Item 2: Verify backup failure writes structured alert & increments consecutive_failures
+                            with mock.patch.dict(
+                                os.environ,
+                                {**app_env, "CRM_DB": str(fake_db_file), "CRM_PG_BACKUP_ENV_FILE": str(Path(tmpdir) / "missing.env")},
+                            ):
+                                with self.assertRaises(RuntimeError):
+                                    BACKUP.make_backup(keep=2)
+                                close_pg_pools()
+                            fail_state = json.loads(status_file.read_text(encoding="utf-8"))
+                            self.assertFalse(fail_state["ok"])
+                            self.assertEqual(fail_state["consecutive_failures"], 1)
+                            self.assertTrue(alerts_file.is_file())
+                            self.assertIn("crm_backup_failed", alerts_file.read_text(encoding="utf-8"))
+
+                            # Item 2: Web/API runtime uses crm_app + CRM_PG_BACKUP_ENV_FILE=crm_readonly (least privilege!)
+                            with mock.patch.dict(
+                                os.environ,
+                                {**app_env, "CRM_DB": str(fake_db_file), "CRM_PG_BACKUP_ENV_FILE": str(readonly_env_file)},
+                            ):
                                 with mock.patch.object(BACKUP, "_find_pg_tool", side_effect=lambda name, pb=None: str(PG17_BIN / name)):
                                     bkp1 = BACKUP.make_backup(keep=2)
                                     bkp2 = BACKUP.make_backup(keep=2)
@@ -492,12 +559,18 @@ class CloseoutVerificationTests(unittest.TestCase):
                                     listed = BACKUP.list_backups()
                                 close_pg_pools()
                             self.assertEqual(bkp["engine"], "postgresql")
+                            self.assertEqual(bkp["backup_role"], "crm_readonly")
                             self.assertEqual(bkp["kept"], 2)
                             self.assertEqual(len(bkp["removed"]), 1)
                             self.assertEqual(bkp["removed"][0], bkp1["file"])
                             self.assertEqual(len(listed), 2)
+                            self.assertEqual(bkp["manifest"]["backup_role"], "crm_readonly")
                             self.assertEqual(bkp["manifest"]["cold_verify_before_backup"]["failed_count"], 0)
                             self.assertGreaterEqual(bkp["manifest"]["cold_verify_before_backup"]["verified_refs"], 1)
+                            ok_state = json.loads(status_file.read_text(encoding="utf-8"))
+                            self.assertTrue(ok_state["ok"])
+                            self.assertEqual(ok_state["consecutive_failures"], 0)
+                            self.assertEqual(ok_state["backup_role"], "crm_readonly")
 
                             # P1-03 Guard 1: Refuses to restore into non-empty target schema!
                             with mock.patch.dict(os.environ, {**migrator_env, "CRM_DB": str(fake_db_file)}):
@@ -522,7 +595,7 @@ class CloseoutVerificationTests(unittest.TestCase):
                                 with admin.transaction():
                                     admin.execute(f"DROP SCHEMA {schema_name} CASCADE")
 
-                            # Restore with --single-transaction + explicit least-privilege role rebuild
+                            # Restore with --single-transaction + official grant_converged_roles()
                             restored_db_marker = Path(tmpdir) / "restored_lanjing_crm.db"
                             restored_db_marker.write_text("", encoding="utf-8")
                             DB_MOD.DB_PATH = str(restored_db_marker)
@@ -551,16 +624,22 @@ class CloseoutVerificationTests(unittest.TestCase):
                                     m_rst.close()
                                     close_pg_pools()
 
-                            # P1-03 Guard 3: Verify restored DB & cold archive using least-privilege `crm_app`!
+                            # Item 1: POSITIVE + NEGATIVE (reverse) privilege verification using crm_app!
+                            import psycopg
                             with mock.patch.dict(os.environ, {**app_env, "CRM_DB": str(restored_db_marker)}):
                                 app_rst = open_pg_connection()
                                 try:
-                                    # crm_app can read restored business tables
+                                    # Positive: business table read, archive DML, allocate_display_id, cold archive decode
                                     self.assertEqual(
                                         app_rst.execute("SELECT name FROM customers WHERE id='C-CL1'").fetchone()["name"],
                                         "Berlin Chem GmbH",
                                     )
-                                    # crm_app can write/delete DML on restored archive table
+                                    alloc_val = app_rst._pg_conn.execute(
+                                        f"SELECT {schema_name}.allocate_display_id('email_outbox')"
+                                    ).fetchone()[0]
+                                    self.assertGreaterEqual(int(alloc_val), 1)
+                                    app_rst._pg_conn.commit()
+
                                     app_rst.execute(
                                         """INSERT INTO deleted_email_review_archives(
                                             id, email_id, customer_id, source_table, row_count,
@@ -571,7 +650,52 @@ class CloseoutVerificationTests(unittest.TestCase):
                                     app_rst.execute("DELETE FROM deleted_email_review_archives WHERE id='DRA-APP-CHK'")
                                     app_rst.commit()
 
-                                    # crm_app can verify cold archive & decode full lossless timeout error
+                                    # Negative 1: display_id_counters MUST be denied directly to crm_app!
+                                    with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                        app_rst._pg_conn.execute(f"SELECT * FROM {schema_name}.display_id_counters")
+                                    app_rst._pg_conn.rollback()
+
+                                    # Negative 2: aq04b_feedback_reviews allows INSERT/SELECT, MUST deny UPDATE & DELETE!
+                                    with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                        app_rst._pg_conn.execute(f"UPDATE {schema_name}.aq04b_feedback_reviews SET note='x'")
+                                    app_rst._pg_conn.rollback()
+                                    with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                        app_rst._pg_conn.execute(f"DELETE FROM {schema_name}.aq04b_feedback_reviews")
+                                    app_rst._pg_conn.rollback()
+
+                                    # Negative 3: provider_call_audit MUST deny DELETE!
+                                    with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                        app_rst._pg_conn.execute(f"DELETE FROM {schema_name}.provider_call_audit")
+                                    app_rst._pg_conn.rollback()
+
+                                    # Negative 4: sequences MUST NOT grant UPDATE to crm_app (only USAGE, SELECT)!
+                                    seq_row = app_rst._pg_conn.execute(
+                                        """SELECT c.relname FROM pg_class c
+                                           JOIN pg_namespace n ON n.oid = c.relnamespace
+                                           WHERE n.nspname = %s AND c.relkind = 'S'
+                                           ORDER BY c.relname LIMIT 1""",
+                                        (schema_name,),
+                                    ).fetchone()
+                                    self.assertIsNotNone(seq_row)
+                                    seq_name = seq_row[0]
+                                    has_seq_usage = app_rst._pg_conn.execute(
+                                        "SELECT has_sequence_privilege('crm_app', %s, 'USAGE')",
+                                        (f"{schema_name}.{seq_name}",),
+                                    ).fetchone()[0]
+                                    has_seq_update = app_rst._pg_conn.execute(
+                                        "SELECT has_sequence_privilege('crm_app', %s, 'UPDATE')",
+                                        (f"{schema_name}.{seq_name}",),
+                                    ).fetchone()[0]
+                                    self.assertTrue(has_seq_usage)
+                                    self.assertFalse(has_seq_update, f"crm_app must NOT have UPDATE on sequence {seq_name}")
+                                    app_rst._pg_conn.rollback()
+
+                                    # Negative 5: crm_app MUST still be denied DDL
+                                    with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                        app_rst._pg_conn.execute(f"CREATE TABLE {schema_name}.forbidden_ddl_test(x INT)")
+                                    app_rst._pg_conn.rollback()
+
+                                    # Positive: cold archive integrity & lossless timeout error decode
                                     app_cold = COLD.verify_integrity(app_rst)
                                     self.assertTrue(app_cold["ok"])
                                     self.assertEqual(app_cold["failed_count"], 0)
@@ -584,16 +708,34 @@ class CloseoutVerificationTests(unittest.TestCase):
                                     self.assertEqual(len(full["result"]["results"]), 6)
                                     self.assertEqual(full["result"]["results"][5]["item"]["source_ref"], "PRO-D-6-ERR")
                                     self.assertIn("PG17 backup drill error evidence", full["result"]["results"][5]["error"])
-
-                                    # crm_app MUST still be denied DDL (least privilege intact!)
-                                    with self.assertRaises(Exception):
-                                        app_rst._pg_conn.execute(f"CREATE TABLE {schema_name}.forbidden_ddl_test(x INT)")
-                                    app_rst._pg_conn.rollback()
                                 finally:
                                     app_rst.close()
                                     close_pg_pools()
+
+                            # Item 1: Verify crm_readonly can SELECT display_id_counters & is denied DML!
+                            ro_env = {
+                                **base_env,
+                                "CRM_DB": str(restored_db_marker),
+                                "CRM_PG_USER": "crm_readonly",
+                                "CRM_PG_PASSWORD": passwords["crm_readonly"],
+                            }
+                            with mock.patch.dict(os.environ, ro_env):
+                                ro_rst = open_pg_connection()
+                                try:
+                                    cnt_rows = ro_rst._pg_conn.execute(
+                                        f"SELECT COUNT(*) FROM {schema_name}.display_id_counters"
+                                    ).fetchone()[0]
+                                    self.assertGreaterEqual(int(cnt_rows), 1)
+                                    with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                        ro_rst._pg_conn.execute(f"DELETE FROM {schema_name}.customers")
+                                    ro_rst._pg_conn.rollback()
+                                finally:
+                                    ro_rst.close()
+                                    close_pg_pools()
                         finally:
                             BACKUP.PG_BACKUP_DIR = old_pg_bkp_dir
+                            BACKUP.BACKUP_STATUS_FILE = old_status_file
+                            BACKUP.BACKUP_ALERTS_FILE = old_alerts_file
                     finally:
                         DB_MOD.DB_PATH = old_db_path
                         close_pg_pools()

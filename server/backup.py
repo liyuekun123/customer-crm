@@ -16,6 +16,7 @@ SQLite 在写入过程中，数据文件可能处于「日志已写、主文件�
 import datetime
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -28,9 +29,213 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from db import DB_PATH, get_conn  # noqa: E402
 
+logger = logging.getLogger(__name__)
+
 BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "backups")
 PG_BACKUP_DIR = os.path.join(BACKUP_DIR, "pg_joint")
+BACKUP_STATUS_FILE = os.path.join(BACKUP_DIR, "backup_status.json")
+BACKUP_ALERTS_FILE = os.path.join(BACKUP_DIR, "backup_alerts.jsonl")
 DEFAULT_KEEP = 14
+
+
+def _record_backup_outcome(
+    *,
+    ok: bool,
+    engine: str,
+    bundle: str | None = None,
+    kept: int | None = None,
+    backup_role: str | None = None,
+    error: str | None = None,
+) -> dict:
+    """Persist structured backup status & append failure alerts (never raises)."""
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    status_path = Path(BACKUP_STATUS_FILE)
+    prev: dict = {}
+    try:
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        if status_path.is_file():
+            prev = json.loads(status_path.read_text(encoding="utf-8"))
+            if not isinstance(prev, dict):
+                prev = {}
+    except Exception:
+        prev = {}
+
+    if ok:
+        state = {
+            **prev,
+            "ok": True,
+            "engine": engine,
+            "last_ok_at": now,
+            "last_bundle": bundle,
+            "kept": kept,
+            "backup_role": backup_role,
+            "consecutive_failures": 0,
+            "last_error": None,
+        }
+    else:
+        failures = int(prev.get("consecutive_failures") or 0) + 1
+        err_short = str(error or "unknown_error")[:400]
+        state = {
+            **prev,
+            "ok": False,
+            "engine": engine,
+            "last_error_at": now,
+            "last_error": err_short,
+            "backup_role": backup_role,
+            "consecutive_failures": failures,
+        }
+        logger.error(
+            "crm_backup_failed engine=%s role=%s consecutive_failures=%d err=%s",
+            engine,
+            backup_role or "",
+            failures,
+            err_short,
+        )
+        try:
+            with open(BACKUP_ALERTS_FILE, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "at": now,
+                            "event": "crm_backup_failed",
+                            "engine": engine,
+                            "backup_role": backup_role,
+                            "consecutive_failures": failures,
+                            "error": err_short,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+        except Exception:
+            pass
+    try:
+        tmp = status_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, status_path)
+    except Exception:
+        pass
+    return state
+
+
+def _load_pg_config_with_env_file(
+    *,
+    env_file: str | None = None,
+    schema: str | None = None,
+) -> dict:
+    """Resolve formal PostgreSQL configuration via `postgres_config.postgres_config()`.
+
+    Supports `CRM_PG_DSN`, `CRM_PG_ENV_FILE`, `CRM_PG_BACKUP_ENV_FILE`, and `CRM_PG_*`
+    through the single canonical loader (including 0600 file-mode enforcement).
+    """
+    import postgres_config as PG_CFG
+
+    if not env_file:
+        return PG_CFG.postgres_config(schema=schema, require=True)
+
+    # Isolate backup env-file resolution so CRM_PG_BACKUP_ENV_FILE credentials
+    # (e.g. crm_readonly) cleanly override runtime CRM_PG_USER/PASSWORD/DSN
+    # while still passing through postgres_config's 0600 & test-isolation checks.
+    override_keys = (
+        "CRM_PG_ENV_FILE",
+        "CRM_PG_DSN",
+        "CRM_PG_HOST",
+        "CRM_PG_PORT",
+        "CRM_PG_DATABASE",
+        "CRM_PG_DB",
+        "CRM_PG_USER",
+        "CRM_PG_PASSWORD",
+        "CRM_PG_SCHEMA",
+    )
+    saved = {k: os.environ.get(k) for k in override_keys}
+    try:
+        for k in override_keys:
+            os.environ.pop(k, None)
+        os.environ["CRM_PG_ENV_FILE"] = str(env_file)
+        return PG_CFG.postgres_config(schema=schema, require=True)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _resolve_pg_params(
+    conn=None,
+    *,
+    host: str | None = None,
+    port: int | str | None = None,
+    database: str | None = None,
+    user: str | None = None,
+    password: str | None = None,
+    schema: str | None = None,
+    backup_env_file: str | None = None,
+) -> dict:
+    """Resolve PG CLI params exclusively via `postgres_config` + `psycopg.conninfo`.
+
+    Verifies that resolved `(host, port, database, schema)` match the live `conn`
+    when `conn` is provided—failing closed on any target mismatch.
+    """
+    from psycopg import conninfo as pg_conninfo
+    import postgres_config as PG_CFG
+
+    explicit_creds = any(x is not None for x in (host, port, database, user, password))
+    chosen_env_file = backup_env_file if not explicit_creds else None
+    cfg = _load_pg_config_with_env_file(env_file=chosen_env_file, schema=schema)
+    parsed = pg_conninfo.conninfo_to_dict(cfg["conninfo"])
+
+    resolved_host = str(host or parsed.get("host") or cfg.get("host") or "").strip()
+    resolved_port = str(port or parsed.get("port") or cfg.get("port") or "5432").strip()
+    resolved_db = str(database or parsed.get("dbname") or cfg.get("database") or "").strip()
+    resolved_user = str(user or parsed.get("user") or cfg.get("user") or "").strip()
+    resolved_pw = password if password is not None else parsed.get("password")
+    resolved_schema = PG_CFG.validate_pg_ident(
+        str(schema or getattr(conn, "schema", None) or cfg.get("schema") or "public"),
+        "schema",
+    )
+    if not resolved_host or not resolved_db or not resolved_user:
+        raise RuntimeError(
+            "Incomplete PostgreSQL CLI parameters resolved from formal config "
+            f"(host={resolved_host!r}, database={resolved_db!r}, user={resolved_user!r})"
+        )
+
+    # Cross-check resolved CLI target against the active PG connection to guarantee
+    # pg_dump / pg_restore target the exact same server, database, and schema.
+    if conn is not None:
+        raw_pg = getattr(conn, "_pg_conn", conn)
+        info = getattr(raw_pg, "info", None)
+        if info is not None:
+            conn_host = str(getattr(info, "host", "") or "").strip()
+            conn_port = str(getattr(info, "port", "") or "").strip()
+            conn_db = str(getattr(info, "dbname", "") or "").strip()
+            if conn_host and resolved_host != conn_host:
+                raise RuntimeError(
+                    f"PG target host mismatch: CLI={resolved_host!r} != conn={conn_host!r}"
+                )
+            if conn_port and resolved_port != conn_port:
+                raise RuntimeError(
+                    f"PG target port mismatch: CLI={resolved_port!r} != conn={conn_port!r}"
+                )
+            if conn_db and resolved_db != conn_db:
+                raise RuntimeError(
+                    f"PG target database mismatch: CLI={resolved_db!r} != conn={conn_db!r}"
+                )
+        conn_schema = getattr(conn, "schema", None)
+        if conn_schema and str(conn_schema) != resolved_schema:
+            raise RuntimeError(
+                f"PG target schema mismatch: CLI={resolved_schema!r} != conn={conn_schema!r}"
+            )
+
+    return {
+        "host": resolved_host,
+        "port": resolved_port,
+        "database": resolved_db,
+        "user": resolved_user,
+        "password": resolved_pw,
+        "schema": resolved_schema,
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -75,52 +280,6 @@ def _pg_cli_env_and_args(
     return env, args
 
 
-def _resolve_pg_params(
-    conn=None,
-    *,
-    host: str | None = None,
-    port: int | str | None = None,
-    database: str | None = None,
-    user: str | None = None,
-    password: str | None = None,
-    schema: str | None = None,
-) -> dict:
-    """Resolve PG CLI connection params from explicit args or postgres_config (incl. CRM_PG_ENV_FILE)."""
-    cfg: dict = {}
-    env_defaults: dict = {}
-    try:
-        import postgres_config as PG_CFG
-        env_defaults = PG_CFG._load_env_file_defaults()
-        cfg = PG_CFG.postgres_config(schema=schema, require=False) or {}
-    except Exception:
-        pass
-    resolved_host = host or env_defaults.get("CRM_PG_HOST") or os.environ.get("CRM_PG_HOST") or "127.0.0.1"
-    resolved_port = port or env_defaults.get("CRM_PG_PORT") or os.environ.get("CRM_PG_PORT") or "5432"
-    resolved_db = database or env_defaults.get("CRM_PG_DATABASE") or os.environ.get("CRM_PG_DATABASE") or "postgres"
-    resolved_user = user or env_defaults.get("CRM_PG_USER") or os.environ.get("CRM_PG_USER") or "crm_migrator"
-    resolved_pw = (
-        password
-        if password is not None
-        else (env_defaults.get("CRM_PG_PASSWORD") or os.environ.get("CRM_PG_PASSWORD"))
-    )
-    resolved_schema = (
-        schema
-        or getattr(conn, "schema", None)
-        or cfg.get("schema")
-        or env_defaults.get("CRM_PG_SCHEMA")
-        or os.environ.get("CRM_PG_SCHEMA")
-        or "lanjing_crm"
-    )
-    return {
-        "host": str(resolved_host),
-        "port": str(resolved_port),
-        "database": str(resolved_db),
-        "user": str(resolved_user),
-        "password": resolved_pw,
-        "schema": str(resolved_schema),
-    }
-
-
 def _bundle_size_bytes(bundle_dir: Path) -> int:
     total = 0
     for root_dir, _dirs, files in os.walk(bundle_dir):
@@ -155,7 +314,7 @@ def list_pg_joint_backups(dest_root: str | Path | None = None) -> list[dict]:
             "schema": manifest.get("schema"),
             "size_kb": round(_bundle_size_bytes(entry) / 1024, 1),
             "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-            "cold_objects": (manifest.get("cold_archive_stats") or {}).get("files_copied"),
+            "cold_objects": (manifest.get("cold_archive_stats") or {}).get("copied"),
             "bundle_dir": str(entry),
         })
     return out
@@ -192,101 +351,134 @@ def make_pg_joint_backup(
     password: str | None = None,
     schema: str | None = None,
     pg_bin: str | Path | None = None,
+    backup_env_file: str | None = None,
     verify_cold: bool = True,
     keep: int = 0,
 ) -> dict:
     """Atomically back up PostgreSQL schema + content-addressed `.worker_archive` together.
 
-    Produces a self-contained bundle directory containing:
-    - `db.dump` (`pg_dump --format=custom --schema=<schema>`)
-    - `worker_archive/` (copied via `orchestrator_cold_store.backup_archive`)
-    - `manifest.json` (SHA-256 digest, schema, cold-archive counts & integrity status)
+    Uses formal `postgres_config` resolution (supporting `CRM_PG_DSN`, `CRM_PG_ENV_FILE`,
+    and least-privilege `CRM_PG_BACKUP_ENV_FILE` such as `crm_readonly`) and verifies
+    target server/database/schema match the active connection before dumping.
     """
     import orchestrator_cold_store as COLD
 
-    params = _resolve_pg_params(
-        conn, host=host, port=port, database=database, user=user, password=password, schema=schema
+    eff_backup_env = (
+        backup_env_file
+        if backup_env_file is not None
+        else (str(os.environ.get("CRM_PG_BACKUP_ENV_FILE") or "").strip() or None)
     )
-    pg_host = params["host"]
-    pg_port = params["port"]
-    pg_db = params["database"]
-    pg_user = params["user"]
-    pg_pw = params["password"]
-    pg_schema = params["schema"]
-
-    cold_pre = COLD.verify_integrity(conn) if verify_cold else None
-    if cold_pre is not None and not cold_pre.get("ok"):
-        raise RuntimeError(
-            f"Cold archive integrity failed before backup: failed_count={cold_pre.get('failed_count')}"
-        )
-
-    out_root = Path(dest_root or PG_BACKUP_DIR)
-    out_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    stage = Path(tempfile.mkdtemp(prefix=f".pg-joint-pending-{stamp}-", dir=str(out_root)))
-    os.chmod(stage, 0o700)
+    pg_user_label: str | None = user
     try:
-        dump_path = stage / "db.dump"
-        pg_dump = _find_pg_tool("pg_dump", pg_bin)
-        env, cli_args = _pg_cli_env_and_args(
-            host=pg_host, port=pg_port, database=pg_db, user=pg_user, password=pg_pw
+        params = _resolve_pg_params(
+            conn,
+            host=host,
+            port=port,
+            database=database,
+            user=user,
+            password=password,
+            schema=schema,
+            backup_env_file=eff_backup_env,
         )
-        cmd = [
-            pg_dump,
-            *cli_args,
-            "--format=custom",
-            f"--schema={pg_schema}",
-            "--no-owner",
-            "--no-acl",
-            f"--file={dump_path}",
-        ]
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
-        if res.returncode != 0:
-            raise RuntimeError(f"pg_dump failed ({res.returncode}): {res.stderr.strip()[:400]}")
+        pg_host = params["host"]
+        pg_port = params["port"]
+        pg_db = params["database"]
+        pg_user = params["user"]
+        pg_pw = params["password"]
+        pg_schema = params["schema"]
+        pg_user_label = pg_user
 
-        archive_dir = stage / "worker_archive"
-        archive_stats = COLD.backup_archive(conn, archive_dir)
-        dump_sha = _sha256_file(dump_path)
-        manifest = {
-            "format": "pg_joint_cold_backup_v1",
-            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "schema": pg_schema,
-            "database": pg_db,
-            "db_dump_file": "db.dump",
-            "db_dump_bytes": dump_path.stat().st_size,
-            "db_dump_sha256": dump_sha,
-            "cold_archive_dir": "worker_archive",
-            "cold_archive_stats": archive_stats,
-            "cold_verify_before_backup": (
-                {k: v for k, v in cold_pre.items() if k != "failures"}
-                if cold_pre is not None else None
-            ),
-        }
-        (stage / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
+        cold_pre = COLD.verify_integrity(conn) if verify_cold else None
+        if cold_pre is not None and not cold_pre.get("ok"):
+            raise RuntimeError(
+                f"Cold archive integrity failed before backup: failed_count={cold_pre.get('failed_count')}"
+            )
+
+        out_root = Path(dest_root or PG_BACKUP_DIR)
+        out_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        stage = Path(tempfile.mkdtemp(prefix=f".pg-joint-pending-{stamp}-", dir=str(out_root)))
+        os.chmod(stage, 0o700)
+        try:
+            dump_path = stage / "db.dump"
+            pg_dump = _find_pg_tool("pg_dump", pg_bin)
+            env, cli_args = _pg_cli_env_and_args(
+                host=pg_host, port=pg_port, database=pg_db, user=pg_user, password=pg_pw
+            )
+            cmd = [
+                pg_dump,
+                *cli_args,
+                "--format=custom",
+                f"--schema={pg_schema}",
+                "--no-owner",
+                "--no-acl",
+                f"--file={dump_path}",
+            ]
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+            if res.returncode != 0:
+                raise RuntimeError(f"pg_dump failed ({res.returncode}): {res.stderr.strip()[:400]}")
+
+            archive_dir = stage / "worker_archive"
+            archive_stats = COLD.backup_archive(conn, archive_dir)
+            dump_sha = _sha256_file(dump_path)
+            manifest = {
+                "format": "pg_joint_cold_backup_v1",
+                "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "schema": pg_schema,
+                "database": pg_db,
+                "backup_role": pg_user,
+                "db_dump_file": "db.dump",
+                "db_dump_bytes": dump_path.stat().st_size,
+                "db_dump_sha256": dump_sha,
+                "cold_archive_dir": "worker_archive",
+                "cold_archive_stats": archive_stats,
+                "cold_verify_before_backup": (
+                    {k: v for k, v in cold_pre.items() if k != "failures"}
+                    if cold_pre is not None else None
+                ),
+            }
+            (stage / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}"
+            n = 1
+            while final_dir.exists():
+                n += 1
+                final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}-{n}"
+            stage.rename(final_dir)
+            removed = rotate_pg_joint_backups(out_root, keep=keep) if keep > 0 else []
+            kept_now = len(list_pg_joint_backups(out_root))
+            size_kb = round(_bundle_size_bytes(final_dir) / 1024, 1)
+            _record_backup_outcome(
+                ok=True,
+                engine="postgresql",
+                bundle=final_dir.name,
+                kept=kept_now,
+                backup_role=pg_user,
+            )
+            return {
+                "ok": True,
+                "engine": "postgresql",
+                "backup_role": pg_user,
+                "file": final_dir.name,
+                "dir": str(out_root),
+                "bundle_dir": str(final_dir),
+                "size_kb": size_kb,
+                "removed": removed,
+                "kept": kept_now,
+                "manifest": manifest,
+            }
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+    except Exception as exc:
+        _record_backup_outcome(
+            ok=False,
+            engine="postgresql",
+            backup_role=pg_user_label,
+            error=f"{type(exc).__name__}: {exc}",
         )
-        final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}"
-        n = 1
-        while final_dir.exists():
-            n += 1
-            final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}-{n}"
-        stage.rename(final_dir)
-        removed = rotate_pg_joint_backups(out_root, keep=keep) if keep > 0 else []
-        size_kb = round(_bundle_size_bytes(final_dir) / 1024, 1)
-        return {
-            "ok": True,
-            "engine": "postgresql",
-            "file": final_dir.name,
-            "dir": str(out_root),
-            "bundle_dir": str(final_dir),
-            "size_kb": size_kb,
-            "removed": removed,
-            "kept": len(list_pg_joint_backups(out_root)),
-            "manifest": manifest,
-        }
-    except Exception:
-        shutil.rmtree(stage, ignore_errors=True)
         raise
 
 
@@ -377,38 +569,40 @@ def restore_pg_joint_backup(
     if res.returncode != 0:
         raise RuntimeError(f"pg_restore failed ({res.returncode}): {res.stderr.strip()[:400]}")
 
-    # 3. Rebuild least-privilege grants explicitly (since --no-acl omits original ACLs)
+    # 3. Rebuild official converged 3-role least-privilege grants by reusing
+    #    postgres_schema_installer.grant_converged_roles() directly (single source
+    #    of truth—never duplicate table/sequence grant rules here).
     grants_applied: list[str] = []
     if owner_role or app_role or readonly_role:
+        import postgres_schema_installer as PG_SCHEMA
+
+        eff_owner = PG_CFG.validate_pg_ident(owner_role or "crm_migrator", "owner_role")
+        eff_app = PG_CFG.validate_pg_ident(app_role or "crm_app", "app_role")
+        eff_readonly = PG_CFG.validate_pg_ident(readonly_role or "crm_readonly", "readonly_role")
         schema_id = sql.Identifier(target_schema)
-        if owner_role:
-            owner_id = sql.Identifier(PG_CFG.validate_pg_ident(owner_role, "owner_role"))
-            raw_pg.execute(sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(schema_id, owner_id))
-            grants_applied.append(f"owner:{owner_role}")
-        if app_role:
-            app_id = sql.Identifier(PG_CFG.validate_pg_ident(app_role, "app_role"))
-            raw_pg.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(schema_id, app_id))
-            raw_pg.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_id, app_id))
-            raw_pg.execute(
-                sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}").format(
-                    schema_id, app_id
-                )
+        raw_pg.execute(
+            sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(schema_id, sql.Identifier(eff_owner))
+        )
+        # Clear any stray grants before reapplying canonical converged 3-role rules
+        raw_pg.execute(
+            sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM PUBLIC, {}, {}").format(
+                schema_id, sql.Identifier(eff_app), sql.Identifier(eff_readonly)
             )
-            raw_pg.execute(
-                sql.SQL("GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {} TO {}").format(
-                    schema_id, app_id
-                )
+        )
+        raw_pg.execute(
+            sql.SQL("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {} FROM PUBLIC, {}, {}").format(
+                schema_id, sql.Identifier(eff_app), sql.Identifier(eff_readonly)
             )
-            grants_applied.append(f"app:{app_role}")
-        if readonly_role:
-            ro_id = sql.Identifier(PG_CFG.validate_pg_ident(readonly_role, "readonly_role"))
-            raw_pg.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(schema_id, ro_id))
-            raw_pg.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_id, ro_id))
-            raw_pg.execute(
-                sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(schema_id, ro_id)
-            )
-            grants_applied.append(f"readonly:{readonly_role}")
+        )
+        PG_SCHEMA.grant_converged_roles(
+            raw_pg,
+            target_schema,
+            migrator=eff_owner,
+            app=eff_app,
+            readonly=eff_readonly,
+        )
         raw_pg.commit()
+        grants_applied = [f"owner:{eff_owner}", f"app:{eff_app}", f"readonly:{eff_readonly}"]
 
     # 4. Fail-closed cold archive restore + 100% integrity verification
     restore_stats = COLD.restore_archive(archive_src, target_conn)
