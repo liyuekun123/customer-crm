@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 import account_limit_config as LIMIT
+import database_access as DB_ACCESS
 import json
+import pg_advisory_locks as PG_LOCKS
 from collections import Counter
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 VERSION = "prospect-research-continuity-v4-split-paced"
 TRIAGE_MAX_SHARE_DENOMINATOR = 4
@@ -47,23 +52,32 @@ def released_slots_for_time(daily_cap: int, ratio: float) -> int:
     return min(cap, max(1, math.ceil(cap * r)))
 
 
-def triage_daily_cap(hard_cap: int, *, stock_backlog: int | None = None) -> int:
-    """Separate daily cap for existing stock prospect triage.
+def triage_daily_cap(
+    hard_cap: int,
+    *,
+    stock_backlog: int | None = None,
+    stats_failed: bool = False,
+) -> int:
+    """Separate daily cap for existing stock prospect triage (strictly per approved rule).
 
-    - Scales dynamically with current unpromoted stock backlog (`ceil(stock * 25%)`),
-      bounded by `STOCK_MAX_SHARE` (45%) of total budget so it never starves new prospects.
-    - When `stock_backlog` is not supplied or 0 (e.g. unit fixtures without prospect rows),
-      falls back to 25% of total budget (no legacy hardcoded ceiling of 8).
+    - Approved rule: `ceil(stock_backlog * 25%)`, capped at 45% of `total_budget`,
+      and strictly `0` when `stock_backlog == 0`. No unauthorized floor.
+    - When `stats_failed=True`: fail conservatively and return `0` (never expand quota).
+    - When `stock_backlog is None` (explicitly no backlog context supplied, e.g. pure ratio call):
+      returns 25% of total budget (bounded by 45%).
     """
+    if stats_failed:
+        return 0
     total = max(0, int(hard_cap))
     if total < TRIAGE_MAX_SHARE_DENOMINATOR:
         return 0
     max_stock_cap = max(1, int(total * STOCK_MAX_SHARE))
-    if stock_backlog is not None and int(stock_backlog) > 0:
-        backlog = int(stock_backlog)
+    if stock_backlog is not None:
+        backlog = max(0, int(stock_backlog))
+        if backlog == 0:
+            return 0
         dynamic = math.ceil(backlog * STOCK_DAILY_RATIO)
-        floor = min(backlog, 8 if total >= 32 else max(1, total // TRIAGE_MAX_SHARE_DENOMINATOR))
-        return min(max_stock_cap, max(floor, dynamic))
+        return min(max_stock_cap, dynamic)
     return min(max_stock_cap, total // TRIAGE_MAX_SHARE_DENOMINATOR)
 
 
@@ -96,33 +110,46 @@ def new_research_daily_cap(
     return min(new_ceiling, max(base_floor, dynamic))
 
 
-def _live_pool_counts(conn, day: str) -> tuple[int, int]:
-    """Read-only counts of active stock triage pool and today's newly added prospects."""
-    stock_backlog = 0
-    today_discovered = 0
+def _scalar(row) -> int:
+    if row is None:
+        return 0
+    if isinstance(row, dict):
+        return int(next(iter(row.values()), 0) or 0)
+    return int(row[0] or 0)
+
+
+def _live_pool_counts(conn, day: str) -> tuple[int, int, bool]:
+    """Read-only counts of pre-today stock triage pool and today's newly added prospects.
+
+    Returns `(stock_backlog, today_discovered, stats_failed)`.
+    - Excludes prospects created on `day` from `stock_backlog` to prevent double-counting.
+    - Distinguishes real zero stock (`(0, N, False)`) from query failure (`(0, 0, True)`).
+    """
+    day_start = day + " 00:00:00"
+    next_day = (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat() + " 00:00:00"
     try:
-        row = conn.execute(
+        if not DB_ACCESS.table_exists(conn, "prospect_candidates"):
+            return 0, 0, True
+        stock_row = conn.execute(
             """SELECT COUNT(*) FROM prospect_candidates
                WHERE crm_customer_id IS NULL
                  AND discovery_status = 'discovered'
-                 AND COALESCE(contact_research_status, '') NOT IN ('review_triaged', 'exhausted')"""
+                 AND COALESCE(contact_research_status, '') NOT IN ('review_triaged', 'exhausted')
+                 AND COALESCE(created_at, '') < ?""",
+            (day_start,),
         ).fetchone()
-        if row:
-            stock_backlog = int(row[0] or 0)
-    except Exception:
-        stock_backlog = 0
-    try:
-        next_day = (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
-        row = conn.execute(
+        disc_row = conn.execute(
             """SELECT COUNT(*) FROM prospect_candidates
                WHERE created_at >= ? AND created_at < ?""",
-            (day + " 00:00:00", next_day + " 00:00:00"),
+            (day_start, next_day),
         ).fetchone()
-        if row:
-            today_discovered = int(row[0] or 0)
-    except Exception:
-        today_discovered = 0
-    return stock_backlog, today_discovered
+        return _scalar(stock_row), _scalar(disc_row), False
+    except Exception as exc:
+        logger.warning(
+            "prospect_pool_count_failed day=%s err_type=%s err=%s",
+            day, type(exc).__name__, str(exc)[:200],
+        )
+        return 0, 0, True
 
 
 def _json(raw):
@@ -345,14 +372,25 @@ def _budget_snapshot(
     shared_remaining=max(0,int(hard_cap)-chargeable_events)
     remaining=(sum(slots.values()) if scope=="per_account" else shared_remaining)
     total_budget = int(hard_cap) * (len(owners) if scope == "per_account" else 1)
-    live_stock, live_discovered = _live_pool_counts(conn, day)
-    eff_stock = live_stock if stock_backlog is None else max(0, int(stock_backlog))
-    eff_discovered = live_discovered if today_discovered is None else max(0, int(today_discovered))
-    has_live_prospect_data = (eff_stock > 0 or eff_discovered > 0 or stock_backlog is not None or today_discovered is not None)
-    triage_cap = triage_daily_cap(total_budget, stock_backlog=eff_stock if has_live_prospect_data else None)
+    stats_failed = False
+    if stock_backlog is None or today_discovered is None:
+        live_stock, live_discovered, live_failed = _live_pool_counts(conn, day)
+    else:
+        live_stock, live_discovered, live_failed = int(stock_backlog), int(today_discovered), False
+    if stock_backlog is None:
+        eff_stock = live_stock
+        stats_failed = live_failed
+    else:
+        eff_stock = max(0, int(stock_backlog))
+    eff_discovered = max(0, int(today_discovered)) if today_discovered is not None else live_discovered
+    triage_cap = triage_daily_cap(
+        total_budget,
+        stock_backlog=eff_stock,
+        stats_failed=stats_failed,
+    )
     new_cap = new_research_daily_cap(
         total_budget,
-        today_discovered=eff_discovered if has_live_prospect_data else None,
+        today_discovered=eff_discovered,
         stock_cap=triage_cap,
     )
     release_ratio = intraday_release_ratio(day=day, timezone=timezone, as_of=as_of)
@@ -394,6 +432,7 @@ def _budget_snapshot(
         "intraday_paced_release": True,
         "intraday_release_ratio": round(release_ratio, 4),
         "stock_backlog": eff_stock,
+        "stock_stats_failed": stats_failed,
         "today_discovered": eff_discovered,
         "triage_event_spend": triage_events,
         "triage_daily_cap": triage_cap,
@@ -486,15 +525,20 @@ def _pool_allows(item: dict, snap: dict) -> bool:
     return int(snap.get("new_remaining_slots") or 0) > 0
 
 
-def eligible_items(conn,items):
+def eligible_items(conn, items, *, stock_backlog: int | None = None, today_discovered: int | None = None):
     if not LIMIT.enabled(conn):return items
     import daily_acquisition_service as DAS
     policy=DAS.get_policy(conn)
     day=DAS.business_date(timezone=policy["timezone"])
     metrics=DAS._funnel_metrics(conn,day,policy)
+    eff_stock = stock_backlog
+    if eff_stock is None:
+        # Derive real executable review_triage count from passed queue items when available.
+        eff_stock = sum(1 for x in (items or []) if str(x.get("state") or "") == "review_triage")
     snap=configured_snapshot(
         conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"],
-        today_discovered=metrics.get("discovered"),
+        stock_backlog=eff_stock,
+        today_discovered=metrics.get("discovered") if today_discovered is None else today_discovered,
     )
     return [i for i in items if not research_item(i) or (
         snap["remaining_slots"]>0
@@ -503,20 +547,35 @@ def eligible_items(conn,items):
              snap["owner_remaining"].get(assign_budget_owner(conn,i,snap),0)>0))]
 
 
-def reserve(conn,run_id,item):
+def reserve(conn, run_id, item, *, stock_backlog: int | None = None, today_discovered: int | None = None):
     """Atomically persist a chargeable pending event before any research.
-    A crash/uncertain outcome cannot reset the day's usage.
+
+    Uses PostgreSQL transaction-scoped advisory lock (`PROSPECT_BUDGET_RESERVE_LOCK`)
+    so concurrent workers/processes cannot over-allocate across the shared budget ledger.
+    Heavyweight pool counts are resolved BEFORE entering the locked transaction; no AI
+    or network calls ever occur while holding the lock.
     """
     if not LIMIT.enabled(conn) or not research_item(item):return item
     import daily_acquisition_service as DAS
+    # Pre-resolve lightweight/outside-lock pool inputs so we never run queue scans under lock.
+    policy = DAS.get_policy(conn)
+    day = DAS.business_date(timezone=policy["timezone"])
+    pre_stock = stock_backlog
+    pre_discovered = today_discovered
+    if pre_stock is None or pre_discovered is None:
+        live_stock, live_discovered, live_failed = _live_pool_counts(conn, day)
+        if pre_stock is None:
+            pre_stock = 0 if live_failed else live_stock
+        if pre_discovered is None:
+            pre_discovered = 0 if live_failed else live_discovered
     conn.execute("BEGIN IMMEDIATE")
     try:
-        policy=DAS.get_policy(conn)
-        day=DAS.business_date(timezone=policy["timezone"])
+        PG_LOCKS.acquire_xact_lock(conn, PG_LOCKS.PROSPECT_BUDGET_RESERVE_LOCK)
         metrics=DAS._funnel_metrics(conn,day,policy)
         snap=configured_snapshot(
             conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"],
-            today_discovered=metrics.get("discovered"),
+            stock_backlog=pre_stock,
+            today_discovered=metrics.get("discovered") if pre_discovered is None else pre_discovered,
         )
         owner=assign_budget_owner(conn,item,snap)
         if snap["remaining_slots"]<=0 or (snap["configured_scope"]=="per_account" and

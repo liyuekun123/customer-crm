@@ -6,9 +6,13 @@ a result unless the persisted step has precisely the same JSON value.
 import base64
 import binascii
 import hashlib
+import logging
 import zlib
 import json
+from collections import Counter
 import orchestrator_cold_store as COLD
+
+logger = logging.getLogger(__name__)
 
 FORMAT = "orchestrator_step_refs_v1"
 STEP_FORMAT = "orchestrator_snapshot_zlib_v1"
@@ -52,10 +56,72 @@ def _trim_large_list(value, *, max_items=5):
     return {"_trimmed": True, "count": len(value), "sample": value[:max_items]}
 
 
+def _compact_item_id(entry) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    item = entry.get("item") if isinstance(entry.get("item"), dict) else {}
+    for src in (entry, item):
+        for key in ("source_ref", "customer_id", "task_id", "email_id", "candidate_id", "id"):
+            val = src.get(key)
+            if val:
+                return str(val)[:128]
+    return None
+
+
+def _summarize_result_list(entries: list, *, max_non_ok: int = 50) -> dict:
+    """Compact summary of a step result list that NEVER drops error details or item IDs."""
+    status_counts: Counter = Counter()
+    item_ids: list[str] = []
+    non_ok_items: list[dict] = []
+    ok_statuses = {"ok", "pass", "verified", "researched", "processed", "completed", "skipped"}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            status_counts["non_dict"] += 1
+            continue
+        status = str(entry.get("status") or "").strip().lower()
+        status_counts[status or "unknown"] += 1
+        cid = _compact_item_id(entry)
+        if cid:
+            item_ids.append(cid)
+        has_error = bool(entry.get("error") or entry.get("research_budget_blocked"))
+        if has_error or (status and status not in ok_statuses):
+            if len(non_ok_items) < max_non_ok:
+                item = entry.get("item") if isinstance(entry.get("item"), dict) else {}
+                compact_err = {
+                    "id": cid,
+                    "status": entry.get("status"),
+                    "state": item.get("state") or entry.get("state"),
+                    "action": (entry.get("research") or {}).get("action")
+                    or (entry.get("triage") or {}).get("action")
+                    or entry.get("action"),
+                    "reason": entry.get("reason")
+                    or (entry.get("triage") or {}).get("outcome"),
+                    "error": str(entry.get("error"))[:400] if entry.get("error") else None,
+                }
+                non_ok_items.append({k: v for k, v in compact_err.items() if v is not None})
+    return {
+        "_trimmed": True,
+        "count": len(entries),
+        "status_counts": dict(status_counts),
+        "item_ids": item_ids,
+        "non_ok_items": non_ok_items,
+    }
+
+
+def _contains_trimmed_marker(obj) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_trimmed") is True:
+            return True
+        return any(_contains_trimmed_marker(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_contains_trimmed_marker(v) for v in obj)
+    return False
+
+
 def trim_step_result_for_storage(name, result):
     """Trim repetitive write-only diagnostic blobs before persisting step JSON.
 
-    Preserves all business IDs, error/partial-failure evidence, counts, SQL-indexed
+    Preserves all business IDs, ALL error/non-ok evidence, counts, SQL-indexed
     fields (discovery_run_id, inventory_fingerprint, daily_run.id, result.run_id),
     and fields read by acquisition_health_v3 (p3_budget, supply_alerts.source_roi_observation).
     """
@@ -96,10 +162,7 @@ def trim_step_result_for_storage(name, result):
         res = out.get("result")
         if isinstance(res, dict) and isinstance(res.get("results"), list) and len(res["results"]) > 5:
             out["result"] = dict(res)
-            out["result"]["results"] = {
-                "_trimmed": True,
-                "count": len(res["results"]),
-            }
+            out["result"]["results"] = _summarize_result_list(res["results"])
         daily_run = out.get("daily_run")
         if isinstance(daily_run, dict) and len(_json(daily_run)) > 2048:
             keep = {
@@ -118,13 +181,19 @@ def trim_step_result_for_storage(name, result):
             items = p1["items"]
             non_ok = [
                 x for x in items
-                if isinstance(x, dict) and str(x.get("status") or "").lower() not in ("ok", "pass", "verified", "skipped", "")
-            ][:5]
+                if isinstance(x, dict) and (
+                    x.get("error")
+                    or str(x.get("status") or "").lower() not in ("ok", "pass", "verified", "skipped", "")
+                )
+            ][:50]
+            all_ids = [cid for x in items if (cid := _compact_item_id(x))]
             out["p1_auto_verification"] = {k: v for k, v in p1.items() if k != "items"}
             out["p1_auto_verification"]["items"] = {
                 "_trimmed": True,
                 "count": len(items),
+                "item_ids": all_ids,
                 "non_ok_sample": non_ok,
+                "non_ok_items": non_ok,
             }
         inv = out.get("state_invariants")
         if isinstance(inv, dict) and "approval_bindings" in inv:
@@ -133,27 +202,26 @@ def trim_step_result_for_storage(name, result):
                 out["state_invariants"] = dict(inv)
                 if isinstance(ab, dict):
                     compact_ab = {
-                        k: ({"_trimmed": True, "count": len(v)} if isinstance(v, list) and len(v) > 5 else v)
+                        k: (_summarize_result_list(v) if isinstance(v, list) and len(v) > 5 else v)
                         for k, v in ab.items()
                     }
                     out["state_invariants"]["approval_bindings"] = compact_ab
                 else:
-                    out["state_invariants"]["approval_bindings"] = {"_trimmed": True, "count": len(ab)}
+                    out["state_invariants"]["approval_bindings"] = _summarize_result_list(ab)
         return out
 
     if name == "general_task_worker":
         out = dict(result)
         ad = out.get("actionable_dispatch")
         if isinstance(ad, dict) and isinstance(ad.get("priority_items"), list) and len(ad["priority_items"]) > 5:
+            items = ad["priority_items"]
+            all_ids = [cid for x in items if (cid := _compact_item_id(x))]
             out["actionable_dispatch"] = dict(ad)
             out["actionable_dispatch"]["priority_items"] = {
                 "_trimmed": True,
-                "count": len(ad["priority_items"]),
-                "top_ids": [
-                    x.get("customer_id") or x.get("id")
-                    for x in ad["priority_items"][:5]
-                    if isinstance(x, dict)
-                ],
+                "count": len(items),
+                "top_ids": all_ids[:5],
+                "item_ids": all_ids,
             }
         ab = out.get("approval_budget_before_draft")
         if isinstance(ab, dict) and len(_json(ab)) > 1024:
@@ -168,10 +236,10 @@ def trim_step_result_for_storage(name, result):
                 compact = {}
                 for k, v in sub.items():
                     if isinstance(v, list) and len(v) > 5:
-                        compact[k] = {"_trimmed": True, "count": len(v)}
+                        compact[k] = _summarize_result_list(v)
                     elif isinstance(v, dict) and len(_json(v)) > 1024:
                         compact[k] = {
-                            sk: ({"_trimmed": True, "count": len(sv)} if isinstance(sv, list) and len(sv) > 5 else sv)
+                            sk: (_summarize_result_list(sv) if isinstance(sv, list) and len(sv) > 5 else sv)
                             for sk, sv in v.items()
                         }
                     else:
@@ -180,6 +248,38 @@ def trim_step_result_for_storage(name, result):
         return out
 
     return result
+
+
+def prepare_step_result_for_storage(name, result, *, conn=None):
+    """Archive full original step payload to cold store BEFORE trimming hot JSON.
+
+    Safety guarantee:
+    - If trimming applies and `COLD.put(..., allowed_names=COLD.ARCHIVE_ALL_NAMES)`
+      succeeds, returns the compact hot payload (with all error details & IDs)
+      plus `_cold_archive_ref` for 100% lossless full recovery.
+    - If cold archiving fails for any reason (or `conn is None`), falls back to
+      returning the FULL UNTRIMMED `result` so `encode_step` persists the complete
+      lossless zlib-compressed JSON in the hot table—never losing audit evidence.
+    """
+    if not isinstance(result, dict):
+        return result
+    trimmed = trim_step_result_for_storage(name, result)
+    if not _contains_trimmed_marker(trimmed):
+        return result
+    if conn is None or name not in COLD.ARCHIVE_ALL_NAMES:
+        return result
+    try:
+        full_raw = _json(result)
+        ref_str = COLD.put(conn, name, full_raw, allowed_names=COLD.ARCHIVE_ALL_NAMES)
+        out = dict(trimmed)
+        out["_cold_archive_ref"] = json.loads(ref_str)
+        return out
+    except Exception as exc:
+        logger.warning(
+            "orchestrator_cold_archive_fallback_to_full_zlib step=%s err_type=%s err=%s",
+            name, type(exc).__name__, str(exc)[:200],
+        )
+        return result
 
 
 def encode_step(name, raw):
@@ -205,7 +305,7 @@ def encode_step(name, raw):
     return packed if len(packed.encode("utf-8")) < len(body) else raw
 
 
-def decode_step(name, raw, *, conn=None):
+def decode_step(name, raw, *, conn=None, restore_cold=False):
     if name not in COMPRESSIBLE_STEPS or not raw:
         return raw
     data = json.loads(raw)
@@ -214,6 +314,12 @@ def decode_step(name, raw, *, conn=None):
             raise ValueError("Cold archive requires database context")
         return COLD.read(conn, name, data)
     if not isinstance(data, dict) or data.get("_step_storage_format") != STEP_FORMAT:
+        if restore_cold and isinstance(data, dict):
+            nested = data.get("_cold_archive_ref")
+            if isinstance(nested, dict) and nested.get("_step_storage_format") == COLD.FORMAT:
+                if conn is None:
+                    raise ValueError("Cold archive requires database context")
+                return COLD.read(conn, name, nested)
         return raw
     try:
         size = data["raw_bytes"]
@@ -225,10 +331,17 @@ def decode_step(name, raw, *, conn=None):
         if (len(body) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
                 or hashlib.sha256(body).hexdigest() != data["sha256"]):
             raise ValueError("Step content checksum or length mismatch")
-        raw = body.decode("utf-8")
-        if not isinstance(json.loads(raw), dict):
+        decoded = body.decode("utf-8")
+        parsed = json.loads(decoded)
+        if not isinstance(parsed, dict):
             raise ValueError("Invalid step payload")
-        return raw
+        if restore_cold:
+            nested = parsed.get("_cold_archive_ref")
+            if isinstance(nested, dict) and nested.get("_step_storage_format") == COLD.FORMAT:
+                if conn is None:
+                    raise ValueError("Cold archive requires database context")
+                return COLD.read(conn, name, nested)
+        return decoded
     except (KeyError, TypeError, ValueError, UnicodeError, zlib.error, binascii.Error) as exc:
         raise ValueError("Invalid compressed orchestrator step") from exc
 

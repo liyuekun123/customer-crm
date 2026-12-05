@@ -2476,7 +2476,7 @@ def run_once(
                 duration = int((time.monotonic() - started) * 1000)
                 partial=partial_failures(result)
                 step_state="failed" if partial else "completed"
-                stored_result = LOG_CODEC.trim_step_result_for_storage(name, result)
+                stored_result = LOG_CODEC.prepare_step_result_for_storage(name, result, conn=conn)
                 _step_finish(
                     conn,
                     sid,

@@ -4413,9 +4413,12 @@ def _process_research_only_unlocked(
         "cached_channel_verification","contacts","deep_research","review_triage"
     })
     before = queue_snapshot(limit=500)
+    triage_stock_backlog = int((before.get("counts") or {}).get("review_triage") or 0)
     conn = get_conn()
     try:
-        candidates=RESEARCH_CONTINUITY.eligible_items(conn,before["auto"])
+        candidates=RESEARCH_CONTINUITY.eligible_items(
+            conn, before["auto"], stock_backlog=triage_stock_backlog
+        )
         selected = _select_research_work(
             candidates, limit=limit, allowed=allowed,
             triage_slots=triage_slots, new_slots=new_slots,
@@ -4440,7 +4443,9 @@ def _process_research_only_unlocked(
         try:
             conn=get_conn()
             try:
-                reserved=RESEARCH_CONTINUITY.reserve(conn,run_id,item)
+                reserved=RESEARCH_CONTINUITY.reserve(
+                    conn, run_id, item, stock_backlog=triage_stock_backlog
+                )
                 if reserved is None:
                     results.append({"item":item,"status":"waiting","research_budget_blocked":True,"reason":"prospect_daily_budget_unavailable"})
                     continue
@@ -4591,13 +4596,16 @@ def _process_deep_research_unlocked(limit: int = 5) -> dict:
 def _process_batch_unlocked(limit: int = 5, *, provider_only: bool = False) -> dict:
     limit = max(1, min(int(limit or 5), 20))
     before = queue_snapshot(limit=500)
+    triage_stock_backlog = int((before.get("counts") or {}).get("review_triage") or 0)
     conn = get_conn()
     try:
         candidates=before["auto"]
         from outreach_conversion_recovery import provider_candidates
         eligible_provider_ids={x["task_id"] for x in provider_candidates(conn,candidates)}
         candidates=[item for item in candidates if (item.get("state")=="provider_retry" and item.get("task_id") in eligible_provider_ids) or (not provider_only and item.get("state")!="provider_retry")]
-        candidates=RESEARCH_CONTINUITY.eligible_items(conn,candidates)
+        candidates=RESEARCH_CONTINUITY.eligible_items(
+            conn, candidates, stock_backlog=triage_stock_backlog
+        )
         selected=candidates[:limit]
         run_id = IdGen(conn, "agent_work_runs", "AWR").next()
         started = now_str()
@@ -4618,7 +4626,10 @@ def _process_batch_unlocked(limit: int = 5, *, provider_only: bool = False) -> d
         try:
             if RESEARCH_CONTINUITY.research_item(item):
                 conn=get_conn()
-                try:reserved=RESEARCH_CONTINUITY.reserve(conn,run_id,item)
+                try:
+                    reserved=RESEARCH_CONTINUITY.reserve(
+                        conn, run_id, item, stock_backlog=triage_stock_backlog
+                    )
                 finally:conn.close()
                 if reserved is None:
                     results.append({"item":item,"status":"waiting","research_budget_blocked":True,"reason":"prospect_daily_budget_unavailable"})

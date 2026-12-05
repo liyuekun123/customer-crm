@@ -199,10 +199,15 @@ class ResearchBudgetContinuityTests(unittest.TestCase):
         self.assertEqual(R.triage_daily_cap(200), 50)
         self.assertEqual(R.triage_daily_cap(0), 0)
         self.assertEqual(R.triage_daily_cap(3), 0)
-        # Dynamic scaling by stock backlog (25% of backlog, bounded by 45% of total budget)
+        # Dynamic scaling strictly per approved formula (ceil(stock * 25%), capped at 45%, 0 -> 0, NO floor 8)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=0), 0)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=1), 1)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=20), 5)
         self.assertEqual(R.triage_daily_cap(300, stock_backlog=268), 67)
         self.assertEqual(R.triage_daily_cap(300, stock_backlog=600), 135)
-        self.assertEqual(R.triage_daily_cap(300, stock_backlog=20), 8)
+        # Stats query failure must fail conservatively to 0 (never expand quota)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=None, stats_failed=True), 0)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=200, stats_failed=True), 0)
         # Independent new-prospect pool scales by today_discovered * 2 + 20 and never overlaps stock pool
         stock_cap = R.triage_daily_cap(300, stock_backlog=268)
         self.assertEqual(R.new_research_daily_cap(300, today_discovered=7, stock_cap=stock_cap), 60)
@@ -301,16 +306,22 @@ class ResearchBudgetContinuityTests(unittest.TestCase):
                  "action":"deferred","state_after":"deferred","outcome":"provider_retry"}},
         ])
         old=R.budget_snapshot(
-            self.conn,day="2026-10-26",timezone="Asia/Shanghai",hard_cap=4
+            self.conn,day="2026-10-26",timezone="Asia/Shanghai",hard_cap=4,stock_backlog=4
         )
         self.assertEqual(old["triage_event_spend"],1)
         self.assertEqual(old["triage_daily_cap"],1)
         self.assertEqual(old["triage_remaining_slots"],0)
         self.assertEqual(old["remaining_slots"],3)
         new=R.budget_snapshot(
-            self.conn,day="2026-10-27",timezone="Asia/Shanghai",hard_cap=4
+            self.conn,day="2026-10-27",timezone="Asia/Shanghai",hard_cap=4,stock_backlog=4
         )
         self.assertEqual(new["triage_remaining_slots"],1)
+        # Real zero stock must strictly yield 0 triage cap (not 25% fallback)
+        zero=R.budget_snapshot(
+            self.conn,day="2026-10-27",timezone="Asia/Shanghai",hard_cap=300,stock_backlog=0
+        )
+        self.assertEqual(zero["triage_daily_cap"],0)
+        self.assertEqual(zero["triage_remaining_slots"],0)
 
     def test_daily_preview_exposes_readonly_continuity_without_raising_cap(self):
         self.seed("AWR-MOCK-CAP", "2026-10-26 08:00:00", [

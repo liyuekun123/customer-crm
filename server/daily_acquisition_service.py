@@ -200,7 +200,13 @@ def _funnel_metrics(conn, day: str, policy: dict[str, Any],*,repository=None) ->
     }
 
 
-def _inventory(conn, *, triage_slots: int | None = None, new_slots: int | None = None) -> dict[str, int]:
+def _inventory(
+    conn,
+    *,
+    triage_slots: int | None = None,
+    new_slots: int | None = None,
+    agent_snapshot: dict | None = None,
+) -> dict[str, int]:
     # P1: frozen/on_hold prospects remain historical evidence and dedupe keys,
     # but do not consume capacity for executable new Discovery inventory.
     # Recoverable holds re-enter only through the existing evidence/due-date
@@ -220,7 +226,7 @@ def _inventory(conn, *, triage_slots: int | None = None, new_slots: int | None =
     # outbound contact. Besides contact/deep research this now includes bounded
     # review-triage, which converges exhausted/low-evidence backlog into reject,
     # verified gateway, short retry or low-frequency hold instead of human debt.
-    agent_snapshot = AGENT_WORK.queue_snapshot(limit=500)
+    agent_snapshot = agent_snapshot if agent_snapshot is not None else AGENT_WORK.queue_snapshot(limit=500)
     agent_counts = agent_snapshot.get("counts") or {}
     research_contacts = int(agent_counts.get("contacts") or 0)
     research_deep = int(agent_counts.get("deep_research") or 0)
@@ -715,8 +721,11 @@ def preview(
         existing_run.get("policy") if existing_run else configured_policy
     )
     metrics = _funnel_metrics(conn, day, policy)
+    agent_snapshot = AGENT_WORK.queue_snapshot(limit=500)
+    triage_stock_backlog = int((agent_snapshot.get("counts") or {}).get("review_triage") or 0)
     research_continuity = RESEARCH_CONTINUITY.configured_snapshot(
         conn, day, policy["timezone"], policy["daily_research_hard_cap"], metrics["researched"],
+        stock_backlog=triage_stock_backlog,
         today_discovered=metrics.get("discovered"),
         as_of=as_of,
     )
@@ -742,6 +751,7 @@ def preview(
         conn,
         triage_slots=research_continuity["triage_remaining_slots"],
         new_slots=research_continuity["new_remaining_slots"],
+        agent_snapshot=agent_snapshot,
     )
     pressure = _business_pressure(conn)
     budget = APPROVAL.snapshot(conn)

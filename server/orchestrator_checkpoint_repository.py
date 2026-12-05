@@ -93,14 +93,14 @@ class PrivatePostgresCheckpoints:
             from worker_orchestrator_service import partial_failures
             if result.get("ok") is not True or not partial_failures(result):
                 raise CheckpointConflict("Partial failure requires explicit result evidence")
-        from orchestrator_log_codec import encode_step, trim_step_result_for_storage
+        from orchestrator_log_codec import encode_step, prepare_step_result_for_storage
         import json
         if type(index) is not int or not 1<=index<=len(self.steps):raise ValueError("Invalid step")
         step_name=self.steps[index-1]
-        trimmed=trim_step_result_for_storage(step_name,result)
-        raw=encode_step(step_name,json.dumps(trimmed,ensure_ascii=False,default=str))
         with self.pool.transaction() as c:
             self._active(c,rid)
+            stored=prepare_step_result_for_storage(step_name,result,conn=c)
+            raw=encode_step(step_name,json.dumps(stored,ensure_ascii=False,default=str))
             changed=self._execute(c,FINISH,id=f"{rid}:{index:02d}",status=status,finished=stamp,
                 duration=duration,result=raw,error=error,updated=stamp)
             if changed.rowcount!=1:raise CheckpointConflict("Checkpoint already resolved or missing")

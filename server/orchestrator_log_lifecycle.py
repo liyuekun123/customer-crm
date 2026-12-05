@@ -269,21 +269,28 @@ def hydrate_backup(source, target):
     if not target.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_orchestrator_steps'").fetchone():
         return 0
     total, after = 0, ""
+    all_names = sorted(cold.ARCHIVE_ALL_NAMES)
+    placeholders = ",".join("?" for _ in all_names)
     while True:
-        rows = target.execute("""
+        rows = target.execute(f"""
             SELECT id,step_name,result_json FROM worker_orchestrator_steps
-            WHERE id>? AND step_name IN (?,?) AND CASE WHEN json_valid(result_json)
-            THEN json_extract(result_json,'$._step_storage_format')=? ELSE 0 END
+            WHERE id>? AND step_name IN ({placeholders}) AND result_json IS NOT NULL
             ORDER BY id LIMIT ?
-            """,(after,*sorted(cold.NAMES),cold.FORMAT,BATCH)).fetchall()
+            """,(after, *all_names, BATCH)).fetchall()
         if not rows:
             break
         after = rows[-1][0]
+        to_hydrate = []
+        for sid, name, ref in rows:
+            if cold.extract_cold_ref(name, ref, decode_step_fn=codec.decode_step):
+                to_hydrate.append((sid, name, ref))
+        if not to_hydrate:
+            continue
         with target:
-            for sid,name,ref in rows:
-                raw = codec.decode_step(name,ref,conn=source)
-                inline = codec.encode_step(name,raw)
-                if codec.decode_step(name,inline,conn=target) != raw:
+            for sid, name, ref in to_hydrate:
+                raw = codec.decode_step(name, ref, conn=source, restore_cold=True)
+                inline = codec.encode_step(name, raw)
+                if codec.decode_step(name, inline, conn=target) != raw:
                     raise ValueError("Backup hydration failed")
                 cursor = target.execute("UPDATE worker_orchestrator_steps SET result_json=? WHERE id=? AND result_json=?",(inline,sid,ref))
                 if cursor.rowcount != 1:
@@ -295,11 +302,15 @@ def hydrate_backup(source, target):
 def main():
     parser=argparse.ArgumentParser(description="Read-only Worker archive lifecycle inventory")
     parser.add_argument("--db", required=True)
+    parser.add_argument("--verify-cold", action="store_true", help="Verify all cold archive object checksums")
     args=parser.parse_args()
     path=Path(args.db).resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
         conn.execute("PRAGMA query_only=ON")
-        print(json.dumps(report(conn),ensure_ascii=False))
+        if args.verify_cold:
+            print(json.dumps(cold.verify_integrity(conn),ensure_ascii=False))
+        else:
+            print(json.dumps(report(conn),ensure_ascii=False))
 
 
 if __name__=="__main__":
