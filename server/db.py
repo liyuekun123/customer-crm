@@ -359,7 +359,9 @@ def init_db(conn: sqlite3.Connection | None = None, *, _force_sqlite_reference: 
             )
         ):
             try:
-                payload = _json.loads(row[0] or "{}")
+                import orchestrator_log_codec as _LOG_CODEC
+                decoded_raw = _LOG_CODEC.decode_step("daily_acquisition", row[0] or "{}", conn=conn)
+                payload = _json.loads(decoded_raw or "{}")
             except (TypeError, ValueError):
                 continue
             if not isinstance(payload, dict):

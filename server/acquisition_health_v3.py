@@ -46,10 +46,16 @@ def inspect(conn,*,daily=None,runtime=None,current=None):
     if repeat_keys:
         issue("unchanged_research_loop","获客研究重复处理","同一候选、研究阶段和输入指纹在6小时内重复执行至少3次。保留原库存幂等与重试限制。",{"groups":len(repeat_keys),"examples":repeat_keys[:10]},human=True,recovery="inventory_fingerprint_guard")
     cycles=[]
+    import orchestrator_log_codec as LOG_CODEC
     for row in conn.execute("""SELECT s.result_json FROM worker_orchestrator_steps s JOIN worker_orchestrator_runs r ON r.id=s.run_id
         WHERE s.step_name='daily_acquisition' AND s.status='completed' AND r.requested_by='orchestrator_background'
         AND s.started_at>=? AND s.started_at<=? ORDER BY s.started_at DESC LIMIT 6""",(fmt(now-dt.timedelta(hours=3)),fmt(now))):
-        cycles.append(obj(row[0]))
+        raw_step = row[0]
+        try:
+            raw_step = LOG_CODEC.decode_step("daily_acquisition", raw_step, conn=conn)
+        except Exception:
+            pass
+        cycles.append(obj(raw_step))
     def starved(x):
         b=x.get("p3_budget") or {}
         return bool(b.get("enabled") and b.get("selected") and not b.get("executed")

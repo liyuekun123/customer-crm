@@ -12,8 +12,38 @@ import orchestrator_cold_store as COLD
 
 FORMAT = "orchestrator_step_refs_v1"
 STEP_FORMAT = "orchestrator_snapshot_zlib_v1"
-COMPRESSIBLE_STEPS = frozenset(("notification_cleanup", "recalculate_today"))
+COMPRESSIBLE_STEPS = frozenset((
+    "notification_cleanup",
+    "recalculate_today",
+    "daily_acquisition",
+    "general_task_worker",
+    "resolve_stale_drafts",
+    "inbound_sync",
+    "intake_research",
+    "gate_recovery",
+))
 MAX_STEP_BYTES = 32 * 1024 * 1024
+
+
+def _envelope_metadata(name, original):
+    """Preserve tiny scalar fields queried directly by SQL indexes/reports."""
+    meta = {}
+    if name == "daily_acquisition":
+        for key in ("discovery_run_id", "inventory_fingerprint"):
+            val = original.get(key)
+            if isinstance(val, str) and val and len(val) <= 128:
+                meta[key] = val
+        daily_run = original.get("daily_run")
+        if isinstance(daily_run, dict):
+            drid = daily_run.get("id")
+            if isinstance(drid, str) and drid and len(drid) <= 128:
+                meta["daily_run_id"] = drid
+        res = original.get("result")
+        if isinstance(res, dict):
+            wrid = res.get("run_id")
+            if isinstance(wrid, str) and wrid and len(wrid) <= 128:
+                meta["work_run_id"] = wrid
+    return meta
 
 
 def encode_step(name, raw):
@@ -28,10 +58,14 @@ def encode_step(name, raw):
         return raw
     if not isinstance(original, dict) or original.get("_step_storage_format") in (STEP_FORMAT, COLD.FORMAT):
         return raw
-    packed = _json({"_step_storage_format": STEP_FORMAT,
-                    "raw_bytes": len(body),
-                    "sha256": hashlib.sha256(body).hexdigest(),
-                    "data": base64.b64encode(zlib.compress(body, 3)).decode("ascii")})
+    envelope = {
+        "_step_storage_format": STEP_FORMAT,
+        "raw_bytes": len(body),
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "data": base64.b64encode(zlib.compress(body, 6)).decode("ascii"),
+    }
+    envelope.update(_envelope_metadata(name, original))
+    packed = _json(envelope)
     return packed if len(packed.encode("utf-8")) < len(body) else raw
 
 

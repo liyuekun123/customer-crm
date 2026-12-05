@@ -44,19 +44,32 @@ class CodecTests(unittest.TestCase):
         self.payload["steps"][0]["partial_failures"] = [{"path": "synthetic", "error": "mock"}]
         self.assertEqual(codec.decode(self.conn, "ORC-SYN", codec.encode(self.conn, "ORC-SYN", self.payload)), self.payload)
 
-    def test_snapshot_compression_is_lossless_and_query_critical_steps_unchanged(self):
-        raw = json.dumps({"today":{"rows":["合成测试"*100]*100}}, ensure_ascii=False)
-        for name in ("notification_cleanup","recalculate_today"):
-            packed = codec.encode_step(name,raw)
-            self.assertLess(len(packed.encode()),len(raw.encode())/5)
-            self.assertEqual(codec.decode_step(name,packed),raw)
-            self.assertEqual(codec.encode_step(name,packed),packed)
-            broken=json.loads(packed)
-            broken["sha256"]="0"*64
+    def test_snapshot_compression_is_lossless_and_preserves_sql_metadata(self):
+        raw = json.dumps(
+            {
+                "discovery_run_id": "DRN-9999",
+                "daily_run": {"id": "DAR-9999"},
+                "result": {"run_id": "WRK-9999"},
+                "today": {"rows": ["合成测试" * 100] * 100},
+            },
+            ensure_ascii=False,
+        )
+        for name in ("notification_cleanup", "recalculate_today", "daily_acquisition", "general_task_worker", "resolve_stale_drafts"):
+            packed = codec.encode_step(name, raw)
+            self.assertLess(len(packed.encode()), len(raw.encode()) / 5)
+            self.assertEqual(codec.decode_step(name, packed), raw)
+            self.assertEqual(codec.encode_step(name, packed), packed)
+            envelope = json.loads(packed)
+            if name == "daily_acquisition":
+                self.assertEqual(envelope.get("discovery_run_id"), "DRN-9999")
+                self.assertEqual(envelope.get("daily_run_id"), "DAR-9999")
+                self.assertEqual(envelope.get("work_run_id"), "WRK-9999")
+            broken = dict(envelope)
+            broken["sha256"] = "0" * 64
             with self.assertRaises(ValueError):
-                codec.decode_step(name,json.dumps(broken))
-        for name in ("daily_acquisition","general_task_worker"):
-            self.assertEqual(codec.encode_step(name,raw),raw)
+                codec.decode_step(name, json.dumps(broken))
+        for name in ("commercial_progress_projector", "bounce_sync"):
+            self.assertEqual(codec.encode_step(name, raw), raw)
 
     def test_run_reference_survives_step_snapshot_compression(self):
         name="recalculate_today"

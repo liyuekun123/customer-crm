@@ -84,10 +84,11 @@ def compact_snapshot_batch(conn, archive, cutoff, *, after_id="", limit=100):
     if conn.in_transaction:
         raise RuntimeError("Unexpected transaction")
     names = tuple(sorted(codec.COMPRESSIBLE_STEPS))
+    placeholders = ",".join("?" for _ in names)
     rows = conn.execute(
-        """SELECT s.id,s.step_name,s.result_json FROM worker_orchestrator_steps s
+        f"""SELECT s.id,s.step_name,s.result_json FROM worker_orchestrator_steps s
            JOIN worker_orchestrator_runs r ON r.id=s.run_id
-           WHERE s.id>? AND s.run_id<=? AND s.step_name IN (?,?)
+           WHERE s.id>? AND s.run_id<=? AND s.step_name IN ({placeholders})
              AND s.status IN ('completed','failed','skipped')
              AND r.status IN ('completed','failed') AND r.finished_at IS NOT NULL
            ORDER BY s.id LIMIT ?""",
@@ -112,9 +113,9 @@ def compact_snapshot_batch(conn, archive, cutoff, *, after_id="", limit=100):
         conn.execute("BEGIN IMMEDIATE")
         for sid,raw,packed in changes:
             cursor=conn.execute(
-                """UPDATE worker_orchestrator_steps SET result_json=?
+                f"""UPDATE worker_orchestrator_steps SET result_json=?
                    WHERE id=? AND result_json=? AND run_id<=?
-                     AND step_name IN (?,?) AND status IN ('completed','failed','skipped')
+                     AND step_name IN ({placeholders}) AND status IN ('completed','failed','skipped')
                      AND EXISTS (SELECT 1 FROM worker_orchestrator_runs r
                                  WHERE r.id=worker_orchestrator_steps.run_id
                                  AND r.status IN ('completed','failed') AND r.finished_at IS NOT NULL)""",

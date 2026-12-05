@@ -60,18 +60,22 @@ class MaintenanceTests(unittest.TestCase):
             CREATE TABLE worker_orchestrator_steps(id TEXT PRIMARY KEY,run_id TEXT,step_name TEXT,status TEXT,result_json TEXT);
             INSERT INTO worker_orchestrator_runs VALUES('ORC-1','completed','x'),('ORC-2','running',NULL),('ORC-3','completed','x');
             """)
-            raw=json.dumps({"today":"synthetic"*5000})
+            raw=json.dumps({"discovery_run_id":"DRN-1","today":"synthetic"*5000})
             for sid,rid,name in (("1","ORC-1","recalculate_today"),("2","ORC-1","daily_acquisition"),
-                                  ("3","ORC-2","notification_cleanup"),("4","ORC-3","notification_cleanup")):
+                                  ("3","ORC-2","notification_cleanup"),("4","ORC-3","notification_cleanup"),
+                                  ("5","ORC-1","commercial_progress_projector")):
                 c.execute("INSERT INTO worker_orchestrator_steps VALUES(?,?,?,?,?)",(sid,rid,name,"completed",raw))
             c.commit()
             with tempfile.TemporaryDirectory() as d:
                 result=m.execute_snapshots(c,Path(d)/"archive","ORC-2",batches=2)
-                self.assertEqual(result["updated"],1)
+                self.assertEqual(result["updated"],2)
                 actual=dict(c.execute("SELECT id,result_json FROM worker_orchestrator_steps"))
                 self.assertLess(len(actual["1"]),len(raw))
+                self.assertLess(len(actual["2"]),len(raw))
                 self.assertEqual(m.codec.decode_step("recalculate_today",actual["1"]),raw)
-                self.assertTrue(all(actual[k]==raw for k in ("2","3","4")))
+                self.assertEqual(m.codec.decode_step("daily_acquisition",actual["2"]),raw)
+                self.assertEqual(json.loads(actual["2"]).get("discovery_run_id"),"DRN-1")
+                self.assertTrue(all(actual[k]==raw for k in ("3","4","5")))
                 self.assertEqual(m.execute_snapshots(c,Path(d)/"archive","ORC-2",batches=2)["updated"],0)
         finally:
             c.close()
