@@ -1266,7 +1266,7 @@ BACKUP_KEEP = 14
 
 @router.post("/backups")
 def make_backup(keep: int = BACKUP_KEEP):
-    """用 VACUUM INTO 打一份一致性快照（比 cp 安全：不会抄到写一半的页）。
+    """统一一致性备份入口（自动按当前数据库引擎调度 PG+冷归档联合备份或 SQLite VACUUM INTO）。
 
     复用 server/backup.py 的实现，保证「定时任务备份」与「页面点按钮备份」
     行为一致（同样的命名避重与轮转规则）。
@@ -1279,6 +1279,7 @@ def make_backup(keep: int = BACKUP_KEEP):
     except Exception as e:                        # 磁盘满 / 权限等
         raise HTTPException(500, f"备份失败：{e}")
     return {"ok": True, "file": r["file"], "dir": r["dir"],
+            "engine": r.get("engine", "sqlite"),
             "size_kb": r["size_kb"], "removed": r["removed"], "kept": r["kept"]}
 
 

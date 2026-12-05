@@ -93,12 +93,23 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
             "requires_reapproval":True}
 
 
-def recover_collision_retry_drafts(conn, *, limit: int = 20, ref=None, timeout_ms: int = 5000) -> dict:
+def recover_collision_retry_drafts(
+    conn,
+    *,
+    limit: int = 20,
+    ref=None,
+    timeout_ms: int = 5000,
+    commit_each: bool = True,
+) -> dict:
     """Automatic recovery loop for drafts deferred with `schedule_collision_retry_needed`.
 
     - Runs inside the existing `resolve_stale_drafts` worker step (no extra scheduler).
     - Uses each draft's own frozen `mailbox_account_id` / `sales_owner_user_id` (safe in
       both multi-user and single-user modes; never borrows another employee's identity).
+    - Explicit transaction ownership: when `commit_each=True` (default), releases any
+      implicit PG read transaction opened by the candidate SELECT and commits/rolls back
+      each draft in its own atomic transaction so recoveries are ALWAYS persisted even
+      under psycopg `autocommit=False`.
     - Never approves, schedules to Email MCP, or sends; drafts remain pre-send awaiting approval.
     """
     import database_access as DB_ACCESS
@@ -129,6 +140,11 @@ def recover_collision_retry_drafts(conn, *, limit: int = 20, ref=None, timeout_m
         if isinstance(parsed, dict) and parsed.get("schedule_collision_retry_needed") is True:
             candidate_ids.append(str(eid))
 
+    # Release any implicit read-only PG transaction opened by table_exists/SELECT above
+    # before starting per-draft write transactions.
+    if commit_each and getattr(conn, "in_transaction", False):
+        conn.rollback()
+
     recovered_items: list[dict] = []
     deferred_count = 0
     is_pg = DB_ACCESS.db_dialect(conn) == "postgresql"
@@ -138,9 +154,11 @@ def recover_collision_retry_drafts(conn, *, limit: int = 20, ref=None, timeout_m
     )
 
     for eid in candidate_ids:
-        own_tx = not getattr(conn, "in_transaction", False)
+        own_tx = bool(commit_each)
         sp_name = f"sp_recover_retry_{len(recovered_items) + deferred_count}"
         if own_tx:
+            if getattr(conn, "in_transaction", False):
+                conn.rollback()
             conn.execute("BEGIN IMMEDIATE")
         else:
             conn.execute(f"SAVEPOINT {sp_name}")

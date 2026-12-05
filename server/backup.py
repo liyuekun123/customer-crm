@@ -75,6 +75,112 @@ def _pg_cli_env_and_args(
     return env, args
 
 
+def _resolve_pg_params(
+    conn=None,
+    *,
+    host: str | None = None,
+    port: int | str | None = None,
+    database: str | None = None,
+    user: str | None = None,
+    password: str | None = None,
+    schema: str | None = None,
+) -> dict:
+    """Resolve PG CLI connection params from explicit args or postgres_config (incl. CRM_PG_ENV_FILE)."""
+    cfg: dict = {}
+    env_defaults: dict = {}
+    try:
+        import postgres_config as PG_CFG
+        env_defaults = PG_CFG._load_env_file_defaults()
+        cfg = PG_CFG.postgres_config(schema=schema, require=False) or {}
+    except Exception:
+        pass
+    resolved_host = host or env_defaults.get("CRM_PG_HOST") or os.environ.get("CRM_PG_HOST") or "127.0.0.1"
+    resolved_port = port or env_defaults.get("CRM_PG_PORT") or os.environ.get("CRM_PG_PORT") or "5432"
+    resolved_db = database or env_defaults.get("CRM_PG_DATABASE") or os.environ.get("CRM_PG_DATABASE") or "postgres"
+    resolved_user = user or env_defaults.get("CRM_PG_USER") or os.environ.get("CRM_PG_USER") or "crm_migrator"
+    resolved_pw = (
+        password
+        if password is not None
+        else (env_defaults.get("CRM_PG_PASSWORD") or os.environ.get("CRM_PG_PASSWORD"))
+    )
+    resolved_schema = (
+        schema
+        or getattr(conn, "schema", None)
+        or cfg.get("schema")
+        or env_defaults.get("CRM_PG_SCHEMA")
+        or os.environ.get("CRM_PG_SCHEMA")
+        or "lanjing_crm"
+    )
+    return {
+        "host": str(resolved_host),
+        "port": str(resolved_port),
+        "database": str(resolved_db),
+        "user": str(resolved_user),
+        "password": resolved_pw,
+        "schema": str(resolved_schema),
+    }
+
+
+def _bundle_size_bytes(bundle_dir: Path) -> int:
+    total = 0
+    for root_dir, _dirs, files in os.walk(bundle_dir):
+        for fn in files:
+            try:
+                total += (Path(root_dir) / fn).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def list_pg_joint_backups(dest_root: str | Path | None = None) -> list[dict]:
+    root = Path(dest_root or PG_BACKUP_DIR)
+    if not root.is_dir():
+        return []
+    out: list[dict] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or not entry.name.startswith("pg_joint-"):
+            continue
+        manifest_file = entry / "manifest.json"
+        if not manifest_file.is_file():
+            continue
+        st = entry.stat()
+        manifest: dict = {}
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        out.append({
+            "name": entry.name,
+            "engine": "postgresql",
+            "schema": manifest.get("schema"),
+            "size_kb": round(_bundle_size_bytes(entry) / 1024, 1),
+            "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            "cold_objects": (manifest.get("cold_archive_stats") or {}).get("files_copied"),
+            "bundle_dir": str(entry),
+        })
+    return out
+
+
+def rotate_pg_joint_backups(dest_root: str | Path | None = None, keep: int = DEFAULT_KEEP) -> list[str]:
+    if keep <= 0:
+        return []
+    root = Path(dest_root or PG_BACKUP_DIR)
+    if not root.is_dir():
+        return []
+    bundles = sorted(
+        (p for p in root.iterdir() if p.is_dir() and p.name.startswith("pg_joint-") and (p / "manifest.json").is_file()),
+        key=lambda p: p.name,
+    )
+    removed: list[str] = []
+    for old in bundles[:-keep]:
+        try:
+            shutil.rmtree(old)
+            removed.append(old.name)
+        except OSError:
+            pass
+    return removed
+
+
 def make_pg_joint_backup(
     conn,
     *,
@@ -87,6 +193,7 @@ def make_pg_joint_backup(
     schema: str | None = None,
     pg_bin: str | Path | None = None,
     verify_cold: bool = True,
+    keep: int = 0,
 ) -> dict:
     """Atomically back up PostgreSQL schema + content-addressed `.worker_archive` together.
 
@@ -97,12 +204,15 @@ def make_pg_joint_backup(
     """
     import orchestrator_cold_store as COLD
 
-    pg_host = host or os.environ.get("CRM_PG_HOST", "127.0.0.1")
-    pg_port = port or os.environ.get("CRM_PG_PORT", "5432")
-    pg_db = database or os.environ.get("CRM_PG_DATABASE", "postgres")
-    pg_user = user or os.environ.get("CRM_PG_USER", "crm_migrator")
-    pg_pw = password if password is not None else os.environ.get("CRM_PG_PASSWORD")
-    pg_schema = schema or getattr(conn, "schema", None) or os.environ.get("CRM_PG_SCHEMA", "lanjing_crm")
+    params = _resolve_pg_params(
+        conn, host=host, port=port, database=database, user=user, password=password, schema=schema
+    )
+    pg_host = params["host"]
+    pg_port = params["port"]
+    pg_db = params["database"]
+    pg_user = params["user"]
+    pg_pw = params["password"]
+    pg_schema = params["schema"]
 
     cold_pre = COLD.verify_integrity(conn) if verify_cold else None
     if cold_pre is not None and not cold_pre.get("ok"):
@@ -162,7 +272,19 @@ def make_pg_joint_backup(
             n += 1
             final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}-{n}"
         stage.rename(final_dir)
-        return {"ok": True, "bundle_dir": str(final_dir), "manifest": manifest}
+        removed = rotate_pg_joint_backups(out_root, keep=keep) if keep > 0 else []
+        size_kb = round(_bundle_size_bytes(final_dir) / 1024, 1)
+        return {
+            "ok": True,
+            "engine": "postgresql",
+            "file": final_dir.name,
+            "dir": str(out_root),
+            "bundle_dir": str(final_dir),
+            "size_kb": size_kb,
+            "removed": removed,
+            "kept": len(list_pg_joint_backups(out_root)),
+            "manifest": manifest,
+        }
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -178,34 +300,74 @@ def restore_pg_joint_backup(
     user: str | None = None,
     password: str | None = None,
     pg_bin: str | Path | None = None,
+    owner_role: str | None = None,
+    app_role: str | None = None,
+    readonly_role: str | None = None,
+    allow_non_empty: bool = False,
     verify_after: bool = True,
 ) -> dict:
-    """Restore a joint PostgreSQL + `.worker_archive` bundle and verify 100% integrity."""
+    """Safely restore a joint PostgreSQL + `.worker_archive` bundle into an isolated target.
+
+    Safety boundaries (P1-03):
+    1. Refuses to overwrite a non-empty target schema unless `allow_non_empty=True` is explicit.
+    2. Verifies `db.dump` SHA-256 against `manifest.json` before touching PostgreSQL.
+    3. Restores PostgreSQL inside `--single-transaction --exit-on-error` (all-or-nothing).
+    4. Restores `.worker_archive` and verifies 100% object integrity via `COLD.verify_integrity`;
+       fails closed if any archive object is missing or corrupt.
+    5. Explicitly rebuilds least-privilege grants for `app_role` (DML + sequence usage, no DDL)
+       and optional `readonly_role` (SELECT only) after `--no-acl` restore.
+    """
     import orchestrator_cold_store as COLD
+    import postgres_config as PG_CFG
+    from psycopg import sql
 
     bundle = Path(bundle_dir)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing manifest.json in {bundle}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    target_schema = PG_CFG.validate_pg_ident(str(manifest["schema"]), "schema")
     dump_path = bundle / str(manifest["db_dump_file"])
+    if not dump_path.is_file():
+        raise FileNotFoundError(f"Missing db.dump in {bundle}")
     actual_sha = _sha256_file(dump_path)
     if actual_sha != manifest["db_dump_sha256"]:
         raise ValueError(f"db.dump SHA-256 mismatch: {actual_sha} != {manifest['db_dump_sha256']}")
 
-    pg_host = host or os.environ.get("CRM_PG_HOST", "127.0.0.1")
-    pg_port = port or os.environ.get("CRM_PG_PORT", "5432")
-    pg_db = database or os.environ.get("CRM_PG_DATABASE", "postgres")
-    pg_user = user or os.environ.get("CRM_PG_USER", "crm_migrator")
-    pg_pw = password if password is not None else os.environ.get("CRM_PG_PASSWORD")
+    archive_src = bundle / str(manifest["cold_archive_dir"])
+    if not archive_src.is_dir():
+        raise FileNotFoundError(f"Missing cold archive directory in {bundle}: {archive_src}")
 
+    # 1. Fail-closed target isolation guard: refuse non-empty target schema by default
+    raw_pg = getattr(target_conn, "_pg_conn", target_conn)
+    existing_tables = raw_pg.execute(
+        """SELECT COUNT(*) FROM information_schema.tables
+           WHERE table_schema = %s AND table_type = 'BASE TABLE'""",
+        (target_schema,),
+    ).fetchone()[0]
+    raw_pg.rollback()
+    if int(existing_tables or 0) > 0 and not allow_non_empty:
+        raise RuntimeError(
+            f"Refusing to restore into non-empty target schema {target_schema!r} "
+            f"({existing_tables} existing tables); use an isolated empty target"
+        )
+
+    params = _resolve_pg_params(
+        target_conn, host=host, port=port, database=database, user=user, password=password, schema=target_schema
+    )
     pg_restore = _find_pg_tool("pg_restore", pg_bin)
     env, cli_args = _pg_cli_env_and_args(
-        host=pg_host, port=pg_port, database=pg_db, user=pg_user, password=pg_pw
+        host=params["host"],
+        port=params["port"],
+        database=params["database"],
+        user=params["user"],
+        password=params["password"],
     )
+    # 2. Single-transaction atomic pg_restore (rolls back completely on any SQL error)
     cmd = [
         pg_restore,
         *cli_args,
+        "--single-transaction",
         "--no-owner",
         "--no-acl",
         "--exit-on-error",
@@ -215,7 +377,41 @@ def restore_pg_joint_backup(
     if res.returncode != 0:
         raise RuntimeError(f"pg_restore failed ({res.returncode}): {res.stderr.strip()[:400]}")
 
-    restore_stats = COLD.restore_archive(bundle / str(manifest["cold_archive_dir"]), target_conn)
+    # 3. Rebuild least-privilege grants explicitly (since --no-acl omits original ACLs)
+    grants_applied: list[str] = []
+    if owner_role or app_role or readonly_role:
+        schema_id = sql.Identifier(target_schema)
+        if owner_role:
+            owner_id = sql.Identifier(PG_CFG.validate_pg_ident(owner_role, "owner_role"))
+            raw_pg.execute(sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(schema_id, owner_id))
+            grants_applied.append(f"owner:{owner_role}")
+        if app_role:
+            app_id = sql.Identifier(PG_CFG.validate_pg_ident(app_role, "app_role"))
+            raw_pg.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(schema_id, app_id))
+            raw_pg.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_id, app_id))
+            raw_pg.execute(
+                sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}").format(
+                    schema_id, app_id
+                )
+            )
+            raw_pg.execute(
+                sql.SQL("GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {} TO {}").format(
+                    schema_id, app_id
+                )
+            )
+            grants_applied.append(f"app:{app_role}")
+        if readonly_role:
+            ro_id = sql.Identifier(PG_CFG.validate_pg_ident(readonly_role, "readonly_role"))
+            raw_pg.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(schema_id, ro_id))
+            raw_pg.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_id, ro_id))
+            raw_pg.execute(
+                sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(schema_id, ro_id)
+            )
+            grants_applied.append(f"readonly:{readonly_role}")
+        raw_pg.commit()
+
+    # 4. Fail-closed cold archive restore + 100% integrity verification
+    restore_stats = COLD.restore_archive(archive_src, target_conn)
     verify_res = COLD.verify_integrity(target_conn) if verify_after else None
     if verify_res is not None and not verify_res.get("ok"):
         raise RuntimeError(
@@ -224,8 +420,9 @@ def restore_pg_joint_backup(
     return {
         "ok": True,
         "bundle_dir": str(bundle),
-        "schema": manifest["schema"],
+        "schema": target_schema,
         "db_dump_sha256": actual_sha,
+        "grants_applied": grants_applied,
         "cold_restore_stats": restore_stats,
         "cold_verify_after_restore": (
             {k: v for k, v in verify_res.items() if k != "failures"}
@@ -234,7 +431,17 @@ def restore_pg_joint_backup(
     }
 
 
+def _active_engine() -> str:
+    try:
+        from database_engine_config import selected_engine
+        return selected_engine()
+    except Exception:
+        return os.environ.get("CRM_DB_ENGINE", "sqlite").strip().lower() or "sqlite"
+
+
 def list_backups():
+    if _active_engine() == "postgresql":
+        return list_pg_joint_backups(PG_BACKUP_DIR)
     if not os.path.isdir(BACKUP_DIR):
         return []
     out = []
@@ -243,7 +450,7 @@ def list_backups():
             continue
         p = os.path.join(BACKUP_DIR, f)
         st = os.stat(p)
-        out.append({"name": f, "size_kb": round(st.st_size / 1024, 1),
+        out.append({"name": f, "engine": "sqlite", "size_kb": round(st.st_size / 1024, 1),
                     "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")})
     return out
 
@@ -262,6 +469,15 @@ def _unique_dest(base_dir: str, stamp: str) -> tuple[str, str]:
 
 
 def make_backup(keep: int = DEFAULT_KEEP) -> dict:
+    """Unified backup entrypoint for CRM Web UI, API, and scheduled CLI/cron.
+
+    Automatically dispatches by active engine:
+    - PostgreSQL: atomic `pg_dump` + `.worker_archive` joint bundle with rotation.
+    - SQLite: `VACUUM INTO` + cold-archive hydration + `PRAGMA quick_check` + rotation.
+    """
+    if _active_engine() == "postgresql":
+        with closing(get_conn()) as conn:
+            return make_pg_joint_backup(conn, dest_root=PG_BACKUP_DIR, keep=keep)
     if not os.path.isfile(DB_PATH):
         raise SystemExit(f"数据库不存在：{DB_PATH}")
     os.makedirs(BACKUP_DIR, exist_ok=True)

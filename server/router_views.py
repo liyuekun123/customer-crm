@@ -23,18 +23,22 @@ _PORT = int(os.environ.get("CRM_PORT", 4180))
 
 
 def _scan_backup_dir() -> dict:
+    import backup as BK
+    if BK._active_engine() == "postgresql":
+        items = list(reversed(BK.list_pg_joint_backups(BK.PG_BACKUP_DIR)))
+        return {"dir": BK.PG_BACKUP_DIR, "engine": "postgresql", "count": len(items), "items": items[:40]}
     base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "backups")
     if not os.path.isdir(base):
-        return {"dir": base, "count": 0, "items": []}
+        return {"dir": base, "engine": "sqlite", "count": 0, "items": []}
     items = []
     for f in sorted(os.listdir(base), reverse=True):
         p = os.path.join(base, f)
         if os.path.isfile(p):
             st = os.stat(p)
-            items.append({"name": f, "size_kb": round(st.st_size / 1024, 1),
+            items.append({"name": f, "engine": "sqlite", "size_kb": round(st.st_size / 1024, 1),
                           "mtime": datetime.datetime.fromtimestamp(
                               st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")})
-    return {"dir": base, "count": len(items), "items": items[:40]}
+    return {"dir": base, "engine": "sqlite", "count": len(items), "items": items[:40]}
 
 
 @router.get("/taxonomy")

@@ -257,26 +257,66 @@ class CloseoutVerificationTests(unittest.TestCase):
                             self.assertEqual(saved["body_text"], "Full draft body preserved safely.")
                             self.assertIsNone(saved["send_at_beijing"])
                             self.assertTrue(json.loads(saved["ai_metadata_json"])["schedule_collision_retry_needed"])
+                        finally:
+                            chk.close()
 
-                            # ==========================================================
-                            # 2) P1-02: Automatic recovery loop picks up deferred draft,
-                            #    assigns verified slot, clears retry flag, NEVER approves!
-                            # ==========================================================
+                        # ==========================================================
+                        # 2) P1-02 + Final P0-01: Automatic recovery loop commits its
+                        #    OWN transaction under PG autocommit=False; verify by
+                        #    CLOSING the recovery connection WITHOUT manual commit and
+                        #    reading from a BRAND NEW connection!
+                        # ==========================================================
+                        rec_conn = open_pg_connection()
+                        try:
                             rec = AQ04G.recover_collision_retry_drafts(
-                                chk,
+                                rec_conn,
                                 limit=10,
                                 ref=datetime.datetime(2026, 12, 7, 15, 0, tzinfo=AQ04G.ZONE_BJ),
                             )
                             self.assertTrue(rec["ok"])
                             self.assertEqual(rec["recovered"], 1)
+                        finally:
+                            # Intentionally DO NOT call rec_conn.commit() — closing must NOT roll back!
+                            rec_conn.close()
+
+                        # Brand new connection MUST see persisted send_at_beijing & cleared flag!
+                        chk = open_pg_connection()
+                        try:
                             recovered = dict(chk.execute("SELECT * FROM email_outbox WHERE id='EML-P001-DEFER'").fetchone())
-                            self.assertTrue(recovered["send_at_beijing"])
+                            self.assertTrue(recovered["send_at_beijing"], "Recovered send_at_beijing was rolled back on close!")
                             self.assertEqual(recovered["status"], "awaiting_approval")
                             self.assertIsNone(recovered["approved_at"])
                             rmeta = json.loads(recovered["ai_metadata_json"])
                             self.assertNotIn("schedule_collision_retry_needed", rmeta)
                             self.assertEqual(rmeta["local_send_reason"], "collision_retry_recovered")
                             self.assertEqual(recovered["content_hash"], EOS.compute_content_hash(recovered))
+
+                            # Also verify real _step_resolve_stale_drafts worker (multi-user branch) persists!
+                            chk.execute(
+                                """INSERT INTO email_outbox(
+                                    id,customer_id,contact_id,to_addr,cc,subject,body_text,body_html,
+                                    attachments_json,send_at_beijing,status,approval_status,content_hash,
+                                    mailbox_account_id,sales_owner_user_id,ai_metadata_json,created_at,updated_at
+                                ) VALUES('EML-P001-WKR','C-CL1','CNT-CL1','max@berlinchem.de','','Wkr',
+                                         'Worker body','<p>Worker body</p>','[]',NULL,'awaiting_approval',
+                                         'awaiting_approval','h-wkr','mail_alex_lanjing','usr_alex',?,
+                                         '2026-12-05 12:00:00','2026-12-05 12:00:00')""",
+                                (json.dumps({"schedule_collision_retry_needed": True}),),
+                            )
+                            chk.commit()
+                        finally:
+                            chk.close()
+
+                        import worker_orchestrator_service as WOS
+                        with mock.patch.dict(os.environ, {"CRM_MULTI_USER_AUTH": "1"}):
+                            wkr_res = WOS._step_resolve_stale_drafts(limit=5)
+                        self.assertEqual(wkr_res["collision_retry_recovery"]["recovered"], 1)
+
+                        chk = open_pg_connection()
+                        try:
+                            wkr_row = dict(chk.execute("SELECT * FROM email_outbox WHERE id='EML-P001-WKR'").fetchone())
+                            self.assertTrue(wkr_row["send_at_beijing"], "Worker recovery did not persist across close!")
+                            self.assertNotIn("schedule_collision_retry_needed", json.loads(wkr_row["ai_metadata_json"]))
 
                             # ==========================================================
                             # 3) P1-03: Mixed legacy identity rows (owner-only & mailbox-only)
@@ -439,70 +479,121 @@ class CloseoutVerificationTests(unittest.TestCase):
                         finally:
                             chk.close()
 
-                        # Joint backup using migrator credentials (real pg_dump + COLD.backup_archive)
+                        # Joint backup through UNIFIED make_backup(keep=2) + rotation (P1-02)
                         backup_root = Path(tmpdir) / "pg_joint_backups"
-                        with mock.patch.dict(os.environ, migrator_env):
-                            m_bkp = open_pg_connection()
-                            try:
-                                bkp = BACKUP.make_pg_joint_backup(
-                                    m_bkp,
-                                    dest_root=backup_root,
-                                    host=str(root / "socket"),
-                                    port=PG_CLUSTER.PG.PORT,
-                                    database="postgres",
-                                    user="crm_migrator",
-                                    password=passwords["crm_migrator"],
-                                    schema=schema_name,
-                                    pg_bin=PG17_BIN,
-                                )
-                            finally:
-                                m_bkp.close()
+                        old_pg_bkp_dir = BACKUP.PG_BACKUP_DIR
+                        BACKUP.PG_BACKUP_DIR = str(backup_root)
+                        try:
+                            with mock.patch.dict(os.environ, {**migrator_env, "CRM_DB": str(fake_db_file)}):
+                                with mock.patch.object(BACKUP, "_find_pg_tool", side_effect=lambda name, pb=None: str(PG17_BIN / name)):
+                                    bkp1 = BACKUP.make_backup(keep=2)
+                                    bkp2 = BACKUP.make_backup(keep=2)
+                                    bkp = BACKUP.make_backup(keep=2)
+                                    listed = BACKUP.list_backups()
                                 close_pg_pools()
-                        self.assertTrue(bkp["ok"])
-                        self.assertEqual(bkp["manifest"]["cold_verify_before_backup"]["failed_count"], 0)
-                        self.assertGreaterEqual(bkp["manifest"]["cold_verify_before_backup"]["verified_refs"], 1)
+                            self.assertEqual(bkp["engine"], "postgresql")
+                            self.assertEqual(bkp["kept"], 2)
+                            self.assertEqual(len(bkp["removed"]), 1)
+                            self.assertEqual(bkp["removed"][0], bkp1["file"])
+                            self.assertEqual(len(listed), 2)
+                            self.assertEqual(bkp["manifest"]["cold_verify_before_backup"]["failed_count"], 0)
+                            self.assertGreaterEqual(bkp["manifest"]["cold_verify_before_backup"]["verified_refs"], 1)
 
-                        # Simulate total disaster: DROP SCHEMA CASCADE + destroy .worker_archive
-                        orig_archive = Path(str(fake_db_file.resolve()) + ".worker_archive")
-                        self.assertTrue(orig_archive.is_dir())
-                        shutil.rmtree(orig_archive)
-                        with closing(PG_CLUSTER.PG.connect(root)) as admin:
-                            with admin.transaction():
-                                admin.execute(f"DROP SCHEMA {schema_name} CASCADE")
+                            # P1-03 Guard 1: Refuses to restore into non-empty target schema!
+                            with mock.patch.dict(os.environ, {**migrator_env, "CRM_DB": str(fake_db_file)}):
+                                m_nonempty = open_pg_connection()
+                                try:
+                                    with self.assertRaises(RuntimeError) as ctx:
+                                        BACKUP.restore_pg_joint_backup(
+                                            bkp["bundle_dir"],
+                                            m_nonempty,
+                                            pg_bin=PG17_BIN,
+                                        )
+                                    self.assertIn("non-empty target schema", str(ctx.exception))
+                                finally:
+                                    m_nonempty.close()
+                                    close_pg_pools()
 
-                        # Restore into fresh DB + brand new .worker_archive location
-                        restored_db_marker = Path(tmpdir) / "restored_lanjing_crm.db"
-                        restored_db_marker.write_text("", encoding="utf-8")
-                        DB_MOD.DB_PATH = str(restored_db_marker)
-                        with mock.patch.dict(os.environ, {**migrator_env, "CRM_DB": str(restored_db_marker)}):
-                            m_rst = open_pg_connection()
-                            try:
-                                rst = BACKUP.restore_pg_joint_backup(
-                                    bkp["bundle_dir"],
-                                    m_rst,
-                                    host=str(root / "socket"),
-                                    port=PG_CLUSTER.PG.PORT,
-                                    database="postgres",
-                                    user="crm_migrator",
-                                    password=passwords["crm_migrator"],
-                                    pg_bin=PG17_BIN,
-                                )
-                                self.assertTrue(rst["ok"])
-                                self.assertTrue(rst["cold_verify_after_restore"]["ok"])
-                                self.assertEqual(rst["cold_verify_after_restore"]["failed_count"], 0)
+                            # Simulate total disaster: DROP SCHEMA CASCADE + destroy .worker_archive
+                            orig_archive = Path(str(fake_db_file.resolve()) + ".worker_archive")
+                            self.assertTrue(orig_archive.is_dir())
+                            shutil.rmtree(orig_archive)
+                            with closing(PG_CLUSTER.PG.connect(root)) as admin:
+                                with admin.transaction():
+                                    admin.execute(f"DROP SCHEMA {schema_name} CASCADE")
 
-                                raw_step = m_rst.execute(
-                                    "SELECT result_json FROM worker_orchestrator_steps WHERE id='ORC-DRILL-1:01'"
-                                ).fetchone()["result_json"]
-                                full = json.loads(
-                                    CODEC.decode_step("daily_acquisition", raw_step, conn=m_rst, restore_cold=True)
-                                )
-                                self.assertEqual(len(full["result"]["results"]), 6)
-                                self.assertEqual(full["result"]["results"][5]["item"]["source_ref"], "PRO-D-6-ERR")
-                                self.assertIn("PG17 backup drill error evidence", full["result"]["results"][5]["error"])
-                            finally:
-                                m_rst.close()
-                                close_pg_pools()
+                            # Restore with --single-transaction + explicit least-privilege role rebuild
+                            restored_db_marker = Path(tmpdir) / "restored_lanjing_crm.db"
+                            restored_db_marker.write_text("", encoding="utf-8")
+                            DB_MOD.DB_PATH = str(restored_db_marker)
+                            with mock.patch.dict(os.environ, {**migrator_env, "CRM_DB": str(restored_db_marker)}):
+                                m_rst = open_pg_connection()
+                                try:
+                                    rst = BACKUP.restore_pg_joint_backup(
+                                        bkp["bundle_dir"],
+                                        m_rst,
+                                        host=str(root / "socket"),
+                                        port=PG_CLUSTER.PG.PORT,
+                                        database="postgres",
+                                        user="crm_migrator",
+                                        password=passwords["crm_migrator"],
+                                        pg_bin=PG17_BIN,
+                                        owner_role="crm_migrator",
+                                        app_role="crm_app",
+                                        readonly_role="crm_readonly",
+                                    )
+                                    self.assertTrue(rst["ok"])
+                                    self.assertIn("app:crm_app", rst["grants_applied"])
+                                    self.assertIn("readonly:crm_readonly", rst["grants_applied"])
+                                    self.assertTrue(rst["cold_verify_after_restore"]["ok"])
+                                    self.assertEqual(rst["cold_verify_after_restore"]["failed_count"], 0)
+                                finally:
+                                    m_rst.close()
+                                    close_pg_pools()
+
+                            # P1-03 Guard 3: Verify restored DB & cold archive using least-privilege `crm_app`!
+                            with mock.patch.dict(os.environ, {**app_env, "CRM_DB": str(restored_db_marker)}):
+                                app_rst = open_pg_connection()
+                                try:
+                                    # crm_app can read restored business tables
+                                    self.assertEqual(
+                                        app_rst.execute("SELECT name FROM customers WHERE id='C-CL1'").fetchone()["name"],
+                                        "Berlin Chem GmbH",
+                                    )
+                                    # crm_app can write/delete DML on restored archive table
+                                    app_rst.execute(
+                                        """INSERT INTO deleted_email_review_archives(
+                                            id, email_id, customer_id, source_table, row_count,
+                                            snapshot_json, deleted_by, deleted_at, reason
+                                        ) VALUES('DRA-APP-CHK', 'EML-CHK', 'C-CL1', 'test', 1, '[]', 'app', '2026-12-05', 'chk')"""
+                                    )
+                                    app_rst.commit()
+                                    app_rst.execute("DELETE FROM deleted_email_review_archives WHERE id='DRA-APP-CHK'")
+                                    app_rst.commit()
+
+                                    # crm_app can verify cold archive & decode full lossless timeout error
+                                    app_cold = COLD.verify_integrity(app_rst)
+                                    self.assertTrue(app_cold["ok"])
+                                    self.assertEqual(app_cold["failed_count"], 0)
+                                    raw_step = app_rst.execute(
+                                        "SELECT result_json FROM worker_orchestrator_steps WHERE id='ORC-DRILL-1:01'"
+                                    ).fetchone()["result_json"]
+                                    full = json.loads(
+                                        CODEC.decode_step("daily_acquisition", raw_step, conn=app_rst, restore_cold=True)
+                                    )
+                                    self.assertEqual(len(full["result"]["results"]), 6)
+                                    self.assertEqual(full["result"]["results"][5]["item"]["source_ref"], "PRO-D-6-ERR")
+                                    self.assertIn("PG17 backup drill error evidence", full["result"]["results"][5]["error"])
+
+                                    # crm_app MUST still be denied DDL (least privilege intact!)
+                                    with self.assertRaises(Exception):
+                                        app_rst._pg_conn.execute(f"CREATE TABLE {schema_name}.forbidden_ddl_test(x INT)")
+                                    app_rst._pg_conn.rollback()
+                                finally:
+                                    app_rst.close()
+                                    close_pg_pools()
+                        finally:
+                            BACKUP.PG_BACKUP_DIR = old_pg_bkp_dir
                     finally:
                         DB_MOD.DB_PATH = old_db_path
                         close_pg_pools()

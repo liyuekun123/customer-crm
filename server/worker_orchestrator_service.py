@@ -932,7 +932,9 @@ def _step_resolve_stale_drafts(limit: int) -> dict:
             import cadence_revoked_alert_service as REVOKED_ALERT
             alerts=REVOKED_ALERT.reconcile(conn)
             conn.commit()
-            collision_retry=AQ04G.recover_collision_retry_drafts(conn, limit=max(10, limit * 2))
+            collision_retry=AQ04G.recover_collision_retry_drafts(
+                conn, limit=max(10, limit * 2), commit_each=True
+            )
         except Exception:
             conn.rollback()
             raise
@@ -1026,7 +1028,9 @@ def _step_resolve_stale_drafts(limit: int) -> dict:
             revoked_followup_alerts={"ok":True,"skipped":"not_lanjing"}
         conn.commit()
         import aq04g_send_time_refresh as AQ04G
-        collision_retry = AQ04G.recover_collision_retry_drafts(conn, limit=max(10, limit * 2))
+        collision_retry = AQ04G.recover_collision_retry_drafts(
+            conn, limit=max(10, limit * 2), commit_each=True
+        )
     except Exception:
         conn.rollback()
         raise
