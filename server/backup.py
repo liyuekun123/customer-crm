@@ -389,6 +389,11 @@ def make_pg_joint_backup(
         pg_user_label = pg_user
 
         cold_pre = COLD.verify_integrity(conn) if verify_cold else None
+        # Release any implicit read-only PostgreSQL transaction opened by verify_integrity
+        # BEFORE running potentially long pg_dump / cold-archive disk copies so PG's
+        # idle_in_transaction_session_timeout (300s) can never terminate the connection.
+        if conn is not None and getattr(conn, "in_transaction", False):
+            conn.rollback()
         if cold_pre is not None and not cold_pre.get("ok"):
             raise RuntimeError(
                 f"Cold archive integrity failed before backup: failed_count={cold_pre.get('failed_count')}"
