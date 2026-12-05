@@ -19,6 +19,11 @@ def _addresses(value):
     else: items=[value or ""]
     return {addr.strip().lower() for _,addr in getaddresses([str(v) for v in items]) if addr.strip()}
 
+
+def _normalize_subject(value):
+    """Normalize RFC 2047/5322 header-folding whitespace (e.g. '  —' vs ' —')."""
+    return " ".join(str(value or "").split())
+
 def verify(conn,row,job):
     try:
         account=row["mailbox_account_id"]
@@ -59,7 +64,7 @@ def verify(conn,row,job):
         if _addresses(item.get("from"))!={sender}:return None
         if _addresses(item.get("to"))!=_addresses(row.get("to_addr")):return None
         if _addresses(item.get("cc"))!=_addresses(row.get("cc")):return None
-        if item.get("subject")!=row.get("subject"):return None
+        if _normalize_subject(item.get("subject"))!=_normalize_subject(row.get("subject")):return None
         if str(item.get("in_reply_to") or "")!=str(row.get("in_reply_to") or ""):return None
         refs=json.loads(row.get("references_json") or "[]")
         if not isinstance(refs,list):return None

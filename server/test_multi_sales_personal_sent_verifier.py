@@ -82,4 +82,10 @@ class SentVerifierTests(unittest.TestCase):
   self.assertEqual(self.verify()["mailbox_account_id"],"iris_fake")
   self.item["mime_evidence"]=MIME.approved_evidence({"body_text":"Hello","body_html":"<div>Tampered</div>"},[])
   self.assertIsNone(self.verify())
+ def test_rfc2047_folded_subject_whitespace_still_verifies(self):
+  self.row["subject"]="Re: Polymer stabiliser supply — Qingdao Lanjing"
+  self.item["subject"]="Re: Polymer stabiliser supply  — Qingdao Lanjing"
+  self.assertEqual(self.verify()["mailbox_account_id"],"iris_fake")
+  self.item["subject"]="Re: Polymer stabiliser supply — Different Company"
+  self.assertIsNone(self.verify())
 if __name__=="__main__":unittest.main()
