@@ -1651,10 +1651,42 @@ def create_email_draft(cid: str, payload: EmailDraftIn):
                 attachment_items = list(attachment_auto.get("attachments") or [])
         attachments_json = _attachments_json(attachment_items)
         send_at_beijing = _clean_text(payload.send_at_beijing)
-        if not send_at_beijing and LBC.PUBLIC_BRAND == "lanjing":
-            # Task-less new outbound drafts are still development messages.
-            plan = LOCAL_HOURS.next_plan(customer, conn=conn, owner_user_id=customer.get("owner_user_id"))
-            send_at_beijing = plan["send_at_beijing"]
+        manual_time_provided = bool(send_at_beijing)
+        draft_meta = {"manual_recipient_authorization": {
+            "source": "crm_user_editor",
+            "addresses": [],
+            "at": None,
+        }}
+        if not manual_time_provided and LBC.PUBLIC_BRAND == "lanjing":
+            # Task-less new outbound drafts are still development messages:
+            # acquire per-mailbox lock and confirm conflict-free slot atomically.
+            slot = SV.finalize_outbox_schedule_slot(
+                conn,
+                country=customer.get("country"),
+                tz=customer.get("tz"),
+                send_at_beijing=None,
+                owner_user_id=customer.get("owner_user_id"),
+                is_reply=False,
+                is_manual=False,
+            )
+            if slot.get("collision_retry_needed"):
+                send_at_beijing = None
+                draft_meta["schedule_collision_retry_needed"] = True
+                draft_meta["schedule_collision_error"] = slot.get("collision_error")
+                draft_meta["local_send_reason"] = "collision_check_retry_needed"
+            else:
+                send_at_beijing = slot.get("send_at_beijing")
+                if not send_at_beijing:
+                    plan = LOCAL_HOURS.next_plan(
+                        customer, conn=conn, owner_user_id=customer.get("owner_user_id"),
+                        defer_on_collision_error=True,
+                    )
+                    if plan.get("collision_retry_needed"):
+                        draft_meta["schedule_collision_retry_needed"] = True
+                        draft_meta["schedule_collision_error"] = plan.get("collision_error")
+                        draft_meta["local_send_reason"] = "collision_check_retry_needed"
+                    else:
+                        send_at_beijing = plan["send_at_beijing"]
 
         body_text = payload.body_text
         body_html = payload.body_html
@@ -1692,7 +1724,7 @@ def create_email_draft(cid: str, payload: EmailDraftIn):
                 draft["send_at_beijing"], _clean_text(payload.send_at_utc),
                 initial_status, "awaiting_approval", content_hash,
                 now, now,
-                json.dumps({"manual_recipient_authorization": {
+                json.dumps({**draft_meta, "manual_recipient_authorization": {
                     "source": "crm_user_editor",
                     "addresses": EOS.recipient_addresses(draft),
                     "at": now}}, ensure_ascii=False),
@@ -4232,40 +4264,64 @@ def revoke_email_approval(email_id: str, payload: EmailApprovalRevokeIn):
         conn.close()
 
 
+@router.get("/email-outbox/deleted-review-archives")
+def list_deleted_review_archives(
+    email_id: Optional[str] = None,
+    customer_id: Optional[str] = None,
+    limit: int = 100,
+):
+    import email_draft_review_archive as REVIEW_ARCHIVE
+    conn = get_conn()
+    try:
+        items = REVIEW_ARCHIVE.list_archives(
+            conn, email_id=email_id, customer_id=customer_id, limit=limit
+        )
+        return {"ok": True, "count": len(items), "items": items}
+    finally:
+        conn.close()
+
+
 @router.delete("/email-outbox/{email_id}")
 def delete_email_draft(email_id: str):
     conn = get_conn()
     try:
+        import email_draft_review_archive as REVIEW_ARCHIVE
+        import lanjing_deleted_first_touch_recovery as RECOVERY
+        conn.execute("BEGIN IMMEDIATE")
         row = _need(conn, "email_outbox", email_id)
         if row.get("status") not in _PRE_SEND_STATUSES:
+            conn.rollback()
             raise HTTPException(409, "邮件已进入发送流程，不能直接删除")
-        import database_access as DB_ACCESS
-        import lanjing_deleted_first_touch_recovery as RECOVERY
-        # Clean up NO ACTION child FK references before deleting the draft so
-        # PostgreSQL foreign-key checks never fail with HTTP 500 on held/generic drafts.
-        for tbl, col in (
-            ("lanjing_generic_draft_reviews", "email_id"),
-            ("personal_email_content_reviews", "email_id"),
-            ("email_suspended_outbox_reviews", "email_id"),
-            ("lanjing_manual_info_followup_requests", "email_id"),
-        ):
-            if DB_ACCESS.table_exists(conn, tbl):
-                conn.execute(f"DELETE FROM {tbl} WHERE {col}=?", (email_id,))
-        for tbl, col in (
-            ("lanjing_manual_info_followup_targets", "new_email_id"),
-            ("email_bounce_contact_recovery", "replacement_draft_id"),
-            ("ai_reply_clarifications", "resumed_outbox_id"),
-        ):
-            if DB_ACCESS.table_exists(conn, tbl):
-                conn.execute(f"UPDATE {tbl} SET {col}=NULL WHERE {col}=?", (email_id,))
+        archive_summary = REVIEW_ARCHIVE.archive_and_detach_before_delete(
+            conn,
+            email_id=email_id,
+            customer_id=row.get("customer_id"),
+            actor=ACTOR,
+            reason="删除邮件草稿",
+        )
         conn.execute("DELETE FROM email_outbox WHERE id=?", (email_id,))
         recovery = RECOVERY.on_deleted(conn, row)
         SV.log_change(
             conn, "email_outbox", email_id, "deleted",
-            row.get("subject") or row.get("to_addr") or "draft", None,
-            reason="删除邮件草稿", actor=ACTOR,
+            row.get("subject") or row.get("to_addr") or "draft",
+            json.dumps(archive_summary, ensure_ascii=False) if archive_summary.get("archived_rows") else None,
+            reason="删除邮件草稿（关联审核记录已不可变归档）" if archive_summary.get("archived_rows") else "删除邮件草稿",
+            actor=ACTOR,
         )
         conn.commit()
-        return {"ok": True, "deleted": email_id, "first_touch_recovery": recovery}
+        return {
+            "ok": True,
+            "deleted": email_id,
+            "review_archive": archive_summary,
+            "first_touch_recovery": recovery,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()

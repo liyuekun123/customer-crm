@@ -1246,9 +1246,34 @@ def prepare_due_approval(conn=None, *, limit=2, today=None):
                 VALIDATION.record(conn,lane="retained_followup",stage="draft_persist",reasons=["approval_cap_reached_during_ai"],customer_id=cid,task_id=task["id"],contact_id=contact["id"])
                 blocked["approval_cap_reached"]=blocked.get("approval_cap_reached",0)+1
                 continue
+            final_slot = SV.finalize_outbox_schedule_slot(
+                conn,
+                country=company.get("country"),
+                tz=company.get("tz"),
+                send_at_beijing=message.get("send_at_beijing"),
+                mailbox_account_id=(expected_binding or {}).get("mailbox_account_id"),
+                owner_user_id=(expected_binding or {}).get("user_id") or company.get("owner_user_id"),
+                is_reply=False,
+                is_manual=False,
+            )
+            if final_slot.get("collision_retry_needed"):
+                message = {**message, "send_at_beijing": None}
+                message["content_hash"] = EOS.compute_content_hash(message)
+            elif final_slot.get("send_at_beijing") != message.get("send_at_beijing"):
+                message = {**message, "send_at_beijing": final_slot.get("send_at_beijing")}
+                message["content_hash"] = EOS.compute_content_hash(message)
             eid=IdGen(conn,"email_outbox","EML").next()
             meta={"company_id":"LANJING","workflow":VERSION,"original_sent_id":previous["id"],
                   "sender_binding":expected_binding,
+                  **(
+                      {
+                          "schedule_collision_retry_needed": True,
+                          "schedule_collision_error": final_slot.get("collision_error"),
+                          "local_send_reason": "collision_check_retry_needed",
+                      }
+                      if final_slot.get("collision_retry_needed")
+                      else {}
+                  ),
                   "fresh_thread_after_legacy":False,
                   "verified_legacy_alex_thread":verified_legacy_alex_thread,
                   "recipient_prior_sends":rejection_info.get("recipient_prior_sends"),

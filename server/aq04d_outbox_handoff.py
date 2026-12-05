@@ -198,9 +198,30 @@ def handoff(conn,cid,*,revision,review_hash,policy_hash,confirmation,
         raise ValueError("AI写作后审核证据已更新，必须重新生成")
     body=(ai_copy["body_text"] if ai_copy else prop["full_body_preview"])
     html=LBC.ensure_email_html_signature(body)
-    customer=conn.execute("SELECT country,tz FROM customers WHERE id=?",(custid,)).fetchone()
+    customer=conn.execute("SELECT country,tz,owner_user_id FROM customers WHERE id=?",(custid,)).fetchone()
     if not customer:raise ValueError("找不到已审查的正式客户，不能安排当地时间")
-    plan=LOCAL_SEND.proposed(customer["country"],customer["tz"])
+    plan=LOCAL_SEND.proposed(
+        customer["country"],customer["tz"],conn=conn,
+        owner_user_id=customer["owner_user_id"],defer_on_collision_error=True,
+    )
+    final_slot=SV.finalize_outbox_schedule_slot(
+        conn,
+        country=customer["country"],
+        tz=customer["tz"],
+        send_at_beijing=plan.get("send_at_beijing"),
+        owner_user_id=customer["owner_user_id"],
+        is_reply=False,
+        is_manual=False,
+    )
+    if final_slot.get("collision_retry_needed"):
+        plan["send_at_beijing"]=None
+        plan["send_local"]=None
+        plan["collision_retry_needed"]=True
+        plan["collision_error"]=final_slot.get("collision_error")
+    elif final_slot.get("send_at_beijing"):
+        plan["send_at_beijing"]=final_slot["send_at_beijing"]
+        if final_slot.get("send_local"):
+            plan["send_local"]=final_slot["send_local"]
     email={"to_addr":state["recipient_email"],"cc":None,
            "subject":ai_copy["subject"] if ai_copy else prop["subject"],
            "body_text":body,"body_html":html,"attachments_json":"[]",
@@ -209,6 +230,21 @@ def handoff(conn,cid,*,revision,review_hash,policy_hash,confirmation,
     hashval=EOS.compute_content_hash(email)
     emailid=IdGen(conn,"email_outbox","EML").next()
     now=now_str()
+    handoff_meta={"workflow":VERSION,"company_id":"LANJING","aq04d_candidate_id":cid,
+                  "proposal_revision":revision,"review_hash":review_hash,
+                  "policy_hash":policy_hash,
+                  "operator_confirmation":preparation_origin=="human_web",
+                  "preparation_origin":preparation_origin,
+                  "user_requested_approval_draft_preparation":preparation_origin=="assistant_on_user_request",
+                  "purchase_proof":False,"dispatch_authorized":False,
+                  "client_local_send_at":plan["send_local"],
+                  "client_timezone":plan["tz"],
+                  "copy_origin":"ai_provider" if ai_copy else "non_lanjing",
+                  "ai_provider_required":LBC.PUBLIC_BRAND=="lanjing"}
+    if plan.get("collision_retry_needed"):
+        handoff_meta["schedule_collision_retry_needed"]=True
+        handoff_meta["schedule_collision_error"]=plan.get("collision_error")
+        handoff_meta["local_send_reason"]="collision_check_retry_needed"
     conn.execute(
         """INSERT INTO email_outbox(
            id,customer_id,contact_id,task_id,to_addr,cc,subject,body_text,body_html,
@@ -218,20 +254,10 @@ def handoff(conn,cid,*,revision,review_hash,policy_hash,confirmation,
         (emailid,custid,contactid,None,email["to_addr"],None,email["subject"],
          email["body_text"],email["body_html"],"[]",plan["send_at_beijing"],None,
          "awaiting_approval","awaiting_approval",hashval,"[]",now,now,
-         json.dumps({"workflow":VERSION,"company_id":"LANJING","aq04d_candidate_id":cid,
-                     "proposal_revision":revision,"review_hash":review_hash,
-                     "policy_hash":policy_hash,
-                     "operator_confirmation":preparation_origin=="human_web",
-                     "preparation_origin":preparation_origin,
-                     "user_requested_approval_draft_preparation":preparation_origin=="assistant_on_user_request",
-                     "purchase_proof":False,"dispatch_authorized":False,
-                     "client_local_send_at":plan["send_local"],
-                     "client_timezone":plan["tz"],
-                      "copy_origin":"ai_provider" if ai_copy else "non_lanjing",
-                      "ai_provider_required":LBC.PUBLIC_BRAND=="lanjing"},ensure_ascii=False),
-          ai_copy.get("provider_mode") if ai_copy else None,
-          ai_copy.get("provider_model") if ai_copy else None,
-          ai_copy.get("prompt_version") if ai_copy else None),
+         json.dumps(handoff_meta,ensure_ascii=False),
+         ai_copy.get("provider_mode") if ai_copy else None,
+         ai_copy.get("provider_model") if ai_copy else None,
+         ai_copy.get("prompt_version") if ai_copy else None),
     )
     import multi_sales_email_policy as MULTI_EMAIL
     MULTI_EMAIL.freeze_new_draft(conn, emailid)

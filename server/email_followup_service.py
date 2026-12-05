@@ -1435,17 +1435,50 @@ def _create_draft(
     )
     content_hash = EOS.compute_content_hash(draft)
     ABS.require_slot(conn, "email",customer_id=task["customer_id"])
+    slot_meta = {}
+    if customer:
+        _cdict = dict(customer)
+        final_slot = SV.finalize_outbox_schedule_slot(
+            conn,
+            country=_cdict.get("country"),
+            tz=_cdict.get("tz"),
+            send_at_beijing=send_at_beijing,
+            mailbox_account_id=(expected_employee_sender or {}).get("mailbox_account_id"),
+            owner_user_id=(expected_employee_sender or {}).get("user_id") or _cdict.get("owner_user_id"),
+            is_reply=False,
+            is_manual=False,
+        )
+        if final_slot.get("collision_retry_needed"):
+            send_at_beijing = None
+            draft["send_at_beijing"] = None
+            slot_meta = {
+                "schedule_collision_retry_needed": True,
+                "schedule_collision_error": final_slot.get("collision_error"),
+                "local_send_reason": "collision_check_retry_needed",
+            }
+            content_hash = EOS.compute_content_hash(draft)
+        elif final_slot.get("send_at_beijing") != send_at_beijing:
+            send_at_beijing = final_slot.get("send_at_beijing")
+            draft["send_at_beijing"] = send_at_beijing
+            content_hash = EOS.compute_content_hash(draft)
     email_id = IdGen(conn, "email_outbox", "EML").next()
     now = now_str()
     provider_meta = dict(provider_meta or {})
-    ai_metadata_json = json.dumps(
-        {"provider_audit": provider_meta,
-         "buyer_product_decision":buyer_product_decision,
-         "sender_binding":(
-             {k:expected_employee_sender[k]
-              for k in ("user_id","mailbox_account_id","signature_hash")}
-             if expected_employee_sender else None)}, ensure_ascii=False
-    ) if provider_meta or expected_employee_sender or buyer_product_decision else "{}"
+    meta_dict = {
+        **slot_meta,
+        "provider_audit": provider_meta,
+        "buyer_product_decision": buyer_product_decision,
+        "sender_binding": (
+            {k: expected_employee_sender[k]
+             for k in ("user_id", "mailbox_account_id", "signature_hash")}
+            if expected_employee_sender else None
+        ),
+    }
+    ai_metadata_json = (
+        json.dumps(meta_dict, ensure_ascii=False)
+        if provider_meta or expected_employee_sender or buyer_product_decision or slot_meta
+        else "{}"
+    )
     import approval_draft_persistence as DRAFT_DB
     DRAFT_DB.insert_sqlite(conn,DRAFT_DB.FOLLOWUP,
         (

@@ -44,7 +44,8 @@ def owner_manual_time(row):
 
 
 def next_plan(customer, ref=None, *, conn=None, contacts=None, to_addr=None,
-              mailbox_account_id=None, owner_user_id=None, exclude_email_id=None, rng=None):
+              mailbox_account_id=None, owner_user_id=None, exclude_email_id=None, rng=None,
+              defer_on_collision_error=False):
     if not customer:
         raise ValueError("找不到客户档案")
     country = customer.get("country")
@@ -70,6 +71,7 @@ def next_plan(customer, ref=None, *, conn=None, contacts=None, to_addr=None,
         owner_user_id=eff_owner,
         exclude_email_id=exclude_email_id,
         rng=rng,
+        defer_on_collision_error=defer_on_collision_error,
     )
     if inferred_meta and inferred_meta.get("inferred"):
         plan["inferred_tz"] = True

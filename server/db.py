@@ -295,6 +295,8 @@ def init_db(conn: sqlite3.Connection | None = None, *, _force_sqlite_reference: 
     # Independent external-agent credentials and human/agent intake audit.
     import customer_intake as CUSTOMER_INTAKE
     CUSTOMER_INTAKE.ensure_schema(conn)
+    import email_draft_review_archive as REVIEW_ARCHIVE
+    REVIEW_ARCHIVE.ensure_schema(conn)
     # Review holds survive refresh/restart on both fresh and existing databases.
     outbox_cols = {r[1] for r in conn.execute("PRAGMA table_info(email_outbox)")}
     if outbox_cols and "review_held_at" not in outbox_cols:

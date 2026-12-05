@@ -48,11 +48,17 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
                 raise ValueError("当前计划仍处于有效的客户工作时间，无需重新计算")
     customer=conn.execute("SELECT id,country,tz,owner_user_id FROM customers WHERE id=?",(row["customer_id"],)).fetchone()
     if not customer:raise ValueError("缺少客户所在地")
+    SV.lock_mailbox_schedule(
+        conn,
+        mailbox_account_id=row.get("mailbox_account_id"),
+        owner_user_id=row.get("sales_owner_user_id") or customer["owner_user_id"],
+    )
     plan=LOCAL_HOURS.next_plan(
         dict(customer), ref=now, conn=conn, to_addr=row.get("to_addr"),
         mailbox_account_id=row.get("mailbox_account_id"),
         owner_user_id=row.get("sales_owner_user_id") or customer["owner_user_id"],
         exclude_email_id=email_id,
+        defer_on_collision_error=False,
     )
     new_time=plan["send_at_beijing"]
     if new_time==when:

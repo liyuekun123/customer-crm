@@ -1312,6 +1312,15 @@ def _safe_send_time(
             owner_user_id=owner_user_id if owner_user_id is not None else customer.get("owner_user_id"),
             exclude_email_id=exclude_email_id,
         )
+        if plan.get("collision_retry_needed"):
+            return {
+                "send_at_beijing": None,
+                "local": None,
+                "tz": plan["tz"],
+                "note": plan["note"],
+                "collision_retry_needed": True,
+                "collision_error": plan.get("collision_error"),
+            }
         if not plan.get("email_bj"):
             return {"send_at_beijing": None,
                     "note": "客户区域时区暂无法唯一确定；可准备审阅草稿，禁止自动排程发送"}
@@ -2670,6 +2679,34 @@ def _create_email_draft(
     else:
         body,html=_canonical_email_copy(authored)
     draft=_canonical_email_fields(contact,ai_draft,timing,body,html)
+    if not repository:
+        _target_mailbox = (
+            previous["mailbox_account_id"]
+            if reuse_review_id and previous
+            else _expected_sender.get("mailbox_account_id")
+        )
+        final_slot = SV.finalize_outbox_schedule_slot(
+            conn,
+            country=customer.get("country"),
+            tz=customer.get("tz"),
+            send_at_beijing=draft.get("send_at_beijing"),
+            mailbox_account_id=_target_mailbox,
+            owner_user_id=_expected_sender.get("user_id") or customer.get("owner_user_id"),
+            exclude_email_id=reuse_review_id,
+            is_reply=bool(ai_draft.get("reply_to_inbound_id")),
+            is_manual=actor in ("web", "manual"),
+        )
+        if final_slot.get("collision_retry_needed"):
+            draft["send_at_beijing"] = None
+            metadata["schedule_collision_retry_needed"] = True
+            metadata["schedule_collision_error"] = final_slot.get("collision_error")
+            metadata["local_send_reason"] = "collision_check_retry_needed"
+            draft["content_hash"] = EOS.compute_content_hash(draft)
+        elif final_slot.get("send_at_beijing") != draft.get("send_at_beijing"):
+            draft["send_at_beijing"] = final_slot.get("send_at_beijing")
+            if final_slot.get("send_local"):
+                metadata["planned_client_local"] = final_slot["send_local"]
+            draft["content_hash"] = EOS.compute_content_hash(draft)
     if reuse_review_id:
         # Exact authorized quality test: same EML ID, full old content
         # preserved in immutable change_log, new copy requires fresh review.

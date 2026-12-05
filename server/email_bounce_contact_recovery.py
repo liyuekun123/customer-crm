@@ -812,7 +812,11 @@ def _create_replacement_draft(conn, rec: dict, contact: dict, kind: str) -> str:
             raise ValueError("bounce_recovery_sender_owner_not_verified")
         mailbox=MAIL.bound_employee_identity_mailbox(
             conn,sender["user_id"],sender["mailbox_account_id"])
-    timing=LOCAL_HOURS.next_plan(dict(customer), conn=conn, owner_user_id=customer.get("owner_user_id"))
+    cust_dict = dict(customer)
+    timing = LOCAL_HOURS.next_plan(
+        cust_dict, conn=conn, owner_user_id=cust_dict.get("owner_user_id"),
+        defer_on_collision_error=True,
+    )
     authoring={"subject":old["subject"],"body_text":old["body_text"],
                "body_html":old["body_html"],"ai_mode":old.get("ai_provider"),
                "ai_model":old.get("ai_model")}
@@ -854,6 +858,26 @@ def _create_replacement_draft(conn, rec: dict, contact: dict, kind: str) -> str:
         "attachments_json": "[]", "send_at_beijing": timing["send_at_beijing"],
         "in_reply_to": None, "references_json": "[]",
     }
+    final_slot = SV.finalize_outbox_schedule_slot(
+        conn,
+        country=cust_dict.get("country"),
+        tz=cust_dict.get("tz"),
+        send_at_beijing=timing.get("send_at_beijing"),
+        mailbox_account_id=sender["mailbox_account_id"] if sender else None,
+        owner_user_id=(sender["user_id"] if sender else None) or cust_dict.get("owner_user_id"),
+        is_reply=False,
+        is_manual=False,
+    )
+    if final_slot.get("collision_retry_needed"):
+        timing = {**timing, "send_at_beijing": None, "send_local": None}
+        new["send_at_beijing"] = None
+    elif final_slot.get("send_at_beijing") != timing.get("send_at_beijing"):
+        timing = {
+            **timing,
+            "send_at_beijing": final_slot.get("send_at_beijing"),
+            "send_local": final_slot.get("send_local") or timing.get("send_local"),
+        }
+        new["send_at_beijing"] = timing["send_at_beijing"]
     new["content_hash"] = EOS.compute_content_hash(new)
     email_id = IdGen(conn, "email_outbox", "EML").next()
     now = now_str()
@@ -867,6 +891,15 @@ def _create_replacement_draft(conn, rec: dict, contact: dict, kind: str) -> str:
         "local_send_policy": LOCAL_HOURS.POLICY,
         "local_timezone": timing["tz"],
         "planned_client_local": timing["send_local"],
+        **(
+            {
+                "schedule_collision_retry_needed": True,
+                "schedule_collision_error": final_slot.get("collision_error"),
+                "local_send_reason": "collision_check_retry_needed",
+            }
+            if final_slot.get("collision_retry_needed")
+            else {}
+        ),
         "dispatch_authorized": False,
         "copy_origin":"ai_provider" if LBC.PUBLIC_BRAND=="lanjing" else
                       "original_copy_for_non_lanjing",

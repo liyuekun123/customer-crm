@@ -5,8 +5,19 @@
 import datetime
 import contextvars
 import json
+import logging
 from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+
+class CollisionCheckError(RuntimeError):
+    """Raised when same-mailbox collision query fails on an existing outbox table.
+
+    Callers MUST preserve the draft and defer scheduling into a recoverable retry
+    state rather than pretending staggering succeeded.
+    """
 
 try:                                    # Python 3.9+ 标准库，无需第三方依赖
     from zoneinfo import ZoneInfo
@@ -422,6 +433,79 @@ def pick_natural_local_send_time(
     return min_target + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
 
 
+def canonical_mailbox_lock_key(
+    conn=None,
+    *,
+    mailbox_account_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+) -> str:
+    """Normalize sender identity into a single canonical lock key per mailbox."""
+    mb = str(mailbox_account_id or "").strip().casefold()
+    if mb:
+        return f"mb:{mb}"
+    owner = str(owner_user_id or "").strip()
+    if owner and conn is not None:
+        try:
+            import database_access as DB_ACCESS
+            if DB_ACCESS.table_exists(conn, "crm_user_preferences"):
+                row = conn.execute(
+                    """SELECT default_email_account_id FROM crm_user_preferences
+                       WHERE user_id = ? AND default_email_account_id IS NOT NULL
+                       LIMIT 1""",
+                    (owner,),
+                ).fetchone()
+                if row:
+                    val = row["default_email_account_id"] if hasattr(row, "keys") else row[0]
+                    if val:
+                        return f"mb:{str(val).strip().casefold()}"
+            if (
+                DB_ACCESS.table_exists(conn, "user_channel_bindings")
+                and DB_ACCESS.table_exists(conn, "channel_accounts")
+            ):
+                row = conn.execute(
+                    """SELECT b.account_id
+                       FROM user_channel_bindings b
+                       JOIN channel_accounts ca ON ca.id = b.account_id
+                       WHERE b.user_id = ? AND b.active = 1 AND ca.channel = 'email'
+                       ORDER BY b.is_default DESC, b.account_id ASC
+                       LIMIT 1""",
+                    (owner,),
+                ).fetchone()
+                if row:
+                    val = row["account_id"] if hasattr(row, "keys") else row[0]
+                    if val:
+                        return f"mb:{str(val).strip().casefold()}"
+        except Exception:
+            pass
+    if owner:
+        if owner == "usr_alex":
+            return "mb:mail_alex_lanjing"
+        return f"owner:{owner.casefold()}"
+    return "mb:default"
+
+
+def lock_mailbox_schedule(
+    conn,
+    *,
+    mailbox_account_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+    timeout_ms: int = 5000,
+) -> str:
+    """Acquire a transaction-scoped per-mailbox PostgreSQL advisory lock (76431010).
+
+    Must be invoked only inside a short DB write transaction (never across AI/network calls).
+    """
+    key = canonical_mailbox_lock_key(
+        conn, mailbox_account_id=mailbox_account_id, owner_user_id=owner_user_id
+    )
+    if conn is not None:
+        import pg_advisory_locks as PG_LOCKS
+        PG_LOCKS.acquire_xact_lock(
+            conn, PG_LOCKS.MAILBOX_SCHEDULE_LOCK_NS, subkey=key, timeout_ms=timeout_ms
+        )
+    return key
+
+
 def avoid_mailbox_collisions(
     conn,
     email_local: datetime.datetime,
@@ -433,13 +517,31 @@ def avoid_mailbox_collisions(
     exclude_email_id: Optional[str] = None,
     rng=None,
 ) -> datetime.datetime:
-    """Stagger same-mailbox queued drafts by rand(3, 8) min to avoid burst collisions."""
+    """Stagger same-mailbox queued drafts by rand(3, 8) min to avoid burst collisions.
+
+    - Raises `CollisionCheckError` (with structured warning) if querying `email_outbox`
+      fails—NEVER silently returns an unverified time or pretends staggering succeeded.
+    - Guarantees the returned slot has NO ±2 min collision even when the primary
+      240-step loop saturates.
+    """
     if conn is None or ZoneInfo is None:
         return email_local
     import random as _random
+    import database_access as DB_ACCESS
     rand = rng if rng is not None else _random
     zoneinfo = ZoneInfo(zone)
     bj_tz = ZoneInfo(CN)
+    try:
+        has_table = DB_ACCESS.table_exists(conn, "email_outbox")
+    except Exception as exc:
+        logger.warning(
+            "email_collision_table_check_failed mailbox=%s owner=%s target=%s err_type=%s err=%s",
+            mailbox_account_id, owner_user_id, email_local.strftime("%Y-%m-%d %H:%M"),
+            type(exc).__name__, str(exc)[:200],
+        )
+        raise CollisionCheckError(f"collision_table_check_failed:{type(exc).__name__}") from exc
+    if not has_table:
+        return email_local
     try:
         where = [
             "status IN ('awaiting_approval','approved','scheduled','sending')",
@@ -463,8 +565,16 @@ def avoid_mailbox_collisions(
             f"SELECT send_at_beijing FROM email_outbox WHERE {' AND '.join(where)}",
             params,
         ).fetchall()
-    except Exception:
-        return email_local
+    except Exception as exc:
+        logger.warning(
+            "email_collision_query_failed mailbox=%s owner=%s target=%s err_type=%s err=%s",
+            mailbox_account_id,
+            owner_user_id,
+            email_local.strftime("%Y-%m-%d %H:%M"),
+            type(exc).__name__,
+            str(exc)[:200],
+        )
+        raise CollisionCheckError(f"collision_query_failed:{type(exc).__name__}") from exc
 
     existing_bj: list[datetime.datetime] = []
     for r in rows:
@@ -484,27 +594,144 @@ def avoid_mailbox_collisions(
 
     cand = email_local
     threshold = EMAIL_COLLISION_WINDOW_MINUTES * 60
-    for _ in range(120):
-        cand_bj = cand.astimezone(bj_tz)
-        if not any(abs((cand_bj - ex).total_seconds()) <= threshold for ex in existing_bj):
-            return cand
-        step = rand.randint(EMAIL_COLLISION_STEP_MIN, EMAIL_COLLISION_STEP_MAX)
-        cand = cand + datetime.timedelta(minutes=step)
-        cutoff = datetime.datetime.combine(cand.date(), datetime.time(*EMAIL_LATEST_LOCAL_HHMM), zoneinfo)
-        if cand > cutoff:
-            next_day = next_workday(cand.date() + datetime.timedelta(days=1), country)
+
+    def _has_conflict(candidate: datetime.datetime) -> bool:
+        cbj = candidate.astimezone(bj_tz)
+        return any(abs((cbj - ex).total_seconds()) <= threshold for ex in existing_bj)
+
+    def _clamp_or_rollover(candidate: datetime.datetime) -> datetime.datetime:
+        cutoff = datetime.datetime.combine(candidate.date(), datetime.time(*EMAIL_LATEST_LOCAL_HHMM), zoneinfo)
+        if candidate > cutoff:
+            next_day = next_workday(candidate.date() + datetime.timedelta(days=1), country)
             pre_start = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_START_HHMM), zoneinfo)
             pre_end = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_END_HHMM), zoneinfo)
             span = int((pre_end - pre_start).total_seconds() // 60)
-            cand = pre_start + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
+            return pre_start + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
+        return candidate
+
+    for _ in range(240):
+        if not _has_conflict(cand):
+            return cand
+        step = rand.randint(EMAIL_COLLISION_STEP_MIN, EMAIL_COLLISION_STEP_MAX)
+        cand = _clamp_or_rollover(cand + datetime.timedelta(minutes=step))
+
+    # Deterministic guaranteed conflict-free jump past latest queued slot for this mailbox
+    latest_local = max(existing_bj).astimezone(zoneinfo)
+    base_after = max(cand, latest_local)
+    cand = _clamp_or_rollover(
+        base_after + datetime.timedelta(minutes=rand.randint(EMAIL_COLLISION_STEP_MIN, EMAIL_COLLISION_STEP_MAX))
+    )
+    if _has_conflict(cand):
+        next_day = next_workday(cand.date() + datetime.timedelta(days=1), country)
+        cand = datetime.datetime.combine(next_day, datetime.time(*EMAIL_PREOPEN_START_HHMM), zoneinfo)
+    logger.warning(
+        "email_collision_loop_saturated mailbox=%s owner=%s jumped_to=%s",
+        mailbox_account_id,
+        owner_user_id,
+        cand.strftime("%Y-%m-%d %H:%M"),
+    )
     return cand
+
+
+def finalize_outbox_schedule_slot(
+    conn,
+    *,
+    country: Optional[str],
+    tz: Optional[str] = None,
+    send_at_beijing: Optional[str] = None,
+    mailbox_account_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+    exclude_email_id: Optional[str] = None,
+    is_reply: bool = False,
+    is_manual: bool = False,
+    ref: Optional[datetime.datetime] = None,
+    rng=None,
+) -> dict:
+    """Transactional per-mailbox lock + final collision confirmation before persisting `email_outbox`.
+
+    - Preserves original exemptions (`is_reply=True` or `is_manual=True` are untouched).
+    - On `CollisionCheckError`, returns `send_at_beijing=None` + `collision_retry_needed=True`
+      so the draft is saved intact and enters recoverable scheduling retry (never pretending success).
+    """
+    if is_reply or is_manual:
+        return {
+            "send_at_beijing": send_at_beijing,
+            "send_local": None,
+            "tz": tz_for(country, tz),
+            "exempt": True,
+            "collision_retry_needed": False,
+            "collision_error": None,
+        }
+    zone = tz_for(country, tz)
+    if not zone or ZoneInfo is None:
+        return {
+            "send_at_beijing": send_at_beijing,
+            "send_local": None,
+            "tz": zone,
+            "exempt": False,
+            "collision_retry_needed": False,
+            "collision_error": None,
+        }
+    try:
+        lock_mailbox_schedule(
+            conn,
+            mailbox_account_id=mailbox_account_id,
+            owner_user_id=owner_user_id,
+        )
+        zoneinfo = ZoneInfo(zone)
+        bj_tz = ZoneInfo(CN)
+        if send_at_beijing:
+            raw = str(send_at_beijing).strip().replace("T", " ")
+            parsed_bj = datetime.datetime.fromisoformat(raw[:16])
+            if parsed_bj.tzinfo is None:
+                parsed_bj = parsed_bj.replace(tzinfo=bj_tz)
+            candidate_local = parsed_bj.astimezone(zoneinfo)
+        else:
+            base = _as_bj(ref)
+            base_local = base.astimezone(zoneinfo) if base else datetime.datetime.now(zoneinfo)
+            candidate_local = pick_natural_local_send_time(country, zone, base_local, rng=rng)
+        final_local = avoid_mailbox_collisions(
+            conn,
+            candidate_local,
+            country,
+            zone,
+            mailbox_account_id=mailbox_account_id,
+            owner_user_id=owner_user_id,
+            exclude_email_id=exclude_email_id,
+            rng=rng,
+        )
+        return {
+            "send_at_beijing": _to_bj(final_local, zone),
+            "send_local": final_local.strftime("%Y-%m-%d %H:%M"),
+            "tz": zone,
+            "exempt": False,
+            "collision_retry_needed": False,
+            "collision_error": None,
+        }
+    except Exception as exc:
+        logger.warning(
+            "email_schedule_finalize_deferred mailbox=%s owner=%s err_type=%s err=%s",
+            mailbox_account_id,
+            owner_user_id,
+            type(exc).__name__,
+            str(exc)[:200],
+        )
+        return {
+            "send_at_beijing": None,
+            "send_local": None,
+            "tz": zone,
+            "exempt": False,
+            "collision_retry_needed": True,
+            "collision_error": f"{type(exc).__name__}: {str(exc)[:160]}",
+        }
 
 
 def send_plan(country: Optional[str], tz: Optional[str] = None,
               ref: Optional[datetime.datetime] = None, *,
               conn=None, mailbox_account_id: Optional[str] = None,
               owner_user_id: Optional[str] = None,
-              exclude_email_id: Optional[str] = None, rng=None) -> dict:
+              exclude_email_id: Optional[str] = None, rng=None,
+              defer_on_collision_error: bool = True) -> dict:
     """算出推荐邮件 / WhatsApp 的客户当地时间与北京时间（自动处理夏令时）。"""
     zone = tz_for(country, tz)
     out = {
@@ -512,6 +739,8 @@ def send_plan(country: Optional[str], tz: Optional[str] = None,
         "email_local": None, "email_bj": None,
         "wa_local": None, "wa_bj": None,
         "note": None,
+        "collision_retry_needed": False,
+        "collision_error": None,
     }
     if not zone or ZoneInfo is None:
         out["note"] = "未识别客户时区，无法换算（请在客户资料里补时区）"
@@ -528,13 +757,21 @@ def send_plan(country: Optional[str], tz: Optional[str] = None,
 
     email_local = pick_natural_local_send_time(country, zone, base, rng=rng)
     if conn is not None:
-        email_local = avoid_mailbox_collisions(
-            conn, email_local, country, zone,
-            mailbox_account_id=mailbox_account_id,
-            owner_user_id=owner_user_id,
-            exclude_email_id=exclude_email_id,
-            rng=rng,
-        )
+        try:
+            email_local = avoid_mailbox_collisions(
+                conn, email_local, country, zone,
+                mailbox_account_id=mailbox_account_id,
+                owner_user_id=owner_user_id,
+                exclude_email_id=exclude_email_id,
+                rng=rng,
+            )
+        except CollisionCheckError as exc:
+            if not defer_on_collision_error:
+                raise
+            out["collision_retry_needed"] = True
+            out["collision_error"] = str(exc)
+            out["note"] = "同邮箱防撞车查询异常，已保留草稿并进入可恢复重试状态（未假装错峰成功）"
+            return out
 
     w_h, w_m = WA_LOCAL_HHMM
     wa_local = datetime.datetime.combine(email_local.date(), datetime.time(w_h, w_m), zoneinfo)

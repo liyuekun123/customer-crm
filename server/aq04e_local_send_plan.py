@@ -26,7 +26,7 @@ def _ceil_minutes(value:dt.datetime,round_minutes:int)->dt.datetime:
     return rounded+dt.timedelta(minutes=extra)
 
 
-def proposed(country,tz=None,ref=None,*,conn=None,mailbox_account_id=None,owner_user_id=None,exclude_email_id=None,rng=None):
+def proposed(country,tz=None,ref=None,*,conn=None,mailbox_account_id=None,owner_user_id=None,exclude_email_id=None,rng=None,defer_on_collision_error=False):
     zone=SV.tz_for(country,tz)
     if not zone:raise ValueError("国家或时区无法核实，暂停安排首次开发信")
     local_tz=ZoneInfo(zone)
@@ -35,18 +35,31 @@ def proposed(country,tz=None,ref=None,*,conn=None,mailbox_account_id=None,owner_
     local_now=now.astimezone(local_tz)
     target=SV.pick_natural_local_send_time(country,zone,local_now,rng=rng)
     if conn is not None:
-        target=SV.avoid_mailbox_collisions(
-            conn,target,country,zone,
-            mailbox_account_id=mailbox_account_id,
-            owner_user_id=owner_user_id,
-            exclude_email_id=exclude_email_id,
-            rng=rng,
-        )
+        try:
+            target=SV.avoid_mailbox_collisions(
+                conn,target,country,zone,
+                mailbox_account_id=mailbox_account_id,
+                owner_user_id=owner_user_id,
+                exclude_email_id=exclude_email_id,
+                rng=rng,
+            )
+        except SV.CollisionCheckError as exc:
+            if not defer_on_collision_error:
+                raise
+            return {
+                "tz": zone, "country": country,
+                "send_local": None, "send_at_beijing": None, "local_date": None,
+                "reason": "collision_check_retry_needed",
+                "collision_retry_needed": True,
+                "collision_error": str(exc),
+                "policy": POLICY,
+            }
     return {"tz":zone,"country":country,
             "send_local":target.strftime("%Y-%m-%d %H:%M"),
             "send_at_beijing":target.astimezone(ZONE_BJ).strftime("%Y-%m-%d %H:%M"),
             "local_date":target.date().isoformat(),
             "reason":"客户当地工作日09:00–16:00；提前排程随机09:30–10:00，窗口内当前+6~15分钟自然分钟，同邮箱错开3~8分钟",
+            "collision_retry_needed": False,
             "policy":POLICY}
 
 
