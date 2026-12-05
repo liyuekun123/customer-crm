@@ -43,6 +43,83 @@ LOCALES={
  "cs":("výrobce masterbatch","výrobce plastových kompaundů","výrobce zemědělských fólií","výrobce plastových trubek PE PVC","výrobce kabelových směsí","výrobce gumárenských směsí protektorování","výrobce nehořlavých plastových směsí","výrobce průmyslových nátěrů","distributor polymerních aditiv"),
  "ro":("producător masterbatch","producător compounduri plastice","producător folii agricole sere","producător țevi PE PVC","producător compounduri cabluri","producător amestecuri cauciuc reșapare","producător compounduri ignifuge","producător vopsele industriale","distribuitor aditivi polimeri"),
 }
+# Wave-1 and Wave-2 sub-niche industrial buyer queries (activated automatically
+# once a market already has >= 4 recent executed queries, multiplying fresh
+# retrieval coverage 3x without altering primary Wave-0 rotation contracts).
+ENGLISH_WAVES=(
+ {
+  "masterbatch":"color white black filler masterbatch manufacturer",
+  "compounder":"polypropylene polyethylene PVC compound manufacturer",
+  "agricultural_film":"geomembrane mulch greenhouse plastic film manufacturer",
+  "pipe":"HDPE PPR corrugated plastic pipe extrusion manufacturer",
+  "cable":"XLPE PVC wire cable sheathing compound manufacturer",
+  "rubber":"technical rubber hose seal EPDM compound manufacturer",
+  "flame_retardant":"halogen free flame retardant HFFR polymer compound manufacturer",
+  "coating":"powder coating marine protective paint manufacturer",
+  "distributor":"plastic resin masterbatch chemical additives distributor",
+ },
+ {
+  "masterbatch":"UV stabilizer additive CaCO3 masterbatch producer",
+  "compounder":"recycled polyolefin PP HDPE recompound extrusion manufacturer",
+  "agricultural_film":"BOPP blown stretch packaging plastic film manufacturer",
+  "pipe":"PVC window profile WPC decking extrusion manufacturer",
+  "cable":"automotive wire harness power cable insulation manufacturer",
+  "rubber":"conveyor belt molded rubber elastomer manufacturer",
+  "flame_retardant":"UL94 V0 polyamide PBT ABS engineering compound manufacturer",
+  "coating":"hot melt adhesive polyurethane sealant ink manufacturer",
+  "distributor":"specialty chemicals polymer stabilizer supplier distributor",
+ },
+)
+LOCAL_WAVES={
+ "de":(
+  ("Farbmasterbatch Weißmasterbatch Additivmasterbatch Hersteller","Polypropylen Polyethylen PVC Compound Hersteller","Geomembran Mulchfolie Agrarfolie Hersteller","HDPE PPR Kunststoffrohr Extrusion Hersteller","XLPE PVC Kabelmantel Compound Hersteller","technische Gummi Formteile EPDM Mischungen Hersteller","halogenfreie flammgeschützte HFFR Compounds Hersteller","Pulverlack Korrosionsschutz Industrielack Hersteller","Kunststoffrohstoffe Masterbatch Additive Großhandel"),
+  ("UV Stabilisator Additiv Masterbatch Produzent","Rezyklat PP HDPE Kunststoff Recompound Hersteller","BOPP Blasfolie Stretchfolie Verpackungsfolie Hersteller","PVC Fensterprofil WPC Extrusion Hersteller","Automobil Kabelbaum Leitungen Isolierung Hersteller","Förderband Gummiprofile Elastomer Hersteller","UL94 V0 Polyamid PBT ABS Compound Hersteller","Schmelzklebstoff Polyurethan Dichtstoff Hersteller","Spezialchemikalien Polymerstabilisatoren Distributor"),
+ ),
+ "it":(
+  ("produttore masterbatch colore bianco nero additivi","produttore compound polipropilene polietilene PVC","produttore geomembrane film pacciamatura agricoltura","produttore tubi HDPE PPR estrusione plastica","produttore mescole XLPE PVC guaine cavi","produttore articoli tecnici gomma EPDM mescole","produttore compound ignifughi HFFR senza alogeni","produttore vernici in polvere protettive industriali","distributore resine plastiche masterbatch additivi"),
+  ("produttore masterbatch stabilizzanti UV CaCO3","produttore granuli riciclati PP HDPE ricompound","produttore film BOPP stretch imballaggio plastico","produttore profili finestre PVC WPC estrusione","produttore cavi elettrici cablaggi isolamento","produttore nastri trasportatori gomma elastomeri","produttore tecnopolimeri PA6 PBT ABS autoestinguenti","produttore adesivi hot melt sigillanti poliuretano","distributore specialità chimiche stabilizzanti polimeri"),
+ ),
+ "fr":(
+  ("fabricant masterbatch couleur blanc noir additifs","fabricant compound polypropylène polyéthylène PVC","fabricant géomembrane film paillage agricole","fabricant tubes PEHD PPR extrusion plastique","fabricant compound XLPE PVC gaine câble","fabricant pièces techniques caoutchouc EPDM","fabricant compounds ignifuges HFFR sans halogène","fabricant peinture poudre revêtement anticorrosion","distributeur résines plastiques masterbatch additifs"),
+  ("fabricant masterbatch stabilisant UV CaCO3","fabricant granulés recyclés PP PEHD compoundage","fabricant film BOPP film étirable emballage plastique","fabricant profilés fenêtres PVC WPC extrusion","fabricant câbles automobiles isolation électrique","fabricant bandes transporteuses élastomères caoutchouc","fabricant polyamide PBT ABS ignifugé UL94","fabricant adhésifs thermofusibles mastics polyuréthane","distributeur chimie de spécialité stabilisants polymères"),
+ ),
+ "es":(
+  ("fabricante masterbatch color blanco negro aditivos","fabricante compuestos polipropileno polietileno PVC","fabricante geomembrana film acolchado agrícola","fabricante tuberías HDPE PPR extrusión plástica","fabricante compuestos XLPE PVC cubierta cables","fabricante piezas técnicas caucho EPDM mezclas","fabricante compuestos ignífugos HFFR libres halógenos","fabricante pintura en polvo recubrimientos industriales","distribuidor resinas plásticas masterbatch aditivos"),
+  ("fabricante masterbatch estabilizante UV CaCO3","fabricante granza reciclada PP HDPE recompuesto","fabricante film BOPP film estirable embalaje plástico","fabricante perfiles ventanas PVC WPC extrusión","fabricante cables eléctricos aislamiento automotriz","fabricante bandas transportadoras elastómeros caucho","fabricante poliamida PBT ABS ignífugo UL94","fabricante adhesivos hot melt selladores poliuretano","distribuidor especialidades químicas estabilizantes polímeros"),
+ ),
+ "nl":(
+  ("kleur wit zwart additief masterbatch producent","polypropyleen polyethyleen PVC compound producent","geomembraan landbouwfolie kuilfolie producent","HDPE PPR kunststof buizen extrusie producent","XLPE PVC kabelmantel compound producent","technisch rubber EPDM rubbermengsels producent","halogeenvrije vlamvertragende HFFR compounds producent","poedercoating industriële beschermende coatings producent","distributeur kunststofgrondstoffen masterbatch additieven"),
+  ("UV stabilisator additief masterbatch leverancier","gerecycled PP HDPE kunststof recompound producent","BOPP rekfolie verpakkingsfolie kunststof producent","PVC raamprofielen WPC extrusie producent","stroomkabel kabelisolatie producent","transportbanden rubberprofielen elastomeer producent","UL94 V0 polyamide PBT ABS compounds producent","smeltlijm polyurethaan kit lijm producent","distributeur speciaalchemie polymeerstabilisatoren"),
+ ),
+ "pl":(
+  ("producent koncentratów barwiących masterbatch biały czarny","producent granulatów PP PE PVC compound","producent geomembran folii rolniczych ściółkujących","producent rur HDPE PPR kanalizacyjnych tworzywowych","producent granulatów kablowych XLPE PVC","producent wyrobów gumowych mieszanek EPDM","producent tworzyw bezhalogenowych trudnopalnych HFFR","producent farb proszkowych powłok antykorozyjnych","dystrybutor tworzyw sztucznych masterbatch dodatków"),
+  ("producent koncentratów UV dodatków CaCO3 masterbatch","producent regranulatów PP HDPE recykling tworzyw","producent folii BOPP stretch opakowaniowych","producent profili okiennych PVC desek WPC","producent przewodów kabli izolacji elektrycznej","producent taśm przenośnikowych elastomerów gumowych","producent poliamidu PBT ABS uniepalnionego UL94","producent klejów termotopliwych uszczelniaczy poliuretanowych","dystrybutor chemii specjalistycznej stabilizatorów polimerów"),
+ ),
+ "pt":(
+  ("fabricante masterbatch cor branco preto aditivos","fabricante compostos polipropileno polietileno PVC","fabricante geomembrana filme agrícola mulching","fabricante tubos PEAD PPR extrusão plásticos","fabricante compostos XLPE PVC cabos elétricos","fabricante artefatos borracha EPDM compostos","fabricante compostos retardantes chama HFFR","fabricante tintas em pó revestimentos industriais","distribuidor resinas plásticas masterbatch aditivos"),
+  ("fabricante masterbatch estabilizante UV CaCO3","fabricante resina reciclada PP PEAD composto","fabricante filme BOPP filme stretch embalagem","fabricante perfis PVC janelas WPC extrusão","fabricante cabos elétricos isolamento automotivo","fabricante correias transportadoras elastômeros","fabricante poliamida PBT ABS antichama UL94","fabricante adesivos hot melt selantes poliuretano","distribuidor especialidades químicas estabilizantes polímeros"),
+ ),
+ "cs":(
+  ("výrobce barevných koncentrátů masterbatch aditiva","výrobce plastových granulátů PP PE PVC","výrobce geomembrán zemědělských fólií","výrobce plastových trubek HDPE PPR extruze","výrobce kabelových směsí XLPE PVC","výrobce technické pryže EPDM směsí","výrobce bezhalogenových nehořlavých směsí HFFR","výrobce práškových barev průmyslových laků","distributor plastových granulátů masterbatch aditiv"),
+  ("výrobce UV stabilizátorů masterbatch CaCO3","výrobce recyklovaných granulátů PP HDPE regranulát","výrobce BOPP stretch obalových fólií","výrobce PVC okenních profilů WPC extruze","výrobce elektrických kabelů izolace","výrobce dopravních pásů pryžových elastomerů","výrobce polyamidu PBT ABS nehořlavých plastů","výrobce tavných lepidel polyuretanových tmelů","distributor speciálních chemikálií stabilizátorů polymerů"),
+ ),
+ "ro":(
+  ("producător masterbatch color alb negru aditivi","producător granule compuși polipropilenă polietilenă PVC","producător geomembrane folie mulcire agricolă","producător țevi HDPE PPR extrudare plastic","producător compounduri cabluri XLPE PVC","producător articole tehnice cauciuc EPDM","producător compounduri ignifuge HFFR fără halogeni","producător vopsele pulbere acoperiri industriale","distribuitor materii prime plastice masterbatch aditivi"),
+  ("producător masterbatch stabilizator UV CaCO3","producător granule reciclate PP HDPE regranulat","producător folie BOPP folie stretch ambalaje","producător profile ferestre PVC WPC extrudare","producător cabluri electrice izolații auto","producător benzi transportoare elastomeri cauciuc","producător poliamidă PBT ABS ignifugat UL94","producător adezivi hot melt etanșanți poliuretanici","distribuitor produse chimice speciale stabilizatori polimeri"),
+ ),
+ "ko":(
+  ("컬러 화이트 블랙 기능성 마스터배치 제조","폴리프로필렌 폴리에틸렌 PVC 컴파운드 제조","농업용 멀칭필름 지오멤브레인 필름 제조","HDPE PPR 플라스틱 파이프 압출 제조","XLPE PVC 전선 피복 컴파운드 제조","산업용 고무 호스 EPDM 컴파운드 제조","무할로겐 난연 HFFR 플라스틱 컴파운드 제조","분체도료 방청 산업용 코팅제 제조","플라스틱 수지 마스터배치 첨가제 유통"),
+  ("UV 안정제 탄산칼슘 기능성 마스터배치 제조","재활용 PP HDPE 재생 컴파운드 펠렛 제조","BOPP 포장필름 스트레치필름 제조업체","PVC 창호 프로파일 WPC 합성목재 압출 제조","자동차 와이어하네스 전력케이블 절연 제조","컨베이어벨트 고무 성형 엘라스토머 제조","UL94 V0 폴리아미드 PBT ABS 엔지니어링 플라스틱 제조","핫멜트 접착제 폴리우레탄 실란트 제조","특수화학 고분자 안정제 첨가제 수입 유통"),
+ ),
+ "ms":(
+  ("pengilang masterbatch warna putih hitam bahan tambah","pengilang kompaun polipropilena polietilena PVC","pengilang filem pertanian geomembran plastik","pengilang paip HDPE PPR penyemperitan plastik","pengilang kompaun kabel XLPE PVC penebat","pengilang produk getah industri EPDM kompaun","pengilang kompaun kalis api HFFR tanpa halogen","pengilang cat serbuk salutan pelindung industri","pengedar resin plastik masterbatch bahan tambah"),
+  ("pengilang masterbatch penstabil UV CaCO3","pengilang resin kitar semula PP HDPE kompaun","pengilang filem pembungkusan BOPP stretch plastik","pengilang profil tingkap PVC WPC penyemperitan","pengilang kabel kuasa pendawaian automotif","pengilang tali sawat getah elastomer acuan","pengilang poliamida PBT ABS kompaun kejuruteraan","pengilang pelekat hot melt poliuretana sealant","pengedar bahan kimia khas penstabil polimer"),
+ ),
+ "vi":(
+  ("nhà sản xuất hạt nhựa màu trắng đen phụ gia masterbatch","nhà sản xuất hạt nhựa compound PP PE PVC","nhà sản xuất màng phủ nông nghiệp màng chống thấm HDPE","nhà sản xuất ống nhựa HDPE PPR ép đùn","nhà sản xuất hạt nhựa bọc cáp điện XLPE PVC","nhà sản xuất cao su kỹ thuật EPDM gioăng ống","nhà sản xuất nhựa compound chống cháy không halogen HFFR","nhà sản xuất sơn tĩnh điện sơn công nghiệp","nhà phân phối hạt nhựa nguyên sinh masterbatch phụ gia"),
+  ("nhà sản xuất hạt phụ gia chống tia UV CaCO3 masterbatch","nhà sản xuất hạt nhựa tái sinh PP HDPE compound","nhà sản xuất màng BOPP màng căng PE bao bì nhựa","nhà sản xuất thanh profile cửa nhựa PVC gỗ nhựa WPC","nhà sản xuất dây cáp điện ô tô cách điện","nhà sản xuất băng tải cao su kỹ thuật elastomer","nhà sản xuất nhựa kỹ thuật PA PBT ABS chống cháy UL94","nhà sản xuất keo nóng chảy hot melt keo polyurethane","nhà phân phối hóa chất đặc dụng chất ổn định polymer"),
+ ),
+}
 MARKETS={
  "Italy":("it","Italia"),"Netherlands":("nl","Nederland"),"France":("fr","France"),"Germany":("de","Deutschland"),"Belgium":("nl","België"),
  "Spain":("es","España"),"Argentina":("es","Argentina"),"Mexico":("es","México"),"Chile":("es","Chile"),"Brazil":("pt","Brasil"),"Portugal":("pt","Portugal"),
@@ -65,24 +142,45 @@ def plan(conn,country,seed_codes,*,limit=PDS.MAX_QUERIES_PER_RUN,as_of=None):
     lang,label=MARKETS.get(country,("en",country))
     history=NOVELTY.recent_executed(conn,country=country,product_codes=list(seed_codes),as_of=as_of)["queries"]
     # Rotate by exact actual-query history; neither seed nor category is a search partition.
+    # Wave-0 preserves primary 9-scene queries (native + English). Once a market has
+    # explored >= 4 recent queries (or when an English-only market has >= 3), unlock
+    # Wave-1 and Wave-2 sub-niche industrial buyer queries so focus markets do not stall.
     queries=[]
+    wave0_threshold=3 if lang=="en" else 4
+    include_extra_waves=len(history)>=wave0_threshold
     for index,(scene,english,_) in enumerate(SCENES):
         supported=compatible(products,scene)
         if not supported: continue
         anchor=supported[0]
-        variants=[(lang,LOCALES[lang][index]+" "+label),("en",english+" "+country)] if lang!="en" else [("en",english+" "+country)]
-        for language,text in variants:
-            queries.append({"query":text,"query_type":"application" if scene!="distributor" else "buyer_type",
+        compat_cats=sorted({p["category"] for p in supported})
+        qtype="application" if scene!="distributor" else "buyer_type"
+        variants=[(0,lang,LOCALES[lang][index]+" "+label),(0,"en",english+" "+country)] if lang!="en" else [(0,"en",english+" "+country)]
+        if include_extra_waves:
+            local_extra=LOCAL_WAVES.get(lang)
+            for w_idx,en_map in enumerate(ENGLISH_WAVES,start=1):
+                if local_extra and w_idx-1<len(local_extra):
+                    variants.append((w_idx,lang,local_extra[w_idx-1][index]+" "+label))
+                if scene in en_map:
+                    variants.append((w_idx,"en",en_map[scene]+" "+country))
+        for wave,language,text in variants:
+            queries.append({"query":text,"query_type":qtype,
                 "country":country,"product_code":anchor["product_code"],"category":anchor["category"],
                 "buyer_icp":scene,"language":language,"intent_version":VERSION,
-                "compatible_categories":sorted({p["category"] for p in supported}),
-                "retrieval_only":True})
-    # Novel queries first, local language before English, distinct scenes before second-language probes.
+                "compatible_categories":compat_cats,
+                "retrieval_only":True,"_wave":wave})
+    # Novel queries first, local language before English, earlier waves before later waves,
+    # distinct scenes before second-language probes.
     queries.sort(key=lambda q:(NOVELTY._normalized(q["query"]) in history,
         history.get(NOVELTY._normalized(q["query"]),""),
+        q["_wave"],
         q["language"]=="en" and lang!="en",
         next(i for i,s in enumerate(SCENES) if s[0]==q["buyer_icp"])))
-    return queries[:max(1,min(int(limit),PDS.MAX_QUERIES_PER_RUN))]
+    out=[]
+    for q in queries[:max(1,min(int(limit),PDS.MAX_QUERIES_PER_RUN))]:
+        item=dict(q)
+        item.pop("_wave",None)
+        out.append(item)
+    return out
 
 def lineage(query):
     if query.get("intent_version")!=VERSION:return {}
@@ -95,7 +193,7 @@ def lineage(query):
 # Retrieval-only vocabulary. An industrial noun and a company role are needed
 # to spend a bounded research slot; these do not authorize candidate promotion.
 LOCAL_ROLE=("pengilang","pengedar","produttore","producent","fabricant","hersteller","fabricante","üreticisi","nhà sản xuất","ผู้ผลิต","โรงงาน","produsen","제조업체","メーカー","製造廠","مصنع","výrobce","producător","distributeur","distribuidor","distribütörü","nhà phân phối","ผู้จัดจำหน่าย","유통","商社","經銷商","موزع","dystrybutor","distributor")
-LOCAL_INDUSTRY=("kompaun","getah","filem","paip","salutan","masterbatch","compound","kunststoff","kunststof","plastique","plástico","plastica","tworzyw","plastik","nhựa","พลาสติก","플라스틱","マスターバッチ","プラスチック","塑膠","色母粒","البلاستيك","ماسترباتش","plastových","plastice","caoutchouc","caucho","borracha","kauçuk","cao su","rubber","gomma","ยาง","고무","ゴム","橡膠","المطاط","film","folie","folii","フィルム","薄膜","膜","màng","ฟิล์ม","tubi","tubes","tubos","tuberías","rur","boru","ống","ท่อ","파이프","パイプ","塑膠管","أنابيب","cable","cavi","kabel","câble","cablu","สายไฟ","케이블","電線","電纜","الكابلات","coating","vernici","vernis","peinture","pintura","tintas","lakke","farb","boya","sơn","도료","塗料","دهانات","nátěr","vopsele","additivi","additifs","aditivos","additive","katkı","phụ gia","添加剤","添加劑","إضافات")
+LOCAL_INDUSTRY=("kompaun","getah","filem","paip","salutan","masterbatch","compound","kunststoff","kunststof","plastique","plástico","plastica","tworzyw","plastik","nhựa","พลาสติก","플라스틱","マスターバッチ","プラスチック","塑膠","色母粒","البلاستيك","ماسترباتش","plastových","plastice","caoutchouc","caucho","borracha","kauçuk","cao su","rubber","gomma","ยาง","고무","ゴム","橡膠","المطاط","film","folie","folii","フィルム","薄膜","膜","màng","ฟิล์ม","tubi","tubes","tubos","tuberías","rur","boru","ống","ท่อ","파이프","パイプ","塑膠管","أنابيب","cable","cavi","kabel","câble","cablu","สายไฟ","케이블","電線","電纜","الكابلات","coating","vernici","vernis","peinture","pintura","tintas","lakke","farb","boya","sơn","도료","塗料","دهانات","nátěr","vopsele","additivi","additifs","aditivos","additive","katkı","phụ gia","添加剤","添加劑","إضافات","geomembran","bopp","stretch","hdpe","ppr","xlpe","hffr","epdm","wpc","polyamid","poliamid","poliamida","polyolefin","polyprop","poliprop","polyethyl","polietil","granulat","regranulat","recompound","koncentrat","extrusion","extrus","extruze","extrudare","압출","컴파운드","재활용","필름","접착제","도료","전선","tái sinh","ép đùn","chống cháy","kalis api","penyemperitan")
 
 # Evidence from a fetched page, not the search query. Use explicit manufacture
 # phrases and a product-output noun in the same clause; keep as application

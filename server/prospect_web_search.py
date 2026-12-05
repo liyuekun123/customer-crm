@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
@@ -16,7 +17,27 @@ import httpx
 SEARCH_URL = "https://www.bing.com/search"
 DUCK_SEARCH_URL = "https://html.duckduckgo.com/html/"
 DEFAULT_LIMIT = 8
-PROVIDER_TIMEOUT_SECONDS = 4.0
+PROVIDER_TIMEOUT_SECONDS = 10.0
+TRANSIENT_RETRY_DELAY_SECONDS = 0.5
+
+
+def _get_with_transient_retry(url: str, *, headers: dict[str, str]):
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, follow_redirects=True, headers=headers) as client:
+                response = client.get(url)
+                response.raise_for_status()
+                return response
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise WebSearchError("unreachable")
 
 
 class WebSearchError(RuntimeError):
@@ -235,9 +256,7 @@ def search(query: str, limit: int = DEFAULT_LIMIT, *, relevance=None) -> list[di
     duck_error: Exception | None = None
     try:
         duck_url = DUCK_SEARCH_URL + "?" + urllib.parse.urlencode({"q": q})
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, follow_redirects=True, headers=headers) as client:
-            response = client.get(duck_url)
-            response.raise_for_status()
+        response = _get_with_transient_retry(duck_url, headers=headers)
         rows = select(_parse_duck_html(response.text, q, cap))
         if rows:
             return rows
@@ -247,9 +266,7 @@ def search(query: str, limit: int = DEFAULT_LIMIT, *, relevance=None) -> list[di
     html_error: Exception | None = None
     try:
         html_url = SEARCH_URL + "?" + urllib.parse.urlencode({"q": q, "count": cap})
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, follow_redirects=True, headers=headers) as client:
-            response = client.get(html_url)
-            response.raise_for_status()
+        response = _get_with_transient_retry(html_url, headers=headers)
         rows = select(_parse_html(response.text, q, cap))
         if rows:
             return rows
@@ -258,9 +275,7 @@ def search(query: str, limit: int = DEFAULT_LIMIT, *, relevance=None) -> list[di
 
     try:
         rss_url = SEARCH_URL + "?" + urllib.parse.urlencode({"q": q, "format": "rss"})
-        with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS, follow_redirects=True, headers=headers) as client:
-            response = client.get(rss_url)
-            response.raise_for_status()
+        response = _get_with_transient_retry(rss_url, headers=headers)
         return select(_parse_rss(response.text, q, cap)) or unrelated[:cap]
     except (httpx.HTTPError, WebSearchError) as exc:
         if unrelated:return unrelated[:cap]

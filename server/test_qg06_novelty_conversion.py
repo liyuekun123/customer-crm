@@ -75,9 +75,17 @@ class QG06Tests(unittest.TestCase):
             "qg06_novelty":{"enabled":True}}
         first=RUN.create_run(self.conn,product_codes=["AO-168"],country="Italy",
             strategy_context=strategy,created_by="daily_acquisition",candidate_limit=2)
-        sample_queries=[x["query"] for x in first["queries"]]
-        self.insert_run(1,sample_queries,processed=len(sample_queries),
-            started=(dt.datetime.now(ZoneInfo("Asia/Shanghai"))-dt.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"))
+        recent=(dt.datetime.now(ZoneInfo("Asia/Shanghai"))-dt.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        # Exhaust Wave-0 and any unlocked extra sub-niche waves so novelty cooldown engages.
+        seen_all=[]
+        for wave_idx in range(1, 5):
+            cur=RUN.create_run(self.conn,product_codes=["AO-168"],country="Italy",
+                strategy_context=strategy,created_by="daily_acquisition",candidate_limit=2)
+            batch=[x["query"] for x in cur["queries"] if x["query"] not in seen_all]
+            if not batch:
+                break
+            seen_all.extend(batch)
+            self.insert_run(wave_idx,batch,processed=len(batch),started=recent)
         second=RUN.create_run(self.conn,product_codes=["AO-168"],country="Italy",
             strategy_context=strategy,created_by="daily_acquisition",candidate_limit=2)
         self.assertTrue(second["strategy_context"]["qg06_novelty"]["all_recently_searched"])

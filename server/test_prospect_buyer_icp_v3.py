@@ -106,3 +106,36 @@ class BuyerICPTests(unittest.TestCase):
             researcher=lambda *_:{"pages":[{"url":"https://mockchem.example/","page_type":"homepage","text":"MockChem Additives Ltd. About Us. We manufacture antioxidants for masterbatch manufacturers in India."}],"company_type":"manufacturer","combined_text":"MockChem Additives Ltd. We manufacture antioxidants for masterbatch manufacturers in India."})
         self.assertEqual(result["new_candidates"],0)
         self.assertGreater(result["funnel_stats"]["supplier_peer"],0)
+
+    def test_extra_waves_unlock_subniche_local_and_english_queries_after_wave0_history(self):
+        now=dt.datetime.now(ZoneInfo("Asia/Shanghai")).replace(microsecond=0)
+        wave0=I.plan(self.c,"Germany",["AO-1010"],as_of=now)
+        self.assertEqual(len(wave0),18)
+        run=RUN.create_run(self.c,product_codes=["AO-1010"],country="Germany",created_by="daily_acquisition")
+        stamp=(now-dt.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        # Mark all 18 wave-0 queries as executed in last 48h
+        self.c.execute(
+            "update discovery_runs set status='completed',started_at=?,completed_at=?,progress_json=? where id=?",
+            (stamp,stamp,json.dumps({"v3_query_outcomes":[{"query":q["query"],"status":"success"} for q in wave0]}),run["id"]),
+        )
+        self.c.commit()
+        expanded=I.plan(self.c,"Germany",["AO-1010"],as_of=now)
+        wave0_set={q["query"] for q in wave0}
+        self.assertEqual(len(expanded),PDS.MAX_QUERIES_PER_RUN)
+        # Every returned query must be a brand-new Wave-1/Wave-2 sub-niche query, not repeating Wave-0
+        self.assertTrue(all(q["query"] not in wave0_set for q in expanded))
+        self.assertEqual(expanded[0]["language"],"de")
+        self.assertIn("en",{q["language"] for q in expanded})
+
+        # English-only market (Singapore) also unlocks Wave-1/Wave-2 after >= 3 executed queries
+        sg0=I.plan(self.c,"Singapore",["AO-1010"],as_of=now)
+        self.assertEqual(len(sg0),9)
+        sg_run=RUN.create_run(self.c,product_codes=["AO-1010"],country="Singapore",created_by="daily_acquisition")
+        self.c.execute(
+            "update discovery_runs set status='completed',started_at=?,completed_at=?,progress_json=? where id=?",
+            (stamp,stamp,json.dumps({"v3_query_outcomes":[{"query":q["query"],"status":"success"} for q in sg0[:4]]}),sg_run["id"]),
+        )
+        self.c.commit()
+        sg_next=I.plan(self.c,"Singapore",["AO-1010"],as_of=now)
+        self.assertGreater(len(sg_next),len(sg0))
+        self.assertTrue(any(q["query"] not in {x["query"] for x in sg0} for q in sg_next))
