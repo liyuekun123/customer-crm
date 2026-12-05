@@ -928,9 +928,11 @@ def _step_resolve_stale_drafts(limit: int) -> dict:
     if os.environ.get("CRM_MULTI_USER_AUTH")=="1":
         conn=get_conn()
         try:
+            import aq04g_send_time_refresh as AQ04G
             import cadence_revoked_alert_service as REVOKED_ALERT
             alerts=REVOKED_ALERT.reconcile(conn)
             conn.commit()
+            collision_retry=AQ04G.recover_collision_retry_drafts(conn, limit=max(10, limit * 2))
         except Exception:
             conn.rollback()
             raise
@@ -939,6 +941,7 @@ def _step_resolve_stale_drafts(limit: int) -> dict:
         return {"ok":True,"commercial_mutations_blocked":True,
                 "reason":"per_employee_reconciler_not_activated",
                 "revoked_followup_alerts":alerts,
+                "collision_retry_recovery":collision_retry,
                 "sent":False,"approved":False}
 
     conn = get_conn()
@@ -1022,6 +1025,8 @@ def _step_resolve_stale_drafts(limit: int) -> dict:
         else:
             revoked_followup_alerts={"ok":True,"skipped":"not_lanjing"}
         conn.commit()
+        import aq04g_send_time_refresh as AQ04G
+        collision_retry = AQ04G.recover_collision_retry_drafts(conn, limit=max(10, limit * 2))
     except Exception:
         conn.rollback()
         raise
@@ -1065,6 +1070,7 @@ def _step_resolve_stale_drafts(limit: int) -> dict:
         "dispatch_stuck": dispatch_stuck,
         "cadence": cadence,
         "revoked_followup_alerts": revoked_followup_alerts,
+        "collision_retry_recovery": collision_retry,
         "p1_auto_verification": p1,
     }
 

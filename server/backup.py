@@ -14,8 +14,13 @@ SQLite 在写入过程中，数据文件可能处于「日志已写、主文件�
 是官方推荐的备份方式。这也让定时任务不需要先把 Web 服务拉起来。
 """
 import datetime
+import hashlib
+import json
 import os
+from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 from contextlib import closing
 import sys
@@ -24,7 +29,209 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from db import DB_PATH, get_conn  # noqa: E402
 
 BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "backups")
+PG_BACKUP_DIR = os.path.join(BACKUP_DIR, "pg_joint")
 DEFAULT_KEEP = 14
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _find_pg_tool(tool_name: str, pg_bin: str | Path | None = None) -> str:
+    if pg_bin:
+        cand = Path(pg_bin) / tool_name
+        if cand.is_file():
+            return str(cand)
+    root = Path(__file__).resolve().parent.parent
+    for rel in (
+        "runtime/pg17_prod/pg17/install/bin",
+        "runtime/pg_rehearsal/pg17/install/bin",
+    ):
+        cand = root / rel / tool_name
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which(tool_name)
+    if found:
+        return found
+    raise FileNotFoundError(f"PostgreSQL tool not found: {tool_name}")
+
+
+def _pg_cli_env_and_args(
+    *,
+    host: str,
+    port: int | str,
+    database: str,
+    user: str,
+    password: str | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    env = dict(os.environ)
+    if password:
+        env["PGPASSWORD"] = password
+    args = ["-h", str(host), "-p", str(port), "-U", str(user), "-d", str(database)]
+    return env, args
+
+
+def make_pg_joint_backup(
+    conn,
+    *,
+    dest_root: str | Path | None = None,
+    host: str | None = None,
+    port: int | str | None = None,
+    database: str | None = None,
+    user: str | None = None,
+    password: str | None = None,
+    schema: str | None = None,
+    pg_bin: str | Path | None = None,
+    verify_cold: bool = True,
+) -> dict:
+    """Atomically back up PostgreSQL schema + content-addressed `.worker_archive` together.
+
+    Produces a self-contained bundle directory containing:
+    - `db.dump` (`pg_dump --format=custom --schema=<schema>`)
+    - `worker_archive/` (copied via `orchestrator_cold_store.backup_archive`)
+    - `manifest.json` (SHA-256 digest, schema, cold-archive counts & integrity status)
+    """
+    import orchestrator_cold_store as COLD
+
+    pg_host = host or os.environ.get("CRM_PG_HOST", "127.0.0.1")
+    pg_port = port or os.environ.get("CRM_PG_PORT", "5432")
+    pg_db = database or os.environ.get("CRM_PG_DATABASE", "postgres")
+    pg_user = user or os.environ.get("CRM_PG_USER", "crm_migrator")
+    pg_pw = password if password is not None else os.environ.get("CRM_PG_PASSWORD")
+    pg_schema = schema or getattr(conn, "schema", None) or os.environ.get("CRM_PG_SCHEMA", "lanjing_crm")
+
+    cold_pre = COLD.verify_integrity(conn) if verify_cold else None
+    if cold_pre is not None and not cold_pre.get("ok"):
+        raise RuntimeError(
+            f"Cold archive integrity failed before backup: failed_count={cold_pre.get('failed_count')}"
+        )
+
+    out_root = Path(dest_root or PG_BACKUP_DIR)
+    out_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stage = Path(tempfile.mkdtemp(prefix=f".pg-joint-pending-{stamp}-", dir=str(out_root)))
+    os.chmod(stage, 0o700)
+    try:
+        dump_path = stage / "db.dump"
+        pg_dump = _find_pg_tool("pg_dump", pg_bin)
+        env, cli_args = _pg_cli_env_and_args(
+            host=pg_host, port=pg_port, database=pg_db, user=pg_user, password=pg_pw
+        )
+        cmd = [
+            pg_dump,
+            *cli_args,
+            "--format=custom",
+            f"--schema={pg_schema}",
+            "--no-owner",
+            "--no-acl",
+            f"--file={dump_path}",
+        ]
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+        if res.returncode != 0:
+            raise RuntimeError(f"pg_dump failed ({res.returncode}): {res.stderr.strip()[:400]}")
+
+        archive_dir = stage / "worker_archive"
+        archive_stats = COLD.backup_archive(conn, archive_dir)
+        dump_sha = _sha256_file(dump_path)
+        manifest = {
+            "format": "pg_joint_cold_backup_v1",
+            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "schema": pg_schema,
+            "database": pg_db,
+            "db_dump_file": "db.dump",
+            "db_dump_bytes": dump_path.stat().st_size,
+            "db_dump_sha256": dump_sha,
+            "cold_archive_dir": "worker_archive",
+            "cold_archive_stats": archive_stats,
+            "cold_verify_before_backup": (
+                {k: v for k, v in cold_pre.items() if k != "failures"}
+                if cold_pre is not None else None
+            ),
+        }
+        (stage / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}"
+        n = 1
+        while final_dir.exists():
+            n += 1
+            final_dir = out_root / f"pg_joint-{pg_schema}-{stamp}-{n}"
+        stage.rename(final_dir)
+        return {"ok": True, "bundle_dir": str(final_dir), "manifest": manifest}
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def restore_pg_joint_backup(
+    bundle_dir: str | Path,
+    target_conn,
+    *,
+    host: str | None = None,
+    port: int | str | None = None,
+    database: str | None = None,
+    user: str | None = None,
+    password: str | None = None,
+    pg_bin: str | Path | None = None,
+    verify_after: bool = True,
+) -> dict:
+    """Restore a joint PostgreSQL + `.worker_archive` bundle and verify 100% integrity."""
+    import orchestrator_cold_store as COLD
+
+    bundle = Path(bundle_dir)
+    manifest_path = bundle / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing manifest.json in {bundle}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    dump_path = bundle / str(manifest["db_dump_file"])
+    actual_sha = _sha256_file(dump_path)
+    if actual_sha != manifest["db_dump_sha256"]:
+        raise ValueError(f"db.dump SHA-256 mismatch: {actual_sha} != {manifest['db_dump_sha256']}")
+
+    pg_host = host or os.environ.get("CRM_PG_HOST", "127.0.0.1")
+    pg_port = port or os.environ.get("CRM_PG_PORT", "5432")
+    pg_db = database or os.environ.get("CRM_PG_DATABASE", "postgres")
+    pg_user = user or os.environ.get("CRM_PG_USER", "crm_migrator")
+    pg_pw = password if password is not None else os.environ.get("CRM_PG_PASSWORD")
+
+    pg_restore = _find_pg_tool("pg_restore", pg_bin)
+    env, cli_args = _pg_cli_env_and_args(
+        host=pg_host, port=pg_port, database=pg_db, user=pg_user, password=pg_pw
+    )
+    cmd = [
+        pg_restore,
+        *cli_args,
+        "--no-owner",
+        "--no-acl",
+        "--exit-on-error",
+        str(dump_path),
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0:
+        raise RuntimeError(f"pg_restore failed ({res.returncode}): {res.stderr.strip()[:400]}")
+
+    restore_stats = COLD.restore_archive(bundle / str(manifest["cold_archive_dir"]), target_conn)
+    verify_res = COLD.verify_integrity(target_conn) if verify_after else None
+    if verify_res is not None and not verify_res.get("ok"):
+        raise RuntimeError(
+            f"Cold archive integrity failed after restore: failed_count={verify_res.get('failed_count')}"
+        )
+    return {
+        "ok": True,
+        "bundle_dir": str(bundle),
+        "schema": manifest["schema"],
+        "db_dump_sha256": actual_sha,
+        "cold_restore_stats": restore_stats,
+        "cold_verify_after_restore": (
+            {k: v for k, v in verify_res.items() if k != "failures"}
+            if verify_res is not None else None
+        ),
+    }
 
 
 def list_backups():
@@ -109,6 +316,20 @@ def make_backup(keep: int = DEFAULT_KEEP) -> dict:
 
 
 def main():
+    if "--pg-backup" in sys.argv:
+        dest = None
+        if "--dest" in sys.argv:
+            dest = sys.argv[sys.argv.index("--dest") + 1]
+        with closing(get_conn()) as conn:
+            res = make_pg_joint_backup(conn, dest_root=dest)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if "--pg-restore" in sys.argv:
+        bundle = sys.argv[sys.argv.index("--pg-restore") + 1]
+        with closing(get_conn()) as conn:
+            res = restore_pg_joint_backup(bundle, conn)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
     if "--list" in sys.argv:
         items = list_backups()
         print(f"备份目录：{BACKUP_DIR}")

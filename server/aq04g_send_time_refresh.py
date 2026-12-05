@@ -72,6 +72,8 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
                  "dispatch_authorized":False,
                  "requires_human_reapproval_due_to_time_change":row["status"]=="approved"})
     meta.pop("owner_manual_send_time",None)
+    meta.pop("schedule_collision_retry_needed",None)
+    meta.pop("schedule_collision_error",None)
     result=conn.execute(
         """UPDATE email_outbox SET send_at_beijing=?,content_hash=?,ai_metadata_json=?,
                status='awaiting_approval',approval_status='awaiting_approval',
@@ -89,3 +91,184 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
             "send_local":plan["send_local"],"tz":plan["tz"],
             "status":"awaiting_approval","sent":False,"scheduled":False,
             "requires_reapproval":True}
+
+
+def recover_collision_retry_drafts(conn, *, limit: int = 20, ref=None, timeout_ms: int = 5000) -> dict:
+    """Automatic recovery loop for drafts deferred with `schedule_collision_retry_needed`.
+
+    - Runs inside the existing `resolve_stale_drafts` worker step (no extra scheduler).
+    - Uses each draft's own frozen `mailbox_account_id` / `sales_owner_user_id` (safe in
+      both multi-user and single-user modes; never borrows another employee's identity).
+    - Never approves, schedules to Email MCP, or sends; drafts remain pre-send awaiting approval.
+    """
+    import database_access as DB_ACCESS
+    cap = max(1, min(int(limit or 20), 100))
+    if not DB_ACCESS.table_exists(conn, "email_outbox"):
+        return {"ok": True, "checked": 0, "recovered": 0, "deferred": 0, "items": []}
+
+    rows = conn.execute(
+        """SELECT id, ai_metadata_json FROM email_outbox
+           WHERE status IN ('draft','awaiting_approval')
+             AND approved_at IS NULL
+             AND sent_at IS NULL
+             AND COALESCE(send_at_beijing,'') = ''
+             AND ai_metadata_json LIKE '%schedule_collision_retry_needed%'
+           ORDER BY updated_at ASC, id ASC
+           LIMIT ?""",
+        (cap,),
+    ).fetchall()
+
+    candidate_ids: list[str] = []
+    for r in rows:
+        raw_meta = r["ai_metadata_json"] if hasattr(r, "keys") else r[1]
+        eid = r["id"] if hasattr(r, "keys") else r[0]
+        try:
+            parsed = json.loads(raw_meta or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("schedule_collision_retry_needed") is True:
+            candidate_ids.append(str(eid))
+
+    recovered_items: list[dict] = []
+    deferred_count = 0
+    is_pg = DB_ACCESS.db_dialect(conn) == "postgresql"
+    lock_sql = (
+        "SELECT * FROM email_outbox WHERE id=? FOR UPDATE"
+        if is_pg else "SELECT * FROM email_outbox WHERE id=?"
+    )
+
+    for eid in candidate_ids:
+        own_tx = not getattr(conn, "in_transaction", False)
+        sp_name = f"sp_recover_retry_{len(recovered_items) + deferred_count}"
+        if own_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            conn.execute(f"SAVEPOINT {sp_name}")
+        try:
+            locked = conn.execute(lock_sql, (eid,)).fetchone()
+            if not locked:
+                if own_tx:
+                    conn.rollback()
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                continue
+            row = dict(locked)
+            if (
+                row.get("status") not in ("draft", "awaiting_approval")
+                or row.get("approved_at") is not None
+                or row.get("sent_at") is not None
+                or str(row.get("send_at_beijing") or "").strip()
+            ):
+                if own_tx:
+                    conn.rollback()
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                continue
+            try:
+                meta = json.loads(row.get("ai_metadata_json") or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            if not isinstance(meta, dict) or not meta.get("schedule_collision_retry_needed"):
+                if own_tx:
+                    conn.rollback()
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                continue
+            cust_row = conn.execute(
+                "SELECT id, country, tz, owner_user_id FROM customers WHERE id=?",
+                (row.get("customer_id"),),
+            ).fetchone()
+            if not cust_row:
+                deferred_count += 1
+                if own_tx:
+                    conn.rollback()
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                continue
+            cust = dict(cust_row)
+            slot = SV.finalize_outbox_schedule_slot(
+                conn,
+                country=cust.get("country"),
+                tz=cust.get("tz"),
+                send_at_beijing=None,
+                mailbox_account_id=row.get("mailbox_account_id"),
+                owner_user_id=row.get("sales_owner_user_id") or cust.get("owner_user_id"),
+                exclude_email_id=eid,
+                is_reply=bool(row.get("reply_to_inbound_id")),
+                is_manual=False,
+                ref=ref,
+                timeout_ms=timeout_ms,
+            )
+            if slot.get("collision_retry_needed") or not slot.get("send_at_beijing"):
+                deferred_count += 1
+                if own_tx:
+                    conn.rollback()
+                else:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                continue
+            new_time = slot["send_at_beijing"]
+            revised = dict(row, send_at_beijing=new_time)
+            new_hash = EOS.compute_content_hash(revised)
+            meta.pop("schedule_collision_retry_needed", None)
+            meta.pop("schedule_collision_error", None)
+            if slot.get("send_local"):
+                meta["planned_client_local"] = slot["send_local"]
+            if slot.get("tz"):
+                meta["local_timezone"] = slot["tz"]
+            meta["local_send_reason"] = "collision_retry_recovered"
+            meta["collision_retry_recovered_at"] = now_str()
+            upd = conn.execute(
+                """UPDATE email_outbox
+                   SET send_at_beijing=?, content_hash=?, ai_metadata_json=?, updated_at=?
+                   WHERE id=?
+                     AND status IN ('draft','awaiting_approval')
+                     AND approved_at IS NULL
+                     AND sent_at IS NULL
+                     AND COALESCE(send_at_beijing,'') = ''""",
+                (new_time, new_hash, json.dumps(meta, ensure_ascii=False), now_str(), eid),
+            )
+            if int(getattr(upd, "rowcount", 0) or 0) != 1:
+                deferred_count += 1
+                if own_tx:
+                    conn.rollback()
+                else:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                continue
+            SV.log_change(
+                conn,
+                "email_outbox",
+                eid,
+                "send_at_beijing",
+                None,
+                new_time,
+                reason="自动恢复排程错峰重试成功；草稿仍待人工审批",
+                actor="collision_retry_recovery",
+            )
+            if own_tx:
+                conn.commit()
+            else:
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            recovered_items.append({"email_id": eid, "send_at_beijing": new_time, "send_local": slot.get("send_local")})
+        except Exception:
+            deferred_count += 1
+            if own_tx:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            else:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    pass
+
+    return {
+        "ok": True,
+        "checked": len(candidate_ids),
+        "recovered": len(recovered_items),
+        "deferred": deferred_count,
+        "items": recovered_items,
+    }

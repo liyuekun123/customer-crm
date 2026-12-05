@@ -4,6 +4,8 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+import threading
+import time
 import account_limit_config as LIMIT
 import database_access as DB_ACCESS
 import json
@@ -20,6 +22,101 @@ STOCK_MAX_SHARE = 0.45               # 存量池最高占总预算 45%，留 >=5
 NEW_DISCOVERED_MULTIPLIER = 2.0      # 新挖潜客日上限随当日新挖数 × 2.0 动态扩容
 INTRADAY_RELEASE_END_HOUR = 22.0     # 北京时间 00:00–22:00 平滑分时段逐步释放
 INTRADAY_MIN_RELEASE_RATIO = 1.0 / 12.0  # 00:00 初始仅释放 ~8.3%，避免 0 点扎堆
+STOCK_SNAPSHOT_TTL_SECONDS = 30.0    # 权威 review_triage 存量快照最大有效期（秒）
+
+_STOCK_CACHE_LOCK = threading.Lock()
+_STOCK_SNAPSHOT_CACHE: dict[tuple[str, str], tuple[int, float]] = {}
+
+
+def _db_cache_key(conn) -> str:
+    try:
+        dialect = DB_ACCESS.db_dialect(conn)
+        if dialect == "postgresql":
+            schema = getattr(conn, "schema", "public") or "public"
+            return f"pg:{schema}"
+        row = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+        return f"sqlite:{row or id(conn)}"
+    except Exception:
+        return f"conn:{id(conn)}"
+
+
+def clear_stock_snapshot_cache() -> None:
+    with _STOCK_CACHE_LOCK:
+        _STOCK_SNAPSHOT_CACHE.clear()
+
+
+def record_authoritative_stock_backlog(
+    conn,
+    day: str,
+    count: int,
+    *,
+    captured_at: float | None = None,
+) -> float:
+    ts = time.monotonic() if captured_at is None else float(captured_at)
+    key = (str(day), _db_cache_key(conn))
+    with _STOCK_CACHE_LOCK:
+        _STOCK_SNAPSHOT_CACHE[key] = (max(0, int(count)), ts)
+    return ts
+
+
+def resolve_authoritative_stock_backlog(
+    conn,
+    day: str,
+    *,
+    caller_stock: int | None = None,
+    caller_captured_at: float | None = None,
+    max_age_seconds: float = STOCK_SNAPSHOT_TTL_SECONDS,
+    allow_live_queue_scan: bool = True,
+) -> tuple[int, str, bool]:
+    """Resolve authoritative executable `review_triage` backlog OUTSIDE any advisory lock.
+
+    Order:
+    1. Caller-provided snapshot (if fresh within `max_age_seconds`, or explicit override).
+    2. Short-TTL process cache populated by recent `queue_snapshot(limit=500)`.
+    3. Fresh `agent_work_service.queue_snapshot(limit=500)` when full CRM schema exists.
+       If the live scan fails on a full CRM DB, fail conservatively `(0, 'queue_snapshot_failed', True)`
+       instead of silently falling back to approximate SQL.
+    4. Pre-today `_live_pool_counts` ONLY on minimal unit-test schemas lacking full CRM tables.
+    """
+    now_mono = time.monotonic()
+    if caller_stock is not None:
+        if caller_captured_at is None or (now_mono - float(caller_captured_at)) <= max_age_seconds:
+            return max(0, int(caller_stock)), "caller_snapshot", False
+
+    key = (str(day), _db_cache_key(conn))
+    with _STOCK_CACHE_LOCK:
+        cached = _STOCK_SNAPSHOT_CACHE.get(key)
+    if cached is not None and (now_mono - cached[1]) <= max_age_seconds:
+        return cached[0], "queue_snapshot_cache", False
+
+    has_full_schema = False
+    try:
+        has_full_schema = (
+            DB_ACCESS.table_exists(conn, "prospect_candidates")
+            and DB_ACCESS.table_exists(conn, "customers")
+            and DB_ACCESS.table_exists(conn, "tasks")
+        )
+    except Exception:
+        has_full_schema = False
+
+    if allow_live_queue_scan and has_full_schema:
+        try:
+            import agent_work_service as AWS
+            q = AWS.queue_snapshot(limit=500)
+            count = max(0, int((q.get("counts") or {}).get("review_triage") or 0))
+            record_authoritative_stock_backlog(conn, day, count, captured_at=now_mono)
+            return count, "queue_snapshot_live", False
+        except Exception as exc:
+            logger.warning(
+                "prospect_authoritative_stock_scan_failed day=%s err_type=%s err=%s",
+                day, type(exc).__name__, str(exc)[:200],
+            )
+            return 0, "queue_snapshot_failed", True
+
+    live_stock, _live_disc, live_failed = _live_pool_counts(conn, day)
+    if live_failed:
+        return 0, "stats_failed", True
+    return live_stock, "fallback_sql_pre_today", False
 
 
 def intraday_release_ratio(
@@ -222,6 +319,8 @@ def budget_snapshot(
     stock_backlog: int | None = None,
     today_discovered: int | None = None,
     as_of: dt.datetime | None = None,
+    stock_stats_failed: bool = False,
+    stock_source_override: str | None = None,
 ) -> dict:
     """Keep distinct outcome statistics separate from resource reservations.
 
@@ -239,11 +338,15 @@ def budget_snapshot(
                 conn,day=day,timezone=timezone,hard_cap=hard_cap,
                 repository=repo,configuration=_budget_config(conn,store=store),
                 stock_backlog=stock_backlog,today_discovered=today_discovered,as_of=as_of,
+                stock_stats_failed=stock_stats_failed,
+                stock_source_override=stock_source_override,
             )
     return _budget_snapshot(
         conn,day=day,timezone=timezone,hard_cap=hard_cap,
         repository=repo,configuration=_budget_config(conn),
         stock_backlog=stock_backlog,today_discovered=today_discovered,as_of=as_of,
+        stock_stats_failed=stock_stats_failed,
+        stock_source_override=stock_source_override,
     )
 
 
@@ -267,6 +370,8 @@ def _budget_snapshot(
     stock_backlog: int | None = None,
     today_discovered: int | None = None,
     as_of: dt.datetime | None = None,
+    stock_stats_failed: bool = False,
+    stock_source_override: str | None = None,
 ):
     repo=repository
     config,owners=configuration
@@ -373,6 +478,7 @@ def _budget_snapshot(
     remaining=(sum(slots.values()) if scope=="per_account" else shared_remaining)
     total_budget = int(hard_cap) * (len(owners) if scope == "per_account" else 1)
     stats_failed = False
+    stock_source = "caller_snapshot"
     if stock_backlog is None or today_discovered is None:
         live_stock, live_discovered, live_failed = _live_pool_counts(conn, day)
     else:
@@ -380,8 +486,14 @@ def _budget_snapshot(
     if stock_backlog is None:
         eff_stock = live_stock
         stats_failed = live_failed
+        stock_source = "stats_failed" if live_failed else "fallback_sql_pre_today"
     else:
         eff_stock = max(0, int(stock_backlog))
+        if stock_stats_failed:
+            stats_failed = True
+            stock_source = stock_source_override or "stats_failed"
+        elif stock_source_override:
+            stock_source = stock_source_override
     eff_discovered = max(0, int(today_discovered)) if today_discovered is not None else live_discovered
     triage_cap = triage_daily_cap(
         total_budget,
@@ -432,6 +544,7 @@ def _budget_snapshot(
         "intraday_paced_release": True,
         "intraday_release_ratio": round(release_ratio, 4),
         "stock_backlog": eff_stock,
+        "stock_source": stock_source,
         "stock_stats_failed": stats_failed,
         "today_discovered": eff_discovered,
         "triage_event_spend": triage_events,
@@ -485,6 +598,8 @@ def configured_snapshot(
     stock_backlog: int | None = None,
     today_discovered: int | None = None,
     as_of: dt.datetime | None = None,
+    stock_stats_failed: bool = False,
+    stock_source_override: str | None = None,
 ):
     snap=budget_snapshot(
         conn,
@@ -495,6 +610,8 @@ def configured_snapshot(
         stock_backlog=stock_backlog,
         today_discovered=today_discovered,
         as_of=as_of,
+        stock_stats_failed=stock_stats_failed,
+        stock_source_override=stock_source_override,
     )
     unexplained=max(0,int(productive_count)-snap["productive_candidates_in_event_ledger"])
     snap["unexplained_controller_reservations"]=unexplained
@@ -547,27 +664,41 @@ def eligible_items(conn, items, *, stock_backlog: int | None = None, today_disco
              snap["owner_remaining"].get(assign_budget_owner(conn,i,snap),0)>0))]
 
 
-def reserve(conn, run_id, item, *, stock_backlog: int | None = None, today_discovered: int | None = None):
+def reserve(
+    conn,
+    run_id,
+    item,
+    *,
+    stock_backlog: int | None = None,
+    stock_backlog_captured_at: float | None = None,
+    today_discovered: int | None = None,
+    stock_snapshot_ttl_seconds: float = STOCK_SNAPSHOT_TTL_SECONDS,
+):
     """Atomically persist a chargeable pending event before any research.
 
     Uses PostgreSQL transaction-scoped advisory lock (`PROSPECT_BUDGET_RESERVE_LOCK`)
     so concurrent workers/processes cannot over-allocate across the shared budget ledger.
-    Heavyweight pool counts are resolved BEFORE entering the locked transaction; no AI
-    or network calls ever occur while holding the lock.
+    Authoritative `review_triage` backlog is resolved BEFORE entering the locked
+    transaction (with a bounded 30s TTL cache) so admission never drifts to approximate
+    SQL on live databases and never holds locks during heavyweight queue scans.
     """
     if not LIMIT.enabled(conn) or not research_item(item):return item
     import daily_acquisition_service as DAS
-    # Pre-resolve lightweight/outside-lock pool inputs so we never run queue scans under lock.
+    # Pre-resolve authoritative pool inputs OUTSIDE the advisory lock.
     policy = DAS.get_policy(conn)
     day = DAS.business_date(timezone=policy["timezone"])
-    pre_stock = stock_backlog
+    pre_stock, stock_src, stock_failed = resolve_authoritative_stock_backlog(
+        conn,
+        day,
+        caller_stock=stock_backlog,
+        caller_captured_at=stock_backlog_captured_at,
+        max_age_seconds=stock_snapshot_ttl_seconds,
+        allow_live_queue_scan=True,
+    )
     pre_discovered = today_discovered
-    if pre_stock is None or pre_discovered is None:
-        live_stock, live_discovered, live_failed = _live_pool_counts(conn, day)
-        if pre_stock is None:
-            pre_stock = 0 if live_failed else live_stock
-        if pre_discovered is None:
-            pre_discovered = 0 if live_failed else live_discovered
+    if pre_discovered is None:
+        _, live_discovered, live_failed = _live_pool_counts(conn, day)
+        pre_discovered = 0 if live_failed else live_discovered
     conn.execute("BEGIN IMMEDIATE")
     try:
         PG_LOCKS.acquire_xact_lock(conn, PG_LOCKS.PROSPECT_BUDGET_RESERVE_LOCK)
@@ -576,6 +707,8 @@ def reserve(conn, run_id, item, *, stock_backlog: int | None = None, today_disco
             conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"],
             stock_backlog=pre_stock,
             today_discovered=metrics.get("discovered") if pre_discovered is None else pre_discovered,
+            stock_stats_failed=stock_failed,
+            stock_source_override=stock_src,
         )
         owner=assign_budget_owner(conn,item,snap)
         if snap["remaining_slots"]<=0 or (snap["configured_scope"]=="per_account" and

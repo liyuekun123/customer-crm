@@ -4285,13 +4285,29 @@ def list_deleted_review_archives(
 def delete_email_draft(email_id: str):
     conn = get_conn()
     try:
+        import database_access as DB_ACCESS
         import email_draft_review_archive as REVIEW_ARCHIVE
         import lanjing_deleted_first_touch_recovery as RECOVERY
         conn.execute("BEGIN IMMEDIATE")
-        row = _need(conn, "email_outbox", email_id)
-        if row.get("status") not in _PRE_SEND_STATUSES:
+        is_pg = DB_ACCESS.db_dialect(conn) == "postgresql"
+        lock_sql = (
+            "SELECT * FROM email_outbox WHERE id=? FOR UPDATE"
+            if is_pg else "SELECT * FROM email_outbox WHERE id=?"
+        )
+        locked = conn.execute(lock_sql, (email_id,)).fetchone()
+        if not locked:
             conn.rollback()
-            raise HTTPException(409, "邮件已进入发送流程，不能直接删除")
+            raise HTTPException(404, f"email_outbox {email_id} 不存在")
+        row = dict(locked)
+        if (
+            row.get("status") not in _PRE_SEND_STATUSES
+            or row.get("approved_at") is not None
+            or row.get("sent_at") is not None
+            or row.get("crm_event_id") is not None
+            or row.get("email_mcp_msgid") is not None
+        ):
+            conn.rollback()
+            raise HTTPException(409, "邮件已进入审批或发送流程，不能直接删除")
         archive_summary = REVIEW_ARCHIVE.archive_and_detach_before_delete(
             conn,
             email_id=email_id,
@@ -4299,7 +4315,19 @@ def delete_email_draft(email_id: str):
             actor=ACTOR,
             reason="删除邮件草稿",
         )
-        conn.execute("DELETE FROM email_outbox WHERE id=?", (email_id,))
+        del_cur = conn.execute(
+            """DELETE FROM email_outbox
+               WHERE id=?
+                 AND status IN ('draft','awaiting_approval')
+                 AND approved_at IS NULL
+                 AND sent_at IS NULL
+                 AND crm_event_id IS NULL
+                 AND email_mcp_msgid IS NULL""",
+            (email_id,),
+        )
+        if int(getattr(del_cur, "rowcount", 0) or 0) != 1:
+            conn.rollback()
+            raise HTTPException(409, "邮件状态已并发变更，删除已中止")
         recovery = RECOVERY.on_deleted(conn, row)
         SV.log_change(
             conn, "email_outbox", email_id, "deleted",

@@ -433,6 +433,99 @@ def pick_natural_local_send_time(
     return min_target + datetime.timedelta(minutes=rand.randint(0, max(0, span)))
 
 
+def _resolve_mailbox_scope(
+    conn=None,
+    *,
+    mailbox_account_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+) -> dict:
+    """Resolve unified canonical mailbox identity AND all bound owner IDs.
+
+    Ensures PG advisory lock key (`76431010`) and `email_outbox` collision query
+    always cover the exact same mailbox scope, including legacy rows that only
+    carry `sales_owner_user_id` or only `mailbox_account_id`.
+    """
+    mb = str(mailbox_account_id or "").strip()
+    owner = str(owner_user_id or "").strip()
+    owners: set[str] = set()
+    if owner:
+        owners.add(owner)
+
+    if conn is not None:
+        try:
+            import database_access as DB_ACCESS
+            has_prefs = DB_ACCESS.table_exists(conn, "crm_user_preferences")
+            has_bindings = (
+                DB_ACCESS.table_exists(conn, "user_channel_bindings")
+                and DB_ACCESS.table_exists(conn, "channel_accounts")
+            )
+            if not mb and owner:
+                if has_prefs:
+                    row = conn.execute(
+                        """SELECT default_email_account_id FROM crm_user_preferences
+                           WHERE user_id = ? AND default_email_account_id IS NOT NULL
+                           LIMIT 1""",
+                        (owner,),
+                    ).fetchone()
+                    if row:
+                        val = row["default_email_account_id"] if hasattr(row, "keys") else row[0]
+                        if val:
+                            mb = str(val).strip()
+                if not mb and has_bindings:
+                    row = conn.execute(
+                        """SELECT b.account_id
+                           FROM user_channel_bindings b
+                           JOIN channel_accounts ca ON ca.id = b.account_id
+                           WHERE b.user_id = ? AND b.active = 1 AND ca.channel = 'email'
+                           ORDER BY b.is_default DESC, b.account_id ASC
+                           LIMIT 1""",
+                        (owner,),
+                    ).fetchone()
+                    if row:
+                        val = row["account_id"] if hasattr(row, "keys") else row[0]
+                        if val:
+                            mb = str(val).strip()
+            if mb:
+                if has_prefs:
+                    for row in conn.execute(
+                        "SELECT user_id FROM crm_user_preferences WHERE default_email_account_id = ?",
+                        (mb,),
+                    ).fetchall():
+                        val = row["user_id"] if hasattr(row, "keys") else row[0]
+                        if val:
+                            owners.add(str(val).strip())
+                if has_bindings:
+                    for row in conn.execute(
+                        """SELECT user_id FROM user_channel_bindings
+                           WHERE account_id = ? AND active = 1""",
+                        (mb,),
+                    ).fetchall():
+                        val = row["user_id"] if hasattr(row, "keys") else row[0]
+                        if val:
+                            owners.add(str(val).strip())
+        except Exception:
+            pass
+
+    if not mb and owner == "usr_alex":
+        mb = "mail_alex_lanjing"
+    if mb == "mail_alex_lanjing":
+        owners.add("usr_alex")
+
+    if mb:
+        lock_key = f"mb:{mb.casefold()}"
+    elif owner:
+        lock_key = f"owner:{owner.casefold()}"
+    else:
+        lock_key = "mb:default"
+
+    return {
+        "lock_key": lock_key,
+        "mailbox_account_id": mb or None,
+        "owner_user_ids": sorted(owners),
+        "include_unassigned_legacy": (mb == "mail_alex_lanjing"),
+    }
+
+
 def canonical_mailbox_lock_key(
     conn=None,
     *,
@@ -440,48 +533,27 @@ def canonical_mailbox_lock_key(
     owner_user_id: Optional[str] = None,
 ) -> str:
     """Normalize sender identity into a single canonical lock key per mailbox."""
-    mb = str(mailbox_account_id or "").strip().casefold()
-    if mb:
-        return f"mb:{mb}"
-    owner = str(owner_user_id or "").strip()
-    if owner and conn is not None:
-        try:
-            import database_access as DB_ACCESS
-            if DB_ACCESS.table_exists(conn, "crm_user_preferences"):
-                row = conn.execute(
-                    """SELECT default_email_account_id FROM crm_user_preferences
-                       WHERE user_id = ? AND default_email_account_id IS NOT NULL
-                       LIMIT 1""",
-                    (owner,),
-                ).fetchone()
-                if row:
-                    val = row["default_email_account_id"] if hasattr(row, "keys") else row[0]
-                    if val:
-                        return f"mb:{str(val).strip().casefold()}"
-            if (
-                DB_ACCESS.table_exists(conn, "user_channel_bindings")
-                and DB_ACCESS.table_exists(conn, "channel_accounts")
-            ):
-                row = conn.execute(
-                    """SELECT b.account_id
-                       FROM user_channel_bindings b
-                       JOIN channel_accounts ca ON ca.id = b.account_id
-                       WHERE b.user_id = ? AND b.active = 1 AND ca.channel = 'email'
-                       ORDER BY b.is_default DESC, b.account_id ASC
-                       LIMIT 1""",
-                    (owner,),
-                ).fetchone()
-                if row:
-                    val = row["account_id"] if hasattr(row, "keys") else row[0]
-                    if val:
-                        return f"mb:{str(val).strip().casefold()}"
-        except Exception:
-            pass
-    if owner:
-        if owner == "usr_alex":
-            return "mb:mail_alex_lanjing"
-        return f"owner:{owner.casefold()}"
-    return "mb:default"
+    return _resolve_mailbox_scope(
+        conn, mailbox_account_id=mailbox_account_id, owner_user_id=owner_user_id
+    )["lock_key"]
+
+
+def _in_pg_transaction(conn) -> bool:
+    if conn is None:
+        return False
+    try:
+        import database_access as DB_ACCESS
+        if DB_ACCESS.db_dialect(conn) == "postgresql":
+            if getattr(conn, "in_transaction", False):
+                return True
+            raw = getattr(conn, "_pg_conn", conn)
+            info = getattr(raw, "info", None)
+            if info is not None and getattr(info, "transaction_status", 0) != 0:
+                return True
+            return False
+        return bool(getattr(conn, "in_transaction", False))
+    except Exception:
+        return False
 
 
 def lock_mailbox_schedule(
@@ -519,6 +591,8 @@ def avoid_mailbox_collisions(
 ) -> datetime.datetime:
     """Stagger same-mailbox queued drafts by rand(3, 8) min to avoid burst collisions.
 
+    - Uses the exact same unified mailbox scope as `lock_mailbox_schedule` (76431010),
+      matching rows that carry `mailbox_account_id`, legacy `sales_owner_user_id`, or both.
     - Raises `CollisionCheckError` (with structured warning) if querying `email_outbox`
       fails—NEVER silently returns an unverified time or pretends staggering succeeded.
     - Guarantees the returned slot has NO ±2 min collision even when the primary
@@ -542,6 +616,9 @@ def avoid_mailbox_collisions(
         raise CollisionCheckError(f"collision_table_check_failed:{type(exc).__name__}") from exc
     if not has_table:
         return email_local
+    scope = _resolve_mailbox_scope(
+        conn, mailbox_account_id=mailbox_account_id, owner_user_id=owner_user_id
+    )
     try:
         where = [
             "status IN ('awaiting_approval','approved','scheduled','sending')",
@@ -551,25 +628,34 @@ def avoid_mailbox_collisions(
         if exclude_email_id:
             where.append("id != ?")
             params.append(exclude_email_id)
-        if mailbox_account_id:
-            where.append("mailbox_account_id = ?")
-            params.append(mailbox_account_id)
-        elif owner_user_id:
-            if owner_user_id == "usr_alex":
-                where.append("(sales_owner_user_id = ? OR sales_owner_user_id IS NULL OR mailbox_account_id = 'mail_alex_lanjing')")
-                params.append(owner_user_id)
-            else:
-                where.append("sales_owner_user_id = ?")
-                params.append(owner_user_id)
+        scope_clauses: list[str] = []
+        if scope["mailbox_account_id"]:
+            scope_clauses.append("mailbox_account_id = ?")
+            params.append(scope["mailbox_account_id"])
+            if scope["owner_user_ids"]:
+                placeholders = ",".join("?" for _ in scope["owner_user_ids"])
+                scope_clauses.append(
+                    f"(mailbox_account_id IS NULL AND sales_owner_user_id IN ({placeholders}))"
+                )
+                params.extend(scope["owner_user_ids"])
+            if scope["include_unassigned_legacy"]:
+                scope_clauses.append("(mailbox_account_id IS NULL AND sales_owner_user_id IS NULL)")
+        elif scope["owner_user_ids"]:
+            placeholders = ",".join("?" for _ in scope["owner_user_ids"])
+            scope_clauses.append(f"sales_owner_user_id IN ({placeholders})")
+            params.extend(scope["owner_user_ids"])
+        if scope_clauses:
+            where.append("(" + " OR ".join(scope_clauses) + ")")
         rows = conn.execute(
             f"SELECT send_at_beijing FROM email_outbox WHERE {' AND '.join(where)}",
             params,
         ).fetchall()
     except Exception as exc:
         logger.warning(
-            "email_collision_query_failed mailbox=%s owner=%s target=%s err_type=%s err=%s",
+            "email_collision_query_failed mailbox=%s owner=%s scope=%s target=%s err_type=%s err=%s",
             mailbox_account_id,
             owner_user_id,
+            scope["lock_key"],
             email_local.strftime("%Y-%m-%d %H:%M"),
             type(exc).__name__,
             str(exc)[:200],
@@ -646,12 +732,16 @@ def finalize_outbox_schedule_slot(
     is_manual: bool = False,
     ref: Optional[datetime.datetime] = None,
     rng=None,
+    timeout_ms: int = 5000,
 ) -> dict:
     """Transactional per-mailbox lock + final collision confirmation before persisting `email_outbox`.
 
+    - Wraps PostgreSQL lock acquisition & collision query in a `SAVEPOINT` so any
+      SQL error or `lock_timeout` rolls back ONLY the savepoint and NEVER leaves
+      the outer transaction aborted (draft insert & commit still succeed cleanly).
     - Preserves original exemptions (`is_reply=True` or `is_manual=True` are untouched).
-    - On `CollisionCheckError`, returns `send_at_beijing=None` + `collision_retry_needed=True`
-      so the draft is saved intact and enters recoverable scheduling retry (never pretending success).
+    - On lock/query failure, returns `send_at_beijing=None` + `collision_retry_needed=True`
+      so the draft is saved intact and enters automatic recoverable retry.
     """
     if is_reply or is_manual:
         return {
@@ -672,11 +762,19 @@ def finalize_outbox_schedule_slot(
             "collision_retry_needed": False,
             "collision_error": None,
         }
+    sp_name = "sp_mailbox_schedule_slot"
+    use_savepoint = _in_pg_transaction(conn)
+    if use_savepoint:
+        try:
+            conn.execute(f"SAVEPOINT {sp_name}")
+        except Exception:
+            use_savepoint = False
     try:
         lock_mailbox_schedule(
             conn,
             mailbox_account_id=mailbox_account_id,
             owner_user_id=owner_user_id,
+            timeout_ms=timeout_ms,
         )
         zoneinfo = ZoneInfo(zone)
         bj_tz = ZoneInfo(CN)
@@ -700,6 +798,8 @@ def finalize_outbox_schedule_slot(
             exclude_email_id=exclude_email_id,
             rng=rng,
         )
+        if use_savepoint:
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
         return {
             "send_at_beijing": _to_bj(final_local, zone),
             "send_local": final_local.strftime("%Y-%m-%d %H:%M"),
@@ -709,6 +809,12 @@ def finalize_outbox_schedule_slot(
             "collision_error": None,
         }
     except Exception as exc:
+        if use_savepoint:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                pass
         logger.warning(
             "email_schedule_finalize_deferred mailbox=%s owner=%s err_type=%s err=%s",
             mailbox_account_id,
@@ -757,6 +863,13 @@ def send_plan(country: Optional[str], tz: Optional[str] = None,
 
     email_local = pick_natural_local_send_time(country, zone, base, rng=rng)
     if conn is not None:
+        sp_name = "sp_send_plan_collision"
+        use_sp = defer_on_collision_error and _in_pg_transaction(conn)
+        if use_sp:
+            try:
+                conn.execute(f"SAVEPOINT {sp_name}")
+            except Exception:
+                use_sp = False
         try:
             email_local = avoid_mailbox_collisions(
                 conn, email_local, country, zone,
@@ -765,7 +878,15 @@ def send_plan(country: Optional[str], tz: Optional[str] = None,
                 exclude_email_id=exclude_email_id,
                 rng=rng,
             )
+            if use_sp:
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
         except CollisionCheckError as exc:
+            if use_sp:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    pass
             if not defer_on_collision_error:
                 raise
             out["collision_retry_needed"] = True

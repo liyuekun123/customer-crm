@@ -4449,7 +4449,9 @@ def _process_research_only_unlocked(
     allowed = set(states or {
         "cached_channel_verification","contacts","deep_research","review_triage"
     })
+    import time as _time
     before = queue_snapshot(limit=500)
+    triage_stock_captured_at = _time.monotonic()
     triage_stock_backlog = int((before.get("counts") or {}).get("review_triage") or 0)
     conn = get_conn()
     try:
@@ -4481,7 +4483,9 @@ def _process_research_only_unlocked(
             conn=get_conn()
             try:
                 reserved=RESEARCH_CONTINUITY.reserve(
-                    conn, run_id, item, stock_backlog=triage_stock_backlog
+                    conn, run_id, item,
+                    stock_backlog=triage_stock_backlog,
+                    stock_backlog_captured_at=triage_stock_captured_at,
                 )
                 if reserved is None:
                     results.append({"item":item,"status":"waiting","research_budget_blocked":True,"reason":"prospect_daily_budget_unavailable"})
@@ -4632,7 +4636,9 @@ def _process_deep_research_unlocked(limit: int = 5) -> dict:
 
 def _process_batch_unlocked(limit: int = 5, *, provider_only: bool = False) -> dict:
     limit = max(1, min(int(limit or 5), 20))
+    import time as _time
     before = queue_snapshot(limit=500)
+    triage_stock_captured_at = _time.monotonic()
     triage_stock_backlog = int((before.get("counts") or {}).get("review_triage") or 0)
     conn = get_conn()
     try:
@@ -4665,7 +4671,9 @@ def _process_batch_unlocked(limit: int = 5, *, provider_only: bool = False) -> d
                 conn=get_conn()
                 try:
                     reserved=RESEARCH_CONTINUITY.reserve(
-                        conn, run_id, item, stock_backlog=triage_stock_backlog
+                        conn, run_id, item,
+                        stock_backlog=triage_stock_backlog,
+                        stock_backlog_captured_at=triage_stock_captured_at,
                     )
                 finally:conn.close()
                 if reserved is None:

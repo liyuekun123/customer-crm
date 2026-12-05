@@ -723,11 +723,13 @@ def preview(
     metrics = _funnel_metrics(conn, day, policy)
     agent_snapshot = AGENT_WORK.queue_snapshot(limit=500)
     triage_stock_backlog = int((agent_snapshot.get("counts") or {}).get("review_triage") or 0)
+    RESEARCH_CONTINUITY.record_authoritative_stock_backlog(conn, day, triage_stock_backlog)
     research_continuity = RESEARCH_CONTINUITY.configured_snapshot(
         conn, day, policy["timezone"], policy["daily_research_hard_cap"], metrics["researched"],
         stock_backlog=triage_stock_backlog,
         today_discovered=metrics.get("discovered"),
         as_of=as_of,
+        stock_source_override="queue_snapshot_live",
     )
     import account_limit_config as LIMIT
     if LIMIT.enabled(conn):
