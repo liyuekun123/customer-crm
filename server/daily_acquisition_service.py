@@ -200,7 +200,7 @@ def _funnel_metrics(conn, day: str, policy: dict[str, Any],*,repository=None) ->
     }
 
 
-def _inventory(conn, *, triage_slots: int | None = None) -> dict[str, int]:
+def _inventory(conn, *, triage_slots: int | None = None, new_slots: int | None = None) -> dict[str, int]:
     # P1: frozen/on_hold prospects remain historical evidence and dedupe keys,
     # but do not consume capacity for executable new Discovery inventory.
     # Recoverable holds re-enter only through the existing evidence/due-date
@@ -232,7 +232,12 @@ def _inventory(conn, *, triage_slots: int | None = None) -> dict[str, int]:
         research_triage if triage_slots is None
         else min(research_triage, max(0, int(triage_slots)))
     )
-    research_backlog = research_contacts + research_deep + triage_executable + cached_verification
+    new_raw_backlog = research_contacts + research_deep
+    new_executable = (
+        new_raw_backlog if new_slots is None
+        else min(new_raw_backlog, max(0, int(new_slots)))
+    )
+    research_backlog = new_executable + triage_executable + cached_verification
     # Discovery intake capacity measures work that can actually occupy the
     # autonomous research/promotion lanes. Historical review-only, cooled-down
     # and evidence-exhausted candidates must not permanently exhaust this
@@ -711,7 +716,9 @@ def preview(
     )
     metrics = _funnel_metrics(conn, day, policy)
     research_continuity = RESEARCH_CONTINUITY.configured_snapshot(
-        conn, day, policy["timezone"], policy["daily_research_hard_cap"],metrics["researched"]
+        conn, day, policy["timezone"], policy["daily_research_hard_cap"], metrics["researched"],
+        today_discovered=metrics.get("discovered"),
+        as_of=as_of,
     )
     import account_limit_config as LIMIT
     if LIMIT.enabled(conn):
@@ -732,7 +739,9 @@ def preview(
     metrics["research_budget_remaining"]=research_continuity["remaining_slots"]
     system_activity_metrics = _system_activity_metrics(conn, day, policy)
     inventory = _inventory(
-        conn, triage_slots=research_continuity["triage_remaining_slots"]
+        conn,
+        triage_slots=research_continuity["triage_remaining_slots"],
+        new_slots=research_continuity["new_remaining_slots"],
     )
     pressure = _business_pressure(conn)
     budget = APPROVAL.snapshot(conn)

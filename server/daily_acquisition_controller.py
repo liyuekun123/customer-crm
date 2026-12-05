@@ -1136,7 +1136,10 @@ def run_once(
             int(policy.get("daily_research_hard_cap") or 0)
             - int(metrics.get("research_budget_consumed", metrics.get("researched", 0)) or 0),
         )
-        research_remaining = int((snap.get("research_budget_continuity") or {}).get("remaining_slots", research_remaining))
+        continuity = snap.get("research_budget_continuity") or {}
+        research_remaining = int(
+            continuity.get("released_remaining_slots", continuity.get("remaining_slots", research_remaining))
+        )
         desired = int(deficits.get("researched") or 0)
         if int(deficits.get("qualified") or 0) > 0:
             desired = max(desired, research_remaining)
@@ -1151,14 +1154,19 @@ def run_once(
             int(inventory.get("research_backlog") or 0),
             research_remaining,
         )
+        triage_slots_val = int(continuity.get("triage_remaining_slots", 0))
+        new_slots_val = (
+            int(continuity["new_remaining_slots"])
+            if "new_remaining_slots" in continuity
+            else None
+        )
         out = (
             AWS.process_research_only_batch(
                 requested,
                 actor="daily_acquisition",
                 acquisition_run_id=acquisition_run_id,
-                triage_slots=int(
-                    (snap.get("research_budget_continuity") or {}).get("triage_remaining_slots", 0)
-                ),
+                triage_slots=triage_slots_val,
+                new_slots=new_slots_val,
             )
             if requested > 0
             else {"summary": {"selected": 0}, "results": []}

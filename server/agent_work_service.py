@@ -4406,6 +4406,7 @@ def _process_research_only_unlocked(
     limit: int = 5, *, states: set[str] | None = None,
     actor: str = "agent_work", acquisition_run_id: str | None = None,
     triage_slots: int | None = None,
+    new_slots: int | None = None,
 ) -> dict:
     limit = max(1, min(int(limit or 5), 20))
     allowed = set(states or {
@@ -4416,7 +4417,8 @@ def _process_research_only_unlocked(
     try:
         candidates=RESEARCH_CONTINUITY.eligible_items(conn,before["auto"])
         selected = _select_research_work(
-            candidates, limit=limit, allowed=allowed, triage_slots=triage_slots
+            candidates, limit=limit, allowed=allowed,
+            triage_slots=triage_slots, new_slots=new_slots,
         )
         run_id = IdGen(conn, "agent_work_runs", "AWR").next()
         started = now_str()
@@ -4536,15 +4538,27 @@ def _process_research_only_unlocked(
 
 
 def _select_research_work(auto: list[dict], *, limit: int,
-                          allowed: set[str], triage_slots: int | None = None) -> list[dict]:
-    """Final execution-side triage quota; never trusts UI/inventory alone."""
+                          allowed: set[str], triage_slots: int | None = None,
+                          new_slots: int | None = None) -> list[dict]:
+    """Final execution-side split quota (new vs stock triage) + quality/market ranking."""
     selected = []
     triage_left = None if triage_slots is None else max(0, int(triage_slots))
+    new_left = None if new_slots is None else max(0, int(new_slots))
     # Consume previously grounded AI research instructions BEFORE repeating
     # a generic cold website pass. Cached verified-channel checks still go
     # first because they reuse evidence with zero provider/network requests.
-    # Stable sorting preserves established order within each priority class.
-    prioritized = sorted(auto, key=INV.priority)
+    # Within each bucket (including review_triage stock backlog), rank strictly
+    # by market priority + customer quality + review priority + v2 score.
+    prioritized = sorted(
+        auto,
+        key=lambda x: (
+            INV.priority(x),
+            _market_priority_rank(x),
+            -RESEARCH_CONTINUITY.quality_priority(x),
+            -int(x.get("review_priority") or 0),
+            -float((x.get("v2_score") or {}).get("total_score") or 0),
+        ),
+    )
     seen=set()
     if int(limit)<=0:return []
     if "cached_channel_verification" in allowed and any(x.get("state") in {"contacts","deep_research"} and x.get("state") in allowed for x in prioritized):
@@ -4552,12 +4566,17 @@ def _select_research_work(auto: list[dict], *, limit: int,
         cached=[x for x in prioritized if x.get("state")=="cached_channel_verification"]
         prioritized=cached[:cache_cap]+[x for x in prioritized if x.get("state")!="cached_channel_verification"]+cached[cache_cap:]
     for item in prioritized:
-        if item.get("state") not in allowed or item.get("source_ref") in seen:
+        state = item.get("state")
+        if state not in allowed or item.get("source_ref") in seen:
             continue
-        if item.get("state") == "review_triage" and triage_left is not None:
+        if state == "review_triage" and triage_left is not None:
             if triage_left <= 0:
                 continue
             triage_left -= 1
+        elif state in {"contacts", "deep_research"} and new_left is not None:
+            if new_left <= 0:
+                continue
+            new_left -= 1
         selected.append(item)
         seen.add(item.get("source_ref"))
         if len(selected) >= max(0, int(limit)):
@@ -4655,6 +4674,7 @@ def process_research_only_batch(
     limit: int = 5, *, actor: str = "agent_work",
     acquisition_run_id: str | None = None,
     triage_slots: int | None = None,
+    new_slots: int | None = None,
 ) -> dict:
     """Research contacts/deep-review Prospects without Promotion or drafts."""
     if not _PROCESS_LOCK.acquire(blocking=False):
@@ -4672,6 +4692,7 @@ def process_research_only_batch(
         return _process_research_only_unlocked(
             limit, actor=actor, acquisition_run_id=acquisition_run_id,
             triage_slots=triage_slots,
+            new_slots=new_slots,
         )
     finally:
         _PROCESS_LOCK.release()

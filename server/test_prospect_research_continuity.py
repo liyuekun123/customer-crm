@@ -193,25 +193,84 @@ class ResearchBudgetContinuityTests(unittest.TestCase):
         self.assertEqual(R.quality_priority({**supported, "contact_research_attempts": 2}), 0)
 
     def test_daily_triage_allocation_is_bounded_without_blocking_contact_research(self):
-        # Owner's hard cap is distinct from the lower triage sub-budget.
+        # Owner's hard cap splits into independent stock-triage and new-prospect pools.
         self.assertEqual(R.triage_daily_cap(30), 7)
-        self.assertEqual(R.triage_daily_cap(50), 8)
+        self.assertEqual(R.triage_daily_cap(50), 12)
+        self.assertEqual(R.triage_daily_cap(200), 50)
         self.assertEqual(R.triage_daily_cap(0), 0)
         self.assertEqual(R.triage_daily_cap(3), 0)
+        # Dynamic scaling by stock backlog (25% of backlog, bounded by 45% of total budget)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=268), 67)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=600), 135)
+        self.assertEqual(R.triage_daily_cap(300, stock_backlog=20), 8)
+        # Independent new-prospect pool scales by today_discovered * 2 + 20 and never overlaps stock pool
+        stock_cap = R.triage_daily_cap(300, stock_backlog=268)
+        self.assertEqual(R.new_research_daily_cap(300, today_discovered=7, stock_cap=stock_cap), 60)
+        self.assertEqual(R.new_research_daily_cap(300, today_discovered=50, stock_cap=stock_cap), 120)
+        self.assertLessEqual(
+            stock_cap + R.new_research_daily_cap(300, today_discovered=200, stock_cap=stock_cap),
+            300,
+        )
         jobs=[
             {"source_ref":"PRO-MOCK-TRIAGE-1","state":"review_triage"},
             {"source_ref":"PRO-MOCK-RESEARCH","state":"deep_research"},
             {"source_ref":"PRO-MOCK-TRIAGE-2","state":"review_triage"},
         ]
         selected=AWS._select_research_work(
-            jobs,limit=3,allowed={"review_triage","deep_research"},triage_slots=1
+            jobs,limit=3,allowed={"review_triage","deep_research"},triage_slots=1,new_slots=1
         )
         self.assertEqual([x["source_ref"] for x in selected],
                          ["PRO-MOCK-RESEARCH","PRO-MOCK-TRIAGE-1"])
         no_triage=AWS._select_research_work(
-            jobs,limit=3,allowed={"review_triage","deep_research"},triage_slots=0
+            jobs,limit=3,allowed={"review_triage","deep_research"},triage_slots=0,new_slots=2
         )
         self.assertEqual([x["source_ref"] for x in no_triage],["PRO-MOCK-RESEARCH"])
+        no_new=AWS._select_research_work(
+            jobs,limit=3,allowed={"review_triage","deep_research"},triage_slots=2,new_slots=0
+        )
+        self.assertEqual([x["source_ref"] for x in no_new],["PRO-MOCK-TRIAGE-1","PRO-MOCK-TRIAGE-2"])
+
+    def test_intraday_progressive_release_and_stock_quality_ranking(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        bj = ZoneInfo("Asia/Shanghai")
+        # Midnight releases ~8.3%, noon ~59%, 21:00+ releases 100%
+        r0 = R.intraday_release_ratio(day="2026-12-05", timezone="Asia/Shanghai", as_of=dt.datetime(2026, 12, 5, 0, 10, tzinfo=bj))
+        r12 = R.intraday_release_ratio(day="2026-12-05", timezone="Asia/Shanghai", as_of=dt.datetime(2026, 12, 5, 12, 0, tzinfo=bj))
+        r21 = R.intraday_release_ratio(day="2026-12-05", timezone="Asia/Shanghai", as_of=dt.datetime(2026, 12, 5, 21, 0, tzinfo=bj))
+        self.assertLess(r0, 0.15)
+        self.assertGreater(r12, 0.50)
+        self.assertLess(r12, 0.70)
+        self.assertEqual(r21, 1.0)
+        self.assertLess(R.released_slots_for_time(67, r0), 10)
+        self.assertEqual(R.released_slots_for_time(67, r21), 67)
+        # Historical date stays 100%
+        self.assertEqual(
+            R.intraday_release_ratio(day="2026-12-04", timezone="Asia/Shanghai", as_of=dt.datetime(2026, 12, 5, 0, 10, tzinfo=bj)),
+            1.0,
+        )
+        # Stock review_triage quality + market ranking puts focus high-quality ahead of low-quality/India
+        kr_high = {
+            "source_ref": "PRO-KR-HI", "state": "review_triage", "country": "South Korea",
+            "buyer_fit": "target_buyer", "country_validation_status": "confirmed",
+            "qg03_identity_verified": True, "qg03_official_pages": 2,
+            "review_tier": "high", "contact_research_status": "contact_found", "contact_research_attempts": 0,
+        }
+        kr_low = {
+            "source_ref": "PRO-KR-LO", "state": "review_triage", "country": "South Korea",
+            "buyer_fit": "unknown", "country_validation_status": "unverified",
+            "qg03_identity_verified": False, "qg03_official_pages": 0,
+            "review_tier": "low", "contact_research_status": "no_contact_found", "contact_research_attempts": 3,
+        }
+        in_high = {
+            "source_ref": "PRO-IN-HI", "state": "review_triage", "country": "India",
+            "buyer_fit": "target_buyer", "country_validation_status": "confirmed",
+            "qg03_identity_verified": True, "qg03_official_pages": 2,
+            "review_tier": "high", "contact_research_status": "contact_found", "contact_research_attempts": 0,
+        }
+        self.assertGreater(R.quality_priority(kr_high), R.quality_priority(kr_low))
+        picked = AWS._select_research_work([in_high, kr_low, kr_high], limit=3, allowed={"review_triage"}, triage_slots=3)
+        self.assertEqual([x["source_ref"] for x in picked], ["PRO-KR-HI", "PRO-KR-LO", "PRO-IN-HI"])
 
     def test_grounded_ai_research_is_consumed_before_repeating_cold_website_pass(self):
         jobs=[

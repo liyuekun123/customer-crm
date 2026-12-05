@@ -2,20 +2,127 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import account_limit_config as LIMIT
 import json
 from collections import Counter
 from zoneinfo import ZoneInfo
 
-VERSION = "prospect-research-continuity-v3"
+VERSION = "prospect-research-continuity-v4-split-paced"
 TRIAGE_MAX_SHARE_DENOMINATOR = 4
-TRIAGE_MAX_DAILY_EVENTS = 8
+STOCK_DAILY_RATIO = 0.25             # 存量复核日上限 = 当前待复核存量 × 25%
+STOCK_MAX_SHARE = 0.45               # 存量池最高占总预算 45%，留 >=55% 给新挖潜客
+NEW_DISCOVERED_MULTIPLIER = 2.0      # 新挖潜客日上限随当日新挖数 × 2.0 动态扩容
+INTRADAY_RELEASE_END_HOUR = 22.0     # 北京时间 00:00–22:00 平滑分时段逐步释放
+INTRADAY_MIN_RELEASE_RATIO = 1.0 / 12.0  # 00:00 初始仅释放 ~8.3%，避免 0 点扎堆
 
 
-def triage_daily_cap(hard_cap: int) -> int:
-    """Quarter of current research reservation budget, max eight events."""
-    value = max(0, int(hard_cap))
-    return min(TRIAGE_MAX_DAILY_EVENTS, value // TRIAGE_MAX_SHARE_DENOMINATOR)
+def intraday_release_ratio(
+    *,
+    day: str,
+    timezone: str = "Asia/Shanghai",
+    as_of: dt.datetime | None = None,
+) -> float:
+    """Progressive intraday release curve across [00:00, 22:00] local time.
+
+    Past/future dates return 1.0 so historical audits and replays remain exact.
+    Current business day starts at ~8.3% at 00:00 and ramps smoothly to 100% by 21:00+.
+    """
+    zone = ZoneInfo(timezone)
+    now_local = as_of.astimezone(zone) if as_of is not None else dt.datetime.now(zone)
+    today_str = now_local.date().isoformat()
+    if str(day) != today_str:
+        return 1.0
+    elapsed_hours = now_local.hour + (now_local.minute / 60.0)
+    return min(1.0, max(INTRADAY_MIN_RELEASE_RATIO, (elapsed_hours + 1.0) / INTRADAY_RELEASE_END_HOUR))
+
+
+def released_slots_for_time(daily_cap: int, ratio: float) -> int:
+    cap = max(0, int(daily_cap))
+    if cap <= 0:
+        return 0
+    r = min(1.0, max(0.0, float(ratio)))
+    if r >= 1.0:
+        return cap
+    return min(cap, max(1, math.ceil(cap * r)))
+
+
+def triage_daily_cap(hard_cap: int, *, stock_backlog: int | None = None) -> int:
+    """Separate daily cap for existing stock prospect triage.
+
+    - Scales dynamically with current unpromoted stock backlog (`ceil(stock * 25%)`),
+      bounded by `STOCK_MAX_SHARE` (45%) of total budget so it never starves new prospects.
+    - When `stock_backlog` is not supplied or 0 (e.g. unit fixtures without prospect rows),
+      falls back to 25% of total budget (no legacy hardcoded ceiling of 8).
+    """
+    total = max(0, int(hard_cap))
+    if total < TRIAGE_MAX_SHARE_DENOMINATOR:
+        return 0
+    max_stock_cap = max(1, int(total * STOCK_MAX_SHARE))
+    if stock_backlog is not None and int(stock_backlog) > 0:
+        backlog = int(stock_backlog)
+        dynamic = math.ceil(backlog * STOCK_DAILY_RATIO)
+        floor = min(backlog, 8 if total >= 32 else max(1, total // TRIAGE_MAX_SHARE_DENOMINATOR))
+        return min(max_stock_cap, max(floor, dynamic))
+    return min(max_stock_cap, total // TRIAGE_MAX_SHARE_DENOMINATOR)
+
+
+def new_research_daily_cap(
+    hard_cap: int,
+    *,
+    today_discovered: int | None = None,
+    stock_cap: int | None = None,
+) -> int:
+    """Separate daily cap for newly discovered prospects (`contacts` / `deep_research`).
+
+    - Strictly isolated from the stock triage pool (`stock_cap + new_cap <= total`).
+    - Scales dynamically with `today_discovered * 2.0 + 20`, with a healthy floor so
+      freshly discovered prospects or carryover from yesterday never stall at 0.
+    """
+    total = max(0, int(hard_cap))
+    if total <= 0:
+        return 0
+    reserved_stock = int(stock_cap) if stock_cap is not None else triage_daily_cap(total)
+    new_ceiling = max(0, total - reserved_stock)
+    if new_ceiling <= 0:
+        return 0
+    if today_discovered is None:
+        return new_ceiling
+    discovered = max(0, int(today_discovered))
+    if total < 20:
+        return new_ceiling
+    base_floor = min(new_ceiling, max(12, total // 5))
+    dynamic = math.ceil(discovered * NEW_DISCOVERED_MULTIPLIER) + 20
+    return min(new_ceiling, max(base_floor, dynamic))
+
+
+def _live_pool_counts(conn, day: str) -> tuple[int, int]:
+    """Read-only counts of active stock triage pool and today's newly added prospects."""
+    stock_backlog = 0
+    today_discovered = 0
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*) FROM prospect_candidates
+               WHERE crm_customer_id IS NULL
+                 AND discovery_status = 'discovered'
+                 AND COALESCE(contact_research_status, '') NOT IN ('review_triaged', 'exhausted')"""
+        ).fetchone()
+        if row:
+            stock_backlog = int(row[0] or 0)
+    except Exception:
+        stock_backlog = 0
+    try:
+        next_day = (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
+        row = conn.execute(
+            """SELECT COUNT(*) FROM prospect_candidates
+               WHERE created_at >= ? AND created_at < ?""",
+            (day + " 00:00:00", next_day + " 00:00:00"),
+        ).fetchone()
+        if row:
+            today_discovered = int(row[0] or 0)
+    except Exception:
+        today_discovered = 0
+    return stock_backlog, today_discovered
 
 
 def _json(raw):
@@ -29,23 +136,39 @@ def _json(raw):
 def quality_priority(item: dict) -> int:
     """Deterministic FIRST-PARTY quality tie-breaker, not an eligibility gate.
 
-    Scoring never substitutes for normal state, qualification, cooldown,
-    official channel, hold or send permissions.
+    Applies to both new prospect research (`deep_research`, `contacts`) and
+    existing stock triage (`review_triage`) so higher-quality, better-evidenced
+    candidates always get researched first.
     """
     state = str(item.get("state") or item.get("agent_state") or "")
-    if state not in {"deep_research", "contacts"}:
+    if state not in {"deep_research", "contacts", "review_triage"}:
         return 0
     attempts = int(item.get("contact_research_attempts") or 0)
-    if attempts >= 2:
+    if state in {"deep_research", "contacts"} and attempts >= 2:
         return 0
     action = str(item.get("qg03_next_action") or "")
     score = (
         (26 if item.get("country_validation_status") == "confirmed" else 0)
         + (26 if item.get("buyer_fit") in {"target_buyer", "distributor_buyer"} else 0)
         + (12 if item.get("qg03_identity_verified") else 0)
-        + (12 if attempts == 0 else 4)
+        + (12 if attempts == 0 else (4 if attempts == 1 else 0))
         + min(2, max(0, int(item.get("qg03_official_pages") or 0))) * 14
     )
+    if state == "review_triage":
+        tier = str(item.get("review_tier") or "").strip().lower()
+        if tier == "high":
+            score += 20
+        elif tier == "medium":
+            score += 8
+        crs = str(item.get("contact_research_status") or "").strip().lower()
+        if crs == "contact_found":
+            score += 18
+        elif crs == "general_contact_only":
+            score += 10
+        elif crs == "not_started":
+            score += 6
+        if attempts >= 3:
+            score = max(0, score - 10)
     if action == "find_official_contact":
         score += 22
     elif action == "verify_country":
@@ -62,7 +185,17 @@ def next_reset(*, day: str, timezone: str) -> str:
     return dt.datetime.combine(tomorrow, dt.time.min, zone).isoformat(timespec="seconds")
 
 
-def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int,repository=None) -> dict:
+def budget_snapshot(
+    conn,
+    *,
+    day: str,
+    timezone: str,
+    hard_cap: int,
+    repository=None,
+    stock_backlog: int | None = None,
+    today_discovered: int | None = None,
+    as_of: dt.datetime | None = None,
+) -> dict:
     """Keep distinct outcome statistics separate from resource reservations.
 
     Real/uncertain attempts (including repeated attempts) remain chargeable.
@@ -75,10 +208,16 @@ def budget_snapshot(conn, *, day: str, timezone: str, hard_cap: int,repository=N
         from approval_repository import PostgresApprovalRepository
         store=PostgresApprovalRepository(conn)
         with store.snapshot():
-            return _budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap,
-                repository=repo,configuration=_budget_config(conn,store=store))
-    return _budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap,
-        repository=repo,configuration=_budget_config(conn))
+            return _budget_snapshot(
+                conn,day=day,timezone=timezone,hard_cap=hard_cap,
+                repository=repo,configuration=_budget_config(conn,store=store),
+                stock_backlog=stock_backlog,today_discovered=today_discovered,as_of=as_of,
+            )
+    return _budget_snapshot(
+        conn,day=day,timezone=timezone,hard_cap=hard_cap,
+        repository=repo,configuration=_budget_config(conn),
+        stock_backlog=stock_backlog,today_discovered=today_discovered,as_of=as_of,
+    )
 
 
 def _budget_config(conn,*,store=None):
@@ -90,7 +229,18 @@ def _budget_config(conn,*,store=None):
         return (store.config(),[a["id"] for a in store.accounts()]) if store.configured() else (None,[])
 
 
-def _budget_snapshot(conn,*,day,timezone,hard_cap,repository,configuration):
+def _budget_snapshot(
+    conn,
+    *,
+    day,
+    timezone,
+    hard_cap,
+    repository,
+    configuration,
+    stock_backlog: int | None = None,
+    today_discovered: int | None = None,
+    as_of: dt.datetime | None = None,
+):
     repo=repository
     config,owners=configuration
     start = (dt.date.fromisoformat(day)-dt.timedelta(days=1)).isoformat()+" 00:00:00"
@@ -194,7 +344,23 @@ def _budget_snapshot(conn,*,day,timezone,hard_cap,repository,configuration):
     slots={uid:max(0,int(hard_cap)-owner_usage[uid]) for uid in owners}
     shared_remaining=max(0,int(hard_cap)-chargeable_events)
     remaining=(sum(slots.values()) if scope=="per_account" else shared_remaining)
-    triage_cap = triage_daily_cap(int(hard_cap)*(len(owners) if scope=="per_account" else 1))
+    total_budget = int(hard_cap) * (len(owners) if scope == "per_account" else 1)
+    live_stock, live_discovered = _live_pool_counts(conn, day)
+    eff_stock = live_stock if stock_backlog is None else max(0, int(stock_backlog))
+    eff_discovered = live_discovered if today_discovered is None else max(0, int(today_discovered))
+    has_live_prospect_data = (eff_stock > 0 or eff_discovered > 0 or stock_backlog is not None or today_discovered is not None)
+    triage_cap = triage_daily_cap(total_budget, stock_backlog=eff_stock if has_live_prospect_data else None)
+    new_cap = new_research_daily_cap(
+        total_budget,
+        today_discovered=eff_discovered if has_live_prospect_data else None,
+        stock_cap=triage_cap,
+    )
+    release_ratio = intraday_release_ratio(day=day, timezone=timezone, as_of=as_of)
+    triage_released = released_slots_for_time(triage_cap, release_ratio)
+    new_released = released_slots_for_time(new_cap, release_ratio)
+    new_events = max(0, chargeable_events - triage_events)
+    triage_remaining = min(remaining, max(0, triage_released - triage_events))
+    new_remaining = min(remaining, max(0, new_released - new_events))
     # Distinct reservation/outcome statistics are retained for audit only.
     # The admission cap uses chargeable events, including uncertain/errors.
     return {
@@ -224,9 +390,20 @@ def _budget_snapshot(conn,*,day,timezone,hard_cap,repository,configuration):
         "waiting_reason_events": dict(waiting_reasons),
         "latest_waiting_reasons": dict(latest_wait_reasons),
         "accepted_contact_result_events": verified_contact_events,
+        "split_budget_pools": True,
+        "intraday_paced_release": True,
+        "intraday_release_ratio": round(release_ratio, 4),
+        "stock_backlog": eff_stock,
+        "today_discovered": eff_discovered,
         "triage_event_spend": triage_events,
         "triage_daily_cap": triage_cap,
-        "triage_remaining_slots": max(0, triage_cap - triage_events),
+        "triage_released_cap": triage_released,
+        "triage_remaining_slots": triage_remaining,
+        "new_research_event_spend": new_events,
+        "new_daily_cap": new_cap,
+        "new_released_cap": new_released,
+        "new_remaining_slots": new_remaining,
+        "released_remaining_slots": min(remaining, triage_remaining + new_remaining),
         "triage_does_not_borrow_from_reserved_high_quality_slots": True,
         "next_reset_at": next_reset(day=day, timezone=timezone),
         "cap_not_increased": True,
@@ -258,8 +435,28 @@ def assign_budget_owner(conn,item,snap,*,repository=None):
     return min(active,key=lambda u:(snap["owner_usage"].get(u,0),u))
 
 
-def configured_snapshot(conn,day,timezone,hard_cap,productive_count=0,*,repository=None):
-    snap=budget_snapshot(conn,day=day,timezone=timezone,hard_cap=hard_cap,repository=repository)
+def configured_snapshot(
+    conn,
+    day,
+    timezone,
+    hard_cap,
+    productive_count=0,
+    *,
+    repository=None,
+    stock_backlog: int | None = None,
+    today_discovered: int | None = None,
+    as_of: dt.datetime | None = None,
+):
+    snap=budget_snapshot(
+        conn,
+        day=day,
+        timezone=timezone,
+        hard_cap=hard_cap,
+        repository=repository,
+        stock_backlog=stock_backlog,
+        today_discovered=today_discovered,
+        as_of=as_of,
+    )
     unexplained=max(0,int(productive_count)-snap["productive_candidates_in_event_ledger"])
     snap["unexplained_controller_reservations"]=unexplained
     snap["budget_consumed"]=snap["chargeable_research_events"]+unexplained
@@ -274,7 +471,19 @@ def configured_snapshot(conn,day,timezone,hard_cap,productive_count=0,*,reposito
             snap["owner_remaining"][uid]-=1
         snap["remaining_slots"]=sum(snap["owner_remaining"].values())
     else:snap["remaining_slots"]=max(0,snap["configured_limit"]-snap["budget_consumed"])
+    snap["triage_remaining_slots"]=min(snap["remaining_slots"], snap["triage_remaining_slots"])
+    snap["new_remaining_slots"]=min(snap["remaining_slots"], snap["new_remaining_slots"])
+    snap["released_remaining_slots"]=min(snap["remaining_slots"], snap["triage_remaining_slots"] + snap["new_remaining_slots"])
     return snap
+
+
+def _pool_allows(item: dict, snap: dict) -> bool:
+    state = str(item.get("state") or "")
+    if state == "cached_channel_verification":
+        return True
+    if state == "review_triage":
+        return int(snap.get("triage_remaining_slots") or 0) > 0
+    return int(snap.get("new_remaining_slots") or 0) > 0
 
 
 def eligible_items(conn,items):
@@ -283,10 +492,15 @@ def eligible_items(conn,items):
     policy=DAS.get_policy(conn)
     day=DAS.business_date(timezone=policy["timezone"])
     metrics=DAS._funnel_metrics(conn,day,policy)
-    snap=configured_snapshot(conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"])
+    snap=configured_snapshot(
+        conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"],
+        today_discovered=metrics.get("discovered"),
+    )
     return [i for i in items if not research_item(i) or (
-        snap["remaining_slots"]>0 and (snap["configured_scope"]=="company" or
-        snap["owner_remaining"].get(assign_budget_owner(conn,i,snap),0)>0))]
+        snap["remaining_slots"]>0
+        and _pool_allows(i, snap)
+        and (snap["configured_scope"]=="company" or
+             snap["owner_remaining"].get(assign_budget_owner(conn,i,snap),0)>0))]
 
 
 def reserve(conn,run_id,item):
@@ -300,13 +514,16 @@ def reserve(conn,run_id,item):
         policy=DAS.get_policy(conn)
         day=DAS.business_date(timezone=policy["timezone"])
         metrics=DAS._funnel_metrics(conn,day,policy)
-        snap=configured_snapshot(conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"])
+        snap=configured_snapshot(
+            conn,day,policy["timezone"],policy["daily_research_hard_cap"],metrics["researched"],
+            today_discovered=metrics.get("discovered"),
+        )
         owner=assign_budget_owner(conn,item,snap)
         if snap["remaining_slots"]<=0 or (snap["configured_scope"]=="per_account" and
                 (not owner or snap["owner_remaining"].get(owner,0)<=0)):
             conn.rollback()
             return None
-        if item.get("state")=="review_triage" and snap["triage_remaining_slots"]<=0:
+        if not _pool_allows(item, snap):
             conn.rollback()
             return None
         item={**item,"research_budget_owner":owner,"research_budget_day":day}
