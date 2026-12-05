@@ -135,11 +135,11 @@ def report(conn,*,as_of=None):
        FROM worker_orchestrator_steps s JOIN worker_orchestrator_runs o ON o.id=s.run_id
        WHERE s.step_name='daily_acquisition' AND json_valid(s.result_json)
        AND json_extract(s.result_json,'$.discovery_run_id') IS NOT NULL""",
-        pg="""SELECT s.result_json::jsonb->>'discovery_run_id',o.requested_by
+        pg="""SELECT substring(s.result_json FROM '"discovery_run_id"[[:space:]]*:[[:space:]]*"([^"]+)"'), o.requested_by
        FROM worker_orchestrator_steps s JOIN worker_orchestrator_runs o ON o.id=s.run_id
-       WHERE s.step_name='daily_acquisition' AND pg_input_is_valid(s.result_json,'jsonb')
-       AND jsonb_typeof(s.result_json::jsonb)='object'
-       AND (s.result_json::jsonb->>'discovery_run_id') IS NOT NULL""",
+       WHERE s.step_name='daily_acquisition'
+         AND strpos(s.result_json, '"discovery_run_id"') > 0
+         AND substring(s.result_json FROM '"discovery_run_id"[[:space:]]*:[[:space:]]*"([^"]+)"') IS NOT NULL""",
     )):actors[r].add(a)
     gaps=Counter();origins=Counter();seen=set();items=[];immature=0
     # Dedup against all earlier origins, including manual imports.

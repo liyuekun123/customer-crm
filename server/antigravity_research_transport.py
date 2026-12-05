@@ -26,7 +26,7 @@ from antigravity_agent_transport import (
     AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail,
     session_settings, inspect_stderr, verify_inventory, configure_tool_gate,
     await_init, stop_process, terminal_json, _strip_extra_properties,
-    _normalize_usage, _normalize_duration,
+    _normalize_usage, _normalize_duration, _stderr_snippet,
 )
 from antigravity_public_tool import SERVER, TOOL, EAGER, valid_url, valid_search, parse_scope, normalized_args, tool_fingerprint
 
@@ -44,7 +44,8 @@ class ResearchResult:
 def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_budget, originals):
     """Validate one user assignment, tool events, trusted ledger and final JSON."""
     if exit_code or not isinstance(stdout,str) or len(stdout.encode())>MAX_BYTES:
-        raise fail("research_failed_or_oversize")
+        size = len(stdout.encode()) if isinstance(stdout, str) else -1
+        raise fail("research_failed_or_oversize", detail=f"exit_code={exit_code} stdout_bytes={size}")
     init=None
     final=None
     inputs=set()
@@ -102,7 +103,13 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
             or final.get("finished_reason") not in (None, "", "stop", "completed", "end_turn")
             or (num_turns is not None and (type(num_turns) is not int or num_turns < 1))
             or len(inputs) < 1):
-            raise fail("research_incomplete")
+            detail = (
+                f"status={final.get('status') if final else None!r} "
+                f"finished_reason={final.get('finished_reason') if final else None!r} "
+                f"error={str(final.get('error') or '')[:100]!r} "
+                f"num_turns={num_turns!r} inputs={len(inputs)}"
+            )
+            raise fail("research_incomplete", detail=detail)
         result = terminal_json(final.get("response"))
         if not isinstance(result, dict):
             raise fail("research_result_not_object")
@@ -134,7 +141,7 @@ def parse_research(stdout, exit_code, schema, model, scope, hook_budget, read_bu
         usage = _normalize_usage(final.get("usage"))
         duration = _normalize_duration(final.get("duration_seconds"))
     except (ProtocolError, TypeError, UnicodeError, RecursionError) as exc:
-        raise fail("research_invalid_protocol") from exc
+        raise fail("research_invalid_protocol", detail=f"{type(exc).__name__}: {str(exc)[:180]}") from exc
     agent = AgentResult(result, init["conversation_id"], usage, duration, model)
     search_attempts = min(scope["max_searches"], max(approved_search, done_searches))
     read_attempts = min(scope["max_reads"], max(len(read_budget), len(originals)))
@@ -209,7 +216,7 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
                     stderr=errors,start_new_session=True)
             except OSError:raise AgentError("research_start_failed",started=False,stage_timings_ms=dict(timings)) from None
             try:
-                await_init(proc,output,td,model,optional_tools=[EAGER] if scope["max_reads"] else [])
+                await_init(proc,output,td,model,optional_tools=[EAGER] if scope["max_reads"] else [],errors=errors)
             except AgentError as exc:
                 timings["cli_init_ms"]=round((time.monotonic()-t_spawn)*1000,2)
                 exc.stage_timings_ms=dict(timings)
@@ -232,6 +239,7 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
             output.seek(0,os.SEEK_END)
             if output.tell()>MAX_BYTES:raise fail("research_output_oversize",stage_timings_ms=dict(timings))
             output.seek(0);stdout=output.read().decode("utf-8",errors="strict")
+            stderr_snip=_stderr_snippet(errors)
         def read_state(path,limit):
             if not path.exists():return []
             if path.stat().st_size>limit:raise fail("research_state_oversize",stage_timings_ms=dict(timings))
@@ -244,6 +252,8 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
         except AgentError as exc:
             timings["parse_ms"]=round((time.monotonic()-t_parse)*1000,2)
             exc.stage_timings_ms=dict(timings)
+            if stderr_snip:
+                exc.detail=f"{exc.detail} stderr={stderr_snip}" if exc.detail else f"stderr={stderr_snip}"
             raise
         timings["parse_ms"]=round((time.monotonic()-t_parse)*1000,2)
         return ResearchResult(parsed.agent,parsed.searches,parsed.reads,parsed.originals,

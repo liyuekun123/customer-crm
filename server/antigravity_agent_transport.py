@@ -41,16 +41,39 @@ class AgentResult:
 
 
 class AgentError(RuntimeError):
-    def __init__(self, code, *, started, stage_timings_ms=None):
+    def __init__(self, code, *, started, stage_timings_ms=None, detail=None):
         super().__init__(code)
         self.code = code
         self.started = started
         self.fallback_safe = not started
         self.stage_timings_ms = stage_timings_ms
+        self.detail = detail
 
 
-def fail(code, *, stage_timings_ms=None):
-    return AgentError(code, started=True, stage_timings_ms=stage_timings_ms)
+def fail(code, *, stage_timings_ms=None, detail=None):
+    return AgentError(code, started=True, stage_timings_ms=stage_timings_ms, detail=detail)
+
+
+INIT_TIMEOUT_SECONDS = 45.0
+
+
+def _stderr_snippet(stream, *, limit=240):
+    if stream is None:
+        return ""
+    try:
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        if size <= 0:
+            return ""
+        read_start = max(0, size - min(size, MAX_ERROR_BYTES))
+        stream.seek(read_start)
+        text = stream.read(min(size, MAX_ERROR_BYTES)).decode("utf-8", errors="replace")
+        compact = " ".join(text.split())
+        if len(compact) > limit:
+            compact = compact[-limit:]
+        return compact
+    except Exception:
+        return ""
 
 
 def session_settings(*,deny=DENY,allow=()):
@@ -174,23 +197,53 @@ def verify_init(event,cwd,model,*,optional_tools=()):
         raise AgentError("agent_tool_inventory_changed",started=False)
 
 
-def await_init(proc,output,cwd,model,*,optional_tools=()):
+def await_init(proc, output, cwd, model, *, optional_tools=(), timeout_seconds=INIT_TIMEOUT_SECONDS, errors=None):
     """Peek at the file without changing the shared child write offset."""
-    deadline=time.monotonic()+20
+    timeout = max(5.0, float(timeout_seconds))
+    deadline = time.monotonic() + timeout
+    last_raw = b""
+    exited_rc = None
     try:
-        while time.monotonic()<deadline:
-            raw=os.pread(output.fileno(),65537,0)
+        while time.monotonic() < deadline:
+            raw = os.pread(output.fileno(), 65537, 0)
+            last_raw = raw
             if b"\n" in raw:
-                first=raw.split(b"\n",1)[0]
-                verify_init(strict_json(first.decode("utf-8")),cwd,model,optional_tools=optional_tools)
-                if proc.poll() is not None:
-                    raise AgentError("agent_exit_before_assignment",started=False)
+                first = raw.split(b"\n", 1)[0]
+                verify_init(strict_json(first.decode("utf-8")), cwd, model, optional_tools=optional_tools)
+                rc = proc.poll()
+                if rc is not None:
+                    err_snip = _stderr_snippet(errors)
+                    detail = f"rc={rc}" + (f" stderr={err_snip}" if err_snip else "")
+                    raise AgentError("agent_exit_before_assignment", started=False, detail=detail)
                 return
-            if len(raw)>65536 or proc.poll() is not None:break
+            rc = proc.poll()
+            if len(raw) > 65536 or rc is not None:
+                exited_rc = rc
+                break
             time.sleep(.05)
-        raise AgentError("agent_init_unavailable",started=False)
-    except (ProtocolError,ValueError,TypeError,OSError,UnicodeError) as exc:
-        raise AgentError("agent_init_invalid",started=False) from exc
+        err_snip = _stderr_snippet(errors)
+        out_snip = " ".join(last_raw[:200].decode("utf-8", errors="replace").split())
+        parts = []
+        if exited_rc is not None:
+            parts.append(f"exited_early rc={exited_rc}")
+        elif len(last_raw) > 65536:
+            parts.append("init_line_oversize")
+        else:
+            parts.append(f"timeout_after={round(timeout, 1)}s")
+        if err_snip:
+            parts.append(f"stderr={err_snip}")
+        if out_snip:
+            parts.append(f"stdout={out_snip[:120]}")
+        raise AgentError("agent_init_unavailable", started=False, detail=" ".join(parts))
+    except (ProtocolError, ValueError, TypeError, OSError, UnicodeError) as exc:
+        err_snip = _stderr_snippet(errors)
+        out_snip = " ".join(last_raw[:160].decode("utf-8", errors="replace").split())
+        detail = f"{type(exc).__name__}: {str(exc)[:120]}"
+        if out_snip:
+            detail += f" stdout={out_snip[:100]}"
+        if err_snip:
+            detail += f" stderr={err_snip[:140]}"
+        raise AgentError("agent_init_invalid", started=False, detail=detail) from exc
 
 
 def stop_process(proc):
@@ -341,14 +394,17 @@ def parse_completed(stdout, exit_code, schema, model):
             raise fail("agent_timeout")
         if exit_code:
             reason = final.get("finished_reason") if final else None
-            raise fail("agent_timeout" if reason == "print_timeout" else "agent_nonzero")
+            raise fail("agent_timeout" if reason == "print_timeout" else "agent_nonzero",
+                       detail=f"exit_code={exit_code} finished_reason={reason!r}")
         num_turns = final.get("num_turns") if final else None
         if not final or final.get("status") != "SUCCESS" or (num_turns is not None and (type(num_turns) is not int or num_turns < 1)):
-            raise fail("agent_incomplete")
+            raise fail("agent_incomplete",
+                       detail=f"status={final.get('status') if final else None!r} finished_reason={final.get('finished_reason') if final else None!r} num_turns={num_turns!r}")
         if not init or len(input_steps) < 1 or final.get("conversation_id") != init.get("conversation_id"):
             raise fail("agent_conversation_mismatch")
         if final.get("error") or final.get("finished_reason") not in (None, "", "stop", "completed", "end_turn"):
-            raise fail("agent_incomplete")
+            raise fail("agent_incomplete",
+                       detail=f"finished_reason={final.get('finished_reason')!r} error={str(final.get('error') or '')[:120]!r}")
         result = terminal_json(final.get("response"))
         if not isinstance(result, dict):
             raise fail("agent_missing_structured_output")
@@ -362,8 +418,8 @@ def parse_completed(stdout, exit_code, schema, model):
             raise fail("agent_missing_conversation_id")
         usage = _normalize_usage(final.get("usage"))
         duration = _normalize_duration(final.get("duration_seconds"))
-    except (ProtocolError, UnicodeError, RecursionError):
-        raise fail("agent_invalid_protocol") from None
+    except (ProtocolError, UnicodeError, RecursionError) as exc:
+        raise fail("agent_invalid_protocol", detail=f"{type(exc).__name__}: {str(exc)[:180]}") from None
     return AgentResult(result, cid, usage, duration, model)
 
 
@@ -425,7 +481,7 @@ def run_assignment(task, assignment, schema, *, executable,
             except OSError:
                 raise AgentError("agent_start_failed", started=False, stage_timings_ms=dict(timings)) from None
             try:
-                await_init(proc, output, td, model)
+                await_init(proc, output, td, model, errors=errors)
             except AgentError as exc:
                 timings["cli_init_ms"] = round((time.monotonic() - t_spawn) * 1000, 2)
                 exc.stage_timings_ms = dict(timings)
@@ -458,12 +514,15 @@ def run_assignment(task, assignment, schema, *, executable,
                 stdout = output.read().decode("utf-8", errors="strict")
             except UnicodeError:
                 raise fail("agent_invalid_encoding", stage_timings_ms=dict(timings)) from None
+            stderr_snip = _stderr_snippet(errors)
         t_parse = time.monotonic()
         try:
             parsed = parse_completed(stdout, proc.returncode, schema, model)
         except AgentError as exc:
             timings["parse_ms"] = round((time.monotonic() - t_parse) * 1000, 2)
             exc.stage_timings_ms = dict(timings)
+            if stderr_snip:
+                exc.detail = f"{exc.detail} stderr={stderr_snip}" if exc.detail else f"stderr={stderr_snip}"
             raise
         timings["parse_ms"] = round((time.monotonic() - t_parse) * 1000, 2)
         return AgentResult(parsed.result, parsed.conversation_id, parsed.usage,

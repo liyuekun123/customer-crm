@@ -49,6 +49,13 @@ LANE_CAPACITIES={
     "interactive":2,
     "research":1,
 }
+RETRYABLE_PREFLIGHT_CODES=frozenset({
+    "agent_init_unavailable",
+    "agent_exit_before_assignment",
+    "agent_init_invalid",
+    "agent_inventory_unavailable",
+})
+PREFLIGHT_RETRY_DELAY_SECONDS=2.0
 
 
 def execution_lane(task_name:str|None)->str:
@@ -288,17 +295,48 @@ def execute_admitted(prepared,*,settings,executable,timeout_seconds=120,before_l
                         before_launch(key)
                     attempted=True
                     t_exec=time.monotonic()
-                    if research:
-                        outcome=RESEARCH_TRANSPORT.run_isolated(prepared.prompt,prepared.schema,scope,
-                            executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
-                        reply=outcome.agent
-                        if getattr(outcome,"stage_timings_ms",None):
-                            timings["transport"]=dict(outcome.stage_timings_ms)
-                    else:
-                        reply=TRANSPORT.run_assignment(prepared.task,prepared.prompt,prepared.schema,
-                            executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
-                        if getattr(reply,"stage_timings_ms",None):
-                            timings["transport"]=dict(reply.stage_timings_ms)
+                    preflight_retries=0
+                    first_preflight_error=None
+                    first_preflight_detail=None
+                    while True:
+                        try:
+                            if research:
+                                outcome=RESEARCH_TRANSPORT.run_isolated(prepared.prompt,prepared.schema,scope,
+                                    executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
+                                reply=outcome.agent
+                                if getattr(outcome,"stage_timings_ms",None):
+                                    timings["transport"]=dict(outcome.stage_timings_ms)
+                            else:
+                                reply=TRANSPORT.run_assignment(prepared.task,prepared.prompt,prepared.schema,
+                                    executable=executable,model=prepared.model,timeout_seconds=timeout_seconds)
+                                if getattr(reply,"stage_timings_ms",None):
+                                    timings["transport"]=dict(reply.stage_timings_ms)
+                            break
+                        except TRANSPORT.AgentError as pre_exc:
+                            if (not pre_exc.started
+                                    and pre_exc.code in RETRYABLE_PREFLIGHT_CODES
+                                    and preflight_retries < 1):
+                                preflight_retries += 1
+                                first_preflight_error = pre_exc.code
+                                first_preflight_detail = getattr(pre_exc, "detail", None)
+                                if PREFLIGHT_RETRY_DELAY_SECONDS > 0:
+                                    time.sleep(PREFLIGHT_RETRY_DELAY_SECONDS)
+                                continue
+                            if preflight_retries:
+                                extra = dict(getattr(pre_exc, "stage_timings_ms", None) or {})
+                                extra["preflight_retries"] = preflight_retries
+                                extra["first_preflight_error"] = first_preflight_error
+                                if first_preflight_detail:
+                                    extra["first_preflight_detail"] = first_preflight_detail
+                                pre_exc.stage_timings_ms = extra
+                            raise
+                    if preflight_retries:
+                        tr = dict(timings.get("transport") or {})
+                        tr["preflight_retries"] = preflight_retries
+                        tr["first_preflight_error"] = first_preflight_error
+                        if first_preflight_detail:
+                            tr["first_preflight_detail"] = first_preflight_detail
+                        timings["transport"] = tr
                     timings["transport_wall_ms"]=round((time.monotonic()-t_exec)*1000,2)
                     data={"result":reply.result,"model":reply.model,
                           "conversation_id":reply.conversation_id,"usage":reply.usage,

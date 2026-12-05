@@ -231,12 +231,24 @@ def invoke(task,prompt_version,context,profile):
                 timeout_seconds=execution_timeout(task),
                 before_launch=reserve_audit if task=="discover_procurement_contacts_v1" else None,
                 stage_timings=stage_timings)
-        except A.ProviderQuotaError:
+        except A.ProviderQuotaError as exc:
             stage_timings["total_ms"]=round((time.monotonic()-t_start)*1000,2)
             audit["skill_routing"]["native_stage_timings_ms"]=stage_timings
             audit["receipt_source"]="deduplicated_no_call"
             audit["receipt_outcome"]="quota_paused"
-            A._finish_provider_audit({},audit,error="native quota or admission wait")
+            cause=exc.__cause__
+            if isinstance(cause,TRANSPORT.AgentError):
+                audit["skill_routing"]["native_error_code"]=cause.code
+                detail=getattr(cause,"detail",None)
+                if detail:
+                    audit["skill_routing"]["native_error_detail"]=detail
+                err_text=f"preflight:{cause.code}"
+                if detail:
+                    err_text=f"{err_text} ({detail[:140]})"
+            else:
+                msg=str(exc or "").strip()
+                err_text=msg[:180] if msg else "native quota or admission wait"
+            A._finish_provider_audit({},audit,error=err_text)
             raise
         except A.ProviderResultUncertain as exc:
             stage_timings["total_ms"]=round((time.monotonic()-t_start)*1000,2)
@@ -246,8 +258,12 @@ def invoke(task,prompt_version,context,profile):
             audit["receipt_outcome"]="result_uncertain"
             cause=exc.__cause__
             code=cause.code if isinstance(cause,TRANSPORT.AgentError) else "native_result_uncertain"
+            detail=getattr(cause,"detail",None) if isinstance(cause,TRANSPORT.AgentError) else None
             audit["skill_routing"]["native_error_code"]=code
-            A._finish_provider_audit({},audit,error=code)
+            if detail:
+                audit["skill_routing"]["native_error_detail"]=detail
+            err_text=f"{code} ({detail[:140]})" if detail else code
+            A._finish_provider_audit({},audit,error=err_text)
             raise
         stage_timings["total_ms"]=round((time.monotonic()-t_start)*1000,2)
         audit["receipt_source"]=meta["receipt_source"]

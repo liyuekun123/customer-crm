@@ -23,8 +23,9 @@ import release_drain as DRAIN
 
 TZ = ZoneInfo("Asia/Shanghai")
 VERSION = 1
-POLL_SECONDS = 30
+POLL_SECONDS = 60
 RETRY_SECONDS = 120
+MAX_RETRY_SECONDS = 3600
 # The groups are deliberately independent: no recalculation of historical
 # cohorts during a live qualification refresh.
 POLICIES = {
@@ -110,9 +111,17 @@ def _signals(conn):
         ORDER BY finished_at DESC,id DESC LIMIT 1""").fetchone()
     return {"research": h.hexdigest(), "worker": repr(tuple(run)) if run else "none"}
 
+def _retry_delay_seconds(old):
+    try:
+        failures = max(1, int(old.get("consecutive_errors") or 1))
+    except (TypeError, ValueError):
+        failures = 1
+    return min(MAX_RETRY_SECONDS, RETRY_SECONDS * (2 ** (failures - 1)))
+
+
 def _due(old, key, signals, now):
     group, seconds = POLICIES[key]
-    if old.get("last_error") and now.timestamp() - old.get("attempt_epoch",0) < RETRY_SECONDS:
+    if old.get("last_error") and now.timestamp() - old.get("attempt_epoch", 0) < _retry_delay_seconds(old):
         return False
     if "data" not in old or old.get("last_error"):
         return True
@@ -232,15 +241,16 @@ def refresh_one(path, *, root=None, now=None, compute=_compute):
                             business_date=now.date().isoformat(),
                             signal=signals.get(POLICIES[key][0]),
                             duration_ms=round((time.monotonic()-start)*1000),
-                            last_error=None)
+                            last_error=None,consecutive_errors=0)
                 _write(root,key,meta)
                 return {"key":key,"ok":True,"duration_ms":meta["duration_ms"]}
             except Exception as exc:
                 # Do not replace successful content or expose raw exception
                 # strings (SQL, addresses, provider configuration).
+                prev_errs = int(old.get("consecutive_errors") or 0) if old.get("last_error") else 0
                 failed={**old,"version":VERSION,"key":key,
                         "attempt_epoch":now.timestamp(),"attempt_at":now.isoformat(timespec="seconds"),
-                        "last_error":type(exc).__name__}
+                        "last_error":type(exc).__name__,"consecutive_errors":prev_errs+1}
                 _write(root,key,failed)
                 return {"key":key,"ok":False,"error":type(exc).__name__}
     finally:
