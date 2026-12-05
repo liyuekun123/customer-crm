@@ -1290,13 +1290,37 @@ def _products(conn, candidate_id: str, limit: int = 3) -> list[str]:
     ]
 
 
-def _safe_send_time(customer: dict, channel: str) -> dict:
-    """User rule: use earliest safe time today if still inside work window.
-
-    Local window: email >=09:00; WA >=10:30; latest automatic draft time 16:00.
-    If current local time is inside the window, choose +15 minutes rounded to 5.
-    Otherwise choose the next workday opening.
+def _safe_send_time(
+    customer: dict,
+    channel: str,
+    *,
+    conn=None,
+    mailbox_account_id: str | None = None,
+    owner_user_id: str | None = None,
+    exclude_email_id: str | None = None,
+) -> dict:
+    """User rule: email delegates to SV.send_plan (09:00-16:00 window, pre-opening 09:30-10:00
+    random natural minute, in-window now + rand(6, 15) min, same-mailbox collision stagger 3-8 min).
+    WhatsApp keeps >=10:30 local work window.
     """
+    if channel == "email":
+        plan = SV.send_plan(
+            customer.get("country"),
+            customer.get("tz"),
+            conn=conn,
+            mailbox_account_id=mailbox_account_id,
+            owner_user_id=owner_user_id if owner_user_id is not None else customer.get("owner_user_id"),
+            exclude_email_id=exclude_email_id,
+        )
+        if not plan.get("email_bj"):
+            return {"send_at_beijing": None,
+                    "note": "客户区域时区暂无法唯一确定；可准备审阅草稿，禁止自动排程发送"}
+        return {
+            "send_at_beijing": plan["email_bj"],
+            "local": plan["email_local"],
+            "tz": plan["tz"],
+            "note": plan["note"],
+        }
     zone = SV.tz_for(customer.get("country"), customer.get("tz"))
     if not zone:
         return {"send_at_beijing": None,
@@ -2557,7 +2581,18 @@ def _create_email_draft(
     # to a human research hold. Store an unscheduled review draft instead.
     # The local-hours approval and physical dispatch gates still require
     # a verified IANA zone and a fresh valid recipient-local workday slot.
-    timing = _safe_send_time(customer, "email")
+    _expected_sender = ai_draft.get("sender_binding") or {}
+    try:
+        timing = _safe_send_time(
+            customer,
+            "email",
+            conn=conn,
+            mailbox_account_id=_expected_sender.get("mailbox_account_id"),
+            owner_user_id=_expected_sender.get("user_id") or customer.get("owner_user_id"),
+            exclude_email_id=reuse_review_id,
+        )
+    except TypeError:
+        timing = _safe_send_time(customer, "email")
 
     # Native multi-employee drafts use the SAME approval cap per customer
     # owner, never a shared global pool where Alex's backlog starves Iris.
@@ -3651,7 +3686,15 @@ def prepare_daily_acquisition_first_touch(
                     "customer_id": customer_id,
                 }
 
-            timing = _safe_send_time(customer, "email")
+            try:
+                timing = _safe_send_time(
+                    customer,
+                    "email",
+                    conn=conn,
+                    owner_user_id=customer.get("owner_user_id"),
+                )
+            except TypeError:
+                timing = _safe_send_time(customer, "email")
             due = timing.get("send_at_beijing")
             if not due:
                 conn.commit()

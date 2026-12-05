@@ -468,7 +468,8 @@ def avoid_mailbox_collisions(
 
     existing_bj: list[datetime.datetime] = []
     for r in rows:
-        raw = str(r[0] or "").strip().replace("T", " ")
+        val = r["send_at_beijing"] if hasattr(r, "keys") else r[0]
+        raw = str(val or "").strip().replace("T", " ")
         if not raw:
             continue
         try:
