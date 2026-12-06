@@ -99,6 +99,38 @@ class ProspectConversionOptimizationTests(unittest.TestCase):
         self.assertFalse(IDENTITY_RISK.needs_repair("BORMIOLI PHARMA SPA", "bormiolipharma.com"))
         self.assertFalse(IDENTITY_RISK.needs_repair("BREVI-PLAST SRL", "breviplast.it"))
         self.assertFalse(IDENTITY_RISK.needs_repair("MCC Menssing", "mcc-hamburg.de"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("Luxchem Group of Companies Luxchem Group has", "luxchem.com.my"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("A Specialty Rubber Compounding Partner", "saiko.my"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("\ufeff Strona główna", "argusjm.pl"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("Latex Compound, Flame Retardant, Latex Adhesives, Textile Coating", "polymers.co.uk"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("a world of trust", "onyxgate-ksa.com"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("CÔNG TY CỔ PHẦN HÓA NHỰA VIỆT TRUNG Hotline", "vtplas.vn"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("Us Padmavati Plastic Industries Padmavati Plastic Industries", "padmavatiplastic.com"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("Company IP FAB", "ip-fab.com"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("Industry The Zanardi Group", "zanardigroup.com"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("Luxchem Group", "luxchem.com.my"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("Hanpak", "hanpak.com.vn"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("ASEP Industries", "asepindustries.com.my"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("Polymerteam", "polymerteam.com"))
+        # Multilingual sales mailboxes & template placeholder domains must be blocked for cold outreach
+        for sales_mail in (
+            "vendas@silverpolymer.com.br",
+            "ventas@agama.com.mx",
+            "ventasmx@polidinamica.com",
+            "saikosales@saiko.my",
+            "obchod@extraplast.cz",
+            "vertrieb@polycomp.de",
+            "vendite@acmeplastic.it",
+            "ventes@chimie.fr",
+        ):
+            self.assertEqual(PURPOSE.classification({"email": sales_mail}), "sales_department", sales_mail)
+            self.assertFalse(PURPOSE.cold_referral_eligible({"email": sales_mail}), sales_mail)
+            self.assertFalse(PURPOSE.prospect_referral_eligible({"email": sales_mail}), sales_mail)
+        self.assertNotEqual(PURPOSE.classification({"email": "rosales@acmeplastic.it", "name": "Carlos Rosales"}), "sales_department")
+        self.assertEqual(PURPOSE.nonbuyer_purpose({"email": "info@yourdomain.com"}), "placeholder_template_domain")
+        self.assertEqual(PURPOSE.classification({"email": "info@yourdomain.com"}), "unsuitable")
+        self.assertFalse(PURPOSE.cold_referral_eligible({"email": "info@yourdomain.com"}))
+        self.assertFalse(PURPOSE.prospect_referral_eligible({"email": "info@yourdomain.com"}))
 
     # ------------------------------------------------------------------
     # R4: Departmental mailbox acceptance + info@ anti-mislabelling + same-domain

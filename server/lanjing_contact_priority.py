@@ -12,12 +12,41 @@ GENERIC_SALES = frozenset(("sales", "sale", "export", "marketing", "mktg",
                            "salesinquiry", "salesenquiry", "salesinquiries",
                            "product_sales", "product.sales", "poinquiry",
                            "sales-info", "sales_inquiry", "sales.enquiry",
-                           "exportsales", "export.sales", "export_sales"))
-# A mailbox such as sales-team@ or sales01@ is still an outbound SALES
-# department even if importer metadata incorrectly labels it purchasing.
+                           "exportsales", "export.sales", "export_sales",
+                           "vendas", "venda", "ventas", "venta", "ventasmx",
+                           "comercial", "commerciale", "vertrieb", "verkauf",
+                           "vendite", "ventes", "sprzedaz", "obchod", "prodej",
+                           "satis", "exportacao", "exportacion"))
+# A mailbox such as sales-team@, sales01@, ventas@, vendas@, ventasmx@ or
+# saikosales@ is an outbound SALES department even if importer metadata
+# incorrectly labels it general/purchasing. Applies only to NEW outreach,
+# never to existing RFC inbound business reply threads.
+SALES_SURNAME_EXCEPTIONS = frozenset((
+    "rosales", "morales", "gonzales", "corrales", "canales", "perales", "casales",
+))
 SALES_MAILBOX_ALIAS = re.compile(
-    r"^(?:sales?|export|exportsales|marketing|mktg|poinquiry|"
-    r"product[._-]?sales)(?:[._-][a-z0-9_-]+|[0-9]+)?$",re.I)
+    r"^(?:"
+    r"(?:sales?|export|exportsales|marketing|mktg|poinquiry|product[._-]?sales)"
+    r"(?:[._-][a-z0-9_-]+|[0-9]+)?"
+    r"|"
+    r"(?:vendas?|ventas?|comercial|commerciale|vertrieb|verkauf|vendite|ventes|"
+    r"sprzedaz|obchod|prodej|satis|exportacao|exportacion)"
+    r"(?:[._-][a-z0-9_-]+|mx|br|es|de|fr|it|pl|cz|tr|eu|latam|export|dept|team|info|[0-9]+)?"
+    r"|"
+    r"[a-z0-9_-]{2,}sales(?:[._-][a-z0-9_-]+|[0-9]+)?"
+    r")$",
+    re.I,
+)
+PLACEHOLDER_DOMAINS = frozenset((
+    "yourdomain.com", "yoursite.com", "mydomain.com",
+    "domain.com", "placeholder.com", "sample.com", "website.com",
+))
+
+
+def _is_sales_mailbox_local(local: str) -> bool:
+    if not local or local in SALES_SURNAME_EXCEPTIONS:
+        return False
+    return bool(local in GENERIC_SALES or SALES_MAILBOX_ALIAS.fullmatch(local))
 OTHER_GENERIC = frozenset(("support", "admin", "service", "mail"))
 BUYER = re.compile(r"procure|purchas|sourc|buyer|buying|supply.chain|采购|購買|구매|satın.?alma|satinalma|compras|achats?|acquisti|zakupy|achizi[tț]ii|pengadaan|مشتريات", re.I)
 RELATED = re.compile(r"technical|r.?&.?d|research|product.develop|engineer|quality|production|manufacturing|研发|技术|生产|质量", re.I)
@@ -57,7 +86,9 @@ MAIL = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}",re.I)
 def nonbuyer_purpose(contact: dict) -> str | None:
     email=str(contact.get("email") or "").strip().lower()
     if not email:return None
-    local=email.partition("@")[0]
+    local, _, email_domain = email.partition("@")
+    if email_domain in PLACEHOLDER_DOMAINS:
+        return "placeholder_template_domain"
     role=" ".join(str(contact.get(k) or "") for k in ("role","job_title","department","role_class"))
     if NONBUYER_ALIAS.fullmatch(local):return "explicit_nonbuyer_mailbox_alias"
     if contact.get("role_class")=="非采购用途":return "documented_nonbuyer_role"
@@ -101,7 +132,7 @@ def classification(contact: dict) -> str:
     departmental_name=bool(re.search(
         r"\b(?:team|department|desk|inquiries|contact|enquiries)\b|部门|团队",
         name,re.I))
-    if local in GENERIC_SALES or SALES_MAILBOX_ALIAS.fullmatch(local) or (
+    if _is_sales_mailbox_local(local) or (
         (not name or kind in {"general","department"} or departmental_name)
         and (SALES_ROLE.search(role) or PRODUCT_SALES_PAGE.search(note) or role_type=="sales_referral")
     ):
@@ -162,7 +193,7 @@ def prospect_rank(contact: dict) -> tuple:
 def is_shared_mailbox(email) -> bool:
     local=str(email or "").strip().lower().partition("@")[0]
     return bool(local in GENERIC_INFO|GENERIC_SALES|OTHER_GENERIC
-                or SALES_MAILBOX_ALIAS.fullmatch(local) or BUYER_ALIAS.fullmatch(local)
+                or _is_sales_mailbox_local(local) or BUYER_ALIAS.fullmatch(local)
                 or TECH_ALIAS.fullmatch(local) or NONBUYER_ALIAS.fullmatch(local))
 
 def original_card_route(conn, customer_id, contact,*,repository=None):
