@@ -101,8 +101,42 @@ def recheck(conn,item):
     if material(conn,dict(row))["fingerprint"]!=fp:return False
     return row['contact_research_outcome']=='provider_retry' or not unchanged_exhausted(previous_attempts(conn),item)
 
+_PREV_ATTEMPTS_CACHE: dict[str, tuple[tuple, Counter]] = {}
+
+
+def _attempts_cache_scope(conn) -> str:
+    import os
+    dialect = getattr(conn, "dialect", "sqlite")
+    if dialect == "postgresql":
+        return f"pg:{getattr(conn, 'schema', 'public')}"
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        db_file = str(row[2] or "") if row and len(row) > 2 else ""
+    except Exception:
+        db_file = ""
+    return f"sqlite:{db_file or os.environ.get('CRM_DB') or ''}"
+
+
 def previous_attempts(conn):
     from database_access import sql_for
+    dirty = bool(getattr(conn, "_dirty_writes", False))
+    scope = None if dirty else _attempts_cache_scope(conn)
+    marker = None
+    if scope is not None:
+        try:
+            row = conn.execute(
+                """SELECT COUNT(*), COALESCE(MAX(id), ''), COALESCE(MAX(finished_at), '')
+                   FROM agent_work_runs
+                   WHERE status IN ('completed','completed_with_errors')"""
+            ).fetchone()
+            if row is not None:
+                marker = (int(row[0] or 0), str(row[1] or ""), str(row[2] or ""))
+                cached = _PREV_ATTEMPTS_CACHE.get(scope)
+                if cached is not None and cached[0] == marker:
+                    return Counter(cached[1])
+        except Exception:
+            scope = None
+            marker = None
     counts=Counter()
     for r in conn.execute(sql_for(conn,
         sqlite="""SELECT result_json FROM agent_work_runs
@@ -115,6 +149,8 @@ def previous_attempts(conn):
             item=v.get("item") or {};fp=item.get("inventory_fingerprint")
             if fp and item.get("source_ref") and item.get("state") in RESEARCH:
                 counts[(item["source_ref"],item["state"],fp)]+=1
+    if scope is not None and marker is not None:
+        _PREV_ATTEMPTS_CACHE[scope] = (marker, Counter(counts))
     return counts
 
 def unchanged_exhausted(attempts,item):

@@ -35,6 +35,10 @@ import alert_policy as ALERT_POLICY
 
 ENABLED = os.environ.get("CRM_WEB_PUSH_ENABLED", "1").strip().lower() in {"1", "true", "yes"}
 INTERVAL_SECONDS = max(10, int(os.environ.get("CRM_WEB_PUSH_INTERVAL_SECONDS", "15")))
+SUPPLY_RECONCILE_INTERVAL_SECONDS = max(
+    60,
+    int(os.environ.get("CRM_WEB_PUSH_SUPPLY_RECONCILE_INTERVAL_SECONDS", "300")),
+)
 BATCH_LIMIT = max(1, min(100, int(os.environ.get("CRM_WEB_PUSH_BATCH_LIMIT", "25"))))
 VAPID_KEYCHAIN_SERVICE = os.environ.get(
     "CRM_WEB_PUSH_VAPID_KEYCHAIN_SERVICE", "com.luoke.crm.webpush.vapid"
@@ -48,6 +52,8 @@ VAPID_SUBJECT = os.environ.get(
 
 _stop = threading.Event()
 _thread: threading.Thread | None = None
+_supply_reconcile_lock = threading.Lock()
+_last_supply_reconcile_monotonic: float = 0.0
 SUPPLY_NOTIFICATION_PUSH = {
     "acquisition_v3_health_attention": ("needs_human", "澜晶 CRM · 获客异常需处理", 2),
     "acquisition_supply_stalled": ("p1", "Luoke CRM · 自动获客停滞", 1),
@@ -719,24 +725,46 @@ def send_pending(conn, *, limit: int = BATCH_LIMIT,
     }
 
 
-def run_once() -> dict[str, Any]:
+def _should_run_supply_reconcile(*, force: bool | None) -> bool:
+    global _last_supply_reconcile_monotonic
+    if force is True or force is None:
+        return True
+    now_mono = time.monotonic()
+    with _supply_reconcile_lock:
+        if (
+            _last_supply_reconcile_monotonic <= 0.0
+            or (now_mono - _last_supply_reconcile_monotonic) >= SUPPLY_RECONCILE_INTERVAL_SECONDS
+        ):
+            _last_supply_reconcile_monotonic = now_mono
+            return True
+    return False
+
+
+def run_once(*, force_supply_reconcile: bool | None = None) -> dict[str, Any]:
+    run_supply = _should_run_supply_reconcile(force=force_supply_reconcile)
     conn = get_conn()
     try:
-        try:
-            supply_alerts = SUPPLY_ALERTS.reconcile(conn, auto_recover=True)
-            conn.commit()
-        except Exception as exc:
-            conn.rollback()
-            supply_alerts = {
-                "version": getattr(SUPPLY_ALERTS, "VERSION", None),
+        if run_supply:
+            try:
+                supply_alerts = SUPPLY_ALERTS.reconcile(
+                    conn, auto_recover=True, defer_source_roi=True
+                )
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                supply_alerts = {
+                    "version": getattr(SUPPLY_ALERTS, "VERSION", None),
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            supply_history = (supply_alerts or {}).get("history") or {
+                "phase": "SLO-06",
                 "ok": False,
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": "history_result_missing",
             }
-        supply_history = (supply_alerts or {}).get("history") or {
-            "phase": "SLO-06",
-            "ok": False,
-            "error": "history_result_missing",
-        }
+        else:
+            supply_alerts = {"ok": True, "skipped": "throttled_interval"}
+            supply_history = {"phase": "SLO-06", "ok": True, "skipped": "throttled_interval"}
         reconcile = reconcile_sources(conn, queue=True)
         conn.commit()
         delivery = send_pending(conn)
@@ -801,7 +829,7 @@ def _loop() -> None:
     # an opt-in from replaying all historical open work as fresh notifications.
     while not _stop.is_set():
         try:
-            DRAIN.run("crm",run_once)
+            DRAIN.run("crm", lambda: run_once(force_supply_reconcile=False))
         except Exception as exc:
             print(f"[web-push] worker error: {type(exc).__name__}: {exc}")
         _stop.wait(INTERVAL_SECONDS)

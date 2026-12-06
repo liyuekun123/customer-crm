@@ -712,6 +712,10 @@ def preview(
     runtime: dict[str, Any] | None = None,
     as_of: datetime.datetime | None = None,
 ) -> dict[str, Any]:
+    # Compute the multi-connection queue snapshot BEFORE starting read queries
+    # on `conn` so PostgreSQL does not hold `conn` idle-in-transaction across
+    # the prospect scan.
+    agent_snapshot = AGENT_WORK.queue_snapshot(limit=500)
     configured_policy = get_policy(conn)
     day = business_date(as_of=as_of, timezone=configured_policy["timezone"])
     existing_run = get_run(conn, day=day, timezone=configured_policy["timezone"])
@@ -721,7 +725,6 @@ def preview(
         existing_run.get("policy") if existing_run else configured_policy
     )
     metrics = _funnel_metrics(conn, day, policy)
-    agent_snapshot = AGENT_WORK.queue_snapshot(limit=500)
     triage_stock_backlog = int((agent_snapshot.get("counts") or {}).get("review_triage") or 0)
     RESEARCH_CONTINUITY.record_authoritative_stock_backlog(conn, day, triage_stock_backlog)
     research_continuity = RESEARCH_CONTINUITY.configured_snapshot(

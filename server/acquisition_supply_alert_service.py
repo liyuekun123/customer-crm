@@ -467,9 +467,25 @@ def reconcile(
     cached_daily = (daily_result or {}).get("preview") or {}
     cached_plan = recovered.get("plan") or {}
     cached_overlay = recovered.get("overlay") or {}
+    _daily_action = str((daily_result or {}).get("action") or "")
+    _daily_no_work = bool(daily_result) and (
+        _daily_action in {
+            "discovery_cooldown", "discovery_scope_cooldown",
+            "research_quality_cap_reached", "discovery_backlog_full",
+            "daily_target_met", "quality_below_threshold", "lane_not_enabled",
+        }
+        or (
+            bool(_daily_action)
+            and int((daily_result or {}).get("selected") or 0) == 0
+            and int((daily_result or {}).get("created") or 0) == 0
+            and int((daily_result or {}).get("promoted") or 0) == 0
+            and not (daily_result or {}).get("discovery_run_id")
+            and int((((daily_result or {}).get("application_enrichment") or {}).get("selected")) or 0) == 0
+            and int((((daily_result or {}).get("trade_enrichment") or {}).get("selected")) or 0) == 0
+        )
+    )
     reuse = (
-        str((daily_result or {}).get("action") or "")
-        in {"discovery_cooldown", "discovery_scope_cooldown","research_quality_cap_reached","discovery_backlog_full","daily_target_met","quality_below_threshold"}
+        _daily_no_work
         and isinstance(cached_daily, dict) and bool(cached_daily.get("inventory"))
         and isinstance(cached_plan, dict) and bool(cached_plan)
         and isinstance(cached_overlay, dict) and bool(cached_overlay)

@@ -22,7 +22,7 @@ import notification_service as NS
 import crm_runtime_control as RUNTIME_CONTROL
 from db import get_conn
 
-WATCH_INTERVAL_SECONDS = max(30, int(os.getenv("CRM_AGENT_WATCHDOG_INTERVAL_SECONDS", "60")))
+WATCH_INTERVAL_SECONDS = max(30, int(os.getenv("CRM_AGENT_WATCHDOG_INTERVAL_SECONDS", "180")))
 STALL_RUN_THRESHOLD = max(3, int(os.getenv("CRM_AGENT_WATCHDOG_STALL_RUNS", "3")))
 HEARTBEAT_MULTIPLIER = max(2.0, float(os.getenv("CRM_AGENT_WATCHDOG_HEARTBEAT_MULTIPLIER", "2.5")))
 
@@ -292,8 +292,8 @@ def _resolve(conn, key: str):
 
 
 def check_once() -> dict[str, Any]:
-    conn = get_conn()
     if not RUNTIME_CONTROL.automation_enabled():
+        conn = get_conn()
         try:
             for key in (
                 "agent-watchdog:heartbeat",
@@ -315,6 +315,7 @@ def check_once() -> dict[str, Any]:
         worker={**worker,"approval_scope":budget.get("scope"),
                 "approval_remaining":budget.get("remaining"),
                 "approval_cap":(budget.get("caps") or {}).get("total")}
+    conn = get_conn()
     try:
         recent = _recent_runs(conn)
         import database_access as DB_ACCESS

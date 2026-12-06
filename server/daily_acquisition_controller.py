@@ -1392,7 +1392,18 @@ def run_once(
             "stop_reason": "outside_acquisition_policy",
         }
 
-    if result["action"] in {"discovery_cooldown", "discovery_scope_cooldown"}:
+    _no_work = (
+        result["action"] in {"discovery_cooldown", "discovery_scope_cooldown", "lane_not_enabled"}
+        or (
+            int(result.get("selected") or 0) == 0
+            and int(result.get("created") or 0) == 0
+            and int(result.get("promoted") or 0) == 0
+            and not result.get("discovery_run_id")
+            and int(((result.get("application_enrichment") or {}).get("selected")) or 0) == 0
+            and int(((result.get("trade_enrichment") or {}).get("selected")) or 0) == 0
+        )
+    )
+    if _no_work:
         preview, run = _finish_no_work(
             initial, action=str(result["action"]),
             stop_reason=str(result.get("stop_reason") or "zero_yield_backoff"),

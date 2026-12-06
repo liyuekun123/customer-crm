@@ -129,7 +129,7 @@ def _second_contact_research_cooling(p: dict, *, now=None) -> bool:
     return now < done+datetime.timedelta(hours=SECOND_CONTACT_RESEARCH_COOLDOWN_HOURS)
 
 
-def _category_evidence_handoff(conn,p: dict) -> str | None:
+def _category_evidence_handoff(conn,p: dict, *, gate: dict | None = None) -> str | None:
     """Stop contact-search when an accepted same-domain channel already exists.
 
     With no grade proof, normal autonomous SKU promotion is forbidden. Route
@@ -144,7 +144,8 @@ def _category_evidence_handoff(conn,p: dict) -> str | None:
             or _needs_identity_repair(p)):
         return None
     company_domain=p.get("domain") or p.get("website")
-    gate=QG03.candidate(conn,p)
+    if gate is None:
+        gate=QG03.candidate(conn,p)
     if not gate["official_contacts"] or gate["explicit_grade_codes"]:
         return None
     official_categories,_=CATEGORY_PRODUCTION._evidence(
@@ -162,7 +163,7 @@ def _category_evidence_handoff(conn,p: dict) -> str | None:
     return "category_evidence_wait"
 
 
-def _cached_official_channel_ids(conn,p: dict) -> list[str]:
+def _cached_official_channel_ids(conn,p: dict, *, gate: dict | None = None) -> list[str]:
     """Read-only eligibility for verifying *already fetched* official email.
 
     Never use this as permission to research, contact, promote or unhold.
@@ -177,7 +178,9 @@ def _cached_official_channel_ids(conn,p: dict) -> list[str]:
     domain=QG03.host(p.get("domain") or p.get("website"))
     if not domain:return []
     # Existing generic gateways cannot starve newly proven named buyers.
-    has_official_channel=bool(QG03.candidate(conn,p)["official_contacts"])
+    if gate is None:
+        gate=QG03.candidate(conn,p)
+    has_official_channel=bool(gate["official_contacts"])
     contacts=[dict(c) for c in conn.execute(
         """SELECT * FROM prospect_contacts WHERE candidate_id=?
            AND verification_status IN ('likely','verified','discovered')
@@ -365,7 +368,7 @@ def _prospect_items(candidate_ids=None) -> list[dict]:
         conn.close()
     items=[]
     for offset in range(0,len(selected),200):
-        items.extend((RD.list_prospects(ids=",".join(selected[offset:offset+200]),limit=200) or {}).get("items") or [])
+        items.extend((RD.list_prospects(ids=",".join(selected[offset:offset+200]),limit=200,compact=1) or {}).get("items") or [])
     # DS-04 is an explicit source-quality pilot. Keep its candidates visible in
     # Discovery, but do not let the general Agent auto-promote or prepare first
     # touch while pilot quality is being measured.
@@ -387,10 +390,16 @@ def _prospect_items(candidate_ids=None) -> list[dict]:
     conn = get_conn()
     try:
         for p in items:
+            active_status = str(p.get("discovery_status") or "") in {"discovered","qualified"}
+            readiness = QG03.candidate(conn,p) if active_status else None
+            if readiness is not None:
+                p["qg03_readiness"]=readiness
+                p["qg03_next_action"]=readiness["next_action"]
+                p["qg03_exact_grade_preflight"]=bool(readiness["explicit_grade_codes"])
             # Pure read-model handoff; does not search or mutate a prospect.
-            p["category_evidence_handoff"]=_category_evidence_handoff(conn,p)
-            p["cached_official_channel_ids"]=_cached_official_channel_ids(conn,p)
-            if (str(p.get("discovery_status") or "") not in {"discovered","qualified"}
+            p["category_evidence_handoff"]=_category_evidence_handoff(conn,p,gate=readiness)
+            p["cached_official_channel_ids"]=_cached_official_channel_ids(conn,p,gate=readiness)
+            if (not active_status
                     or int(p.get("contact_research_attempts") or 0)!=1
                     or not p.get("last_contact_research_at")):
                 continue
@@ -420,20 +429,6 @@ def _prospect_items(candidate_ids=None) -> list[dict]:
             if str(p.get("discovery_status") or "") != "on_hold":
                 continue
             cid = str(p.get("id") or "")
-            last = str(p.get("last_contact_research_at") or "")
-            changed = bool(conn.execute(
-                """SELECT 1 FROM prospect_evidence
-                   WHERE candidate_id=? AND evidence_type IN (
-                     'website_page','website_product_match','importyeti_trade','manual_trade_public')
-                     AND created_at>?
-                   AND NOT EXISTS (
-                      SELECT 1 FROM prospect_evidence prior
-                      WHERE prior.candidate_id=prospect_evidence.candidate_id
-                        AND prior.evidence_type=prospect_evidence.evidence_type
-                        AND prior.raw_text=prospect_evidence.raw_text
-                        AND prior.created_at<=?
-                   ) LIMIT 1""", (cid, last, last)
-            ).fetchone()) if last else False
             official_contact = bool(conn.execute(
                 """SELECT 1 FROM prospect_contacts WHERE candidate_id=?
                    AND verification_status='accepted'
@@ -459,13 +454,6 @@ def _prospect_items(candidate_ids=None) -> list[dict]:
             )
             if p["aq03_recovery"].get("automatic") and not changed and p.get("contact_research_outcome") not in {"provider_retry","wa_lookup_retry","wa_lookup_pending"}:
                 p["aq03_recovery"]={"automatic":False,"state":"await_new_evidence","reason":"held evidence has not changed"}
-        for p in items:
-            if str(p.get("discovery_status") or "") not in {"discovered","qualified"}:
-                continue
-            readiness=QG03.candidate(conn,p)
-            p["qg03_readiness"]=readiness
-            p["qg03_next_action"]=readiness["next_action"]
-            p["qg03_exact_grade_preflight"]=bool(readiness["explicit_grade_codes"])
     finally:
         conn.close()
     for p in items:
