@@ -9,6 +9,28 @@ from prospect_score_repository import ProspectScoreRepository
 VERSION="prospect-product-readiness-v3"
 EXCLUDED_SECTIONS={"career","careers","jobs","login","newsletter","news"}
 
+# Stable structured block reason codes shared by promotion_guard and category
+# review gates so wording adjustments never re-create a silent deadlock.
+BLOCK_CANDIDATE_REJECTED = "candidate_rejected"
+BLOCK_CANDIDATE_ON_HOLD = "candidate_on_hold"
+BLOCK_COUNTRY_MISMATCH = "country_mismatch"
+BLOCK_COUNTRY_TARGET_CONFLICT = "country_target_conflict"
+BLOCK_DUPLICATE_CRM_CUSTOMER = "duplicate_crm_customer"
+BLOCK_MISSING_SOURCE_EVIDENCE = "missing_source_evidence"
+BLOCK_AI_NONBUYER_VERDICT = "ai_nonbuyer_verdict"
+BLOCK_MISSING_PRODUCT_OR_CATEGORY_EVIDENCE = "missing_product_or_category_evidence"
+BLOCK_INVALID_AMBIGUOUS_GRADE = "invalid_ambiguous_grade"
+BLOCK_PLATFORM_DIRECTORY_IDENTITY = "platform_directory_identity"
+BLOCK_SUSPICIOUS_COMPANY_IDENTITY = "suspicious_company_identity"
+
+LEGACY_CATEGORY_GAP_MESSAGES = frozenset({
+    "缺少产品匹配证据",
+    "缺少具体产品匹配或已核实的官网业务类别证据",
+})
+LEGACY_HOLD_MESSAGES = frozenset({
+    "候选处于暂缓状态，请先恢复审核状态",
+})
+
 def host(raw):
     try:
         v=str(raw or "").strip()
@@ -102,11 +124,21 @@ def is_category_only_hold(candidate):
     reason,_,tail=text.split(marker,1)[1].partition("。")
     if tail.strip() not in {"","转 30 天低频复核。"}:return False
     reason=reason.strip()
-    return reason in {"缺少产品匹配证据","缺少具体产品匹配或已核实的官网业务类别证据"}
+    return reason in LEGACY_CATEGORY_GAP_MESSAGES
+
+NON_HUMAN_RELEASE_ACTORS = frozenset({"agent", "daily_acquisition", "worker", "system", "auto", ""})
+
 
 def research_only_admission(conn,customer_id,*,repository=None):
     row=repository.product_research_snapshot(customer_id) if repository else conn.execute("SELECT snapshot_json FROM crm_prospect_research_snapshots WHERE customer_id=?",(customer_id,)).fetchone()
-    if row and (obj(row["snapshot_json"]).get("product_admission_v3") or {}).get("research_only") is True:return True
+    if row:
+        admission = obj(row["snapshot_json"]).get("product_admission_v3") or {}
+        if admission.get("research_only") is True:
+            release = admission.get("commercial_review_release") or {}
+            released_by = str(release.get("released_by") or "").strip().lower()
+            if release.get("released") is True and released_by and released_by not in NON_HUMAN_RELEASE_ACTORS:
+                return False
+            return True
     customer=repository.first_touch_customer(customer_id) if repository else conn.execute("SELECT notes FROM customers WHERE id=?",(customer_id,)).fetchone()
     return bool(customer and str(customer["notes"] or "").startswith("Prospect Discovery 官网类别证据入库（继续背调）；"))
 

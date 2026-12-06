@@ -1,0 +1,781 @@
+"""Comprehensive unit & real isolated PG17 verification for Prospect Conversion
+Optimization v1 (R2, R3, R4, R5, P0-E, P1-01/P1-02 Wave rotation, and full
+research_only_admission lifecycle).
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+SERVER_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SERVER_DIR.parent
+for p in (str(SERVER_DIR), str(ROOT_DIR), str(ROOT_DIR / "scripts")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import agent_work_service as AWS  # noqa: E402
+import daily_acquisition_controller as DAC  # noqa: E402
+import database_access as DB_ACCESS  # noqa: E402
+import db  # noqa: E402
+import lanjing_contact_priority as PURPOSE  # noqa: E402
+import prospect_buyer_icp_v3 as ICP  # noqa: E402
+import prospect_category_production as PCP  # noqa: E402
+import prospect_contact_service as PCS  # noqa: E402
+import prospect_continuity_reconcile as RECON  # noqa: E402
+import prospect_discovery_run_service as RUN  # noqa: E402
+import prospect_first_touch_v3 as FT  # noqa: E402
+import prospect_identity_risk as IDENTITY_RISK  # noqa: E402
+import prospect_post_promotion_v3 as POST  # noqa: E402
+import prospect_procurement_first_v3 as STAGE  # noqa: E402
+import prospect_product_readiness_v3 as PRODUCT  # noqa: E402
+import prospect_promotion_service as PPS  # noqa: E402
+import prospect_website_research as PWR  # noqa: E402
+import test_prospect_category_production as FIXTURE  # noqa: E402
+
+_PG17_CANDIDATES = (
+    ROOT_DIR / "runtime" / "pg_rehearsal" / "pg17" / "install" / "bin",
+    Path("/Users/liyuekun/chem_research/customer-crm/runtime/pg_rehearsal/pg17/install/bin"),
+    Path("/Users/liyuekun/chem_research/customer-crm/runtime/pg17_prod/pg17/install/bin"),
+)
+PG17_BIN = next((p for p in _PG17_CANDIDATES if (p / "initdb").exists()), None)
+
+
+class ProspectConversionOptimizationTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        db.init_db(self.conn)
+        self.addCleanup(self.conn.close)
+
+    # ------------------------------------------------------------------
+    # R2: Structured block codes prevent wording-drift deadlock in PCP
+    # ------------------------------------------------------------------
+    def test_r2_structured_block_codes_and_wording_resilience(self):
+        t = FIXTURE.ProductionCategoryTests("test_real_human_signature_creates_only_crm_customer_and_contact")
+        t.setUp()
+        self.addCleanup(t.conn.close)
+        with mock.patch.dict(os.environ, {"CRM_PROSPECT_CATEGORY_RESEARCH_V2": "0"}):
+            guard = PPS.promotion_guard(t.conn, "PRO-PROD")
+            self.assertFalse(guard["automatic_can_promote"])
+            self.assertIn(PRODUCT.BLOCK_MISSING_PRODUCT_OR_CATEGORY_EVIDENCE, guard["hard_block_codes"])
+            ev = PCP.evaluate(t.conn, dict(t.conn.execute("SELECT * FROM prospect_candidates WHERE id='PRO-PROD'").fetchone()), guard, now=db.now_str())
+            self.assertTrue(ev["eligible"], ev["reasons"])
+
+            # Mutate the human message text while keeping structured code: PCP MUST STILL PASS
+            mutated_guard = dict(guard)
+            mutated_guard["hard_blocks"] = ["全新改写后的产品证据提示文案"]
+            mutated_guard["hard_block_entries"] = [
+                {"code": PRODUCT.BLOCK_MISSING_PRODUCT_OR_CATEGORY_EVIDENCE, "message": "全新改写后的产品证据提示文案"}
+            ]
+            ev2 = PCP.evaluate(t.conn, dict(t.conn.execute("SELECT * FROM prospect_candidates WHERE id='PRO-PROD'").fetchone()), mutated_guard, now=db.now_str())
+            self.assertTrue(ev2["eligible"], ev2["reasons"])
+
+            # Non-category hard block (e.g. duplicate CRM customer) MUST STILL REJECT
+            dup_guard = dict(guard)
+            dup_guard["hard_block_entries"] = [
+                {"code": PRODUCT.BLOCK_MISSING_PRODUCT_OR_CATEGORY_EVIDENCE, "message": "缺少具体产品匹配或已核实的官网业务类别证据"},
+                {"code": PRODUCT.BLOCK_DUPLICATE_CRM_CUSTOMER, "message": "CRM 已存在匹配客户 CUS-0084"},
+            ]
+            ev3 = PCP.evaluate(t.conn, dict(t.conn.execute("SELECT * FROM prospect_candidates WHERE id='PRO-PROD'").fetchone()), dup_guard, now=db.now_str())
+            self.assertFalse(ev3["eligible"])
+            self.assertIn("CRM 已存在匹配客户 CUS-0084", ev3["reasons"])
+
+    # ------------------------------------------------------------------
+    # R3: Identity hygiene + explicit grade with unknown buyer_fit
+    # ------------------------------------------------------------------
+    def test_r3_identity_risk_catches_email_postal_and_search_noise(self):
+        self.assertTrue(IDENTITY_RISK.needs_repair("Mondini Cavi support@gazolin.com mondini@mondini.com Viale del Lavoro 13, 37013", "mondini.com"))
+        self.assertTrue(IDENTITY_RISK.needs_repair("MLPlastics GmbH in Hamburg Search for", "mlplastics.de"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("BORMIOLI PHARMA SPA", "bormiolipharma.com"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("BREVI-PLAST SRL", "breviplast.it"))
+        self.assertFalse(IDENTITY_RISK.needs_repair("MCC Menssing", "mcc-hamburg.de"))
+
+    # ------------------------------------------------------------------
+    # R4: Departmental mailbox acceptance + info@ anti-mislabelling + same-domain
+    # ------------------------------------------------------------------
+    def test_r4_business_purpose_preserved_and_info_not_mislabeled(self):
+        # 1) Website scraper must NOT attach adjacent "Sales:" title onto info@hailinhplastic.com
+        page = {
+            "url": "https://hailinhplastic.com/",
+            "page_type": "homepage",
+            "text": "Contact our team. Sales: sales02@hailinhplastic.com, sales03@hailinhplastic.com, info@hailinhplastic.com",
+        }
+        extracted = PWR._contact_candidates(page)
+        by_email = {c.get("email"): c for c in extracted if c.get("email")}
+        self.assertIn("info@hailinhplastic.com", by_email)
+        self.assertIn("sales02@hailinhplastic.com", by_email)
+        self.assertIsNone(by_email["info@hailinhplastic.com"].get("job_title"))
+        self.assertEqual(by_email["info@hailinhplastic.com"].get("role_type"), "general")
+        self.assertTrue(by_email["info@hailinhplastic.com"].get("is_gateway"))
+        # sales02@ MUST remain sales_referral and prohibited!
+        self.assertEqual(by_email["sales02@hailinhplastic.com"].get("role_type"), "sales_referral")
+        self.assertFalse(PURPOSE.prospect_referral_eligible(by_email["sales02@hailinhplastic.com"]))
+
+        # 2) upsert_contact also defends shared company info@ from loose scraped job_title='sales'
+        #    while keeping explicit PRODUCT_SALES_PAGE and sales@ strictly prohibited.
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,created_at,updated_at)
+               VALUES('PRO-HL','Hai Linh Plastic','hai linh plastic','Vietnam','Vietnam','confirmed',
+               'https://hailinhplastic.com','hailinhplastic.com','target_buyer','discovered',?,?)""",
+            (db.now_str(), db.now_str()),
+        )
+        saved_info = PCS.upsert_contact(self.conn, "PRO-HL", {
+            "email": "info@hailinhplastic.com", "job_title": "sales",
+            "source_type": "company_homepage", "source_url": "https://hailinhplastic.com/",
+            "source_text": "Contact info@hailinhplastic.com", "confidence": 0.72, "is_gateway": True,
+        })
+        self.assertEqual(saved_info["role_type"], "general")
+        self.assertTrue(PURPOSE.prospect_referral_eligible(saved_info))
+
+        saved_sales = PCS.upsert_contact(self.conn, "PRO-HL", {
+            "email": "sales@hanmicable.com", "job_title": "sales",
+            "source_type": "company_homepage", "source_url": "https://hanmicable.com/",
+            "source_text": "Sales sales@hanmicable.com", "confidence": 0.78,
+        })
+        self.assertEqual(saved_sales["role_type"], "sales_referral")
+        self.assertFalse(PURPOSE.prospect_referral_eligible(saved_sales))
+
+        # 3) Departmental mailboxes preserve distinct purpose priority:
+        #    purchasing@ (procurement_department) > technical@ (technical_department) > info@ (general_inquiry)
+        proc_ct = {
+            "email": "purchasing@hmgpaint.com", "name": None, "role_type": "procurement",
+            "source_type": "company_contact_page", "source_url": "https://hmgpaint.com/contact",
+            "confidence": 0.75, "is_gateway": True, "verification_status": "likely",
+        }
+        tech_ct = {
+            "email": "technical@hmgpaint.com", "name": None, "role_type": "technical",
+            "source_type": "company_homepage", "source_url": "https://hmgpaint.com/",
+            "confidence": 0.75, "is_gateway": True, "verification_status": "likely",
+        }
+        info_ct = {
+            "email": "info@hmgpaint.com", "name": None, "role_type": "general",
+            "source_type": "company_homepage", "source_url": "https://hmgpaint.com/",
+            "confidence": 0.72, "is_gateway": True, "verification_status": "likely",
+        }
+        self.assertEqual(PURPOSE.classification(proc_ct), "procurement_department")
+        self.assertEqual(PURPOSE.classification(tech_ct), "technical_department")
+        self.assertEqual(PURPOSE.classification(info_ct), "general_inquiry")
+        self.assertLess(PURPOSE.priority(proc_ct), PURPOSE.priority(tech_ct))
+        self.assertLess(PURPOSE.priority(tech_ct), PURPOSE.priority(info_ct))
+        # Both departmental mailboxes pass _strict_auto_accept while retaining distinct role_type
+        self.assertTrue(AWS._strict_auto_accept(proc_ct))
+        self.assertTrue(AWS._strict_auto_accept(tech_ct))
+        self.assertTrue(AWS._strict_auto_accept(info_ct))
+        self.assertEqual(tech_ct["role_type"], "technical")  # never flattened to procurement!
+
+        # 4) Cross-domain email scraped on official page MUST be rejected by _strict_auto_accept
+        cross_domain = {
+            "email": "support@gazolin.com", "name": None, "role_type": "general",
+            "source_type": "company_homepage", "source_url": "https://www.mondini.com/",
+            "confidence": 0.80, "is_gateway": True, "verification_status": "likely",
+        }
+        self.assertFalse(AWS._strict_auto_accept(cross_domain))
+
+    # ------------------------------------------------------------------
+    # P1-01 & P1-02: Wave dynamic rotation within 2-3 query cap + wave stats
+    # ------------------------------------------------------------------
+    def test_p1_wave_dynamic_interleaving_and_attribution_stats(self):
+        self.conn.execute("UPDATE discovery_products SET is_active=1")
+        now = dt.datetime.now(ZoneInfo("Asia/Shanghai")).replace(microsecond=0)
+        wave0 = ICP.plan(self.conn, "Germany", ["AO-1010"], as_of=now)
+        self.assertTrue(all(q["wave"] == 0 for q in wave0))
+
+        # Execute 5 Wave-0 queries with explicit per-query duplicate_hits -> unlocks Wave-1/2
+        run = RUN.create_run(self.conn, product_codes=["AO-1010"], country="Germany", created_by="daily_acquisition")
+        stamp = (now - dt.timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        outcomes = [
+            {"query": q["query"], **ICP.lineage(q), "status": "success", "result_count": 10, "duplicate_hits": 8, "duplicate_hits_measured": True}
+            for q in wave0[:5]
+        ]
+        # Legacy outcome WITHOUT duplicate_hits must stay in estimated_legacy_duplicate_hits,
+        # NOT pollute real duplicate_rate!
+        outcomes.append({"query": "legacy query germany", "intent_version": ICP.VERSION, "status": "success", "result_count": 10})
+        self.conn.execute(
+            "UPDATE discovery_runs SET status='completed', started_at=?, completed_at=?, progress_json=?, funnel_stats_json=? WHERE id=?",
+            (stamp, stamp, json.dumps({"v3_query_outcomes": outcomes}), json.dumps({"search_result": 60, "existing_prospect_already_matched": 45}), run["id"]),
+        )
+        # Seed 2 customers + 2 candidates from this run:
+        # - PRO-W-R5: R5 duplicate archived (rejected + crm_customer_id set) -> MUST NOT count as promoted!
+        # - PRO-W-REAL: genuine promoted_to_crm with change_log event -> MUST count as promoted = 1!
+        self.conn.execute(
+            "INSERT INTO customers(id,name,country,domain,status,owner_user_id,created_at,updated_at) VALUES('CUS-EXIST','Deifel','德国','deifel.de','已发邮件','usr_alex',?,?)",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            "INSERT INTO customers(id,name,country,domain,status,owner_user_id,created_at,updated_at) VALUES('CUS-NEW','RealBuyer GmbH','德国','realbuyer.de','待背调','usr_alex',?,?)",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,discovery_run_id,company_name,normalized_name,country,target_country,
+               buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-W-R5',?,'Deifel','deifel','Germany','Germany','target_buyer','rejected','CUS-EXIST',?,?)""",
+            (run["id"], stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at)
+               VALUES('PEV-W-R5','PRO-W-R5','web_search_result','https://deifel.de',?,?)""",
+            (json.dumps({"wave": 1, "intent_version": ICP.VERSION}), stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,discovery_run_id,company_name,normalized_name,country,target_country,
+               buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-W-REAL',?,'RealBuyer GmbH','realbuyer gmbh','Germany','Germany','target_buyer','promoted_to_crm','CUS-NEW',?,?)""",
+            (run["id"], stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,created_at)
+               VALUES('PEV-W-REAL','PRO-W-REAL','web_search_result','https://realbuyer.de',?,?)""",
+            (json.dumps({"wave": 1, "intent_version": ICP.VERSION}), stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO change_log(entity,entity_id,field,old_value,new_value,reason,actor,changed_at)
+               VALUES('prospect_candidates','PRO-W-REAL','discovery_status','discovered','promoted_to_crm','real promotion','daily_acquisition',?)""",
+            (stamp,),
+        )
+        self.conn.commit()
+
+        # Under a real 3-query cap, the top 3 planned queries MUST cover multiple waves & scenes
+        next_plan = ICP.plan(self.conn, "Germany", ["AO-1010"], as_of=now)
+        top3_waves = [q["wave"] for q in next_plan[:3]]
+        top3_scenes = [q["buyer_icp"] for q in next_plan[:3]]
+        self.assertEqual(set(top3_waves), {0, 1, 2})
+        self.assertEqual(len(set(top3_scenes)), 3)
+        self.assertIn(top3_waves[0], {1, 2})
+
+        # Verify real measured duplicate_rate vs legacy estimate & real promotion count (not R5!)
+        perf = ICP.wave_performance(self.conn, country="Germany", as_of=now, days=14)
+        self.assertEqual(perf["0"]["executed_queries"], 5)
+        self.assertEqual(perf["0"]["duplicate_or_existing_hits"], 40)
+        self.assertEqual(perf["0"]["duplicate_rate"], 0.8)
+        self.assertEqual(perf["0"]["duplicate_rate_source"], "measured_per_query")
+        self.assertEqual(perf["legacy_unknown"]["executed_queries"], 1)
+        self.assertIsNone(perf["legacy_unknown"]["duplicate_rate"])
+        self.assertEqual(perf["legacy_unknown"]["duplicate_rate_source"], "unmeasured_legacy_only")
+        self.assertGreater(perf["legacy_unknown"]["estimated_legacy_duplicate_hits"], 0)
+        # Wave 1 has 2 candidates (1 R5 rejected with crm_customer_id + 1 real promoted) -> promoted_to_crm MUST be 1!
+        self.assertEqual(perf["1"]["new_candidates"], 2)
+        self.assertEqual(perf["1"]["promoted_to_crm"], 1)
+
+        # Also verify RUN.execute_run records real measured per-query duplicate_hits
+        run2 = RUN.create_run(
+            self.conn, product_codes=["AO-1010"], country="Germany",
+            created_by="daily_acquisition", candidate_limit=1,
+            strategy_context={"supply_recovery": {"web_search_only": True}, "qg04_quality": {"enabled": True, "search_query_cap": 1}},
+        )
+        res2 = RUN.execute_run(
+            self.conn, run2["id"],
+            searcher=lambda *a, **k: [
+                {"title": "Deifel GmbH - Polymer Masterbatch Manufacturer", "url": "https://deifel.de/", "description": "Deifel GmbH is a masterbatch and polymer compounding manufacturer in Germany."},
+                {"title": "Deifel GmbH - Products", "url": "https://deifel.de/products", "description": "Polymer masterbatch compounding factory in Germany."},
+            ],
+            researcher=lambda *_: {"pages": [], "combined_text": ""},
+        )
+        exec_outs = [o for o in (res2["progress"].get("v3_query_outcomes") or []) if o.get("status") == "success"]
+        self.assertTrue(exec_outs)
+        self.assertTrue(exec_outs[0].get("duplicate_hits_measured"))
+        self.assertGreaterEqual(int(exec_outs[0].get("duplicate_hits") or 0), 1)
+
+    # ------------------------------------------------------------------
+    # Country priority reuse in _promotable_ids (NO hardcoded lists)
+    # ------------------------------------------------------------------
+    def test_promotable_ids_reuses_discovery_countries_priority(self):
+        self.conn.execute("UPDATE discovery_countries SET priority='low', is_enabled=0 WHERE country='India'")
+        self.conn.execute("UPDATE discovery_countries SET priority='high', is_enabled=1 WHERE country='Germany'")
+        ranks = DAC._country_promotion_priority_map(self.conn)
+        self.assertEqual(ranks["germany"], 0)
+        self.assertEqual(ranks["india"], 3)
+
+    # ------------------------------------------------------------------
+    # R5: Strict same-operating-entity dedupe (skip cross-country subsidiaries)
+    # ------------------------------------------------------------------
+    def test_r5_same_entity_reconcile_skips_cross_country_subsidiaries(self):
+        stamp = db.now_str()
+        # Same entity: Deifel Germany
+        self.conn.execute(
+            "INSERT INTO customers(id,name,country,domain,status,owner_user_id,created_at,updated_at) VALUES('CUS-D1','Deifel GmbH','德国','deifel-masterbatch.de','已发邮件','usr_alex',?,?)",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,created_at,updated_at)
+               VALUES('PRO-D1','Deifel','deifel','Germany','Germany','confirmed','https://deifel-masterbatch.de','deifel-masterbatch.de','target_buyer','discovered',?,?)""",
+            (stamp, stamp),
+        )
+        # Different country subsidiary: Americhem US vs India -> MUST SKIP!
+        self.conn.execute(
+            "INSERT INTO customers(id,name,country,domain,status,owner_user_id,created_at,updated_at) VALUES('CUS-A1','Americhem India','印度','americhem.com','待背调','usr_alex',?,?)",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,created_at,updated_at)
+               VALUES('PRO-A1','Americhem','americhem','United States','United States','confirmed','https://americhem.com','americhem.com','target_buyer','discovered',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.commit()
+
+        res = RECON.reconcile_confirmed_duplicates(self.conn, apply=True)
+        self.assertEqual(res["confirmed_count"], 1)
+        self.assertEqual(res["skipped_count"], 1)
+        self.assertEqual(res["archived_count"], 1)
+        self.assertEqual(res["crm_customers_modified"], 0)
+        self.assertEqual(res["new_promotions_counted"], 0)
+
+        p_d1 = dict(self.conn.execute("SELECT discovery_status, crm_customer_id FROM prospect_candidates WHERE id='PRO-D1'").fetchone())
+        self.assertEqual(p_d1["discovery_status"], "rejected")
+        self.assertEqual(p_d1["crm_customer_id"], "CUS-D1")
+        # Formal CRM customer untouched!
+        c_d1 = dict(self.conn.execute("SELECT status, owner_user_id FROM customers WHERE id='CUS-D1'").fetchone())
+        self.assertEqual(c_d1["status"], "已发邮件")
+        # Cross-country subsidiary untouched!
+        p_a1 = dict(self.conn.execute("SELECT discovery_status, crm_customer_id FROM prospect_candidates WHERE id='PRO-A1'").fetchone())
+        self.assertEqual(p_a1["discovery_status"], "discovered")
+        self.assertIsNone(p_a1["crm_customer_id"])
+
+        # Idempotent second run -> 0 archived
+        res2 = RECON.reconcile_confirmed_duplicates(self.conn, apply=True)
+        self.assertEqual(res2["archived_count"], 0)
+
+        # Same domain + same country WITHOUT brand/email/phone corroboration MUST be rejected!
+        self.conn.execute(
+            "INSERT INTO customers(id,name,country,domain,status,owner_user_id,created_at,updated_at) VALUES('CUS-GRP','Alpha Holdings GmbH','德国','shared-group.de','待背调','usr_alex',?,?)",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,created_at,updated_at)
+               VALUES('PRO-GRP','Beta Elastomers','beta elastomers','Germany','Germany','confirmed','https://shared-group.de','shared-group.de','target_buyer','discovered',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.commit()
+        res3 = RECON.reconcile_confirmed_duplicates(self.conn, apply=False, candidate_ids=["PRO-GRP"])
+        self.assertEqual(res3["confirmed_count"], 0)
+        self.assertEqual(res3["skipped_count"], 1)
+        self.assertEqual(res3["skipped"][0]["reason"], "insufficient_entity_corroboration_beyond_domain_country")
+
+    # ------------------------------------------------------------------
+    # Real FastAPI HTTP Auth & RBAC test (anonymous 401, wrong sales 403,
+    # owning sales 200, admin 200) — NEVER defaults to Alex!
+    # ------------------------------------------------------------------
+    def test_http_commercial_review_auth_and_ownership_rbac(self):
+        from fastapi.testclient import TestClient
+        import app as APP_MOD
+        import company_runtime_scope as COMPANY_SCOPE
+        import multi_sales_identity as MSI
+        import sales_auth_context as SALES_AUTH
+
+        secret = "test-commercial-review-secret-32bytes"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "http_auth_test.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            db.init_db(conn)
+            MSI.seed_bootstrap(conn)
+            stamp = db.now_str()
+            # Ensure a second non-admin sales employee exists
+            conn.execute(
+                """INSERT OR REPLACE INTO crm_users(id,username,display_name,role,status,session_version,created_at)
+                   VALUES('usr_iris','iris','Iris Sun','sales','active',1,?)""",
+                (stamp,),
+            )
+            # Seed 2 research_only customers in v3_commercial_review: one owned by Alex, one by Iris
+            for idx, (pid, cid, owner, dom, mail, cname) in enumerate([
+                ("PRO-HTTP-A", "CUS-HTTP-A", "usr_alex", "alexbuyer.it", "info@alexbuyer.it", "Alex Buyer SRL"),
+                ("PRO-HTTP-I", "CUS-HTTP-I", "usr_iris", "irisbuyer.de", "info@irisbuyer.de", "Iris Buyer GmbH"),
+            ]):
+                conn.execute(
+                    """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,notes,created_at,updated_at)
+                       VALUES(?,?,'意大利',?,'待背调',?,'Prospect Discovery',?,'Prospect Discovery 官网类别证据入库（继续背调）；',?,?)""",
+                    (cid, cname, dom, owner, pid, stamp, stamp),
+                )
+                conn.execute(
+                    """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+                       country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+                       VALUES(?,?,?,'Italy','Italy','confirmed',?,?,'target_buyer','promoted_to_crm',?,?,?)""",
+                    (pid, cname, cname.lower(), f"https://{dom}", dom, cid, stamp, stamp),
+                )
+                quote = f"{cname} manufactures polymer masterbatch and compounds."
+                conn.execute(
+                    "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at) VALUES(?,?,'website_page',?,?,0.9,'website_research',?)",
+                    (f"PEV-H-{idx}-1", pid, f"https://{dom}/products", quote, stamp),
+                )
+                verdict = {"decision": "relevant_buyer", "auto_relevant": True, "evidence_refs": [{"source_url": f"https://{dom}/products", "excerpt": quote}]}
+                conn.execute(
+                    "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at) VALUES(?,?,'provider_triage',?,?,0.9,'agent_provider_triage_v1',?)",
+                    (f"PEV-H-{idx}-2", pid, f"https://{dom}/products", json.dumps(verdict), stamp),
+                )
+                conn.execute(
+                    """INSERT INTO prospect_contacts(id,candidate_id,role_type,email,is_gateway,source_type,source_url,source_text,
+                       confidence,verification_status,is_primary,created_at,updated_at)
+                       VALUES(?,?,'general',?,1,'company_contact_page',?,?,0.85,'accepted',1,?,?)""",
+                    (f"PCO-H-{idx}", pid, mail, f"https://{dom}/contact", f"Contact {mail}", stamp, stamp),
+                )
+                conn.execute(
+                    """INSERT INTO contacts(id,customer_id,role_class,email,verify_result,email_mx,verified_at,is_do_not_send,source,notes)
+                       VALUES(?,?,'general',?,'通过',1,?,0,'Prospect Discovery / company_contact_page',?)""",
+                    (f"CON-H-{idx}", cid, mail, stamp, f"Prospect {pid} / contact PCO-H-{idx}"),
+                )
+                conn.execute(
+                    "INSERT INTO crm_prospect_research_snapshots(customer_id,candidate_id,version,snapshot_json,snapshot_hash,evidence_count,captured_at) VALUES(?,?,?,?,?,?,?)",
+                    (cid, pid, "v1", json.dumps({"product_admission_v3": {"research_only": True}}), f"hash-{idx}", 2, stamp),
+                )
+                conn.execute(
+                    "INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,queries_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                    (cid, "v1", "done_no_buyer", 1, json.dumps([{"category": "ai_live_public_source", "status": "completed"}]), stamp, stamp),
+                )
+                conn.execute(
+                    """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,created_at,updated_at)
+                       VALUES(?,?,'商业审核',?,'action','A','open',0,?,?,1,?,?)""",
+                    (f"TSK-H-{idx}", cid, stamp[:10], POST.TYPE, POST.COMMERCIAL_REVIEW, stamp, stamp),
+                )
+            conn.commit()
+            conn.close()
+
+            env = {
+                "CRM_ACTIVE_COMPANY": "LANJING",
+                "CRM_DB": str(db_path),
+                "CRM_DB_ENGINE": "sqlite",
+                "CRM_MULTI_USER_AUTH": "0",
+                "CRM_GATEWAY_SESSION_SECRET": secret,
+                "CRM_PROSPECT_PROCUREMENT_FIRST_V3": "1",
+                "CRM_PROSPECT_POST_PROMOTION_V3": "1",
+            }
+            old_db_path = db.DB_PATH
+            old_app_db_path = APP_MOD.DB_PATH
+            SALES_AUTH.shared_secret.cache_clear()
+            try:
+                with mock.patch.dict(os.environ, env, clear=False):
+                    db.DB_PATH = str(db_path)
+                    APP_MOD.DB_PATH = str(db_path)
+                    with mock.patch.object(COMPANY_SCOPE, "selected_db", return_value=db_path):
+                        client = TestClient(APP_MOD.app)
+
+                        # 1) Anonymous -> 401 (NEVER defaults to Alex!)
+                        r_anon_get = client.get("/api/daily-acquisition/research-only/pending-review")
+                        self.assertEqual(r_anon_get.status_code, 401)
+                        r_anon_post = client.post("/api/daily-acquisition/research-only/CUS-HTTP-A/commercial-release", json={"note": "anon attempt"})
+                        self.assertEqual(r_anon_post.status_code, 401)
+
+                        # 2) Sales employee Iris sees ONLY Iris's customer, NOT Alex's
+                        path_get = "/api/daily-acquisition/research-only/pending-review"
+                        h_iris_get = SALES_AUTH.make_headers("GET", path_get, b"", "usr_iris", secret)
+                        r_iris_get = client.get(path_get, headers=h_iris_get)
+                        self.assertEqual(r_iris_get.status_code, 200, r_iris_get.text)
+                        self.assertEqual([x["customer_id"] for x in r_iris_get.json()["items"]], ["CUS-HTTP-I"])
+
+                        # 3) Sales employee Iris attempting to release Alex's customer -> 403!
+                        path_rel_a = "/api/daily-acquisition/research-only/CUS-HTTP-A/commercial-release"
+                        body_rel = json.dumps({"note": "越权尝试放行"}).encode("utf-8")
+                        h_iris_forbid = SALES_AUTH.make_headers("POST", path_rel_a, body_rel, "usr_iris", secret)
+                        h_iris_forbid["content-type"] = "application/json"
+                        r_iris_forbid = client.post(path_rel_a, content=body_rel, headers=h_iris_forbid)
+                        self.assertEqual(r_iris_forbid.status_code, 403, r_iris_forbid.text)
+
+                        # 4) Sales employee Iris releasing Iris's OWN customer -> 200!
+                        path_rel_i = "/api/daily-acquisition/research-only/CUS-HTTP-I/commercial-release"
+                        body_ok = json.dumps({"note": "Iris 确认德企客户商业适配并放行待审批草稿"}).encode("utf-8")
+                        h_iris_ok = SALES_AUTH.make_headers("POST", path_rel_i, body_ok, "usr_iris", secret)
+                        h_iris_ok["content-type"] = "application/json"
+                        r_iris_ok = client.post(path_rel_i, content=body_ok, headers=h_iris_ok)
+                        self.assertEqual(r_iris_ok.status_code, 200, r_iris_ok.text)
+                        self.assertTrue(r_iris_ok.json()["converted_to_first_touch"])
+                        self.assertEqual(r_iris_ok.json()["released_by"], "usr_iris")
+
+                        # 5) Admin Alex sees remaining pending items and can release -> 200!
+                        h_alex_get = SALES_AUTH.make_headers("GET", path_get, b"", "usr_alex", secret)
+                        r_alex_get = client.get(path_get, headers=h_alex_get)
+                        self.assertEqual(r_alex_get.status_code, 200)
+                        self.assertEqual([x["customer_id"] for x in r_alex_get.json()["items"]], ["CUS-HTTP-A"])
+
+                        body_admin = json.dumps({"note": "管理员 Alex 确认意企客户商业放行"}).encode("utf-8")
+                        h_alex_post = SALES_AUTH.make_headers("POST", path_rel_a, body_admin, "usr_alex", secret)
+                        h_alex_post["content-type"] = "application/json"
+                        r_alex_post = client.post(path_rel_a, content=body_admin, headers=h_alex_post)
+                        self.assertEqual(r_alex_post.status_code, 200, r_alex_post.text)
+                        self.assertTrue(r_alex_post.json()["converted_to_first_touch"])
+            finally:
+                db.DB_PATH = old_db_path
+                APP_MOD.DB_PATH = old_app_db_path
+                SALES_AUTH.shared_secret.cache_clear()
+
+    # ------------------------------------------------------------------
+    # Real isolated PG17 end-to-end verification:
+    # research_only_admission FULL LIFECYCLE + P0-E + R2/R4/R5 + official roles
+    # ------------------------------------------------------------------
+    @unittest.skipIf(PG17_BIN is None, "Local PG17 binaries not available")
+    def test_real_pg17_research_only_full_lifecycle_and_continuity(self):
+        from database_runtime_factory import close_pg_pools, open_pg_connection
+        import multi_sales_identity as MSI
+        import postgres_isolated_rehearsal as PG_CLUSTER
+        from postgres_schema_installer import install_schema, provision_three_roles
+
+        with PG_CLUSTER.cluster(PG17_BIN) as root:
+            with closing(PG_CLUSTER.PG.connect(root)) as admin:
+                with admin.transaction():
+                    admin.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+                    passwords = provision_three_roles(admin)
+                    admin.execute("GRANT CREATE ON DATABASE postgres TO crm_migrator")
+
+            schema_name = "crm_conv_opt_v1_test"
+            base_env = {
+                "CRM_DB_ENGINE": "postgresql",
+                "CRM_PG_HOST": str(root / "socket"),
+                "CRM_PG_PORT": str(PG_CLUSTER.PG.PORT),
+                "CRM_PG_DATABASE": "postgres",
+                "CRM_PG_SCHEMA": schema_name,
+                "CRM_PROSPECT_CATEGORY_RESEARCH_V2": "1",
+                "CRM_PROSPECT_PROCUREMENT_FIRST_V3": "1",
+                "CRM_PROSPECT_POST_PROMOTION_V3": "1",
+                "CRM_PROSPECT_AI_RESEARCH_V2": "0",
+            }
+            migrator_env = {
+                **base_env,
+                "CRM_PG_USER": "crm_migrator",
+                "CRM_PG_PASSWORD": passwords["crm_migrator"],
+            }
+            with mock.patch.dict(os.environ, migrator_env):
+                m_conn = open_pg_connection()
+                try:
+                    with DB_ACCESS.begin_write(m_conn):
+                        install_schema(
+                            m_conn, schema=schema_name,
+                            owner_role="crm_migrator", app_role="crm_app",
+                            readonly_role="crm_readonly", apply_three_roles=True,
+                        )
+                    m_conn._pg_conn.commit()
+                finally:
+                    m_conn.close()
+                    close_pg_pools()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                fake_db = Path(tmpdir) / "lanjing_crm.db"
+                fake_db.write_text("", encoding="utf-8")
+                app_env = {
+                    **base_env,
+                    "CRM_DB": str(fake_db),
+                    "CRM_PG_USER": "crm_app",
+                    "CRM_PG_PASSWORD": passwords["crm_app"],
+                }
+                with mock.patch.dict(os.environ, app_env):
+                    old_path = db.DB_PATH
+                    db.DB_PATH = str(fake_db)
+                    try:
+                        conn = open_pg_connection()
+                        try:
+                            MSI.seed_bootstrap(conn)
+                            stamp = db.now_str()
+                            # Seed a category-only Italian manufacturer (mirroring PRO-1045 / PRO-1046)
+                            conn.execute(
+                                """INSERT INTO prospect_candidates(
+                                    id,company_name,normalized_name,country,target_country,
+                                    country_validation_status,website,domain,company_type,buyer_fit,
+                                    review_priority,review_tier,discovery_status,total_score,
+                                    email,created_at,updated_at
+                                ) VALUES(
+                                    'PRO-PG-1046','BREVI-PLAST SRL','brevi-plast srl','Italy','Italy',
+                                    'confirmed','https://breviplast.it','breviplast.it','compounder','target_buyer',
+                                    62,'medium','discovered',25,'info@breviplast.it',?,?
+                                )""",
+                                (stamp, stamp),
+                            )
+                            quote = "Specialisti nella distribuzione di polimeri e produzione di masterbatch."
+                            conn.execute(
+                                """INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at)
+                                   VALUES('PEV-PG-1','PRO-PG-1046','website_page','https://breviplast.it/prodotti',?,0.9,'website_research',?)""",
+                                (quote, stamp),
+                            )
+                            verdict = {"decision": "relevant_buyer", "auto_relevant": True, "evidence_refs": [{"source_url": "https://breviplast.it/prodotti", "excerpt": quote}]}
+                            conn.execute(
+                                """INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at)
+                                   VALUES('PEV-PG-2','PRO-PG-1046','provider_triage','https://breviplast.it/prodotti',?,0.9,'agent_provider_triage_v1',?)""",
+                                (json.dumps(verdict, ensure_ascii=False), stamp),
+                            )
+                            conn.execute(
+                                """INSERT INTO prospect_contacts(
+                                    id,candidate_id,role_type,email,is_gateway,source_type,source_url,source_text,
+                                    confidence,verification_status,is_primary,created_at,updated_at
+                                ) VALUES(
+                                    'PCO-PG-1','PRO-PG-1046','general','info@breviplast.it',1,'company_contact_page',
+                                    'https://breviplast.it/contatti','Contatti info@breviplast.it',0.85,'accepted',1,?,?
+                                )""",
+                                (stamp, stamp),
+                            )
+                            conn.commit()
+
+                            # 1) Verify _promotable_ids finds PRO-PG-1046 under V2=1
+                            prom_ids = DAC._promotable_ids(conn, 10)
+                            self.assertIn("PRO-PG-1046", prom_ids)
+
+                            # 2) Promote under V2=1 -> research_only_admission=True, 0 outbox!
+                            prom = PPS.promote_candidate(conn, "PRO-PG-1046", actor="daily_acquisition")
+                            conn.commit()
+                            cid = prom["customer_id"]
+                            self.assertTrue(prom["research_only_admission"])
+                            self.assertFalse(prom["outbound_authorized"])
+                            self.assertTrue(PRODUCT.research_only_admission(conn, cid))
+                            self.assertEqual(conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0], 0)
+                            # Duplicate promotion MUST be idempotent (no second customer created!)
+                            dup = PPS.promote_candidate(conn, "PRO-PG-1046", actor="daily_acquisition")
+                            conn.commit()
+                            self.assertTrue(dup.get("idempotent"))
+                            self.assertFalse(dup.get("created"))
+                            self.assertEqual(dup["customer_id"], cid)
+                            self.assertEqual(conn.execute("SELECT count(*) FROM customers").fetchone()[0], 1)
+
+                            # 3) Verify initial task is in v3_procurement_wait and first_touch is blocked
+                            t0 = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (prom["task_id"],)).fetchone())
+                            self.assertEqual(t0["task_type"], POST.TYPE)
+                            self.assertEqual(t0["processing_state"], POST.WAIT)
+                            self.assertFalse(FT.state(conn, cid)["eligible"])
+                            self.assertEqual(FT.state(conn, cid)["state"], "research_or_human_review_required")
+
+                            # 4) Simulate procurement research completion + verified buyer contact
+                            conn.execute(
+                                """UPDATE crm_procurement_research
+                                   SET status='done_no_buyer', queries_json=?, updated_at=?
+                                   WHERE customer_id=?""",
+                                (json.dumps([{"category": "ai_live_public_source", "status": "completed"}]), stamp, cid),
+                            )
+                            conn.execute(
+                                """UPDATE contacts
+                                   SET verify_result='通过', email_mx=1, verified_at=?, verify_note='MX verified'
+                                   WHERE customer_id=? AND email='info@breviplast.it'""",
+                                (stamp, cid),
+                            )
+                            conn.commit()
+                            self.assertTrue(STAGE.assessment(conn, cid)["ready"])
+
+                            # 5) Reconcile routes research_only customer to v3_commercial_review
+                            #    (NOT bypassing into automatic first_touch!)
+                            rec = POST.reconcile(conn, limit=10)
+                            conn.commit()
+                            self.assertEqual(rec["counts"].get("routed_to_commercial_review"), 1)
+                            t1 = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (prom["task_id"],)).fetchone())
+                            self.assertEqual(t1["processing_state"], POST.COMMERCIAL_REVIEW)
+                            self.assertEqual(t1["kind"], "action")
+                            self.assertEqual(t1["is_send"], 0)
+                            self.assertEqual(t1["requires_approval"], 1)
+                            # Still strictly blocked from automatic first_touch & 0 outbox!
+                            self.assertTrue(PRODUCT.research_only_admission(conn, cid))
+                            self.assertFalse(FT.state(conn, cid)["eligible"])
+                            self.assertEqual(conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0], 0)
+
+                            # Pending commercial review queue exposes it clearly
+                            pending = POST.pending_commercial_reviews(conn)
+                            self.assertEqual([x["customer_id"] for x in pending], [cid])
+                            self.assertFalse(pending[0]["auto_send"])
+
+                            # 6) Non-human actor CANNOT release commercial review (fail-closed!)
+                            with self.assertRaises(ValueError):
+                                POST.release_research_only_commercial_review(
+                                    conn, cid, actor_user_id="daily_acquisition", note="trying auto release"
+                                )
+
+                            # 6b) Atomic rollback check: if task conversion fails (no open research task),
+                            #     release MUST raise and leave research_only_admission=True!
+                            conn.execute("UPDATE tasks SET status='closed' WHERE id=?", (prom["task_id"],))
+                            conn.commit()
+                            with self.assertRaises(ValueError):
+                                POST.release_research_only_commercial_review(
+                                    conn, cid, actor_user_id="usr_alex", actor_role="admin", note="无待转任务时必须拒绝并回滚"
+                                )
+                            conn.rollback()
+                            self.assertTrue(PRODUCT.research_only_admission(conn, cid))
+                            conn.execute("UPDATE tasks SET status='open' WHERE id=?", (prom["task_id"],))
+                            conn.commit()
+
+                            # 7) Real PG17 concurrency test:
+                            #    2 human release requests + 1 background POST.reconcile() worker racing concurrently!
+                            barrier = threading.Barrier(3)
+                            release_outcomes = []
+                            reconcile_outcomes = []
+
+                            def _worker_release(idx: int):
+                                c_thr = open_pg_connection()
+                                try:
+                                    barrier.wait(timeout=5)
+                                    c_thr.execute("BEGIN IMMEDIATE")
+                                    out = POST.release_research_only_commercial_review(
+                                        c_thr, cid, actor_user_id="usr_alex", actor_role="admin",
+                                        note=f"并发测试人工确认放行 #{idx}",
+                                    )
+                                    c_thr.commit()
+                                    release_outcomes.append(("ok", out))
+                                except Exception as exc:
+                                    c_thr.rollback()
+                                    release_outcomes.append(("err", str(exc)))
+                                finally:
+                                    c_thr.close()
+
+                            def _worker_reconcile():
+                                c_thr = open_pg_connection()
+                                try:
+                                    barrier.wait(timeout=5)
+                                    out = POST.reconcile(c_thr, limit=10)
+                                    c_thr.commit()
+                                    reconcile_outcomes.append(("ok", out))
+                                except Exception as exc:
+                                    c_thr.rollback()
+                                    reconcile_outcomes.append(("err", str(exc)))
+                                finally:
+                                    c_thr.close()
+
+                            threads = [
+                                threading.Thread(target=_worker_release, args=(1,)),
+                                threading.Thread(target=_worker_release, args=(2,)),
+                                threading.Thread(target=_worker_reconcile),
+                            ]
+                            for th in threads:
+                                th.start()
+                            for th in threads:
+                                th.join(timeout=15)
+
+                            ok_rels = [x for x in release_outcomes if x[0] == "ok"]
+                            err_rels = [x for x in release_outcomes if x[0] == "err"]
+                            self.assertEqual(len(ok_rels), 1, f"Expected exactly 1 concurrent release win, got {release_outcomes}")
+                            self.assertEqual(len(err_rels), 1, f"Expected exactly 1 concurrent release reject, got {release_outcomes}")
+                            self.assertEqual(len(reconcile_outcomes), 1)
+                            self.assertEqual(reconcile_outcomes[0][0], "ok", reconcile_outcomes)
+
+                            rel = ok_rels[0][1]
+                            self.assertTrue(rel["ok"])
+                            self.assertTrue(rel["converted_to_first_touch"])
+                            self.assertFalse(rel["research_only_admission"])
+                            self.assertFalse(rel["auto_approved"])
+                            self.assertFalse(rel["auto_sent"])
+                            self.assertFalse(PRODUCT.research_only_admission(conn, cid))
+                            # Exactly 1 change_log release audit row
+                            cl_cnt = conn.execute(
+                                "SELECT count(*) FROM change_log WHERE entity='customers' AND entity_id=? AND field='research_only_commercial_release'",
+                                (cid,),
+                            ).fetchone()[0]
+                            self.assertEqual(cl_cnt, 1)
+
+                            # Task is now approval-only first_touch, ready for draft prep, STILL 0 auto-sent!
+                            t2 = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (prom["task_id"],)).fetchone())
+                            self.assertEqual(t2["task_type"], "first_touch")
+                            self.assertEqual(t2["requires_approval"], 1)
+                            st_after = FT.state(conn, cid)
+                            self.assertTrue(st_after["eligible"], st_after)
+                            self.assertEqual(st_after["state"], "task_ready")
+                            self.assertEqual(conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0], 0)
+                        finally:
+                            conn.close()
+                            close_pg_pools()
+                    finally:
+                        db.DB_PATH = old_path
+
+
+if __name__ == "__main__":
+    unittest.main()

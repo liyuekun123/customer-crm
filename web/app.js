@@ -13812,7 +13812,10 @@ async function renderProspectAcquisitionDiagnostics() {
       ["source-verification","来源核验"],["buyer-supply","买家供应"],
       ["candidate-conversion","候选转化"],["held-independent-watch","暂停观察"],
     ];
-    const snapshot=await api("/api/daily-acquisition/report-snapshots");
+    const [snapshot, roPending]=await Promise.all([
+      api("/api/daily-acquisition/report-snapshots"),
+      api("/api/daily-acquisition/research-only/pending-review").catch(e=>({items:[],count:0,error:e.message||String(e)})),
+    ]);
     if(currentView!=="prospects"||currentSignedActorId!==actor)return;
     const reports=snapshot.reports||{};
     const [da,supplySlo,poolResearch,sourceAudit,qualityConversion,commercialPriority,readiness,qg04Quality,qg05Feedback,qg06Novelty,qg07Review,qg08Routing,qg09Evidence,qg10Checks,qg11Supply,qg12Conversion,qg13Held]=entries.map(([key])=>reports[key]?.data);
@@ -14055,6 +14058,31 @@ async function renderProspectAcquisitionDiagnostics() {
         <div class="faint">${esc(x.name)} · ${esc(x.recommended_action||"保留现有资格门槛")}</div>`).join("")}
       <div class="faint">2 次官网研究上限、暂停保护、证据核验、AQ-02C 晋升规则与邮件审批全部保持不变。</div>
     </details>` : ""}
+    <details class="today-pool-card" id="researchOnlyCommercialReviewBoard" ${(roPending.items||[]).length?"open":""}>
+      <summary><b>类别研究入库 · 人工商业审核放行</b> ·
+        ${Number(roPending.count||0)} 家待商业审核</summary>
+      <div class="faint">经官网类别证据进入研究型入库（research_only）的客户，完成采购背调与官网证据核验后进入此队列；人工确认后仅转换为待审批首轮开发任务（不自动审批、不自动发送、不宣称已采购具体 SKU）。</div>
+      ${roPending.error?`<div class="alert warn">当前会话无法读取待商业审核队列：${esc(roPending.error)}</div>`:""}
+      ${(roPending.items||[]).map(x=>`
+        <div class="card" data-ro-card="${esc(x.customer_id)}" style="margin:8px 0">
+          <div><b>${esc(x.customer_name||x.customer_id)}</b> · ${esc(x.country||"国家待核实")} · ${esc(x.domain||"")}
+            <span class="pill ok">${esc(x.procurement_state||"ready")}</span>
+            ${x.candidate_id?`<span class="faint">来源 ${esc(x.candidate_id)}</span>`:""}
+          </div>
+          <div class="faint"><b>采购背调结果：</b>
+            ${x.selected_contact?`${esc(x.selected_contact.email||"无邮箱")}（${esc(x.contact_purpose||x.selected_contact.role||"已核验通道")} · 校验：${esc(x.selected_contact.verify_result||"待核验")}）`:"暂无已选联系人"}
+          </div>
+          <div class="faint"><b>产品/类别适配证据：</b>${esc(x.evidence_reason||"")}
+            ${(x.evidence_refs||[]).slice(0,3).map(ref=>`
+              <div>依据：${esc(ref.category||ref.product_code||"官网证据")} · <a href="${esc(ref.source_url)}" target="_blank" rel="noopener">${esc(ref.source_url)}</a></div>`).join("")}
+          </div>
+          <textarea rows="2" data-ro-note placeholder="填写商业审核意见（至少4字，说明适配理由与开发策略）"></textarea>
+          <div class="row-flex">
+            <button class="mini primary" data-ro-release="${esc(x.customer_id)}">确认商业放行（生成待审批开发信）</button>
+            <span class="faint">仅放行进入待审批草稿流程，不会自动审批或发送。</span>
+          </div>
+        </div>`).join("")||'<div class="faint">当前没有已完成采购背调、等待商业审核放行的类别入库客户。</div>'}
+    </details>
     ${qg07Review ? `<details class="today-pool-card" id="qg07ReviewBoard">
       <summary><b>QG-07 AI 自动商业资格评估</b> ·
         ${Number(qg07Review.candidate_count||0)} 家待分类 ·
@@ -14304,6 +14332,22 @@ async function renderProspectAcquisitionDiagnostics() {
     </details>
 
 `;
+  $$("[data-ro-release]",body).forEach(b=>b.addEventListener("click",async()=>{
+    const card=b.closest("[data-ro-card]");
+    const cid=b.dataset.roRelease;
+    const note=card?.querySelector("[data-ro-note]")?.value.trim()||"";
+    if(note.length<4){
+      toast("请填写至少4字商业审核意见","bad");return;
+    }
+    if(!confirm("确认商业放行该类别研究入库客户？放行后仅生成待审批首轮开发信，不会自动审批或发送。"))return;
+    b.disabled=true;
+    try{
+      const res=await post("/api/daily-acquisition/research-only/"+encodeURIComponent(cid)+"/commercial-release",{note});
+      toast(res.ok?"商业审核已放行，已转入待审批首轮开发任务（未自动发送）":"放行未完成","ok");
+      await renderProspectAcquisitionDiagnostics();
+    }catch(e){toast("商业放行失败："+e.message,"bad");}
+    finally{b.disabled=false;}
+  }));
   $$("[data-qg07-open]",body).forEach(b=>b.addEventListener("click",async()=>{
     const previousText=b.textContent;
     b.disabled=true;

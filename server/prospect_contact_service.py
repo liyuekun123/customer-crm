@@ -111,6 +111,12 @@ def assess_gateway(contact: dict, company_domain: str | None = None) -> dict:
     )
     if official and email and is_general_email(email) and (company_email or published_on_official_source):
         return {"is_gateway": True, "gateway_reason": "official company general mailbox"}
+    # Unnamed official same-domain departmental mailboxes (procurement / technical / rd)
+    # are distinct from general info@ and preserve their exact role_type (never flattened
+    # into a single procurement bucket), while allowing bounded gateway verification.
+    if (official and email and company_email and not str(c.get("name") or "").strip()
+            and role in {"procurement", "supply_chain", "technical", "rd"}):
+        return {"is_gateway": True, "gateway_reason": f"official {role} department mailbox"}
     if official and role in {"management", "commercial"} and any(
         c.get(k) for k in ("email", "phone", "linkedin")
     ):
@@ -241,8 +247,30 @@ def find_duplicate(conn, candidate_id: str, contact: dict):
     return None
 
 
+def _is_sales_override_blocked_for_shared_info(contact: dict) -> bool:
+    """Shared info@/contact@ mailboxes must not be mislabeled as sales_referral
+    solely from loose adjacent page text (job_title='sales'). Explicit
+    product-sales-inquiry pages or sales@/export@ aliases still stay sales_referral.
+    """
+    email_n = normalize_email(contact.get("email"))
+    if not email_n:
+        return False
+    local = email_n.split("@", 1)[0]
+    if local not in PURPOSE.GENERIC_INFO:
+        return False
+    note = " ".join(str(contact.get(k) or "")[:2200] for k in ("notes", "source_text", "gateway_reason", "role_reason"))
+    if PURPOSE.PRODUCT_SALES_PAGE.search(note):
+        return False
+    return str(contact.get("source_type") or "").startswith("company_")
+
+
 def upsert_contact(conn, candidate_id: str, contact: dict) -> dict:
     c = normalized_contact(contact)
+    if _is_sales_override_blocked_for_shared_info(c):
+        # Clear loose adjacent sales job_title on a shared company info@ mailbox
+        # so classify_role and lanjing_contact_priority agree on general_inquiry.
+        if PURPOSE.SALES_ROLE.search(str(c.get("job_title") or "")):
+            c["job_title"] = None
     role = classify_role(c.get("job_title"), c.get("department"), c.get("email"))
     if PURPOSE.nonbuyer_purpose(c):
         c.update(role_type="unknown",is_gateway=False,
@@ -288,6 +316,12 @@ def upsert_contact(conn, candidate_id: str, contact: dict) -> dict:
             if existing.get("verification_status") not in VERIFICATION_LOCKED and c.get("verification_status"):
                 updates["verification_status"] = c["verification_status"]
         combined={**existing,**updates}
+        if _is_sales_override_blocked_for_shared_info(combined) and PURPOSE.SALES_ROLE.search(str(combined.get("job_title") or "")):
+            updates["job_title"] = None
+            combined["job_title"] = None
+            if combined.get("role_type") == "sales_referral":
+                updates["role_type"] = "general"
+                combined["role_type"] = "general"
         if PURPOSE.classification(combined)=="sales_department":
             updates.update(role_type="sales_referral",is_gateway=0,gateway_reason="sales mailbox is not a buyer referral")
         if updates:

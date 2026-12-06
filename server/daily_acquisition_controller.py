@@ -572,10 +572,38 @@ def select_discovery_scope(conn) -> dict | None:
     }
 
 
+def _country_promotion_priority_map(conn) -> dict[str, int]:
+    """Reuse existing discovery_countries configuration to rank promotion
+    candidates by market priority (no hardcoded country lists).
+    """
+    from importers import common as C
+    priority_order = {"high": 0, "normal": 1, "low": 2}
+    ranks: dict[str, int] = {}
+    try:
+        rows = conn.execute("SELECT country, is_enabled, priority FROM discovery_countries").fetchall()
+    except Exception:
+        return ranks
+    for r in rows:
+        country = str(r["country"] or "").strip()
+        if not country:
+            continue
+        enabled = bool(r["is_enabled"])
+        prio = str(r["priority"] or "normal").strip().lower()
+        rank = priority_order.get(prio, 2) if enabled else 3
+        ranks[country.casefold()] = rank
+        norm = C.normalize_country(country)
+        if norm:
+            ranks[str(norm).strip().casefold()] = rank
+    return ranks
+
+
 def _promotable_ids(conn, limit: int, *, diagnostics=None) -> list[str]:
+    from importers import common as C
     rows = [
         dict(r) for r in conn.execute(
-            """SELECT pc.id,pc.discovery_status FROM prospect_candidates pc
+            """SELECT pc.id,pc.discovery_status,pc.country,pc.target_country,
+                      pc.review_priority,pc.total_score,pc.updated_at
+               FROM prospect_candidates pc
                WHERE pc.crm_customer_id IS NULL
                  AND pc.discovery_status IN ('qualified','discovered')
                  AND pc.country_validation_status='confirmed'
@@ -591,6 +619,20 @@ def _promotable_ids(conn, limit: int, *, diagnostics=None) -> list[str]:
                """,(int(os.environ.get("CRM_PROSPECT_CATEGORY_RESEARCH_V2")=="1"),)
         )
     ]
+    country_ranks = _country_promotion_priority_map(conn)
+    if country_ranks:
+        def _rank_key(r: dict):
+            raw_c = str(r.get("country") or r.get("target_country") or "").strip()
+            norm_c = str(C.normalize_country(raw_c) or "").strip()
+            c_rank = country_ranks.get(raw_c.casefold(), country_ranks.get(norm_c.casefold(), 2))
+            return (
+                c_rank,
+                -int(r.get("review_priority") or 0),
+                -int(r.get("total_score") or 0),
+                str(r.get("updated_at") or ""),
+                str(r.get("id") or ""),
+            )
+        rows.sort(key=_rank_key)
     _,duplicates=INV.canonical(conn)
     out: list[str] = []
     if diagnostics is not None:diagnostics.update(guard_ready=0,guard_errors=0,excluded_by_status=0)

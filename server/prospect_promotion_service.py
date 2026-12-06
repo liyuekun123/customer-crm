@@ -120,6 +120,10 @@ def promotion_guard(conn, candidate_id: str, *, persist_v2_score: bool=False, re
         for m in matches
     ]
     hard_blocks: list[str] = []
+    hard_block_entries: list[dict] = []
+    def _add_hard_block(code: str, message: str) -> None:
+        hard_blocks.append(message)
+        hard_block_entries.append({"code": code, "message": message})
     override_blocks: list[str] = []
     warnings: list[str] = []
     accepted_contacts = [dict(r) for r in repo.rows("accepted_ordered",candidate_id)]
@@ -138,21 +142,22 @@ def promotion_guard(conn, candidate_id: str, *, persist_v2_score: bool=False, re
 
     status = candidate.get("discovery_status")
     if status == "rejected":
-        hard_blocks.append("候选已拒绝，请先恢复审核状态")
+        _add_hard_block(PRODUCT.BLOCK_CANDIDATE_REJECTED, "候选已拒绝，请先恢复审核状态")
     elif status == "on_hold":
-        hard_blocks.append("候选处于暂缓状态，请先恢复审核状态")
+        _add_hard_block(PRODUCT.BLOCK_CANDIDATE_ON_HOLD, "候选处于暂缓状态，请先恢复审核状态")
     if candidate.get("country_validation_status") == "mismatch":
-        hard_blocks.append("实际国家与目标国家冲突，禁止直接入库")
+        _add_hard_block(PRODUCT.BLOCK_COUNTRY_MISMATCH, "实际国家与目标国家冲突，禁止直接入库")
     if (candidate.get("country") and candidate.get("target_country")
             and candidate["country"] != candidate["target_country"]):
-        hard_blocks.append(
+        _add_hard_block(
+            PRODUCT.BLOCK_COUNTRY_TARGET_CONFLICT,
             f"客户实际国家 {candidate['country']} 与目标市场 "
-            f"{candidate['target_country']} 不一致，禁止按目标市场直接入库"
+            f"{candidate['target_country']} 不一致，禁止按目标市场直接入库",
         )
     if duplicate_customer_id:
-        hard_blocks.append(f"CRM 已存在匹配客户 {duplicate_customer_id}")
+        _add_hard_block(PRODUCT.BLOCK_DUPLICATE_CRM_CUSTOMER, f"CRM 已存在匹配客户 {duplicate_customer_id}")
     if not evidence:
-        hard_blocks.append("缺少来源证据")
+        _add_hard_block(PRODUCT.BLOCK_MISSING_SOURCE_EVIDENCE, "缺少来源证据")
     # Official category evidence supports admission for more research, not an
     # unverified SKU-purchase claim or permission to send outreach.
     domain_for_category = PCP._host(candidate.get("domain") or candidate.get("website"))
@@ -162,7 +167,7 @@ def promotion_guard(conn, candidate_id: str, *, persist_v2_score: bool=False, re
     grade_profile=PRODUCT.grade_profile(conn,candidate,repository=repo)
     semantic=PRODUCT.semantic_verdict(conn,candidate,repository=repo)
     if semantic and semantic["decision"]=="nonbuyer":
-        hard_blocks.append("已保存的 AI 非买家判断具备同主体原始来源佐证，须核实新证据后再晋级")
+        _add_hard_block(PRODUCT.BLOCK_AI_NONBUYER_VERDICT, "已保存的 AI 非买家判断具备同主体原始来源佐证，须核实新证据后再晋级")
     category_review_ready=bool(category_evidence and not grade_profile["explicit_grade_verified"]
         and candidate.get("buyer_fit") in {"target_buyer","distributor_buyer"}
         and candidate.get("country_validation_status")=="confirmed")
@@ -174,24 +179,28 @@ def promotion_guard(conn, candidate_id: str, *, persist_v2_score: bool=False, re
         and candidate.get("country_validation_status") == "confirmed"
     )
     if not grade_profile["explicit_grade_verified"] and not category_research_eligible:
-        hard_blocks.append("缺少具体产品匹配或已核实的官网业务类别证据")
+        _add_hard_block(PRODUCT.BLOCK_MISSING_PRODUCT_OR_CATEGORY_EVIDENCE, "缺少具体产品匹配或已核实的官网业务类别证据")
     elif category_research_eligible:
         warnings.append("仅有官网类别/下游应用证据，不代表采购 SKU；入库后继续研究且不自动外联")
     ambiguous_revalidation = _ambiguous_match_revalidation(conn, matches, evidence, domain,repository=repo)
     for code in ambiguous_revalidation["invalid_codes"]:
-        (warnings if category_review_ready else hard_blocks).append(
-            f"{code} 历史强匹配缺少当前规则可验证的化学/阻燃上下文；不作为牌号证据"
-        )
+        msg = f"{code} 历史强匹配缺少当前规则可验证的化学/阻燃上下文；不作为牌号证据"
+        if category_review_ready:
+            warnings.append(msg)
+        else:
+            _add_hard_block(PRODUCT.BLOCK_INVALID_AMBIGUOUS_GRADE, msg)
     identity_quality = PDS.company_identity_quality(candidate.get("company_name"), domain)
     if identity_quality.get("suspicious") or IDENTITY_RISK.needs_repair(candidate.get("company_name"),domain):
         if identity_quality.get("platform_signal"):
-            hard_blocks.append(
-                "候选主体是商业目录/Marketplace/第三方平台，不是可直接开发的目标公司"
+            _add_hard_block(
+                PRODUCT.BLOCK_PLATFORM_DIRECTORY_IDENTITY,
+                "候选主体是商业目录/Marketplace/第三方平台，不是可直接开发的目标公司",
             )
         else:
-            hard_blocks.append(
+            _add_hard_block(
+                PRODUCT.BLOCK_SUSPICIOUS_COMPANY_IDENTITY,
                 "公司主名称疑似网页/SEO标题，禁止直接入库；请先根据官网 About/Contact/页脚主体"
-                "或其他权威企业资料修正真实公司名"
+                "或其他权威企业资料修正真实公司名",
             )
 
     buyer_fit = candidate.get("buyer_fit") or "unknown"
@@ -244,6 +253,8 @@ def promotion_guard(conn, candidate_id: str, *, persist_v2_score: bool=False, re
         "company_identity_quality": identity_quality,
         "ambiguous_match_revalidation": ambiguous_revalidation,
         "hard_blocks": hard_blocks,
+        "hard_block_codes": [e["code"] for e in hard_block_entries],
+        "hard_block_entries": hard_block_entries,
         "override_blocks": override_blocks,
         "warnings": warnings,
         "accepted_contacts": [

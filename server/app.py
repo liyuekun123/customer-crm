@@ -116,9 +116,19 @@ async def crm_verified_employee_context(request: Request, call_next):
     """M2 opt-in: require a signed gateway identity on every business API."""
     # Web Push has its own employee-scoped rollout. The trusted 4181 gateway
     # signs each request even while the old global M2 CRUD switch stays off.
-    if (os.environ.get('CRM_WEB_PUSH_SCOPED') == '1'
-            and request.url.path.startswith('/api/push/')
-            and request.method.upper() != 'OPTIONS'):
+    # Research-only commercial review/release ALWAYS requires a verified signed
+    # human session even while CRM_MULTI_USER_AUTH stays off; never fall back to
+    # an anonymous/default Alex actor.
+    research_only_commercial_api = request.url.path.startswith(
+        "/api/daily-acquisition/research-only/"
+    )
+    if (
+        (
+            (os.environ.get('CRM_WEB_PUSH_SCOPED') == '1' and request.url.path.startswith('/api/push/'))
+            or research_only_commercial_api
+        )
+        and request.method.upper() != 'OPTIONS'
+    ):
         try:
             body = await request.body()
             person = SALES_AUTH.get_verified_user(

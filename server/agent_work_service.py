@@ -266,6 +266,13 @@ def _review_lane(p: dict) -> str:
         }:
             return "review_triage"
         if attempts>=2:
+            # R3: Candidates with explicit grade matches (or cached official pages)
+            # whose buyer_fit is still unknown/mixed must enter review_triage once
+            # for AI semantic verification instead of dead-ending forever.
+            if readiness_action=="verify_buyer_role" and PRODUCT_V3.original_pages(conn,p):
+                context, evidence_hash = _provider_triage_context(conn,p["id"])
+                if context.get("official_evidence") and not _cached_provider_triage(conn,p["id"],evidence_hash):
+                    return "review_triage"
             return {
                 "verify_buyer_role":"buyer_role_verification_exhausted",
                 "verify_country":"country_verification_exhausted",
@@ -827,13 +834,14 @@ def queue_snapshot(limit: int = 100) -> dict:
     }
 
 
-def _strict_auto_accept(contact: dict) -> bool:
+def _strict_auto_accept(contact: dict, *, company_domain: str | None = None) -> bool:
     import lanjing_contact_priority as PURPOSE
     if not PURPOSE.prospect_referral_eligible(contact):return False
     email = contact.get("email")
+    email_domain = ""
     if email:
-        _, domain = EC.split_addr(email)
-        if EC.is_placeholder_domain(domain):
+        _, email_domain = EC.split_addr(email)
+        if EC.is_placeholder_domain(email_domain):
             return False
     source = str(contact.get("source_type") or "")
     official = source.startswith("company_") or source in {
@@ -842,13 +850,28 @@ def _strict_auto_accept(contact: dict) -> bool:
     }
     if not official or not contact.get("source_url"):
         return False
+    # Prevent cross-domain email acceptance (e.g. third-party footer support@
+    # scraped from an official company page).
+    if email_domain and source.startswith("company_"):
+        expected_host = PRODUCT_V3.host(company_domain or contact.get("source_url"))
+        mail_host = email_domain.lower().removeprefix("www.")
+        if expected_host and mail_host != expected_host and not mail_host.endswith("." + expected_host):
+            return False
     confidence = float(contact.get("confidence") or 0)
     if contact.get("verification_status") == "rejected":
         return False
-    if contact.get("role_type") in RELEVANT_ROLES and PURPOSE.classification(contact) not in ("general_inquiry","other_department"):
+    purpose_class = PURPOSE.classification(contact)
+    # Named business-role contacts use the strict named-role threshold.
+    # Unnamed official departmental mailboxes (procurement_department,
+    # technical_department) preserve their exact role_type and may qualify
+    # through the official gateway branch below instead of being rejected
+    # worse than info@.
+    if (contact.get("role_type") in RELEVANT_ROLES
+            and purpose_class not in ("general_inquiry", "other_department")
+            and bool(str(contact.get("name") or "").strip())):
         if confidence < AUTO_ACCEPT_MIN_CONFIDENCE:
             return False
-        return bool(contact.get("name") and (contact.get("email") or contact.get("phone") or contact.get("linkedin")))
+        return bool(contact.get("email") or contact.get("phone") or contact.get("linkedin"))
     if contact.get("is_gateway"):
         wa_registered = (
             str(contact.get("wa_lookup_status") or "") == "registered"
@@ -2193,10 +2216,41 @@ def _review_triage(candidate_id: str) -> dict:
                                    reason='AQ-01: independent accepted email allows WA-only hold release',
                                    actor='aq01_wa_decoupling')
             fresh = dict(conn.execute("SELECT * FROM prospect_candidates WHERE id=?",(candidate_id,)).fetchone())
+            # R3: When AI source-bound semantic triage confirms relevant_buyer for
+            # a candidate stuck in buyer_fit='unknown', persist the verified buyer_fit
+            # with full audit trail instead of leaving explicit-grade candidates in limbo.
+            if str(fresh.get("buyer_fit") or "unknown") == "unknown":
+                inferred_fit = (
+                    "distributor_buyer"
+                    if str(fresh.get("company_type") or "").lower() in {"distributor", "trader", "trading"}
+                    else "target_buyer"
+                )
+                before_fit = dict(fresh)
+                fit_reason = str(triage.get("reason") or "AI source-bound semantic triage confirmed relevant polymer buyer")[:240]
+                conn.execute(
+                    """UPDATE prospect_candidates
+                       SET buyer_fit=?, buyer_fit_reason=?, updated_at=?
+                       WHERE id=? AND COALESCE(buyer_fit,'unknown')='unknown' AND crm_customer_id IS NULL""",
+                    (inferred_fit, fit_reason, now_str(), candidate_id),
+                )
+                fresh = dict(conn.execute("SELECT * FROM prospect_candidates WHERE id=?",(candidate_id,)).fetchone())
+                SV.log_changes(conn, "prospect_candidates", candidate_id, before_fit, fresh,
+                               reason="Provider source-bound triage resolved unknown buyer_fit",
+                               actor="provider_review_triage")
             if _category_evidence_handoff(conn,fresh)=="category_review":
                 conn.commit()
                 return {"action":"resolved_application_evidence","candidate_id":candidate_id,"provider_triage":triage,"state_after":"category_review","created_outbox":False}
             guard = PPS.promotion_guard(conn, candidate_id)
+            if guard.get("automatic_can_promote"):
+                conn.commit()
+                return {
+                    "action": "resolved_buyer_fit_ready_for_promotion",
+                    "candidate_id": candidate_id,
+                    "provider_triage": triage,
+                    "promotion_guard": guard,
+                    "state_after": "promotion_ready",
+                    "created_outbox": False,
+                }
             accepted_gateways = guard.get("accepted_gateway_contacts") or []
             blockers = [
                 str(x).strip() for x in (

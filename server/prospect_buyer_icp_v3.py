@@ -137,6 +137,207 @@ def compatible(products,scene):
     terms=next(x[2] for x in SCENES if x[0]==scene)
     return [p for p in products if any(t.casefold() in _terms(p) for t in terms)]
 
+def _extract_wave(raw) -> str:
+    if raw in (0, 1, 2) and not isinstance(raw, bool):
+        return str(int(raw))
+    if isinstance(raw, str) and raw.strip() in {"0", "1", "2"}:
+        return raw.strip()
+    return "legacy_unknown"
+
+
+def wave_performance(conn, *, country: str | None = None, as_of=None, days: int = 14) -> dict:
+    """Aggregate real per-wave retrieval, duplicate, and buyer-yield stats.
+
+    Historical outcomes without an explicit `wave` field are isolated under
+    `legacy_unknown` rather than guessed into Wave-0.
+    """
+    now = as_of or dt.datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+    if now.tzinfo:
+        now = now.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+    since = (now - dt.timedelta(days=max(1, int(days)))).strftime("%Y-%m-%d %H:%M:%S")
+    until = now.strftime("%Y-%m-%d %H:%M:%S")
+    buckets = {
+        k: {
+            "executed_queries": 0,
+            "failed_queries": 0,
+            "search_results": 0,
+            "measured_duplicate_queries": 0,
+            "measured_duplicate_results": 0,
+            "duplicate_or_existing_hits": 0,
+            "estimated_legacy_duplicate_hits": 0,
+            "new_candidates": 0,
+            "new_real_buyers": 0,
+            "qualified_candidates": 0,
+            "promoted_to_crm": 0,
+        }
+        for k in ("0", "1", "2", "legacy_unknown")
+    }
+    country_norm = str(country or "").strip().casefold()
+    run_ids: list[str] = []
+    for row in conn.execute(
+        """SELECT id, country_scope, progress_json, funnel_stats_json
+           FROM discovery_runs
+           WHERE created_by='daily_acquisition' AND started_at>=? AND started_at<=?""",
+        (since, until),
+    ):
+        if country_norm:
+            try:
+                scope = json.loads(row["country_scope"] or "[]")
+            except (TypeError, ValueError):
+                scope = []
+            if not any(str(c or "").strip().casefold() == country_norm for c in scope):
+                continue
+        run_ids.append(str(row["id"]))
+        progress = NOVELTY._object(row["progress_json"])
+        funnel = NOVELTY._object(row["funnel_stats_json"])
+        run_dup_total = (
+            int(funnel.get("duplicate_domain_in_run") or 0)
+            + int(funnel.get("existing_prospect_or_crm") or 0)
+            + int(funnel.get("existing_prospect_already_matched") or 0)
+        )
+        run_res_total = int(funnel.get("search_result") or 0)
+        outcomes = [
+            q for q in (progress.get("v3_query_outcomes") or [])
+            if isinstance(q, dict) and (q.get("intent_version") == VERSION or "wave" in q)
+        ]
+        # Only explicit per-query `duplicate_hits` enter real duplicate_rate and
+        # dynamic wave scoring. Historical runs without per-query counts are
+        # isolated in `estimated_legacy_duplicate_hits` for observability only.
+        for q in outcomes:
+            wk = _extract_wave(q.get("wave"))
+            b = buckets[wk]
+            st = str(q.get("status") or "")
+            if st == "success":
+                b["executed_queries"] += 1
+                rc = int(q.get("result_count") or 0)
+                b["search_results"] += rc
+                if q.get("duplicate_hits") is not None:
+                    b["measured_duplicate_queries"] += 1
+                    b["measured_duplicate_results"] += rc
+                    b["duplicate_or_existing_hits"] += max(0, int(q.get("duplicate_hits") or 0))
+                elif run_res_total > 0 and run_dup_total > 0 and rc > 0:
+                    b["estimated_legacy_duplicate_hits"] += round(run_dup_total * (rc / run_res_total))
+            elif st == "failed":
+                b["failed_queries"] += 1
+
+    # Attribute created candidates to the exact wave recorded in their
+    # discovery web_search_result/directory prospect_evidence lineage.
+    # Promotion counts strictly require genuine promotion events in change_log
+    # (never crm_customer_id on R5 duplicate-archived rows!).
+    if run_ids:
+        placeholders = ",".join("?" for _ in run_ids)
+        cand_rows = list(conn.execute(
+            f"""SELECT pc.id, pc.discovery_status, pc.buyer_fit
+                FROM prospect_candidates pc
+                WHERE pc.discovery_run_id IN ({placeholders})""",
+            tuple(run_ids),
+        ))
+        cand_ids = [str(r["id"]) for r in cand_rows]
+        wave_by_cand: dict[str, str] = {}
+        real_promoted_ids: set[str] = set()
+        if cand_ids:
+            c_ph = ",".join("?" for _ in cand_ids)
+            for ev in conn.execute(
+                f"""SELECT candidate_id, raw_text FROM prospect_evidence
+                    WHERE candidate_id IN ({c_ph})
+                      AND evidence_type IN ('web_search_result','exhibition_directory','association_directory','public_directory','trade_directory','trade_council_directory')
+                    ORDER BY id""",
+                tuple(cand_ids),
+            ):
+                cid = str(ev["candidate_id"])
+                if cid in wave_by_cand:
+                    continue
+                payload = NOVELTY._object(ev["raw_text"])
+                if "wave" in payload:
+                    wave_by_cand[cid] = _extract_wave(payload.get("wave"))
+            for pr in conn.execute(
+                f"""SELECT DISTINCT entity_id FROM change_log
+                    WHERE entity='prospect_candidates'
+                      AND field='discovery_status'
+                      AND new_value='promoted_to_crm'
+                      AND COALESCE(actor,'') <> 'r5_duplicate_reconcile'
+                      AND entity_id IN ({c_ph})""",
+                tuple(cand_ids),
+            ):
+                real_promoted_ids.add(str(pr["entity_id"]))
+        for r in cand_rows:
+            cid = str(r["id"])
+            wk = wave_by_cand.get(cid, "legacy_unknown")
+            b = buckets[wk]
+            b["new_candidates"] += 1
+            if str(r["buyer_fit"] or "") in {"target_buyer", "distributor_buyer"}:
+                b["new_real_buyers"] += 1
+            st = str(r["discovery_status"] or "")
+            if st == "qualified":
+                b["qualified_candidates"] += 1
+            if st == "promoted_to_crm" and cid in real_promoted_ids:
+                b["promoted_to_crm"] += 1
+
+    for b in buckets.values():
+        m_res = b["measured_duplicate_results"]
+        ex = b["executed_queries"]
+        b["duplicate_rate"] = round(b["duplicate_or_existing_hits"] / m_res, 4) if m_res > 0 else None
+        b["duplicate_rate_source"] = "measured_per_query" if m_res > 0 else "unmeasured_legacy_only"
+        b["new_buyer_per_query"] = round(b["new_real_buyers"] / ex, 4) if ex > 0 else None
+    return buckets
+
+
+def _dynamic_wave_order(perf: dict) -> list[int]:
+    """Order waves [0, 1, 2] dynamically using recent execution share, duplicate
+    rate, and new real-buyer yield. Never pins any wave permanently on top.
+    """
+    scored: list[tuple[float, int, int]] = []
+    total_exec = sum(int((perf.get(str(w)) or {}).get("executed_queries") or 0) for w in (0, 1, 2))
+    for w in (0, 1, 2):
+        b = perf.get(str(w)) or {}
+        ex = int(b.get("executed_queries") or 0)
+        dup_rate = float(b["duplicate_rate"]) if b.get("duplicate_rate") is not None else 0.5
+        # Laplace-smoothed buyer yield so zero-sample waves explore fairly
+        buyer_yield = (int(b.get("new_real_buyers") or 0) + 0.5) / (ex + 2.0)
+        exec_share = (ex / total_exec) if total_exec > 0 else 0.0
+        # Higher score is better: reward buyer yield, penalize high duplicate
+        # rate and over-concentration on one wave.
+        score = (buyer_yield * 2.0) + ((1.0 - min(1.0, dup_rate)) * 0.6) - (exec_share * 0.8)
+        scored.append((-score, ex, w))
+    scored.sort()
+    return [w for _, _, w in scored]
+
+
+def _interleave_by_wave(items: list[dict], wave_order: list[int]) -> list[dict]:
+    """Round-robin across waves while preferring distinct buyer_icp scenes in
+    each turn so bounded 2-4 query windows cover multiple waves & scenes.
+    """
+    pools: dict[int, list[dict]] = {w: [] for w in wave_order}
+    for q in items:
+        pools.setdefault(int(q["wave"]), []).append(q)
+    out: list[dict] = []
+    recent_scenes: list[str] = []
+    while any(pools.values()):
+        round_scenes: set[str] = set()
+        for w in wave_order:
+            pool = pools.get(w) or []
+            if not pool:
+                continue
+            pick_idx = 0
+            # Prefer a scene not yet picked in this round (or recent 3 slots)
+            for idx, cand in enumerate(pool):
+                sc = cand.get("buyer_icp")
+                if sc not in round_scenes and sc not in recent_scenes[-3:]:
+                    pick_idx = idx
+                    break
+            else:
+                for idx, cand in enumerate(pool):
+                    if cand.get("buyer_icp") not in round_scenes:
+                        pick_idx = idx
+                        break
+            chosen = pool.pop(pick_idx)
+            out.append(chosen)
+            if chosen.get("buyer_icp"):
+                round_scenes.add(chosen["buyer_icp"])
+                recent_scenes.append(chosen["buyer_icp"])
+    return out
+
+
 def plan(conn,country,seed_codes,*,limit=PDS.MAX_QUERIES_PER_RUN,as_of=None):
     products=active_catalog(conn)
     lang,label=MARKETS.get(country,("en",country))
@@ -144,7 +345,8 @@ def plan(conn,country,seed_codes,*,limit=PDS.MAX_QUERIES_PER_RUN,as_of=None):
     # Rotate by exact actual-query history; neither seed nor category is a search partition.
     # Wave-0 preserves primary 9-scene queries (native + English). Once a market has
     # explored >= 4 recent queries (or when an English-only market has >= 3), unlock
-    # Wave-1 and Wave-2 sub-niche industrial buyer queries so focus markets do not stall.
+    # Wave-1 and Wave-2 sub-niche industrial buyer queries and dynamically interleave
+    # waves inside the real bounded query window (1-4 queries/run).
     queries=[]
     wave0_threshold=3 if lang=="en" else 4
     include_extra_waves=len(history)>=wave0_threshold
@@ -167,25 +369,34 @@ def plan(conn,country,seed_codes,*,limit=PDS.MAX_QUERIES_PER_RUN,as_of=None):
                 "country":country,"product_code":anchor["product_code"],"category":anchor["category"],
                 "buyer_icp":scene,"language":language,"intent_version":VERSION,
                 "compatible_categories":compat_cats,
-                "retrieval_only":True,"_wave":wave})
-    # Novel queries first, local language before English, earlier waves before later waves,
-    # distinct scenes before second-language probes.
-    queries.sort(key=lambda q:(NOVELTY._normalized(q["query"]) in history,
-        history.get(NOVELTY._normalized(q["query"]),""),
-        q["_wave"],
-        q["language"]=="en" and lang!="en",
-        next(i for i,s in enumerate(SCENES) if s[0]==q["buyer_icp"])))
-    out=[]
-    for q in queries[:max(1,min(int(limit),PDS.MAX_QUERIES_PER_RUN))]:
-        item=dict(q)
-        item.pop("_wave",None)
-        out.append(item)
-    return out
+                "retrieval_only":True,"wave":int(wave)})
+
+    def _base_key(q):
+        return (
+            NOVELTY._normalized(q["query"]) in history,
+            history.get(NOVELTY._normalized(q["query"]),""),
+            q["language"]=="en" and lang!="en",
+            next(i for i,s in enumerate(SCENES) if s[0]==q["buyer_icp"]),
+            int(q["wave"]),
+        )
+
+    if include_extra_waves:
+        perf = wave_performance(conn, country=country, as_of=as_of, days=14)
+        wave_order = _dynamic_wave_order(perf)
+        novel_q = sorted([q for q in queries if NOVELTY._normalized(q["query"]) not in history], key=_base_key)
+        seen_q = sorted([q for q in queries if NOVELTY._normalized(q["query"]) in history], key=_base_key)
+        ordered = _interleave_by_wave(novel_q, wave_order) + _interleave_by_wave(seen_q, wave_order)
+    else:
+        queries.sort(key=_base_key)
+        ordered = queries
+    return [dict(q) for q in ordered[:max(1,min(int(limit),PDS.MAX_QUERIES_PER_RUN))]]
 
 def lineage(query):
     if query.get("intent_version")!=VERSION:return {}
     out={"buyer_icp":query.get("buyer_icp"),"language":query.get("language"),
             "intent_version":VERSION,"retrieval_only":True}
+    if query.get("wave") in (0, 1, 2) and not isinstance(query.get("wave"), bool):
+        out["wave"] = int(query["wave"])
     if query.get("lookalike_profile_id"):out["lookalike_profile_id"]=query["lookalike_profile_id"]
     return out
 
@@ -247,7 +458,12 @@ def report(conn,*,as_of=None):
             if q.get("status")=="success":
                 scenes[str(q.get("buyer_icp"))]+=1
                 languages[str(q.get("language"))]+=1
+    wave_48h = wave_performance(conn, as_of=now, days=2)
+    wave_14d = wave_performance(conn, as_of=now, days=14)
     return {"version":VERSION,"active_catalog_count":len(active_catalog(conn)),
         "configured_scenes":[x[0] for x in SCENES],"localized_markets":len(MARKETS),
         "observed_48h":dict(counters),"successful_queries_by_scene":dict(scenes),
-        "successful_queries_by_language":dict(languages),"no_purchase_inference":True}
+        "successful_queries_by_language":dict(languages),
+        "wave_performance_48h":wave_48h,
+        "wave_performance_14d":wave_14d,
+        "no_purchase_inference":True}

@@ -2408,6 +2408,12 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                     product_codes=[str(p["product_code"]) for p in products],
                 )
             found += len(results)
+            query_outcome_idx = (
+                len(query_outcomes) - 1
+                if (not search_deferred and query_outcomes and query_outcomes[-1].get("status") == "success")
+                else None
+            )
+            query_duplicate_hits = 0
             researched_this_query = 0
             query_research_budget = _effective_research_budget(research_budget_base, list(results), q.get("query_type"),buyer_scene=buyer_scene_mode)
             if lookalike:query_research_budget=min(query_research_budget,LOOK.MAX_RESEARCH_PER_QUERY)
@@ -2430,6 +2436,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                     if attached:funnel_stats["v3_assisted_source_touches"]=int(funnel_stats.get("v3_assisted_source_touches") or 0)+1
                     MS.note_dedup(source_bucket,result,disposition="same_run_domain_dedup")
                     funnel_stats["duplicate_domain_in_run"] += 1
+                    query_duplicate_hits += 1
                     PSPILOT.bump(source_pilot_stats, result, "deduped")
                     continue
                 if _excluded_host(domain):
@@ -2453,6 +2460,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                     MS.note_dedup(source_bucket,result,disposition="existing_crm_customer",customer_id=dedup.get("crm_customer_id"))
                     funnel_stats["existing_prospect_or_crm"] += 1
                     funnel_stats["existing_crm_customer"] += 1
+                    query_duplicate_hits += 1
                     PSPILOT.bump(source_pilot_stats, result, "deduped")
                     seen_domains.add(domain)
                     continue
@@ -2473,6 +2481,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                         ON dr.id=pc.discovery_run_id WHERE pc.id=? AND dr.created_by='lookalike_pilot'""",(existing_prospect_id,)).fetchone()
                     if lookalike or isolated:
                         funnel_stats["existing_prospect_or_crm"]+=1
+                        query_duplicate_hits += 1
                         seen_domains.add(domain)
                         continue
                     attached=MS.preserve_touch(conn,result,country=country,run_id=run_id,query=q.get("query"),evidence_gen=evidence_gen,candidate_id=existing_prospect_id)
@@ -2484,6 +2493,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                     ).fetchone()
                     if not existing or existing["discovery_status"] in {"rejected", "promoted_to_crm"} or existing["crm_customer_id"]:
                         funnel_stats["existing_prospect_or_crm"] += 1
+                        query_duplicate_hits += 1
                         PSPILOT.bump(source_pilot_stats, result, "deduped")
                         if existing and (existing["discovery_status"] == "promoted_to_crm" or existing["crm_customer_id"]):
                             funnel_stats["existing_crm_customer"] += 1
@@ -2500,6 +2510,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                     if (buyer_scene_mode and matched_codes) or (scope_set and scope_set.issubset(matched_codes)):
                         funnel_stats["existing_prospect_or_crm"] += 1
                         funnel_stats["existing_prospect_already_matched"] += 1
+                        query_duplicate_hits += 1
                         PSPILOT.bump(source_pilot_stats, result, "deduped")
                         seen_domains.add(domain)
                         continue
@@ -2789,6 +2800,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                         bucket["existing_prospects_enriched"] += 1
                     else:
                         funnel_stats["existing_prospect_already_matched"] += 1
+                        query_duplicate_hits += 1
                     conn.commit()
                     continue
 
@@ -2814,6 +2826,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                 dedup = PDS.dedup_candidate(conn, company_name=company_name, website=website)
                 if dedup["status"] != "new":
                     funnel_stats["final_duplicate"] += 1
+                    query_duplicate_hits += 1
                     PSPILOT.bump(source_pilot_stats, result, "deduped")
                     continue
 
@@ -2836,6 +2849,7 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                 dedup=PDS.dedup_candidate(conn,company_name=company_name,website=website)
                 if dedup["status"]!="new":
                     funnel_stats["final_duplicate"]+=1
+                    query_duplicate_hits += 1
                     PSPILOT.bump(source_pilot_stats,result,"deduped")
                     continue
                 cid = candidate_gen.next()
@@ -2992,6 +3006,9 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
                 funnel_stats["qualified_created"] += status == "qualified"
                 conn.commit()
 
+            if query_outcome_idx is not None and 0 <= query_outcome_idx < len(query_outcomes):
+                query_outcomes[query_outcome_idx]["duplicate_hits"] = query_duplicate_hits
+                query_outcomes[query_outcome_idx]["duplicate_hits_measured"] = True
             if auto and query_index==0:
                 for lifecycle_bucket in source_pilot_stats.values():
                     if isinstance(lifecycle_bucket,dict):

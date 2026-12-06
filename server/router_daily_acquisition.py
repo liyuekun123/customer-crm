@@ -1,7 +1,7 @@
 """Read/summary APIs for Daily Acquisition DA-01/DA-02."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from db import get_conn
@@ -32,6 +32,10 @@ router = APIRouter(prefix="/api/daily-acquisition", tags=["daily-acquisition"])
 class QG07HumanReviewIn(BaseModel):
     decision: str
     review_hash: str
+    note: str
+
+
+class ResearchOnlyCommercialReleaseIn(BaseModel):
     note: str
 
 
@@ -263,6 +267,86 @@ def daily_acquisition_commercial_review_record(candidate_id: str,payload: QG07Hu
         except ValueError as exc:
             conn.rollback()
             raise HTTPException(409,str(exc))
+    finally:
+        conn.close()
+
+
+def _require_verified_human_session(request: Request, conn) -> dict:
+    """Fail-closed verified human session lookup; NEVER defaults to Alex."""
+    actor_user_id = str(getattr(getattr(request, "state", None), "crm_user_id", None) or "").strip()
+    if not actor_user_id:
+        raise HTTPException(401, "需要已验证的人工登录会话，禁止匿名或默认身份操作")
+    row = conn.execute(
+        "SELECT id, username, display_name, role, status FROM crm_users WHERE id=?",
+        (actor_user_id,),
+    ).fetchone()
+    if not row or str(row["status"] or "").lower() != "active":
+        raise HTTPException(401, "员工会话无效或账号已停用")
+    role = str(row["role"] or "").lower()
+    if role not in {"admin", "sales"}:
+        raise HTTPException(403, "当前账号角色无权执行商业审核操作")
+    return {"id": str(row["id"]), "username": row["username"], "display_name": row["display_name"], "role": role}
+
+
+@router.get("/research-only/pending-review")
+def daily_acquisition_research_only_pending_review(
+    request: Request, limit: int = 50, owner_user_id: str | None = None,
+):
+    """Read-only queue of category research-only admitted customers waiting for
+    human commercial review after procurement research completes.
+    Admin sees all (or filtered owner); sales employees see only their own customers.
+    """
+    import prospect_post_promotion_v3 as POST
+    conn = get_conn()
+    try:
+        actor = _require_verified_human_session(request, conn)
+        effective_owner = (
+            (owner_user_id or None) if actor["role"] == "admin" else actor["id"]
+        )
+        items = POST.pending_commercial_reviews(conn, owner_user_id=effective_owner, limit=limit)
+        return {
+            "ok": True,
+            "actor_user_id": actor["id"],
+            "actor_role": actor["role"],
+            "scoped_owner_user_id": effective_owner,
+            "count": len(items),
+            "items": items,
+        }
+    finally:
+        conn.close()
+
+
+@router.post("/research-only/{customer_id}/commercial-release")
+def daily_acquisition_research_only_commercial_release(
+    customer_id: str, payload: ResearchOnlyCommercialReleaseIn, request: Request,
+):
+    """Explicit human commercial review release for a research-only category
+    admission; requires verified admin or owning sales session. Transitions
+    atomically ONLY to approval-only first_touch draft preparation."""
+    import prospect_post_promotion_v3 as POST
+    conn = get_conn()
+    try:
+        actor = _require_verified_human_session(request, conn)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            result = POST.release_research_only_commercial_review(
+                conn,
+                customer_id,
+                actor_user_id=actor["id"],
+                actor_role=actor["role"],
+                note=payload.note,
+            )
+            conn.commit()
+            return result
+        except PermissionError as exc:
+            conn.rollback()
+            raise HTTPException(403, str(exc))
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc))
+        except Exception:
+            conn.rollback()
+            raise
     finally:
         conn.close()
 

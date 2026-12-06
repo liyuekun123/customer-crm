@@ -20,6 +20,7 @@ DUE="v3_business_evidence_due"
 RUNNING="v3_business_evidence_running"
 REVIEW="v3_business_evidence_review"
 WAIT="v3_procurement_wait"
+COMMERCIAL_REVIEW="v3_commercial_review"
 MAX_ATTEMPTS=2
 
 def enabled():
@@ -97,9 +98,19 @@ def transition(conn,t,state,reason,*,close=False,refs=None,repository=None):
     if close:
         repo._lookup("post_close",*(stamp,stamp,"V3 post-promotion: "+reason,t["id"]))
     else:
+        action_text=(
+            "V3 晋升后：企业证据补充" if state in {DUE,RUNNING,REVIEW}
+            else "V3 类别入库商业审核：核对官网类别证据与已验证联系人，人工确认后生成待审批开发信" if state==COMMERCIAL_REVIEW
+            else "V3 晋升后：采购联系人研究及核验"
+        )
         repo._lookup("post_transition",*(TYPE,state,stamp if state==DUE else None,stamp,
-           "V3 晋升后：企业证据补充" if state in {DUE,RUNNING,REVIEW} else "V3 晋升后：采购联系人研究及核验",
+           action_text,
            "V3 post-promotion: "+reason,t["id"]))
+        if state==COMMERCIAL_REVIEW:
+            conn.execute(
+                "UPDATE tasks SET kind='action',requires_approval=1,is_send=0,updated_at=? WHERE id=? AND status='open'",
+                (stamp,t["id"]),
+            )
     SV.log_change(conn,"tasks",t["id"],"post_promotion_v3",old,"closed" if close else state,
                   reason=reason,actor="prospect_post_promotion_v3",evidence={"refs":refs or []},write_row=repo.audit_row)
 
@@ -124,31 +135,261 @@ def reconcile(conn,limit=50):
         p=migrate_one(conn,t);counts[p["action"]]+=1
     # No re-creation of a draft: existing category or initial route is authoritative.
     rows=[dict(x) for x in conn.execute("""SELECT t.* FROM tasks t WHERE t.task_type=? AND t.status='open'
-        AND t.processing_state IN (?,?,?) ORDER BY t.updated_at,t.id""",(TYPE,WAIT,DUE,REVIEW))]
+        AND t.processing_state IN (?,?,?,?) ORDER BY t.updated_at,t.id""",(TYPE,WAIT,DUE,REVIEW,COMMERCIAL_REVIEW))]
     changed=0
     for t in rows:
         if changed>=limit:break
         cid=t["customer_id"]
-        if _has_bound_active_outbox(conn,t.get("id")):
-            counts["preserved_bound_outbox"]+=1;continue
-        if FT.communication(conn,cid) or FT.outboxes(conn,cid) or FT.tasks(conn,cid):
-            transition(conn,t,"done","existing_communication_outbox_or_initial_task",close=True);counts["retired_after_handoff"]+=1;changed+=1;continue
-        e=evidence(conn,cid)
-        if not e["ready"]:
-            if t["processing_state"]==WAIT:
-                transition(conn,t,DUE if e["reason"]=="missing_official_business_evidence" else REVIEW,e["reason"]);changed+=1
-            continue
-        if t["processing_state"] in {DUE,REVIEW}:
-            transition(conn,t,WAIT,e["reason"],refs=e["refs"]);counts["evidence_reused"]+=1;changed+=1
-        STAGE.seed(conn,cid)
-        a=STAGE.assessment(conn,cid)
-        # Human category approvals retain their existing category-specific
-        # first-touch worker, which also enforces procurement-first admission.
-        if a["ready"] and actors(conn,cid)&FT.AUTO_ACTORS and not PRODUCT.research_only_admission(conn,cid):
-            link=STAGE.linked(conn,cid)
-            if FT.promote_next_action(conn,cid,link["id"],t["id"],actor="daily_acquisition",category_mode=False,research_only=False)=="first_touch":
-                counts["converted_to_first_touch"]+=1;changed+=1
+        import pg_advisory_locks as PG_LOCKS
+        import database_access as DB_ACCESS
+        is_pg = DB_ACCESS.db_dialect(conn) == "postgresql"
+        if is_pg:
+            conn.execute("SAVEPOINT v3_reconcile_item")
+        try:
+            if is_pg:
+                PG_LOCKS.acquire_xact_lock(
+                    conn, PG_LOCKS.COMMERCIAL_RELEASE_LOCK_NS,
+                    subkey=f"cust:{cid}", timeout_ms=2000,
+                )
+            fresh_t = conn.execute(
+                "SELECT * FROM tasks WHERE id=? AND status='open' AND task_type=?" + (" FOR UPDATE" if is_pg else ""),
+                (t["id"], TYPE),
+            ).fetchone()
+            if not fresh_t:
+                if is_pg:
+                    conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
+                continue
+            t = dict(fresh_t)
+            if _has_bound_active_outbox(conn,t.get("id")):
+                counts["preserved_bound_outbox"]+=1
+                if is_pg:
+                    conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
+                continue
+            if FT.communication(conn,cid) or FT.outboxes(conn,cid) or FT.tasks(conn,cid):
+                transition(conn,t,"done","existing_communication_outbox_or_initial_task",close=True);counts["retired_after_handoff"]+=1;changed+=1
+                if is_pg:
+                    conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
+                continue
+            e=evidence(conn,cid)
+            if not e["ready"]:
+                if t["processing_state"] in {WAIT,COMMERCIAL_REVIEW}:
+                    transition(conn,t,DUE if e["reason"]=="missing_official_business_evidence" else REVIEW,e["reason"]);changed+=1
+                if is_pg:
+                    conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
+                continue
+            if t["processing_state"] in {DUE,REVIEW}:
+                transition(conn,t,WAIT,e["reason"],refs=e["refs"]);counts["evidence_reused"]+=1;changed+=1
+                t["processing_state"] = WAIT
+            STAGE.seed(conn,cid)
+            a=STAGE.assessment(conn,cid)
+            # Human category approvals retain their existing category-specific
+            # first-touch worker, which also enforces procurement-first admission.
+            if a["ready"] and actors(conn,cid)&FT.AUTO_ACTORS:
+                if PRODUCT.research_only_admission(conn,cid):
+                    # Research-only category admissions must pass explicit human
+                    # commercial review before first-touch draft generation.
+                    if t["processing_state"]!=COMMERCIAL_REVIEW:
+                        transition(
+                            conn,t,COMMERCIAL_REVIEW,
+                            f"category_research_ready_for_commercial_review:{a['state']}:{a.get('selected_contact_id') or ''}",
+                            refs=e.get("refs"),
+                        )
+                        counts["routed_to_commercial_review"]+=1;changed+=1
+                else:
+                    link=STAGE.linked(conn,cid)
+                    if FT.promote_next_action(conn,cid,link["id"],t["id"],actor="daily_acquisition",category_mode=False,research_only=False)=="first_touch":
+                        counts["converted_to_first_touch"]+=1;changed+=1
+            if is_pg:
+                conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
+        except Exception:
+            if is_pg:
+                conn.execute("ROLLBACK TO SAVEPOINT v3_reconcile_item")
+                conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
+                counts["lock_or_concurrent_skip"]+=1
+                continue
+            raise
     return {"enabled":True,"counts":dict(counts),"sent":False}
+
+
+def pending_commercial_reviews(conn,*,owner_user_id: str | None=None,limit: int=50) -> list[dict]:
+    """Read-only queue of research-only admitted customers whose procurement
+    research is complete and waiting for human commercial release."""
+    params: list = [TYPE, COMMERCIAL_REVIEW]
+    owner_sql = ""
+    if owner_user_id:
+        owner_sql = " AND c.owner_user_id=?"
+        params.append(owner_user_id)
+    params.append(max(1, min(int(limit), 200)))
+    rows = conn.execute(
+        f"""SELECT t.id AS task_id, t.customer_id, t.updated_at AS task_updated_at,
+                   c.name AS customer_name, c.country, c.domain, c.owner_user_id, c.source_ref AS candidate_id
+            FROM tasks t JOIN customers c ON c.id=t.customer_id
+            WHERE t.task_type=? AND t.status='open' AND t.processing_state=?
+              AND COALESCE(c.excluded,0)=0 AND COALESCE(c.merged_into,'')=''
+              {owner_sql}
+            ORDER BY t.updated_at, t.id LIMIT ?""",
+        tuple(params),
+    ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        cid = item["customer_id"]
+        if not PRODUCT.research_only_admission(conn, cid):
+            continue
+        e = evidence(conn, cid)
+        a = STAGE.assessment(conn, cid)
+        ct = None
+        if a.get("selected_contact_id"):
+            crow = conn.execute(
+                "SELECT id,name,role,email,verify_result,email_mx FROM contacts WHERE id=? AND customer_id=?",
+                (a["selected_contact_id"], cid),
+            ).fetchone()
+            ct = dict(crow) if crow else None
+        out.append({
+            **item,
+            "evidence_ready": e["ready"],
+            "evidence_reason": e["reason"],
+            "evidence_refs": e.get("refs") or [],
+            "procurement_ready": a["ready"],
+            "procurement_state": a["state"],
+            "selected_contact": ct,
+            "contact_purpose": a.get("purpose"),
+            "sku_purchase_proven": False,
+            "auto_send": False,
+        })
+    return out
+
+
+def release_research_only_commercial_review(
+    conn, customer_id: str, *, actor_user_id: str, actor_role: str | None = None, note: str,
+) -> dict:
+    """Explicit human commercial review release for a research-only category
+    admission. Uses formal PG17 advisory xact lock + FOR UPDATE + conditional
+    snapshot update + atomic task conversion check (rolls back if task
+    conversion fails). Never auto-approves or auto-sends.
+    """
+    import database_access as DB_ACCESS
+    import pg_advisory_locks as PG_LOCKS
+
+    actor_clean = str(actor_user_id or "").strip()
+    if not actor_clean or actor_clean.lower() in PRODUCT.NON_HUMAN_RELEASE_ACTORS:
+        raise ValueError("商业审核放行必须由已验证的人工操作账号执行")
+    note_clean = str(note or "").strip()
+    if len(note_clean) < 4:
+        raise ValueError("请填写商业审核意见（至少 4 个字符）")
+
+    is_pg = DB_ACCESS.db_dialect(conn) == "postgresql"
+    for_update = " FOR UPDATE" if is_pg else ""
+    if is_pg:
+        PG_LOCKS.acquire_xact_lock(
+            conn, PG_LOCKS.COMMERCIAL_RELEASE_LOCK_NS,
+            subkey=f"cust:{customer_id}", timeout_ms=5000,
+        )
+
+    customer = conn.execute(
+        f"SELECT * FROM customers WHERE id=?{for_update}", (customer_id,)
+    ).fetchone()
+    if not customer:
+        raise ValueError("客户不存在")
+    customer = dict(customer)
+    if actor_role is not None and str(actor_role).lower() != "admin":
+        if str(customer.get("owner_user_id") or "").strip() != actor_clean:
+            raise PermissionError("无权放行其他员工负责的客户")
+    if customer.get("excluded") or customer.get("merged_into"):
+        raise ValueError("客户已排除或已合并，禁止放行")
+    snap_row = conn.execute(
+        f"SELECT snapshot_json FROM crm_prospect_research_snapshots WHERE customer_id=?{for_update}",
+        (customer_id,),
+    ).fetchone()
+    if not snap_row:
+        raise ValueError("缺少入库研究快照，无法记录可审计商业放行")
+    raw_snap_before = snap_row["snapshot_json"]
+    if not PRODUCT.research_only_admission(conn, customer_id):
+        raise ValueError("该客户当前不处于类别研究型入库锁定状态（或已由他人放行）")
+    if FT.communication(conn, customer_id) or FT.outboxes(conn, customer_id):
+        raise ValueError("客户已存在外联记录或草稿，禁止重复放行首触达")
+    e = evidence(conn, customer_id)
+    if not e["ready"]:
+        raise ValueError(f"企业类别/业务证据尚未就绪：{e['reason']}")
+    a = STAGE.assessment(conn, customer_id)
+    if not a["ready"] or not a.get("selected_contact_id"):
+        raise ValueError(f"采购联系人研究与合规通道尚未就绪：{a['state']}")
+    link = STAGE.linked(conn, customer_id)
+    if not link:
+        raise ValueError("缺少关联潜客记录，无法完成商业放行")
+    task = conn.execute(
+        f"""SELECT * FROM tasks WHERE customer_id=? AND status='open'
+            AND task_type IN (?,'prospect_business_research_v2')
+            ORDER BY updated_at DESC, id DESC LIMIT 1{for_update}""",
+        (customer_id, TYPE),
+    ).fetchone()
+    if not task:
+        raise ValueError("缺少待转换的研究/商业审核任务，拒绝部分放行")
+    task = dict(task)
+
+    snap = PRODUCT.obj(raw_snap_before)
+    admission = dict(snap.get("product_admission_v3") or {})
+    if (admission.get("commercial_review_release") or {}).get("released") is True:
+        raise ValueError("该客户商业审核已放行，禁止重复提交")
+    stamp = now_str()
+    admission["research_only"] = True
+    admission["commercial_review_release"] = {
+        "released": True,
+        "decision": "approve_first_touch_draft",
+        "released_by": actor_clean,
+        "released_role": str(actor_role or "unknown"),
+        "released_at": stamp,
+        "note": note_clean,
+        "selected_contact_id": a["selected_contact_id"],
+        "contact_purpose": a.get("purpose"),
+        "procurement_state": a["state"],
+        "evidence_reason": e["reason"],
+        "sku_purchase_proven": False,
+        "auto_approve": False,
+        "auto_send": False,
+    }
+    snap["product_admission_v3"] = admission
+    new_snap_json = json.dumps(snap, ensure_ascii=False)
+    updated_snap = conn.execute(
+        """UPDATE crm_prospect_research_snapshots
+           SET snapshot_json=?
+           WHERE customer_id=? AND snapshot_json=?""",
+        (new_snap_json, customer_id, raw_snap_before),
+    ).rowcount
+    if updated_snap != 1:
+        raise ValueError("研究快照已被并发更新，请刷新后重试")
+
+    next_act = FT.promote_next_action(
+        conn, customer_id, link["id"], task["id"],
+        actor="daily_acquisition", category_mode=False, research_only=False,
+    )
+    verified_task = conn.execute(
+        "SELECT task_type, status FROM tasks WHERE id=? AND customer_id=?",
+        (task["id"], customer_id),
+    ).fetchone()
+    if next_act != "first_touch" or not verified_task or verified_task["task_type"] != "first_touch" or verified_task["status"] != "open":
+        raise ValueError("研究任务未能原子转换为 first_touch，已回滚商业放行")
+
+    SV.log_change(
+        conn, "customers", customer_id, "research_only_commercial_release",
+        "research_only", "commercial_released",
+        reason=note_clean, actor=f"human:{actor_clean}",
+        evidence={"selected_contact_id": a["selected_contact_id"], "purpose": a.get("purpose"), "task_id": task["id"], "refs": e.get("refs") or []},
+    )
+    return {
+        "ok": True,
+        "customer_id": customer_id,
+        "candidate_id": link["id"],
+        "released_by": actor_clean,
+        "released_at": stamp,
+        "selected_contact_id": a["selected_contact_id"],
+        "contact_purpose": a.get("purpose"),
+        "task_id": task["id"],
+        "converted_to_first_touch": True,
+        "research_only_admission": PRODUCT.research_only_admission(conn, customer_id),
+        "auto_approved": False,
+        "auto_sent": False,
+    }
 
 def blocks_business(conn,cid,*,repository=None):
     if repository is not None:

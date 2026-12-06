@@ -213,11 +213,27 @@ def evaluate(conn,candidate,guard,*,now,repository=None):
     if grade["explicit_grade_verified"]:
         reasons.append("已有官网明确牌号证据，应通过普通产品匹配晋升而非类别审批")
     # Stored strong scores alone are not original grade proof.
-    for block in guard.get("hard_blocks") or []:
-        allowed_blocks={"缺少产品匹配证据"}
-        if hold_cause_allowed:allowed_blocks.add("候选处于暂缓状态，请先恢复审核状态")
-        if block not in allowed_blocks:
-            reasons.append(block)
+    # Prefer structured block reason codes so wording refinements never
+    # deadlock human category review, while remaining compatible with legacy
+    # message-only guard dicts.
+    allowed_codes={PRODUCT.BLOCK_MISSING_PRODUCT_OR_CATEGORY_EVIDENCE}
+    allowed_messages=set(PRODUCT.LEGACY_CATEGORY_GAP_MESSAGES)
+    if hold_cause_allowed:
+        allowed_codes.add(PRODUCT.BLOCK_CANDIDATE_ON_HOLD)
+        allowed_messages.update(PRODUCT.LEGACY_HOLD_MESSAGES)
+    entries = guard.get("hard_block_entries")
+    if isinstance(entries, list) and entries:
+        for entry in entries:
+            code = str((entry or {}).get("code") or "").strip()
+            msg = str((entry or {}).get("message") or "").strip()
+            if code in allowed_codes or msg in allowed_messages:
+                continue
+            if msg:
+                reasons.append(msg)
+    else:
+        for block in guard.get("hard_blocks") or []:
+            if block not in allowed_messages:
+                reasons.append(block)
     company_name=str(candidate.get("company_name") or "").strip()
     if not company_name:
         reasons.append("缺企业主体名称")

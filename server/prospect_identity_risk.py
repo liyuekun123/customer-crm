@@ -20,10 +20,21 @@ BAD_PHRASES=(
 )
 
 
+EMAIL_RE = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}", re.I)
+TRAILING_SEO_NOISE_RE = re.compile(
+    r"(?:\bsearch\s+for\b|\bsearch\b|\bskip\s+to\s+content\b|\bhome\s*page\b|\bwelcome\s+to\b)\s*$",
+    re.I,
+)
+POSTAL_CLUTTER_RE = re.compile(r"\b(?:viale|via|strada|strasse|straße|street|avenue|road|blvd)\b.{0,30}\b\d{4,6}\b", re.I)
+
+
 def needs_repair(name,domain=None):
     original=" ".join(str(name or "").split()).strip()
     low=original.casefold()
     if not original or len(original)>90 or low in BAD_EXACT:return True
+    if EMAIL_RE.search(original):return True
+    if TRAILING_SEO_NOISE_RE.search(original):return True
+    if POSTAL_CLUTTER_RE.search(original):return True
     if any(x in low for x in BAD_PHRASES):return True
     if len(set(re.findall(r"[a-z]+",low)) & NAV)>=3:return True
     if low.startswith(("home -","search news ","about -")):return True

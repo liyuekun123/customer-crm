@@ -276,7 +276,6 @@ def first_touch_candidates(conn):
            JOIN customers c ON c.id=pc.crm_customer_id
            WHERE pc.discovery_status='promoted_to_crm'
              AND c.source_primary='Prospect Discovery' AND c.source_ref=pc.id AND COALESCE(c.excluded,0)=0 AND c.merged_into IS NULL
-             AND COALESCE(c.notes,'') NOT LIKE 'Prospect Discovery 官网类别证据入库（继续背调）；%'
            ORDER BY pc.created_at,pc.id"""):
         cid=row["crm_customer_id"]
         if PRODUCT.research_only_admission(conn,cid):continue

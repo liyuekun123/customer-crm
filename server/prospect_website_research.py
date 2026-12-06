@@ -872,14 +872,20 @@ def _contact_candidates(page: dict) -> list[dict]:
                     between,
                 ):
                     role_match = None
-        # Department-style email addresses identify their own role more directly
-        # than a nearby page heading. Do not attach an adjacent R&D/Sales title to
-        # purchase@ / sales@ / similar mailboxes; classify_role will use the mailbox.
+        # Department-style and shared company email addresses identify their own
+        # role more directly than a nearby page heading. Reuse lanjing_contact_priority
+        # so info@ / contact@ / technical@ / purchasing@ / sales@ do not inherit
+        # an adjacent section heading (e.g. a neighboring "Sales:" label).
+        import lanjing_contact_priority as _PURPOSE
         email_local = (email or "").split("@", 1)[0].lower() if email else ""
-        direct_mailbox_role = email_local in {
-            "procurement", "purchasing", "purchase", "sourcing", "buyer", "buying",
-            "sales", "sale", "export",
-        }
+        direct_mailbox_role = bool(email_local) and (
+            email_local in _PURPOSE.GENERIC_INFO
+            or email_local in _PURPOSE.OTHER_GENERIC
+            or email_local in _PURPOSE.GENERIC_SALES
+            or bool(_PURPOSE.SALES_MAILBOX_ALIAS.fullmatch(email_local))
+            or bool(_PURPOSE.BUYER_ALIAS.fullmatch(email_local))
+            or bool(_PURPOSE.TECH_ALIAS.fullmatch(email_local))
+        )
         title = None if direct_mailbox_role else (role_match.group(1) if role_match else None)
         name=None
         if role_match:
