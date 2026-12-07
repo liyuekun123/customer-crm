@@ -34,6 +34,7 @@ try:
 except ImportError:  # Support legacy direct-module test invocation.
     from lan_gateway import is_read_only_historical_route
 from fastapi import FastAPI, Request, HTTPException
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from router_admin_mailbox_m677 import router as ADMIN_MAILBOX_ROUTER
 from router_self_mailbox_m678 import router as SELF_MAILBOX_ROUTER
@@ -537,6 +538,7 @@ def create_app(
         openapi_url=None,
         lifespan=_lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 
     if isolated_pg_approval:
         @app.exception_handler(IdentityUnavailable)

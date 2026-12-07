@@ -9,7 +9,10 @@ This module is deliberately conservative:
 """
 from __future__ import annotations
 
+import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
@@ -39,6 +42,22 @@ def _application_keyword_found(term, page_text):
 
 DEFAULT_MAX_PAGES = 3
 MAX_PAGES = 5
+DEFAULT_FETCH_WORKERS = 4
+MAX_FETCH_WORKERS = 6
+
+
+def _website_fetch_workers(max_workers: int | None = None, *, custom_fetcher: bool = False) -> int:
+    if max_workers is not None:
+        raw = max_workers
+    else:
+        env_raw = os.environ.get("CRM_WEBSITE_FETCH_WORKERS")
+        if env_raw is None or not str(env_raw).strip():
+            return 1 if custom_fetcher else DEFAULT_FETCH_WORKERS
+        raw = env_raw
+    try:
+        return max(1, min(int(raw), MAX_FETCH_WORKERS))
+    except (TypeError, ValueError):
+        return 1 if custom_fetcher else DEFAULT_FETCH_WORKERS
 FETCH_TIMEOUT = httpx.Timeout(connect=12.0, read=12.0, write=5.0, pool=5.0)
 # Modern company pages often inline large CSS and JSON-LD scripts. The old
 # 256 Ki-character ceiling discarded otherwise valid first-party HTML before
@@ -1817,7 +1836,8 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
                      rescue_403: bool = False,
                      exact_official_hint: bool = False,
                      recovery_transport: bool = False,
-                     research_focus: str = "", prior_page_urls=(),recovery_fetcher=None) -> dict:
+                     research_focus: str = "", prior_page_urls=(), recovery_fetcher=None,
+                     fetch_workers: int | None = None) -> dict:
     from shared_business_transport import enabled as shared_enabled, fetch as shared_fetch, error_class
     if recovery_fetcher is not None and fetcher is None:
         raise ValueError("Both isolated transport functions required")
@@ -1826,19 +1846,28 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
     pinned_fetch=recovery_fetcher or shared_fetch
     pinned = bool(recovery_transport)
     fallback_used = False
+    strategy_lock = threading.Lock()
     def shared_strategy(url):
         nonlocal pinned,fallback_used
-        if pinned:return pinned_fetch(url)
+        with strategy_lock:
+            use_pinned = pinned
+        if use_pinned:return pinned_fetch(url)
         try:return standard_fetch(url)
         except Exception as original:
-            if fallback_used or not url.startswith("https://") or error_class(original) not in {"tls","certificate","timeout","dns"}:raise
-            fallback_used=True
+            with strategy_lock:
+                if pinned:
+                    return pinned_fetch(url)
+                if fallback_used or not url.startswith("https://") or error_class(original) not in {"tls","certificate","timeout","dns"}:
+                    raise
+                fallback_used=True
             try:body=pinned_fetch(url)
             except Exception as fallback:
                 raise ValueError("standard transport "+error_class(original)+"; pinned recovery: "+str(fallback)[:240]) from fallback
-            pinned=True
+            with strategy_lock:
+                pinned=True
             return body
     fetch = shared_strategy if shared else standard_fetch
+    workers = _website_fetch_workers(fetch_workers, custom_fetcher=(fetcher is not None))
     cap = max(1, min(int(max_pages), MAX_PAGES))
     home = _canonical_home(website)
     if shared and recovery_transport and home.startswith("http://"):home="https://"+home[7:]
@@ -1853,61 +1882,100 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
     pages: list[dict] = []
     errors: list[dict] = []
 
+    def _fetch_and_parse(target_url: str):
+        html_doc = fetch(target_url)
+        parsed_text, parsed_links = _parse_html(html_doc)
+        return html_doc, parsed_text, parsed_links
+
     while queue and len(pages) < cap and (not shared or len(visited)<cap+2):
-        url, page_type = queue.pop(0)
-        if url in visited:
+        remaining_pages = cap - len(pages)
+        remaining_visits = (cap + 2 - len(visited)) if shared else remaining_pages
+        if not pages or workers <= 1:
+            batch_size = 1
+        elif len(pages) == 1 and remaining_pages >= 3:
+            # Reserve 1 slot for second-level contact/sector links discovered on wave 1.
+            batch_size = min(workers, remaining_pages - 1, remaining_visits)
+        else:
+            batch_size = min(workers, remaining_pages, remaining_visits)
+        batch_size = max(1, batch_size)
+
+        wave: list[tuple[str, str]] = []
+        while queue and len(wave) < batch_size:
+            cand_url, cand_type = queue.pop(0)
+            if cand_url in visited:
+                continue
+            visited.add(cand_url)
+            wave.append((cand_url, cand_type))
+        if not wave:
             continue
-        visited.add(url)
-        try:
-            html = fetch(url)
-            text, links = _parse_html(html)
-        except Exception as exc:
-            errors.append({"url":url,"error":str(exc),"error_class":error_class(exc)} if shared else {"url":url,"error":str(exc)})
-            if shared and page_type=="homepage" and not pages and error_class(exc) in {"tls","certificate","timeout","dns","http403","http404"}:
-                h=urlparse(url).hostname or ""
-                alt=("https://"+h[4:]+"/" if h.startswith("www.") else "https://www."+h+"/") if h else ""
-                if alt and alt not in visited and not any(q[0]==alt for q in queue):
-                    queue.append((alt,"homepage"))
-            if (rescue_403 and page_type=="homepage" and not pages
-                    and "403" in str(exc)):
-                candidates,discovery_errors=_official_403_fallback(
-                    _canonical_home(home),fetch)
-                errors+=discovery_errors
-                # A successful sitemap is not evidence: only subsequently
-                # fetched HTML from same-domain pages can enter pages[].
-                queue[:0]=[(u,k) for u,k in candidates if u not in visited]
-            continue
-        pages.append({"url": url, "page_type": page_type, "text": text, "links": links, "html": html})
-        if page_type == "homepage":
-            homepage_has_channel=_published_company_channel(home,text,links)
-            ordered=_balanced_research_links(home, links, cap, homepage_has_channel=homepage_has_channel)
-            if research_focus in {"business_evidence","named_contact"}:
-                # Reuse existing evidence and prioritize a new original page
-                # for the missing prerequisite, within the existing cap.
-                known=set(prior_page_urls)
-                kinds=({"products","applications"} if research_focus=="business_evidence" else {"procurement","team"})
-                ordered=sorted(ordered,key=lambda x:(x[1] not in kinds,x[0] in known))
-                complement=({"procurement","team","contact"} if research_focus=="business_evidence" else {"products","applications"})
-                if cap>=3 and ordered and ordered[0][1] in kinds:
-                    other=next((x for x in ordered[1:] if x[1] in complement and x[0] not in known),None)
-                    if other:
-                        ordered.remove(other);ordered.insert(1,other)
-            for candidate in ordered:
-                if candidate[0] not in visited and candidate not in queue:
-                    queue.append(candidate)
-        elif len(pages) < cap:
-            # Adaptive link discovery uses the same original page cap and only
-            # URLs actually published on a previously fetched company page.
-            # New contact page goes ahead of lower-value About/Team leftovers.
-            deeper = _second_level_contact_links(home,pages[-1],pages,queue,visited)
-            if deeper:
-                queue[:0] = deeper
-            # A genuine product index frequently links to the sector-specific
-            # catalogue one level down. Give it one reserved chance before
-            # unrelated SEO articles/recruitment pages consume the cap.
-            sectors=_second_level_sector_links(home,pages[-1],queue,visited)
-            if sectors:
-                queue[:0]=sectors
+
+        wave_outcomes: list[tuple[str, str, tuple | None, Exception | None]] = []
+        if len(wave) == 1:
+            u0, pt0 = wave[0]
+            try:
+                wave_outcomes.append((u0, pt0, _fetch_and_parse(u0), None))
+            except Exception as exc:
+                wave_outcomes.append((u0, pt0, None, exc))
+        else:
+            with ThreadPoolExecutor(max_workers=len(wave), thread_name_prefix="crm-web-fetch") as pool:
+                futs = [(u, pt, pool.submit(_fetch_and_parse, u)) for u, pt in wave]
+                for u, pt, fut in futs:
+                    try:
+                        wave_outcomes.append((u, pt, fut.result(), None))
+                    except Exception as exc:
+                        wave_outcomes.append((u, pt, None, exc))
+
+        for url, page_type, parsed, exc in wave_outcomes:
+            if exc is not None:
+                errors.append({"url":url,"error":str(exc),"error_class":error_class(exc)} if shared else {"url":url,"error":str(exc)})
+                if shared and page_type=="homepage" and not pages and error_class(exc) in {"tls","certificate","timeout","dns","http403","http404"}:
+                    h=urlparse(url).hostname or ""
+                    alt=("https://"+h[4:]+"/" if h.startswith("www.") else "https://www."+h+"/") if h else ""
+                    if alt and alt not in visited and not any(q[0]==alt for q in queue):
+                        queue.append((alt,"homepage"))
+                if (rescue_403 and page_type=="homepage" and not pages
+                        and "403" in str(exc)):
+                    candidates,discovery_errors=_official_403_fallback(
+                        _canonical_home(home),fetch)
+                    errors+=discovery_errors
+                    # A successful sitemap is not evidence: only subsequently
+                    # fetched HTML from same-domain pages can enter pages[].
+                    queue[:0]=[(u,k) for u,k in candidates if u not in visited]
+                continue
+            if len(pages) >= cap:
+                break
+            html, text, links = parsed
+            pages.append({"url": url, "page_type": page_type, "text": text, "links": links, "html": html})
+            if page_type == "homepage":
+                homepage_has_channel=_published_company_channel(home,text,links)
+                ordered=_balanced_research_links(home, links, cap, homepage_has_channel=homepage_has_channel)
+                if research_focus in {"business_evidence","named_contact"}:
+                    # Reuse existing evidence and prioritize a new original page
+                    # for the missing prerequisite, within the existing cap.
+                    known=set(prior_page_urls)
+                    kinds=({"products","applications"} if research_focus=="business_evidence" else {"procurement","team"})
+                    ordered=sorted(ordered,key=lambda x:(x[1] not in kinds,x[0] in known))
+                    complement=({"procurement","team","contact"} if research_focus=="business_evidence" else {"products","applications"})
+                    if cap>=3 and ordered and ordered[0][1] in kinds:
+                        other=next((x for x in ordered[1:] if x[1] in complement and x[0] not in known),None)
+                        if other:
+                            ordered.remove(other);ordered.insert(1,other)
+                for candidate in ordered:
+                    if candidate[0] not in visited and candidate not in queue:
+                        queue.append(candidate)
+            elif len(pages) < cap:
+                # Adaptive link discovery uses the same original page cap and only
+                # URLs actually published on a previously fetched company page.
+                # New contact page goes ahead of lower-value About/Team leftovers.
+                deeper = _second_level_contact_links(home,pages[-1],pages,queue,visited)
+                if deeper:
+                    queue[:0] = deeper
+                # A genuine product index frequently links to the sector-specific
+                # catalogue one level down. Give it one reserved chance before
+                # unrelated SEO articles/recruitment pages consume the cap.
+                sectors=_second_level_sector_links(home,pages[-1],queue,visited)
+                if sectors:
+                    queue[:0]=sectors
 
     combined = "\n".join(p["text"] for p in pages)
     contact_research = research_contacts(pages)

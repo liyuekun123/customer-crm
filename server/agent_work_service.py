@@ -8,12 +8,14 @@ Safe boundary:
 """
 from __future__ import annotations
 
+import contextvars
 import datetime
 import hashlib
 import json
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from zoneinfo import ZoneInfo
@@ -4510,6 +4512,88 @@ def process_one(item: dict) -> dict:
     return {"item": item, "status": "skipped", "reason": "not an auto-process state"}
 
 
+DEFAULT_AI_RESEARCH_WORKERS_PG = 3
+MAX_AI_RESEARCH_WORKERS = 5
+
+
+def _ai_research_workers(dialect: str = "sqlite") -> int:
+    env_raw = os.environ.get("CRM_AI_RESEARCH_WORKERS")
+    if env_raw is None or not str(env_raw).strip():
+        return DEFAULT_AI_RESEARCH_WORKERS_PG if dialect == "postgresql" else 1
+    try:
+        return max(1, min(int(env_raw), MAX_AI_RESEARCH_WORKERS))
+    except (TypeError, ValueError):
+        return DEFAULT_AI_RESEARCH_WORKERS_PG if dialect == "postgresql" else 1
+
+
+def _execute_reserved_research_item(item: dict) -> dict:
+    try:
+        if item.get("state") == "review_triage":
+            triage = _review_triage(item["source_ref"])
+            return {
+                "item": item,
+                "triage": triage,
+                "status": (
+                    "waiting"
+                    if triage.get("state_after") == "deferred"
+                    or triage.get("action") == "provider_quota_wait"
+                    else "researched"
+                ),
+            }
+        if item.get("state") == "cached_channel_verification":
+            verified = _reuse_discovery_verified_gateway(item["source_ref"])
+            return {
+                "item": item,
+                "status": "researched" if verified else "waiting",
+                "research": {
+                    "action": "cached_company_contact_verified",
+                    "accepted_contact_ids": verified,
+                    "website_requests": 0,
+                    "created_outbox": False,
+                    "no_customer_promotion": True,
+                },
+            }
+        verified = _reuse_discovery_verified_gateway(item["source_ref"])
+        if verified:
+            current = next(
+                (
+                    x
+                    for x in _prospect_items([item["source_ref"]])
+                    if x.get("id") == item["source_ref"]
+                ),
+                None,
+            )
+            if current and current.get("agent_state") in {
+                "category_review",
+                "category_evidence_wait",
+                "recommended",
+                "gateway",
+            }:
+                return {
+                    "item": item,
+                    "status": "researched",
+                    "research": {
+                        "action": "cached_company_contact_verified",
+                        "accepted_contact_ids": verified,
+                        "state_after": current["agent_state"],
+                        "website_requests": 0,
+                        "created_outbox": False,
+                    },
+                }
+        research = _research(item["source_ref"])
+        return {
+            "item": item,
+            "research": research,
+            "status": (
+                "needs_human"
+                if research.get("state_after") in {"review", "identity_repair"}
+                else "researched"
+            ),
+        }
+    except Exception as exc:
+        return {"item": item, "status": "error", "error": str(exc)}
+
+
 def _process_research_only_unlocked(
     limit: int = 5, *, states: set[str] | None = None,
     actor: str = "agent_work", acquisition_run_id: str | None = None,
@@ -4521,11 +4605,13 @@ def _process_research_only_unlocked(
         "cached_channel_verification","contacts","deep_research","review_triage"
     })
     import time as _time
+    import database_access as DB_ACCESS
     before = queue_snapshot(limit=500)
     triage_stock_captured_at = _time.monotonic()
     triage_stock_backlog = int((before.get("counts") or {}).get("review_triage") or 0)
     conn = get_conn()
     try:
+        dialect = DB_ACCESS.db_dialect(conn)
         candidates=RESEARCH_CONTINUITY.eligible_items(
             conn, before["auto"], stock_backlog=triage_stock_backlog
         )
@@ -4546,82 +4632,80 @@ def _process_research_only_unlocked(
         conn.close()
 
     import release_drain as DRAIN
+    workers = _ai_research_workers(dialect)
     results = []
-    for item in selected:
+    idx = 0
+    while idx < len(selected):
         if DRAIN.holding("crm"):
             break
-        try:
-            conn=get_conn()
+        wave_start = idx
+        wave_ready: list[tuple[int, dict]] = []
+        wave_results: dict[int, dict] = {}
+        # Reserve daily budget & verify inventory atomically on the main thread
+        # before dispatching distinct candidates concurrently to I/O/AI workers.
+        while idx < len(selected) and len(wave_ready) < workers:
+            if DRAIN.holding("crm"):
+                break
+            item = selected[idx]
+            slot = idx
+            idx += 1
             try:
-                reserved=RESEARCH_CONTINUITY.reserve(
-                    conn, run_id, item,
-                    stock_backlog=triage_stock_backlog,
-                    stock_backlog_captured_at=triage_stock_captured_at,
-                )
-                if reserved is None:
-                    results.append({"item":item,"status":"waiting","research_budget_blocked":True,"reason":"prospect_daily_budget_unavailable"})
-                    continue
-                item=reserved
-                authorized=INV.recheck(conn,item)
-                if authorized and item.get("qg08_research_only"):
-                    authorized=QG08.recheck_research(conn,item["source_ref"],item.get("qg08_evidence_hash"))
-            finally:conn.close()
-            if not authorized:
-                results.append({"item":item,"status":"waiting","inventory_skipped":True,"reason":"inventory_evidence_or_identity_changed"})
-                continue
-            if item.get("state") == "review_triage":
-                triage = _review_triage(item["source_ref"])
-                results.append({
-                    "item": item,
-                    "triage": triage,
-                    "status": (
-                        "waiting" if triage.get("state_after") == "deferred" or triage.get("action")=="provider_quota_wait" else "researched"
-                    ),
-                })
-            elif item.get("state")=="cached_channel_verification":
-                verified=_reuse_discovery_verified_gateway(item["source_ref"])
-                results.append({
-                    "item":item,"status":"researched" if verified else "waiting",
-                    "research":{
-                        "action":"cached_company_contact_verified",
-                        "accepted_contact_ids":verified,
-                        "website_requests":0,"created_outbox":False,
-                        "no_customer_promotion":True,
-                    },
-                })
-            else:
-                verified=_reuse_discovery_verified_gateway(item["source_ref"])
-                if verified:
-                    current=next(
-                        (x for x in _prospect_items([item["source_ref"]])
-                         if x.get("id")==item["source_ref"]),None,
+                conn = get_conn()
+                try:
+                    reserved = RESEARCH_CONTINUITY.reserve(
+                        conn, run_id, item,
+                        stock_backlog=triage_stock_backlog,
+                        stock_backlog_captured_at=triage_stock_captured_at,
                     )
-                    if current and current.get("agent_state") in {
-                        "category_review","category_evidence_wait",
-                        "recommended","gateway",
-                    }:
-                        results.append({
-                            "item":item,"status":"researched",
-                            "research":{
-                                "action":"cached_company_contact_verified",
-                                "accepted_contact_ids":verified,
-                                "state_after":current["agent_state"],
-                                "website_requests":0,"created_outbox":False,
-                            },
-                        })
+                    if reserved is None:
+                        wave_results[slot] = {
+                            "item": item,
+                            "status": "waiting",
+                            "research_budget_blocked": True,
+                            "reason": "prospect_daily_budget_unavailable",
+                        }
                         continue
-                research = _research(item["source_ref"])
-                results.append({
-                    "item": item,
-                    "research": research,
-                    "status": (
-                        "needs_human"
-                        if research.get("state_after") in {"review", "identity_repair"}
-                        else "researched"
-                    ),
-                })
-        except Exception as exc:
-            results.append({"item": item, "status": "error", "error": str(exc)})
+                    item = reserved
+                    authorized = INV.recheck(conn, item)
+                    if authorized and item.get("qg08_research_only"):
+                        authorized = QG08.recheck_research(
+                            conn, item["source_ref"], item.get("qg08_evidence_hash")
+                        )
+                finally:
+                    conn.close()
+                if not authorized:
+                    wave_results[slot] = {
+                        "item": item,
+                        "status": "waiting",
+                        "inventory_skipped": True,
+                        "reason": "inventory_evidence_or_identity_changed",
+                    }
+                    continue
+                if item.get("state") == "cached_channel_verification":
+                    wave_results[slot] = _execute_reserved_research_item(item)
+                    continue
+                wave_ready.append((slot, item))
+            except Exception as exc:
+                wave_results[slot] = {"item": item, "status": "error", "error": str(exc)}
+
+        if len(wave_ready) == 1:
+            slot, item = wave_ready[0]
+            wave_results[slot] = _execute_reserved_research_item(item)
+        elif len(wave_ready) > 1:
+            with ThreadPoolExecutor(max_workers=len(wave_ready), thread_name_prefix="crm-ai-research") as pool:
+                futs = [
+                    (slot, item, pool.submit(contextvars.copy_context().run, _execute_reserved_research_item, item))
+                    for slot, item in wave_ready
+                ]
+                for slot, item, fut in futs:
+                    try:
+                        wave_results[slot] = fut.result()
+                    except Exception as exc:
+                        wave_results[slot] = {"item": item, "status": "error", "error": str(exc)}
+
+        for slot in range(wave_start, idx):
+            if slot in wave_results:
+                results.append(wave_results[slot])
 
     after = queue_snapshot(limit=500)
     summary = {
@@ -4638,6 +4722,7 @@ def _process_research_only_unlocked(
         "states": sorted(allowed),
         "triage_selected":sum(x["state"]=="review_triage" for x in selected),
         "triage_slots":triage_slots,
+        "concurrency_workers": workers,
     }
     payload = {"run_id": run_id, "summary": summary, "results": results,
                "prospect_budget_ledger":1 if any((x.get("item") or {}).get("research_budget_day") for x in results) else 0}
