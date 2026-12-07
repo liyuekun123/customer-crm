@@ -11,6 +11,7 @@ from typing import Any, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -94,6 +95,7 @@ import customer_intake as CUSTOMER_INTAKE                           # noqa: E402
 import email_signature_service as EMAIL_SIGNATURE                    # noqa: E402
 import website_inquiry_sync as WEBSITE_INQUIRY_SYNC               # noqa: E402
 import web_push_service as WEB_PUSH                              # noqa: E402
+import step5_readonly_recovery_watchdog as STEP5_READONLY_RECOVERY  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(os.path.dirname(HERE), "web")
@@ -350,6 +352,9 @@ async def no_cache_web_shell(request: Request, call_next):
         response.headers["Expires"] = "0"
     return response
 
+# Compress large JS/CSS bundles and JSON list payloads (>= 1 KB) over public tunnels.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
+
 # The local WhatsApp extension imports read-only history from its extension origin.
 app.add_middleware(
     CORSMiddleware,
@@ -479,6 +484,7 @@ def _stop_background_workers():
         WEBSITE_INQUIRY_SYNC,
         BOUNCE_RECOVERY_SYNC,
         WEB_PUSH,
+        STEP5_READONLY_RECOVERY,
     ):
         module.stop()
 
@@ -546,6 +552,7 @@ def _startup():
     except Exception as e:                       # 迁移失败不阻塞启动
         print("[startup] migrate skipped:", e)
     conn.close()
+    STEP5_READONLY_RECOVERY.start()
     if COMPANY_SCOPE.cutover_safe_mode():
         print("[startup] LANJING original CRM interface active; outbound and proactive workers locked")
         # Passive official website inquiry intake is safe while SMTP/WA and

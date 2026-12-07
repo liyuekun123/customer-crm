@@ -7,7 +7,9 @@ bulk replay, automatic retry of failed/unknown SMTP or queue provisioning.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
+import signal
 import sqlite3
 import sqlite_connection_policy as SQLITE
 from contextlib import closing
@@ -42,15 +44,98 @@ except OSError:
     _POLICY_LOADED_STAT=None
 
 
+def current_policy_stat():
+    try:
+        return tuple((p.stat().st_mtime_ns, p.stat().st_size) for p in _POLICY_DEPENDENCIES)
+    except OSError:
+        return None
+
+
 def runtime_policy_current()->bool:
     """Fail closed if any 4193 sending/timezone policy changed post-import."""
     if _POLICY_LOADED_STAT is None:
         return False
-    try:
-        return tuple((p.stat().st_mtime_ns,p.stat().st_size)
-                     for p in _POLICY_DEPENDENCIES)==_POLICY_LOADED_STAT
-    except OSError:
+    cur = current_policy_stat()
+    return cur is not None and cur == _POLICY_LOADED_STAT
+
+
+def idle_for_reload(service: str = "hub", *, root: Path | None = None) -> bool:
+    """True only when no maintenance hold exists and zero units hold the service flock."""
+    if DRAIN.holding(service, root=root):
         return False
+    _, lock_path = DRAIN.paths(service, root=root)
+    fd = DRAIN.open_lock(lock_path)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return not DRAIN.holding(service, root=root)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+class PolicyAutoReloader:
+    """Gracefully exit a launchd-supervised 4193 hub once changed policy files settle & hub is idle.
+
+    Prevents 4193 from staying permanently paused in HTTP 503 after code updates while
+    keeping fail-closed semantics: no job is ever claimed under stale in-memory policy,
+    and reload never interrupts an active HTTP/IMAP/SMTP unit or an operator release drain.
+    """
+
+    def __init__(
+        self,
+        *,
+        debounce_ticks: int = 2,
+        stat_fn=None,
+        idle_fn=None,
+        supervised_fn=None,
+        signal_fn=None,
+    ):
+        self.debounce_ticks = max(2, int(debounce_ticks))
+        self._stat_fn = stat_fn or current_policy_stat
+        self._idle_fn = idle_fn or (lambda: idle_for_reload("hub"))
+        self._supervised_fn = supervised_fn or (
+            lambda: os.environ.get("CRM_TEST_MODE") != "1"
+            and os.environ.get("LANJING_4193_AUTO_RELOAD_DISABLED") != "1"
+            and os.getppid() == 1
+        )
+        self._signal_fn = signal_fn or (lambda: os.kill(os.getpid(), signal.SIGTERM))
+        self._last_changed_stat = None
+        self._stable_ticks = 0
+        self.reloaded = False
+
+    def observe_stale(self) -> str:
+        if self.reloaded:
+            return "already_reloading"
+        if not self._supervised_fn():
+            return "not_supervised"
+        cur = self._stat_fn()
+        if cur is None:
+            self._last_changed_stat = None
+            self._stable_ticks = 0
+            return "stat_unavailable"
+        if cur == self._last_changed_stat:
+            self._stable_ticks += 1
+        else:
+            self._last_changed_stat = cur
+            self._stable_ticks = 1
+            return "debouncing"
+        if self._stable_ticks < self.debounce_ticks:
+            return "debouncing"
+        if not self._idle_fn():
+            return "busy_wait"
+        self.reloaded = True
+        self._signal_fn()
+        return "reloading"
+
+    def reset(self) -> None:
+        self._last_changed_stat = None
+        self._stable_ticks = 0
 
 
 ENV='LANJING_4193_STEP5_SCHEDULER_ENABLED'
@@ -147,13 +232,24 @@ def one_tick(database:Path,runtime:Path,pool):
 async def run(database:Path,runtime:Path,pool,*,interval:float=30.0):
     import database_access as DB_ACCESS
     if not 10<=interval<=300:raise ValueError('Unsafe mailbox polling interval')
+    reloader=PolicyAutoReloader(debounce_ticks=2)
     while True:
+        sleep_s=interval
         if commissioned():
             try:
-                await asyncio.to_thread(DRAIN.run,"hub",one_tick,database,runtime,pool)
+                outcome=await asyncio.to_thread(DRAIN.run,"hub",one_tick,database,runtime,pool)
+                if isinstance(outcome,dict) and outcome.get('status')=='policy_reload_required':
+                    state=await asyncio.to_thread(reloader.observe_stale)
+                    if state=='reloading':
+                        print('[4193] policy files changed and settled while idle; exiting cleanly for launchd reload')
+                        return
+                    if state in ('debouncing','busy_wait'):
+                        sleep_s=5.0
+                else:
+                    reloader.reset()
             except (sqlite3.Error,DB_ACCESS.DBError,ValueError,OSError):
                 pass  # no retry of a claimed message; next tick sees queue
-        await asyncio.sleep(interval)
+        await asyncio.sleep(sleep_s)
 
 
 async def run_archive_recovery(database:Path,runtime:Path,*,interval:float=300.0):
