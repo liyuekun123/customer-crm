@@ -181,7 +181,12 @@ class NativeRouteTests(unittest.TestCase):
         with self.assertRaises(A.ProviderQuotaError):
             ROUTE.build_scope("generate_initial_outreach_v1",ctx)
         card_ctx={**ctx,"strategy":{"first_contact_mode":"named_card_first_without_verified_website"}}
-        self.assertEqual(ROUTE.build_scope("generate_initial_outreach_v1",card_ctx),ROUTE.no_network_scope())
+        card_scope=ROUTE.build_scope("generate_initial_outreach_v1",card_ctx)
+        self.assertGreaterEqual(card_scope["max_searches"],1)
+        self.assertEqual(card_scope["max_reads"],0)
+        self.assertEqual(card_scope["allowed_hosts"],[])
+        card_known_country_ctx={**card_ctx,"customer":{"name":"Synthetic","country":"韩国"}}
+        self.assertEqual(ROUTE.build_scope("generate_initial_outreach_v1",card_known_country_ctx),ROUTE.no_network_scope())
         data=fixture(A._codex_schema(task))
         data["research"]["status"]="not_needed"
         reply=T.AgentResult(data,"fixture-session",self.usage,1.0,P.NEON_MODEL)

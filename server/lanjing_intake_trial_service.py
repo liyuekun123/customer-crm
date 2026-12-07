@@ -2689,6 +2689,49 @@ def _insert_trial_task(conn,cid,current,now,card_first,*,repository=None):
     return tid
 
 
+def _maybe_persist_inferred_customer_geo(conn, cid, customer, contact, provider_research):
+    """Persist evidenced country/tz from CRM clues or AI research when blank; never override confirmed values."""
+    cur_country = str(customer.get("country") or "").strip()
+    cur_tz = str(customer.get("tz") or "").strip()
+    if cur_country and SV.tz_for(cur_country, cur_tz):
+        return customer, False
+    import customer_timezone_inference as TZ_INFER
+    inferred = TZ_INFER.infer_customer_geo(
+        customer,
+        contacts=[contact] if isinstance(contact, dict) else (),
+        to_addr=(contact.get("email") if isinstance(contact, dict) else None),
+        allow_fallback=False,
+    )
+    if not inferred or not inferred.get("tz"):
+        inferred = TZ_INFER.infer_from_provider_research(provider_research)
+    if not inferred or not inferred.get("tz"):
+        return customer, False
+    found_country = inferred.get("country") or None
+    found_tz = inferred.get("tz") or None
+    if found_country and COUNTRY.country_blocked(found_country):
+        return {**customer, "country": found_country, "tz": found_tz}, True
+    conn.execute(
+        """UPDATE customers
+              SET country=CASE WHEN trim(COALESCE(country,''))='' AND ? IS NOT NULL THEN ? ELSE country END,
+                  tz=CASE WHEN trim(COALESCE(tz,''))='' AND ? IS NOT NULL THEN ? ELSE tz END,
+                  updated_at=?
+            WHERE id=?""",
+        (found_country, found_country, found_tz, found_tz, now_str(), cid),
+    )
+    SV.log_change(
+        conn, "customers", cid, "tz", None,
+        f"{found_country or ''}|{found_tz or ''}",
+        reason=f"首封草稿生成阶段依据调查证据补齐客户国家与时区 ({inferred.get('source')})",
+        actor="lanjing_intake_trial_worker",
+    )
+    updated = {
+        **customer,
+        "country": cur_country or found_country,
+        "tz": cur_tz or found_tz,
+    }
+    return updated, False
+
+
 def _complete_trial_draft(conn,cid,contact_id,outbox_id,manually_authorized,*,repository=None):
     if not manually_authorized:
         SV.log_change(conn,"customers",cid,"status","待背调","待开发",
@@ -3492,6 +3535,14 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
                             "commercial_writing_review"),
                         "product_purchase_unverified":True},
         }
+        fresh, geo_blocked = _maybe_persist_inferred_customer_geo(
+            conn, cid, fresh, current, rejection_info.get("provider_research")
+        )
+        if geo_blocked:
+            conn.rollback()
+            _mark(conn, cid, "needs_human", "inferred_country_suppressed", contact["id"])
+            conn.commit()
+            return {"ok": True, "action": "needs_human", "reason": "inferred_country_suppressed", "sent": False}
         result=AWS._create_email_draft(
             conn,{**fresh,"excluded":0,"status":"待开发"},current,
             tid,current["id"],"not_contacted",draft,

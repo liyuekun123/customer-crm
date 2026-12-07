@@ -733,8 +733,13 @@ def refresh_local_time(database,uid,email_id,expected_content_hash:str):
         metadata.update({"local_send_policy":LOCAL_HOURS.POLICY,
             "planned_client_local":plan["send_local"],"local_timezone":plan["tz"],
             "local_send_reason":plan["reason"],"dispatch_authorized":False,
+            "tz_inferred":bool(plan.get("inferred_tz")),
+            "tz_source":plan.get("tz_source") or "customer_field",
+            "schedule_fallback_default":plan.get("tz_source")=="fallback_default_europe_berlin",
             "requires_human_reapproval_due_to_time_change":
                 before["status"]=="approved"})
+        metadata.pop("send_schedule_pending_timezone",None)
+        metadata.pop("send_schedule_note",None)
         # An automated work-hours replan is not the owner's chosen slot.
         metadata.pop("owner_manual_send_time",None)
         changed={**before,"send_at_beijing":new_time}

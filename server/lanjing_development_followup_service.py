@@ -1041,11 +1041,13 @@ def prepare_due_approval(conn=None, *, limit=2, today=None):
                     conn,company,history,contact["email"])):
                 blocked["known_buyer_path"]=blocked.get("known_buyer_path",0)+1
                 continue
-            timestamp=SV.send_plan(
-                company.get("country"),
-                company.get("tz"),
-                conn=conn,
+            import customer_timezone_inference as TZ_INFER
+            timestamp=TZ_INFER.send_plan_for_customer(
+                conn,
+                company,
+                to_addr=contact.get("email"),
                 owner_user_id=company.get("owner_user_id"),
+                allow_fallback=True,
             )
             if not timestamp.get("email_bj"):
                 blocked["no_customer_workday"]=blocked.get("no_customer_workday",0)+1

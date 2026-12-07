@@ -26,6 +26,7 @@ import smtp_channel_alert_service as SMTP_ALERT
 # the stale in-memory rules. The operator must reload 4193 first.
 _POLICY_DEPENDENCIES=(
     Path(__file__).with_name('services.py'),
+    Path(__file__).with_name('customer_timezone_inference.py'),
     Path(__file__).with_name('email_local_hours_policy.py'),
     Path(__file__).with_name('multi_sales_employee_smtp_worker.py'),
     Path(__file__).with_name('multi_sales_iris_dispatch_proof.py'),

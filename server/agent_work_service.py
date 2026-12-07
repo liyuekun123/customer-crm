@@ -1340,26 +1340,34 @@ def _safe_send_time(
     mailbox_account_id: str | None = None,
     owner_user_id: str | None = None,
     exclude_email_id: str | None = None,
+    to_addr: str | None = None,
 ) -> dict:
-    """User rule: email delegates to SV.send_plan (09:00-16:00 window, pre-opening 09:30-10:00
-    random natural minute, in-window now + rand(6, 15) min, same-mailbox collision stagger 3-8 min).
-    WhatsApp keeps >=10:30 local work window.
+    """User rule: email resolves customer geo/tz (explicit -> CRM evidence -> safe default
+    fallback Europe/Berlin when still unknown) and delegates to SV.send_plan (09:00-16:00
+    window, pre-opening 09:30-10:00 random natural minute, in-window now + rand(6, 15) min,
+    same-mailbox collision stagger 3-8 min). WhatsApp keeps >=10:30 local work window.
     """
     if channel == "email":
-        plan = SV.send_plan(
-            customer.get("country"),
-            customer.get("tz"),
-            conn=conn,
+        import customer_timezone_inference as TZ_INFER
+        plan = TZ_INFER.send_plan_for_customer(
+            conn,
+            customer,
+            to_addr=to_addr,
             mailbox_account_id=mailbox_account_id,
             owner_user_id=owner_user_id if owner_user_id is not None else customer.get("owner_user_id"),
             exclude_email_id=exclude_email_id,
+            allow_fallback=True,
         )
         if plan.get("collision_retry_needed"):
             return {
                 "send_at_beijing": None,
                 "local": None,
                 "tz": plan["tz"],
+                "country": plan.get("country"),
                 "note": plan["note"],
+                "inferred_tz": bool(plan.get("inferred_tz")),
+                "tz_source": plan.get("tz_source"),
+                "fallback_default": bool(plan.get("fallback_default")),
                 "collision_retry_needed": True,
                 "collision_error": plan.get("collision_error"),
             }
@@ -1370,7 +1378,11 @@ def _safe_send_time(
             "send_at_beijing": plan["email_bj"],
             "local": plan["email_local"],
             "tz": plan["tz"],
+            "country": plan.get("country"),
             "note": plan["note"],
+            "inferred_tz": bool(plan.get("inferred_tz")),
+            "tz_source": plan.get("tz_source"),
+            "fallback_default": bool(plan.get("fallback_default")),
         }
     zone = SV.tz_for(customer.get("country"), customer.get("tz"))
     if not zone:
@@ -2526,6 +2538,20 @@ def _email_draft_metadata(ai_draft,timing):
     if schedule_pending:
         metadata["send_schedule_pending_timezone"]=True
         metadata["send_schedule_note"]=str(timing.get("note") or "")[:160]
+    else:
+        metadata.pop("send_schedule_pending_timezone",None)
+        if timing.get("local"):
+            metadata["planned_client_local"]=timing["local"]
+        if timing.get("tz"):
+            metadata["local_timezone"]=timing["tz"]
+        if timing.get("note"):
+            metadata["local_send_reason"]=str(timing["note"])[:200]
+        if timing.get("inferred_tz"):
+            metadata["tz_inferred"]=True
+        if timing.get("tz_source"):
+            metadata["tz_source"]=str(timing["tz_source"])[:80]
+        if timing.get("fallback_default"):
+            metadata["schedule_fallback_default"]=True
     if ai_draft.get("sender_binding"):
         metadata["sender_binding"]=dict(ai_draft["sender_binding"])
     return metadata
@@ -2672,6 +2698,7 @@ def _create_email_draft(
             mailbox_account_id=_expected_sender.get("mailbox_account_id"),
             owner_user_id=_expected_sender.get("user_id") or customer.get("owner_user_id"),
             exclude_email_id=reuse_review_id,
+            to_addr=contact.get("email"),
         )
     except TypeError:
         timing = _safe_send_time(customer, "email")
@@ -2760,8 +2787,8 @@ def _create_email_draft(
         )
         final_slot = SV.finalize_outbox_schedule_slot(
             conn,
-            country=customer.get("country"),
-            tz=customer.get("tz"),
+            country=timing.get("country") or customer.get("country"),
+            tz=timing.get("tz") or customer.get("tz"),
             send_at_beijing=draft.get("send_at_beijing"),
             mailbox_account_id=_target_mailbox,
             owner_user_id=_expected_sender.get("user_id") or customer.get("owner_user_id"),

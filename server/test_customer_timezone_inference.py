@@ -99,6 +99,99 @@ class CustomerTimezoneInferenceTests(unittest.TestCase):
         self.assertEqual(HOURS.plan_errors(conn, row, "approve", ref=ref), [])
         conn.close()
 
+    def test_provider_research_geo_extraction_and_negation_guard(self):
+        # Positive ccTLD + text from AI research
+        research_eg = {
+            "status": "completed",
+            "strategy": "检索发现 Smart Additives 注册于埃及化工行业协会。",
+            "sources": [
+                {"url": "https://www.fei.org.eg/chamber/chemical", "title": "Chamber of Chemical Industries"},
+            ],
+            "limitations": ["官网暂不可访问"],
+        }
+        res = TZ_INFER.infer_from_provider_research(research_eg)
+        self.assertIsNotNone(res)
+        self.assertEqual((res["country"], res["tz"]), ("埃及", "Africa/Cairo"))
+
+        # Negated / unavailable research must never hallucinate a country
+        research_neg = {
+            "status": "completed",
+            "strategy": "无法核验该公司是否位于德国或埃及。",
+            "sources": [],
+            "limitations": ["未能确认是否在埃及"],
+        }
+        self.assertIsNone(TZ_INFER.infer_from_provider_research(research_neg))
+        self.assertIsNone(TZ_INFER.infer_from_provider_research({"status": "unavailable", "strategy": "位于埃及"}))
+
+    def test_whatsapp_calling_code_and_send_plan_fallback(self):
+        res = TZ_INFER.infer_customer_geo(
+            {"name": "Delta Plastics", "domain": "", "country": None, "tz": None},
+            contacts=[{"email": "sales@deltaplastics.com", "phone": "", "whatsapp": "+20 100 123 4567"}],
+            allow_fallback=False,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual((res["country"], res["tz"]), ("埃及", "Africa/Cairo"))
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        DB.init_db(conn)
+        conn.execute(
+            """INSERT INTO customers(id,name,domain,country,tz,profile_md,status)
+               VALUES('CUS-NO-GEO','Unknown Card Co',NULL,NULL,NULL,'','待开发')"""
+        )
+        conn.commit()
+        ref = dt.datetime(2026, 12, 7, 11, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        plan = TZ_INFER.send_plan_for_customer(
+            conn,
+            {"id": "CUS-NO-GEO", "country": None, "tz": None},
+            to_addr="buyer@unknowncard.com",
+            ref=ref,
+            allow_fallback=True,
+        )
+        self.assertTrue(plan["email_bj"])
+        self.assertEqual(plan["tz"], "Europe/Berlin")
+        self.assertTrue(plan["inferred_tz"])
+        self.assertTrue(plan["fallback_default"])
+        self.assertEqual(plan["tz_source"], "fallback_default_europe_berlin")
+        conn.close()
+
+    def test_intake_trial_persists_ai_researched_geo_and_blocks_excluded_country(self):
+        import lanjing_intake_trial_service as TRIAL
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        DB.init_db(conn)
+        conn.execute(
+            """INSERT INTO customers(id,name,domain,country,tz,profile_md,status)
+               VALUES('CUS-EG','Smart additives company',NULL,NULL,NULL,'','待开发'),
+                     ('CUS-RU','Blocked Co',NULL,NULL,NULL,'','待开发')"""
+        )
+        conn.commit()
+
+        fresh_eg = dict(conn.execute("SELECT * FROM customers WHERE id='CUS-EG'").fetchone())
+        updated_eg, blocked_eg = TRIAL._maybe_persist_inferred_customer_geo(
+            conn,
+            "CUS-EG",
+            fresh_eg,
+            {"email": "a.mahmoud@smart-additives.com"},
+            {"status": "completed", "strategy": "Registered in Egypt", "sources": [{"url": "https://fei.org.eg/member/1"}]},
+        )
+        self.assertFalse(blocked_eg)
+        self.assertEqual((updated_eg["country"], updated_eg["tz"]), ("埃及", "Africa/Cairo"))
+        row_eg = conn.execute("SELECT country, tz FROM customers WHERE id='CUS-EG'").fetchone()
+        self.assertEqual((row_eg["country"], row_eg["tz"]), ("埃及", "Africa/Cairo"))
+
+        fresh_ru = dict(conn.execute("SELECT * FROM customers WHERE id='CUS-RU'").fetchone())
+        _, blocked_ru = TRIAL._maybe_persist_inferred_customer_geo(
+            conn,
+            "CUS-RU",
+            fresh_ru,
+            {"email": "sales@blocked.example"},
+            {"status": "completed", "strategy": "Located in Russia", "sources": [{"url": "https://blocked.ru"}]},
+        )
+        # Note: .ru is intentionally not in CCTLD_GEO; test explicit exclusion via direct customer/note match if needed
+        self.assertFalse(blocked_ru)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

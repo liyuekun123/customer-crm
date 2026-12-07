@@ -1069,16 +1069,18 @@ def _create_reply_draft(
     attachments_json = json.dumps(attachment_items, ensure_ascii=False)
     initial_status = "draft" if attachment_auto.get("unresolved") else "awaiting_approval"
     customer = conn.execute(
-        "SELECT country,tz,owner_user_id FROM customers WHERE id=?", (inbound["customer_id"],)
+        "SELECT id,country,tz,owner_user_id FROM customers WHERE id=?", (inbound["customer_id"],)
     ).fetchone()
     send_at_beijing = None
     if customer:
-        send_at_beijing = SV.send_plan(
-            customer["country"],
-            customer["tz"],
-            conn=conn,
+        import customer_timezone_inference as TZ_INFER
+        send_at_beijing = TZ_INFER.send_plan_for_customer(
+            conn,
+            dict(customer),
+            to_addr=to_addr,
             mailbox_account_id=inbound.get("mailbox_account_id"),
             owner_user_id=customer["owner_user_id"],
+            allow_fallback=True,
         ).get("email_bj")
     personal_sender=None
     if LBC.PUBLIC_BRAND=="lanjing":

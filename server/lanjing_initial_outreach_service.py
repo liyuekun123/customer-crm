@@ -237,11 +237,12 @@ def readiness(conn, customer_id):
         blockers.append("AI Provider 已暂停，请在原 AI 设置中恢复后再生成")
     if not matches:
         blockers.append("历史产品证据尚未匹配澜晶产品库，请补充产品应用证据")
-    timing = SV.send_plan(
-        customer.get("country"),
-        customer.get("tz"),
-        conn=conn,
+    import customer_timezone_inference as TZ_INFER
+    timing = TZ_INFER.send_plan_for_customer(
+        conn,
+        customer,
         owner_user_id=customer.get("owner_user_id"),
+        allow_fallback=True,
     )
     if not timing.get("email_bj"):
         blockers.append("请先补齐客户 IANA 时区")
@@ -415,11 +416,13 @@ def generate(conn, customer_id, contact_id):
     if conn.execute("SELECT 1 FROM tasks WHERE customer_id=? AND status='open' AND kind IN ('action','follow_up') LIMIT 1",
                     (customer_id,)).fetchone():
         raise WorkspaceError("客户已有主待办，请先处理或合并该动作")
-    timing = SV.send_plan(
-        customer.get("country"),
-        customer.get("tz"),
-        conn=conn,
+    import customer_timezone_inference as TZ_INFER
+    timing = TZ_INFER.send_plan_for_customer(
+        conn,
+        customer,
+        to_addr=contact.get("email"),
         owner_user_id=customer.get("owner_user_id"),
+        allow_fallback=True,
     )
     if not timing.get("email_bj"):
         raise WorkspaceError("客户时区缺失，不能提交审批")

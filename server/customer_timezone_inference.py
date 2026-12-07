@@ -270,6 +270,112 @@ TEXT_COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
     )
 )
 
+# Positive Chinese country mentions (used for CRM notes / AI research summaries).
+CHINESE_TEXT_COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
+    (re.compile(pat), country, tz)
+    for pat, country, tz in (
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)埃及|埃及(?:开罗|亚历山大|化工|塑料|公司|企业|注册)", "埃及", "Africa/Cairo"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)韩国|韩国(?:首尔|釜山|仁川|公司|企业|工厂)", "韩国", "Asia/Seoul"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)日本|日本(?:东京|大阪|公司|企业|工厂)", "日本", "Asia/Tokyo"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)马来西亚|马来西亚(?:吉隆坡|槟城|柔佛|公司|企业)", "马来西亚", "Asia/Kuala_Lumpur"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)新加坡|新加坡(?:公司|企业|总部)", "新加坡", "Asia/Singapore"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)越南|越南(?:胡志明|河内|公司|企业)", "越南", "Asia/Ho_Chi_Minh"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)泰国|泰国(?:曼谷|公司|企业)", "泰国", "Asia/Bangkok"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)(?:印度尼西亚|印尼)|(?:印度尼西亚|印尼)(?:雅加达|公司|企业)", "印度尼西亚", "Asia/Jakarta"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)印度(?!尼西亚)|印度(?:孟买|德里|古吉拉特|公司|企业)", "印度", "Asia/Kolkata"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)德国|德国(?:柏林|慕尼黑|汉堡|公司|企业)", "德国", "Europe/Berlin"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)意大利|意大利(?:米兰|罗马|公司|企业)", "意大利", "Europe/Rome"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)法国|法国(?:巴黎|里昂|公司|企业)", "法国", "Europe/Paris"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)西班牙|西班牙(?:马德里|巴塞罗那|瓦伦西亚|公司|企业)", "西班牙", "Europe/Madrid"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)波兰|波兰(?:华沙|公司|企业)", "波兰", "Europe/Warsaw"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)荷兰|荷兰(?:阿姆斯特丹|鹿特丹|公司|企业)", "荷兰", "Europe/Amsterdam"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)比利时|比利时(?:布鲁塞尔|安特卫普|公司|企业)", "比利时", "Europe/Brussels"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)英国|英国(?:伦敦|公司|企业)", "英国", "Europe/London"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)土耳其|土耳其(?:伊斯坦布尔|安卡拉|公司|企业)", "土耳其", "Europe/Istanbul"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)阿联酋|阿联酋(?:迪拜|阿布扎比|公司|企业)", "阿联酋", "Asia/Dubai"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)(?:沙特阿拉伯|沙特)|沙特(?:利雅得|吉达|公司|企业)", "沙特阿拉伯", "Asia/Riyadh"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)美国|美国(?:公司|企业|总部)", "美国", "America/New_York"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)巴西|巴西(?:圣保罗|公司|企业)", "巴西", "America/Sao_Paulo"),
+        (r"(?:位于|总部位于|注册于|所在地[:：]?\s*|国家[:：]?\s*|来自)墨西哥|墨西哥(?:城|公司|企业)", "墨西哥", "America/Mexico_City"),
+    )
+)
+
+_NEGATED_GEO_RE = re.compile(
+    r"(?:无法核验|未能确认|未查明|无法确认|未确认|尚未确认|暂无法确定|cannot\s+verify|could\s+not\s+verify|not\s+confirmed|unverified|unknown\s+country)",
+    re.I,
+)
+
+
+def _extract_text_country_geo(text: str) -> tuple[str, str] | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    for pat, country, tz in TEXT_COUNTRY_PATTERNS:
+        if pat.search(raw):
+            return country, tz
+    for pat, country, tz in CHINESE_TEXT_COUNTRY_PATTERNS:
+        if pat.search(raw):
+            return country, tz
+    return None
+
+
+def infer_from_provider_research(
+    provider_research: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract verified country/timezone clues from AI provider web research output.
+
+    Inspects only positive research evidence (opened/found source URLs & snippets,
+    plus non-negated sentences in `strategy`). Never mines `limitations` or `conflicts`.
+    """
+    if not isinstance(provider_research, Mapping):
+        return None
+    status = str(provider_research.get("status") or "").strip().lower()
+    if status in ("unavailable", "not_needed", "failed", "blocked"):
+        return None
+
+    sources = provider_research.get("sources")
+    source_urls: list[str] = []
+    source_texts: list[str] = []
+    if isinstance(sources, (list, tuple)):
+        for src in sources[:20]:
+            if isinstance(src, Mapping):
+                u = str(src.get("url") or src.get("source_url") or "").strip()
+                if u:
+                    source_urls.append(u)
+                for k in ("title", "summary", "excerpt", "snippet", "evidence", "claim"):
+                    v = str(src.get(k) or "").strip()
+                    if v and not _NEGATED_GEO_RE.search(v):
+                        source_texts.append(v)
+            elif isinstance(src, str) and src.strip():
+                if src.strip().startswith(("http://", "https://")):
+                    source_urls.append(src.strip())
+                elif not _NEGATED_GEO_RE.search(src):
+                    source_texts.append(src.strip())
+
+    # 1. Explicit country/address text in positive sources
+    for txt in source_texts:
+        hit = _extract_text_country_geo(txt) or _extract_calling_code_geo(txt)
+        if hit:
+            return {"country": hit[0], "tz": hit[1], "source": "ai_provider_research", "inferred": True}
+
+    # 2. Unambiguous ccTLD on source URLs (e.g. fei.org.eg -> Egypt)
+    dom_hit = _extract_domain_geo(source_urls)
+    if dom_hit:
+        return {"country": dom_hit[0], "tz": dom_hit[1], "source": "ai_provider_research_url", "inferred": True}
+
+    # 3. Positive (non-negated) sentences in research.strategy
+    strategy = str(provider_research.get("strategy") or "").strip()
+    if strategy:
+        for clause in re.split(r"[。；;!\n]+|(?<=\.)\s+", strategy):
+            clause = clause.strip()
+            if not clause or _NEGATED_GEO_RE.search(clause):
+                continue
+            hit = _extract_text_country_geo(clause) or _extract_calling_code_geo(clause)
+            if hit:
+                return {"country": hit[0], "tz": hit[1], "source": "ai_provider_research_strategy", "inferred": True}
+    return None
+
+
 ENTITY_SUFFIX_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
     (re.compile(pat, re.I), country, tz)
     for pat, country, tz in (
@@ -383,16 +489,18 @@ def infer_customer_geo(
         str(cust.get("notes") or ""),
     ]
     combined_text = "\n".join(b for b in text_blobs if b.strip())
-    for pat, country, tz in TEXT_COUNTRY_PATTERNS:
-        if pat.search(combined_text):
-            return {"country": country, "tz": tz, "source": "profile_text_evidence", "inferred": True}
+    text_hit = _extract_text_country_geo(combined_text)
+    if text_hit:
+        return {"country": text_hit[0], "tz": text_hit[1], "source": "profile_text_evidence", "inferred": True}
 
-    # 3. International calling code from contact phones or profile_md
+    # 3. International calling code from contact phones / WhatsApp or profile_md
     phone_sources: list[str] = []
     for c in contacts or ():
-        p = str(dict(c).get("phone") or "").strip()
-        if p:
-            phone_sources.append(p)
+        cd = dict(c)
+        for field in ("phone", "whatsapp"):
+            p = str(cd.get(field) or "").strip()
+            if p:
+                phone_sources.append(p)
     if combined_text:
         phone_sources.append(combined_text)
     for src in phone_sources:
@@ -469,12 +577,19 @@ def resolve_for_customer(
             if row is not None:
                 full_cust = dict(row)
             c_rows = conn.execute(
-                "SELECT email, phone FROM contacts WHERE customer_id=?",
+                "SELECT email, phone, whatsapp FROM contacts WHERE customer_id=?",
                 (customer_id,),
             ).fetchall()
             contacts = [dict(r) for r in c_rows]
         except Exception:
-            pass
+            try:
+                c_rows = conn.execute(
+                    "SELECT email, phone FROM contacts WHERE customer_id=?",
+                    (customer_id,),
+                ).fetchall()
+                contacts = [dict(r) for r in c_rows]
+            except Exception:
+                pass
 
     return infer_customer_geo(
         full_cust,
@@ -482,3 +597,59 @@ def resolve_for_customer(
         to_addr=to_addr,
         allow_fallback=allow_fallback,
     )
+
+
+def send_plan_for_customer(
+    conn,
+    customer: Mapping[str, Any] | None,
+    *,
+    to_addr: str | None = None,
+    ref=None,
+    mailbox_account_id: str | None = None,
+    owner_user_id: str | None = None,
+    exclude_email_id: str | None = None,
+    allow_fallback: bool = True,
+    rng=None,
+    defer_on_collision_error: bool = True,
+) -> dict[str, Any]:
+    """Compute SV.send_plan using explicit customer geo, inferred evidence, or safe default fallback."""
+    cust = dict(customer) if customer else {}
+    country = cust.get("country")
+    tz = cust.get("tz")
+    inferred_tz = False
+    tz_source = "customer_field"
+
+    if not SV.tz_for(country, tz):
+        cid = cust.get("id")
+        resolved = (
+            resolve_for_customer(conn, cid, to_addr=to_addr, allow_fallback=allow_fallback)
+            if (conn is not None and cid)
+            else infer_customer_geo(cust, to_addr=to_addr, allow_fallback=allow_fallback)
+        )
+        if resolved and resolved.get("tz"):
+            tz = resolved["tz"]
+            country = resolved.get("country") or country
+            inferred_tz = bool(resolved.get("inferred"))
+            tz_source = str(resolved.get("source") or "inferred")
+
+    plan = SV.send_plan(
+        country,
+        tz,
+        ref=ref,
+        conn=conn,
+        mailbox_account_id=mailbox_account_id,
+        owner_user_id=owner_user_id if owner_user_id is not None else cust.get("owner_user_id"),
+        exclude_email_id=exclude_email_id,
+        rng=rng,
+        defer_on_collision_error=defer_on_collision_error,
+    )
+    fallback_default = tz_source == "fallback_default_europe_berlin"
+    plan["inferred_tz"] = inferred_tz
+    plan["tz_source"] = tz_source
+    plan["fallback_default"] = fallback_default
+    if fallback_default and plan.get("email_bj"):
+        plan["note"] = (
+            f"未查明客户国家/时区，已自动按默认安全时区（{plan['tz']} 工作日 09:00–16:00）"
+            "排定发送时间，可随时手动修改或补充国家"
+        )
+    return plan

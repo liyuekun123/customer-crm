@@ -1694,13 +1694,15 @@ class TimeboxedFirstTouchTests(unittest.TestCase):
             row=dict(conn.execute(
                 "SELECT * FROM email_outbox WHERE id=?",
                 (result["outbox_id"],)).fetchone())
-            self.assertIsNone(row["send_at_beijing"])
+            self.assertTrue(row["send_at_beijing"])
             self.assertEqual(row["status"],"awaiting_approval")
             self.assertEqual(row["approval_status"],"awaiting_approval")
             meta=json.loads(row["ai_metadata_json"])
-            self.assertTrue(meta["send_schedule_pending_timezone"])
+            self.assertFalse(meta.get("send_schedule_pending_timezone"))
+            self.assertTrue(meta.get("schedule_fallback_default"))
+            self.assertEqual(meta.get("local_timezone"),"Europe/Berlin")
             import email_local_hours_policy as HOURS
-            self.assertTrue(HOURS.plan_errors(conn,row,"schedule"))
+            self.assertEqual(HOURS.plan_errors(conn,row,"approve"),[])
             self.assertEqual(conn.execute(
                 "SELECT count(*) FROM email_outbox WHERE status='sent'"
             ).fetchone()[0],0)

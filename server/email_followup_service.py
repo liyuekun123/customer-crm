@@ -1365,15 +1365,17 @@ def _create_draft(
     attachments_json = json.dumps(attachment_items, ensure_ascii=False)
     initial_status = "draft" if attachment_auto.get("unresolved") else "awaiting_approval"
     customer = conn.execute(
-        "SELECT country,tz,owner_user_id FROM customers WHERE id=?", (task["customer_id"],)
+        "SELECT id,country,tz,owner_user_id FROM customers WHERE id=?", (task["customer_id"],)
     ).fetchone()
     send_at_beijing = None
     if customer:
-        send_at_beijing = SV.send_plan(
-            customer["country"],
-            customer["tz"],
-            conn=conn,
+        import customer_timezone_inference as TZ_INFER
+        send_at_beijing = TZ_INFER.send_plan_for_customer(
+            conn,
+            dict(customer),
+            to_addr=contact.get("email") if isinstance(contact, dict) else None,
             owner_user_id=customer["owner_user_id"],
+            allow_fallback=True,
         ).get("email_bj")
     if not_before_beijing:
         floor = str(not_before_beijing).strip()[:16]

@@ -25,6 +25,7 @@ PUBLIC_WORDS = (
     "purchasing procurement sourcing technical production management team contact buyer purchasing manager director head department",
     "masterbatch compound rubber manufacturer distributor industry directory association",
     "exhibition exhibitor trade catalogue materials supplier polyethylene polypropylene LinkedIn profile association members plant factory engineering",
+    "country headquarters location address city region office registration chamber",
 )
 OPTIONAL_CONTEXT_ONLY=frozenset({"analyze_customer_reply_v1","generate_customer_followup_v1",
     "generate_whatsapp_reply_assist_v1","generate_opportunity_whatsapp_v1"})
@@ -89,7 +90,14 @@ def build_scope(task,context):
     queries=([identity] if identity else [])+public_names+list(PUBLIC_WORDS)
     # Geographic context supports searches in the actual buyer market.
     public_company=context.get("public_company")
-    country=(public_company.get("country") if isinstance(public_company,dict) else None) or context.get("country")
+    prospect=context.get("prospect")
+    customer_ctx=context.get("customer")
+    country=(
+        (public_company.get("country") if isinstance(public_company,dict) else None)
+        or (prospect.get("country") if isinstance(prospect,dict) else None)
+        or (customer_ctx.get("country") if isinstance(customer_ctx,dict) else None)
+        or context.get("country")
+    )
     if isinstance(country,str) and country.strip() and len(country)<=80:
         from lanjing_procurement_contact_research_service import _english_country
         country_en=_english_country(country) or country
@@ -108,13 +116,25 @@ def build_scope(task,context):
         reads=min(budget.get("max_sources",MAX_DOCUMENT_FETCH),MAX_DOCUMENT_FETCH)
         remain=context.get("remaining_source_attempts",reads)
     if not host and task in OPTIONAL_CONTEXT_ONLY:return no_network_scope()
+    card_geo_search=False
     if (not host and task=="generate_initial_outreach_v1"
             and isinstance(context.get("strategy"),dict)
             and context["strategy"].get("first_contact_mode")=="named_card_first_without_verified_website"):
-        return no_network_scope()
-    # Only dedicated public research can seek a missing company domain.
+        # When country is missing on a card-only first touch, authorize bounded
+        # search-only investigation so AI can discover the company's country/location
+        # before drafting (never arbitrary page reads).
+        has_country=isinstance(country,str) and bool(country.strip())
+        if not has_country and public_names and search>0:
+            card_geo_search=True
+            search=min(4,search)
+            reads=0
+            remain=0
+        else:
+            return no_network_scope()
+    # Only dedicated public research can seek a missing company domain
+    # (plus bounded location search for card-only first touch missing country).
     # Other writing tasks keep their existing identity prerequisite.
-    if not host and task not in ("research_prospect_business_v2","discover_procurement_contacts_v1"):
+    if not host and not card_geo_search and task not in ("research_prospect_business_v2","discover_procurement_contacts_v1"):
         raise A.ProviderQuotaError("Neon 公开研究缺少已授权公司域名；未调用")
     scope={"allowed_hosts":[host,"www."+host] if host else [],
         "search_queries":queries,"dynamic_queries":True,"public_identity_names":public_names,
