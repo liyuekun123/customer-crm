@@ -76,6 +76,24 @@ def _stderr_snippet(stream, *, limit=240):
         return ""
 
 
+def resolve_agy_home(source_env=None):
+    """Return HOME for the isolated agy subprocess.
+
+    When CRM_AGY_HOME is set, route agy to that dedicated clean home directory
+    so user IDE plugins/MCPs in ~/.gemini never collide with CRM's strict
+    zero-customization isolation gate. Fails closed if CRM_AGY_HOME is not an
+    existing non-symlink absolute directory.
+    """
+    src = os.environ if source_env is None else source_env
+    override = str(src.get("CRM_AGY_HOME") or "").strip()
+    if not override:
+        return src.get("HOME")
+    p = Path(override)
+    if not p.is_absolute() or p.is_symlink() or not p.is_dir():
+        raise AgentError("agent_invalid_home_override", started=False)
+    return str(p)
+
+
 def session_settings(*,deny=DENY,allow=()):
     """Per-invocation subscription-only settings, never alter user settings."""
     return {"useG1Credits":False,
@@ -455,6 +473,9 @@ def run_assignment(task, assignment, schema, *, executable,
         raise AgentError("agent_executable_unavailable", started=False)
     # Official cached login only. Do not inherit CRM secrets or API keys.
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+    agy_home = resolve_agy_home()
+    if agy_home:
+        env["HOME"] = agy_home
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     timings = {}
     with tempfile.TemporaryDirectory(prefix="lanjing-neon-agent-") as td:

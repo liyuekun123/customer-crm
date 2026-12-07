@@ -25,6 +25,7 @@ from agent_web_tools import safe_url
 from antigravity_agent_transport import (
     AgentError, AgentResult, DENY, MODELS, MAX_BYTES, USAGE, fail,
     session_settings, inspect_stderr, verify_inventory, configure_tool_gate,
+    resolve_agy_home,
     await_init, stop_process, terminal_json, _strip_extra_properties,
     _normalize_usage, _normalize_duration, _stderr_snippet,
 )
@@ -182,6 +183,9 @@ def run_isolated(assignment,schema,scope,*,executable,model="gemini-4-neon-high"
         "HOME","USER","LOGNAME","LANG","LC_ALL","TMPDIR",
         "CRM_CHROME_CDP_URL","CRM_CHROME_CDP_PORTS","CRM_CHROME_CDP_ENABLED","CRM_TEST_MODE",
     ) if k in os.environ}
+    agy_home=resolve_agy_home()
+    if agy_home:
+        env["HOME"]=agy_home
     env["PATH"]="/usr/bin:/bin:/usr/sbin:/sbin"
     script=Path(__file__).with_name("antigravity_public_tool.py").resolve()
     timings={}

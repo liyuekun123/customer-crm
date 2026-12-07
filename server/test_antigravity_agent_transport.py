@@ -196,6 +196,49 @@ elif args==["agents"]:
             self.assertFalse(third)
             self.assertEqual(len(marker.read_text().splitlines()),6)
 
+    def test_resolve_agy_home_isolates_from_user_plugins_and_fails_closed(self):
+        from antigravity_agent_transport import AgentError, clear_inventory_cache, resolve_agy_home, verify_inventory
+        with tempfile.TemporaryDirectory() as user_home, tempfile.TemporaryDirectory() as crm_home:
+            # Pollute user_home with a plugin; keep crm_home clean.
+            (Path(user_home) / ".gemini" / "config" / "plugins" / "some-plugin").mkdir(parents=True)
+            (Path(user_home) / ".gemini" / "config" / "plugins" / "some-plugin" / "plugin.json").write_text("{}")
+            # Without override, user_home fails verify_inventory
+            self.assertEqual(resolve_agy_home({"HOME": user_home}), user_home)
+            with self.assertRaises(AgentError) as ctx_err:
+                verify_inventory("/bin/echo", user_home, {"HOME": user_home}, use_cache=False)
+            self.assertEqual(ctx_err.exception.code, "agent_inherited_customization")
+
+            # With CRM_AGY_HOME pointing to clean crm_home, resolves cleanly and passes inventory
+            resolved = resolve_agy_home({"HOME": user_home, "CRM_AGY_HOME": crm_home})
+            self.assertEqual(resolved, crm_home)
+            binary = Path(crm_home) / "fake-agy"
+            binary.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "a=sys.argv[1:]\n"
+                "print('No MCP servers configured.' if a==['mcp','list'] else 'No plugins installed.' if a==['plugin','list'] else '')\n"
+            )
+            binary.chmod(0o700)
+            clear_inventory_cache()
+            verify_inventory(binary, crm_home, {"HOME": resolved}, use_cache=False)
+
+            # Polluting crm_home itself still fails closed
+            (Path(crm_home) / ".gemini" / "config" / "plugins" / "bad").mkdir(parents=True)
+            (Path(crm_home) / ".gemini" / "config" / "plugins" / "bad" / "p.json").write_text("{}")
+            with self.assertRaises(AgentError) as ctx_err2:
+                verify_inventory(binary, crm_home, {"HOME": resolved}, use_cache=False)
+            self.assertEqual(ctx_err2.exception.code, "agent_inherited_customization")
+
+            # Invalid / relative / missing / symlinked CRM_AGY_HOME fail closed
+            for bad in ("relative/path", str(Path(crm_home) / "does-not-exist")):
+                with self.assertRaises(AgentError) as bad_err:
+                    resolve_agy_home({"HOME": user_home, "CRM_AGY_HOME": bad})
+                self.assertEqual(bad_err.exception.code, "agent_invalid_home_override")
+            link = Path(user_home) / "home-link"
+            link.symlink_to(crm_home)
+            with self.assertRaises(AgentError) as sym_err:
+                resolve_agy_home({"HOME": user_home, "CRM_AGY_HOME": str(link)})
+            self.assertEqual(sym_err.exception.code, "agent_invalid_home_override")
+
 
 if __name__ == "__main__":
     unittest.main()
