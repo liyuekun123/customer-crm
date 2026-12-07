@@ -411,7 +411,9 @@ def recipient_context(contact, *, customer_contacts=None, company_name=None):
         hint = (
             f"Prefer a natural personal greeting directly addressing {target_name}{role_suffix} "
             "when the recorded name is reliably tied to this recipient; use a given name "
-            "or Mr./Ms. Surname only when clear. Do NOT use a '<Company> Team' greeting or "
+            "or Mr./Ms. Surname only when clear. Address ONLY this single highest-priority person — "
+            "NEVER address two or more people together in the greeting (e.g., never 'Dear A and B,'). "
+            "Do NOT use a '<Company> Team' greeting or "
             "generic 'please forward to purchasing' gatekeeper phrasing. If the name is uncertain "
             "but the mailbox appears personal, Hello or Hi is fine; never force Team. "
             "Never infer a name from the email."
@@ -426,7 +428,9 @@ def recipient_context(contact, *, customer_contacts=None, company_name=None):
             f"Although this address is a {kind} company/shared mailbox, a confirmed target person "
             f"({target_name}{role_suffix}) is {origin_desc}. Address the email DIRECTLY to "
             f"{target_name} by name (e.g., Dear {target_name.split()[0]}, or Dear Mr./Ms. Surname "
-            "when honorific is clear) as the intended reader. Do NOT use a '<Company> Team' greeting "
+            "when honorific is clear) as the intended reader. Address ONLY this single highest-priority "
+            "person — NEVER address two or more people together in the greeting (e.g., never 'Dear A and B,'), "
+            "even if multiple co-directors exist in CRM. Do NOT use a '<Company> Team' greeting "
             "and do NOT write generic 'please forward this to your purchasing department' gatekeeper "
             "phrasing — addressing the confirmed decision-maker directly improves internal routing. "
             "Never fabricate prior contact, invent honorifics/gender, or claim the shared inbox is "
@@ -475,6 +479,8 @@ def review_greeting(contact, body, *, stage=None, customer_contacts=None, compan
     direct = bool(ctx.get("direct_to_person")) or kind == "named"
     if direct and re.match(r"^(?:dear|hello|hi)\b[^\n,]*\bteam\b", first, re.I):
         return "named_recipient_team_greeting"
+    if direct and re.match(r"^(?:dear|hello|hi)\b[^\n,]*(?:\band\b|&|/)[^\n,]*,", first, re.I):
+        return "multi_person_greeting_pick_single_priority_contact"
     # Only advise on clearly identified cold-outreach routes. Unknown may
     # mean a personal mailbox; never penalize Hello there or in established
     # exchanges. No classification or guessed name from an email prefix.

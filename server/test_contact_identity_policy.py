@@ -374,3 +374,32 @@ class BilingualAndPublicMailboxDirectPersonTests(unittest.TestCase):
         )
         self.assertEqual(ctx_onestop["target_person_name"], "Mr Eugene Karall Jr")
 
+        # Must pick ONE single priority contact and reject dual-person greetings
+        co_directors = [
+            {"id": "CON-PUB", "name": "", "email": "info@soellner.invalid"},
+            {"id": "CON-1", "name": "Mathias Söllner", "role": "Geschäftsführer", "email": ""},
+            {"id": "CON-2", "name": "Andreas Söllner", "role": "Geschäftsführer", "email": ""},
+        ]
+        ctx_single = I.recipient_context(
+            co_directors[0], customer_contacts=co_directors, company_name="Söllner GmbH"
+        )
+        self.assertEqual(ctx_single["target_person_name"], "Mathias Söllner")
+        self.assertIn("NEVER address two or more people", ctx_single["greeting_advice"])
+        self.assertEqual(
+            I.review_greeting(
+                co_directors[0],
+                "Dear Mathias and Andreas,\n\nWe manufacture packaging.",
+                customer_contacts=co_directors,
+                company_name="Söllner GmbH",
+            ),
+            "multi_person_greeting_pick_single_priority_contact",
+        )
+        self.assertIsNone(
+            I.review_greeting(
+                co_directors[0],
+                "Dear Mathias,\n\nWe manufacture packaging.",
+                customer_contacts=co_directors,
+                company_name="Söllner GmbH",
+            )
+        )
+

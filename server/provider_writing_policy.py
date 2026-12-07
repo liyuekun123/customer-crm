@@ -35,7 +35,10 @@ thread.
    OR a confirmed procurement/buyer/decision-maker/CEO recorded in CRM for this
    company when writing to a company mailbox), ADDRESS THE EMAIL DIRECTLY TO
    THAT PERSON BY NAME (e.g. Dear David, / Dear Mr. Park, / Dear Anna,) as the
-   intended reader. Do NOT fall back to a '<Company> Team' greeting and do NOT
+   intended reader. ALWAYS address ONLY ONE single highest-priority person
+   (target_person_name); NEVER address two or more people together in the
+   greeting (e.g., never 'Dear Mathias and Andreas,'), even when CRM lists
+   multiple co-directors or contacts. Do NOT fall back to a '<Company> Team' greeting and do NOT
    write generic 'please forward this to your purchasing department' gatekeeper
    phrasing — addressing the confirmed decision-maker directly by name improves
    internal routing when the inbox is shared. Keep strict factual truth: never
