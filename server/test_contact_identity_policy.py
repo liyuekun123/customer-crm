@@ -402,4 +402,12 @@ class BilingualAndPublicMailboxDirectPersonTests(unittest.TestCase):
                 company_name="Söllner GmbH",
             )
         )
+        # Named personal / CC reply with multiple recipients is not restricted by the public-mailbox rule
+        self.assertIsNone(
+            I.review_greeting(
+                {"id": "CON-P", "name": "Anna Rossi", "email": "anna.rossi@example.invalid"},
+                "Dear Anna and Mark,\n\nThank you for your reply.",
+                stage="reply",
+            )
+        )
 
