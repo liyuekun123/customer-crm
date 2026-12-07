@@ -24,7 +24,11 @@ _NON_PERSON_RE = re.compile(
     r"accounts|accounting|billing|orders|hr|legal|privacy|marketing|"
     r"recruitment|careers|reception|switchboard|helpdesk|noreply|postmaster|"
     r"webmaster|export|import|ceo|cfo|coo|cto|director|manager|president|"
-    r"owner|founder|vp|head)\b",
+    r"owner|founder|vp|head|"
+    r"industries|leadership|serve|awards|exhibitions|infrastructure|"
+    r"directions|waze|masterbatch|masterbatches|strengthens|trends|overview|"
+    r"solutions|products|manufacturing|technology|materials|chemicals|"
+    r"polymers|plastics|additives)\b",
     re.I,
 )
 _TOKEN_RE = re.compile(r"[^\W\d_]+(?:[.'’\-][^\W\d_]+)*\.?", re.UNICODE)
@@ -51,9 +55,12 @@ _PROCUREMENT_ROLE_RE = re.compile(
 )
 _EXECUTIVE_ROLE_RE = re.compile(
     r"(?:\b(?:c\.?e\.?o\.?|chief\s+executive|managing\s+director|"
-    r"general\s+manager|president|vice\s+president|v\.?p\.?|owner|founder|"
+    r"general\s+manager|president|pr[ée]sident(?:e)?|directeur\s+g[ée]n[ée]ral|"
+    r"g[ée]rant|vice\s+president|v\.?p\.?|owner|founder|"
     r"co-?founder|proprietor|partner|board\s+member|executive\s+director|"
-    r"director|head\s+of|plant\s+manager|operations\s+director)\b|"
+    r"director|head\s+of|plant\s+manager|operations\s+director|"
+    r"gesch[äa]ftsf[üu]hrer|vertreten\s+durch|vorstand|inhaber|"
+    r"amministratore(?:\s+unico|\s+delegato)?|gerente\s+general)\b|"
     r"대표이사|대표|사장|总经理|总裁|董事长|法人|老板|总监|负责人)",
     re.I,
 )
@@ -164,6 +171,8 @@ def is_company_mailbox(email, company_name=None):
     local, _, domain = addr.partition("@")
     if domain in _FREE_WEBMAIL_DOMAINS:
         return False
+    if re.search(r"(?:^|[-_.])(?:admin|info|sales|office|desk|hq|enquiry|inquiry|contact|support|management)$", local):
+        return True
     domain_label = domain.split(".")[0] if domain else ""
     local_alnum = re.sub(r"[^a-z0-9]", "", local)
     dom_alnum = re.sub(r"[^a-z0-9]", "", domain_label)

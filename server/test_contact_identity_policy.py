@@ -284,3 +284,61 @@ class BilingualAndPublicMailboxDirectPersonTests(unittest.TestCase):
             },
         )
         self.assertNotIn("gateway_missing_procurement_referral", q["reasons"])
+
+    def test_dirty_scraped_headings_multilingual_executives_and_suffixed_mailboxes(self):
+        # Scraped navigation/section headings must never be accepted as person names
+        for dirty in (
+            "Industries We Serve",
+            "Leadership Hetal Jhaveri",
+            "Awards Exhibitions Infrastructure",
+            "White Masterbatches",
+        ):
+            self.assertIsNone(I.person_name(dirty), f"should reject dirty heading: {dirty}")
+
+        # Dirty heading in contacts must not override valid decision maker or trigger direct-to-person
+        ctx_dirty_only = I.recipient_context(
+            {"id": "CON-PUB", "name": "", "email": "info@norvick.invalid"},
+            customer_contacts=[
+                {"id": "CON-PUB", "name": "", "email": "info@norvick.invalid"},
+                {"id": "CON-DIRTY", "name": "Industries We Serve", "role": "Company Director", "email": ""},
+            ],
+            company_name="Norvick",
+        )
+        self.assertIsNone(ctx_dirty_only["target_person_name"])
+        self.assertFalse(ctx_dirty_only["direct_to_person"])
+
+        # Multilingual executive roles (French, German, Italian) + suffixed company mailbox
+        self.assertTrue(I.is_company_mailbox("halim-admin@halim-corp.com"))
+        ctx_fr = I.recipient_context(
+            {"id": "CON-FR-1", "name": "", "email": "info@unionplastique.invalid"},
+            customer_contacts=[
+                {"id": "CON-FR-1", "name": "", "email": "info@unionplastique.invalid"},
+                {"id": "CON-FR-2", "name": "Mohammed LAZRAK", "role": "Le Président", "email": ""},
+            ],
+            company_name="UPM",
+        )
+        self.assertEqual(ctx_fr["target_person_name"], "Mohammed LAZRAK")
+        self.assertTrue(ctx_fr["direct_to_person"])
+
+        ctx_de = I.recipient_context(
+            {"id": "CON-DE-1", "name": "", "email": "info@wagu-rubber.invalid"},
+            customer_contacts=[
+                {"id": "CON-DE-1", "name": "", "email": "info@wagu-rubber.invalid"},
+                {"id": "CON-DE-2", "name": "Tobias Nonnast", "role": "Vertreten durch", "email": ""},
+            ],
+            company_name="WAGU Gummitechnik",
+        )
+        self.assertEqual(ctx_de["target_person_name"], "Tobias Nonnast")
+        self.assertTrue(ctx_de["direct_to_person"])
+
+        ctx_sg = I.recipient_context(
+            {"id": "CON-SG-1", "name": "", "email": "halim-admin@halim-corp.com"},
+            customer_contacts=[
+                {"id": "CON-SG-1", "name": "", "email": "halim-admin@halim-corp.com"},
+                {"id": "CON-SG-2", "name": "Yang Kim Lau", "role": "Managing Director", "email": ""},
+            ],
+            company_name="Halim Biotech",
+        )
+        self.assertEqual(ctx_sg["target_person_name"], "Yang Kim Lau")
+        self.assertTrue(ctx_sg["direct_to_person"])
+
