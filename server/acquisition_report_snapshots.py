@@ -23,7 +23,7 @@ import release_drain as DRAIN
 
 TZ = ZoneInfo("Asia/Shanghai")
 VERSION = 1
-POLL_SECONDS = 60
+POLL_SECONDS = 120
 RETRY_SECONDS = 120
 MAX_RETRY_SECONDS = 3600
 # The groups are deliberately independent: no recalculation of historical
@@ -59,6 +59,14 @@ _thread = None
 
 def root_for(path):
     p = Path(path).resolve()
+    inst_root = str(os.environ.get("CRM_INSTANCE_ROOT") or "").strip()
+    if inst_root:
+        inst = Path(inst_root).resolve()
+        try:
+            p.relative_to(inst / "engine")
+            return inst / "data" / (p.name + ".acquisition_reports_v1")
+        except ValueError:
+            pass
     return p.parent / (p.name + ".acquisition_reports_v1")
 
 def _read(root, key):
@@ -164,7 +172,7 @@ def _compute(conn, key, now):
         import prospect_conversion_priorities as NEXT
         rows = [dict(r) for r in conn.execute("""SELECT * FROM prospect_candidates
             WHERE discovery_status NOT IN ('rejected','promoted_to_crm') ORDER BY id""")]
-        gates = {r["id"]: READY.candidate(conn,r) for r in rows}
+        gates = READY.batch_candidates(conn, rows)
         summary = NEXT.summarize(conn,rows,gates)
         # Shared listing is advisory only; never store promotion authority.
         return {"ids":[r["id"] for r in summary.get("human_category_review_preflight",[])],
@@ -323,13 +331,18 @@ def _loop(path):
     if _stop.wait(15):
         return
     while not _stop.is_set():
+        wait_seconds = POLL_SECONDS
         try:
             outcome=DRAIN.run("crm",refresh_one,path)
             if outcome.get("key"):
                 print("[acquisition-report-snapshot]",outcome,flush=True)
+                dur_s = float(outcome.get("duration_ms") or 0) / 1000.0
+                if dur_s >= 5.0:
+                    wait_seconds = max(POLL_SECONDS, min(300, int(dur_s * 2)))
         except Exception as exc:
             print("[acquisition-report-snapshot]",type(exc).__name__,flush=True)
-        if _stop.wait(POLL_SECONDS):
+            wait_seconds = max(POLL_SECONDS, 180)
+        if _stop.wait(wait_seconds):
             return
 
 def start():

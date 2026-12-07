@@ -35,7 +35,7 @@ def evidence_profile(conn, cid, company_domain, *, repository=None):
     return PRODUCT.grade_profile(conn,{"id":cid,"domain":company_domain},repository=repository)
 
 
-def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None):
+def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None, repository=None):
     r=dict(row)
     cid=r["id"]
     status=str(r.get("discovery_status") or "")
@@ -81,7 +81,7 @@ def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None):
     import lanjing_contact_priority as PURPOSE
     relevant=[x for x in official if PURPOSE.effective_prospect_role(x) in CONTACT_ROLES]
     gateway=[x for x in official if x.get("is_gateway")]
-    evidence=evidence_profile(conn,cid,domain)
+    evidence=evidence_profile(conn,cid,domain,repository=repository)
     terminal=status in {"rejected","promoted_to_crm"}
     on_hold=status=="on_hold"
     attempts=int(r.get("contact_research_attempts") or 0)
@@ -140,10 +140,42 @@ def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None):
     }
 
 
+def batch_candidates(conn, rows) -> dict[str, dict]:
+    """Evaluate readiness for many candidates with batch-preloaded contacts, matches & evidence."""
+    items = [dict(r) for r in (rows or [])]
+    if not items:
+        return {}
+    cids = [str(r["id"]) for r in items]
+    contacts_by_cid: dict[str, list[dict]] = {cid: [] for cid in cids}
+    chunk_size = 400
+    for i in range(0, len(cids), chunk_size):
+        chunk = cids[i : i + chunk_size]
+        marks = ",".join(["?"] * len(chunk))
+        for raw in conn.execute(
+            f"SELECT * FROM prospect_contacts WHERE candidate_id IN ({marks})",
+            tuple(chunk),
+        ).fetchall():
+            d = dict(raw)
+            contacts_by_cid.setdefault(str(d["candidate_id"]), []).append(d)
+    from prospect_score_repository import ProspectScoreRepository
+    repo = ProspectScoreRepository(conn).preload_candidates(cids)
+    return {
+        str(r["id"]): candidate(
+            conn,
+            r,
+            preloaded_contacts=contacts_by_cid.get(str(r["id"]), []),
+            repository=repo,
+        )
+        for r in items
+    }
+
+
 def report(conn, *, limit=20):
-    all_items=[candidate(conn,r) for r in conn.execute(
+    rows=[dict(r) for r in conn.execute(
         """SELECT * FROM prospect_candidates ORDER BY updated_at DESC,id DESC"""
     )]
+    gates=batch_candidates(conn,rows)
+    all_items=[gates[str(r["id"])] for r in rows]
     counts=Counter(x["next_action"] for x in all_items)
     source_counts=Counter()
     for item in all_items:

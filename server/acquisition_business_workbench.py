@@ -77,10 +77,9 @@ def report(conn,*,now=None,compact=False,include_autonomy=True):
     recent_new=0
     recent_promoted=0
     promoted=[]
-    gate_by_id={}
+    gate_by_id=READINESS.batch_candidates(conn,prospects)
     for p in prospects:
-        gate=READINESS.candidate(conn,p)
-        gate_by_id[p["id"]]=gate
+        gate=gate_by_id[str(p["id"])]
         state,next_step=_classify(p,gate)
         states[state]+=1
         active+=p["discovery_status"] in {"discovered","qualified"}

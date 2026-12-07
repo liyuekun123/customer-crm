@@ -1,5 +1,33 @@
 """Explicit SQL contracts for existing V2.1 operational prospect scores."""
 import json
+import threading
+import time
+
+_ACTIVE_PRODUCTS_TTL_SECONDS = 30.0
+_ACTIVE_PRODUCTS_CACHE_LOCK = threading.Lock()
+_ACTIVE_PRODUCTS_CACHE: dict[str, tuple[float, list[dict], dict[str, dict]]] = {}
+
+
+def invalidate_discovery_products_cache() -> None:
+    """Clear in-process discovery_products cache after catalog edits or in tests."""
+    with _ACTIVE_PRODUCTS_CACHE_LOCK:
+        _ACTIVE_PRODUCTS_CACHE.clear()
+
+
+def _pg_cache_key(conn) -> str | None:
+    """Return stable process-local cache key for PostgreSQL connections only."""
+    try:
+        from database_access import db_dialect
+        if db_dialect(conn) != "postgresql":
+            return None
+        schema = getattr(conn, "_schema", None) or getattr(conn, "schema", None)
+        dsn = getattr(conn, "_dsn", None)
+        if not schema:
+            import os
+            schema = os.environ.get("CRM_PG_SCHEMA") or os.environ.get("CRM_PG_DATABASE") or "pg"
+        return f"pg:{schema}:{dsn or ''}"
+    except Exception:
+        return None
 
 QUERIES={
     "candidate":("SELECT * FROM prospect_candidates WHERE id=?",
@@ -102,19 +130,111 @@ class ProspectScoreRepository:
         if dialect not in ("sqlite","postgresql"):raise ValueError("Invalid prospect score dialect")
         self.conn=conn
         self.index=int(dialect=="postgresql")
+        self._active_products_local=None
+        self._active_by_code_local=None
+        self._preloaded_matches=None
+        self._preloaded_original_pages=None
 
     def _query(self,key,*args):
         return self.conn.execute(QUERIES[key][self.index],args)
 
+    def _load_active_products(self):
+        if self._active_products_local is not None:
+            return self._active_products_local, self._active_by_code_local
+        ck = _pg_cache_key(self.conn) if self.index else None
+        now = time.monotonic()
+        if ck:
+            with _ACTIVE_PRODUCTS_CACHE_LOCK:
+                entry = _ACTIVE_PRODUCTS_CACHE.get(ck)
+                if entry is not None and (now - entry[0]) < _ACTIVE_PRODUCTS_TTL_SECONDS:
+                    self._active_products_local = entry[1]
+                    self._active_by_code_local = entry[2]
+                    return entry[1], entry[2]
+        rows = [dict(r) for r in self._query("products").fetchall()]
+        by_code = {str(r.get("product_code") or "").upper(): r for r in rows}
+        self._active_products_local = rows
+        self._active_by_code_local = by_code
+        if ck:
+            with _ACTIVE_PRODUCTS_CACHE_LOCK:
+                _ACTIVE_PRODUCTS_CACHE[ck] = (now, rows, by_code)
+        return rows, by_code
+
+    def preload_candidates(self, candidate_ids):
+        """Batch-preload matches and original_pages for many candidates in 2 SQL queries."""
+        cids = list(dict.fromkeys(str(c) for c in (candidate_ids or []) if c))
+        self._preloaded_matches = {c: [] for c in cids}
+        self._preloaded_original_pages = {c: [] for c in cids}
+        if not cids:
+            return self
+        ph = "%s" if self.index else "?"
+        chunk_size = 400
+        for i in range(0, len(cids), chunk_size):
+            chunk = cids[i : i + chunk_size]
+            marks = ",".join([ph] * len(chunk))
+            for r in self.conn.execute(
+                f"SELECT * FROM prospect_product_matches WHERE candidate_id IN ({marks})",
+                tuple(chunk),
+            ).fetchall():
+                d = dict(r)
+                self._preloaded_matches.setdefault(str(d["candidate_id"]), []).append(d)
+            order_sql = (
+                'ORDER BY created_at DESC NULLS LAST, id COLLATE "C" DESC'
+                if self.index
+                else "ORDER BY created_at DESC, id DESC"
+            )
+            for r in self.conn.execute(
+                "SELECT candidate_id,id,source_url,evidence_type,source_title,raw_text,"
+                "confidence,provenance,created_at FROM prospect_evidence "
+                f"WHERE candidate_id IN ({marks}) "
+                "AND evidence_type IN ('website_page','official_product','company_homepage','company_product_page') "
+                + order_sql,
+                tuple(chunk),
+            ).fetchall():
+                d = dict(r)
+                self._preloaded_original_pages.setdefault(str(d["candidate_id"]), []).append(d)
+        return self
+
     def candidate(self,cid):return self._query("candidate",cid).fetchone()
-    def matches(self,cid):return [dict(r) for r in self._query("matches",cid)]
+    def matches(self,cid):
+        if self._preloaded_matches is not None and str(cid) in self._preloaded_matches:
+            return [dict(r) for r in self._preloaded_matches[str(cid)]]
+        return [dict(r) for r in self._query("matches",cid)]
     def trade(self,cid):return self._query("trade",cid).fetchall()
     def contacts(self,cid):return [dict(r) for r in self._query("contacts",cid)]
-    def active_products(self):return self._query("products").fetchall()
+    def active_products(self):
+        rows, _ = self._load_active_products()
+        return list(rows)
     def score(self,cid):return self._query("score",cid).fetchone()
 
-    def rows(self,key,*args):return self._query(key,*args).fetchall()
-    def row(self,key,*args):return self._query(key,*args).fetchone()
+    def rows(self,key,*args):
+        if key in ("products", "research_products"):
+            rows, _ = self._load_active_products()
+            return list(rows)
+        if key == "application_products":
+            rows, _ = self._load_active_products()
+            return sorted(
+                (
+                    {
+                        "product_code": r.get("product_code"),
+                        "category": r.get("category"),
+                        "application_keywords_json": r.get("application_keywords_json"),
+                        "buyer_type_keywords_json": r.get("buyer_type_keywords_json"),
+                    }
+                    for r in rows
+                ),
+                key=lambda x: (str(x.get("category") or ""), str(x.get("product_code") or "")),
+            )
+        if key == "original_pages" and len(args) == 1 and self._preloaded_original_pages is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_original_pages:
+                return list(self._preloaded_original_pages[cid])
+        return self._query(key,*args).fetchall()
+
+    def row(self,key,*args):
+        if key == "active_code" and len(args) == 1:
+            _, by_code = self._load_active_products()
+            return by_code.get(str(args[0] or "").upper())
+        return self._query(key,*args).fetchone()
 
     def insert_transition(self,*args):
         return self._query("transition_insert",*args).rowcount==1
