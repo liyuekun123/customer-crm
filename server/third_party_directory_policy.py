@@ -247,6 +247,11 @@ def is_directory_or_placeholder_email(email: str | None, *, company_domain: str 
     host = extract_host(addr)
     if not host:
         return True
+    # Legitimate SME buyers often publish free webmail addresses (e.g. @yahoo.com,
+    # @gmail.com) on their own websites; keep yahoo.com blocked as a company
+    # website host, but never misclassify webmail recipients as directory portals.
+    if host in FREE_WEBMAIL_DOMAINS:
+        return False
     comp_host = extract_host(company_domain) if company_domain else ""
     # Only flag literal placeholder domains (example.com, company.com, etc.)
     # by exact host match when they differ from the customer's own domain.

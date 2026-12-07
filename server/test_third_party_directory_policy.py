@@ -431,6 +431,16 @@ class ThirdPartyDirectoryPolicyTests(unittest.TestCase):
         )
         conn.close()
 
+    def test_yahoo_webmail_recipient_not_misclassified_as_directory_email(self):
+        import third_party_directory_policy as P
+        # yahoo.com remains blocked as a company website host,
+        # but a real buyer's @yahoo.com email address must NOT be blocked as a directory email.
+        self.assertTrue(P.is_directory_or_platform_host("https://www.yahoo.com"))
+        self.assertFalse(P.is_directory_or_placeholder_email("shreejeecolorsolutions@yahoo.com"))
+        self.assertFalse(P.is_directory_or_placeholder_email("buyer@gmail.com"))
+        self.assertTrue(P.is_directory_or_placeholder_email("info@indiamart.com"))
+        self.assertTrue(P.is_directory_or_placeholder_email("info@example.com"))
+
 
 if __name__ == "__main__":
     unittest.main()

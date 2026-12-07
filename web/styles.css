@@ -625,16 +625,35 @@ table.tbl td .sub { color: var(--faint); font-size: 11.5px; }
 .subtab:hover { color: var(--text); }
 .subtab.active { background: var(--panel-2); color: var(--text); border-color: var(--blue); }
 
-/* 提示条 */
+/* 提示条（错误提示顶部居中常驻、支持选中/复制/关闭；成功提示轻量自动消失） */
 .toast {
-  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+  position: fixed; left: 50%; top: 68px; bottom: auto; transform: translateX(-50%);
   background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
-  padding: 9px 16px; border-radius: 10px; font-size: 12.5px; z-index: 90;
-  box-shadow: var(--shadow-lg); max-width: 82vw;
+  padding: 10px 14px; border-radius: 12px; font-size: 13px; line-height: 1.5; z-index: 1200;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .24); max-width: min(680px, 92vw); min-width: min(320px, 88vw);
+  display: flex; align-items: flex-start; gap: 10px; user-select: text;
 }
 .toast.hidden { display: none; }
-.toast.bad { border-color: var(--danger-border); color: var(--danger-text); }
+.toast.bad {
+  border: 1.5px solid var(--danger-border, #e5484d);
+  background: var(--danger-bg, #fff1f2);
+  color: var(--danger-text, #9f1239);
+}
+html:not([data-theme="light"]) .toast.bad {
+  background: #2c1519;
+  border-color: #e5484d;
+  color: #fecdd3;
+}
 .toast.ok { border-color: var(--success-border); color: var(--success-text); }
+.toast-body { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+.toast-meta { font-size: 11px; opacity: .72; margin-top: 2px; }
+.toast-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.toast-btn {
+  appearance: none; border: 1px solid currentColor; background: transparent; color: inherit;
+  border-radius: 6px; padding: 3px 8px; font-size: 12px; line-height: 1.3; cursor: pointer; opacity: .88;
+}
+.toast-btn:hover { opacity: 1; background: rgba(127, 127, 127, .14); }
+.toast-close { font-weight: 600; padding: 3px 7px; }
 
 /* 历史列表 */
 .hist { font-size: 12px; }
@@ -1099,7 +1118,7 @@ button.mini.danger { color: var(--danger-text); border-color: var(--danger-borde
   .subtab { flex: 0 0 auto; }
   table.tbl { font-size: 12px; }
   table.tbl th, table.tbl td { padding: 6px 6px; }
-  .toast { bottom: 14px; max-width: 92vw; }
+  .toast { top: 58px; bottom: auto; max-width: 94vw; }
 }
 
 /* ===== UI V2 · calm workbench shell ===== */
