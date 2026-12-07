@@ -28,6 +28,16 @@ def _ceil_minutes(value:dt.datetime,round_minutes:int)->dt.datetime:
 
 def proposed(country,tz=None,ref=None,*,conn=None,mailbox_account_id=None,owner_user_id=None,exclude_email_id=None,rng=None,defer_on_collision_error=False):
     zone=SV.tz_for(country,tz)
+    inferred_tz=False
+    tz_source="customer_field"
+    if not zone:
+        import customer_timezone_inference as TZ_INFER
+        geo=TZ_INFER.infer_customer_geo({"country":country,"tz":tz},allow_fallback=True)
+        if geo and geo.get("tz"):
+            zone=geo["tz"]
+            country=geo.get("country") or country
+            inferred_tz=bool(geo.get("inferred"))
+            tz_source=str(geo.get("source") or "fallback_default_europe_berlin")
     if not zone:raise ValueError("国家或时区无法核实，暂停安排首次开发信")
     local_tz=ZoneInfo(zone)
     now=ref or dt.datetime.now(ZONE_BJ)
@@ -60,6 +70,8 @@ def proposed(country,tz=None,ref=None,*,conn=None,mailbox_account_id=None,owner_
             "local_date":target.date().isoformat(),
             "reason":"客户当地工作日09:00–16:00；提前排程随机09:30–10:00，窗口内当前+6~15分钟自然分钟，同邮箱错开3~8分钟",
             "collision_retry_needed": False,
+            "inferred_tz": inferred_tz,
+            "tz_source": tz_source,
             "policy":POLICY}
 
 
@@ -82,14 +94,23 @@ def dispatch_errors(conn,row,action):
     item=conn.execute("SELECT country,tz FROM customers WHERE id=?",(row.get("customer_id"),)).fetchone()
     if not item:
         return ["客户资料不存在，不能确认当地工作时间"]
-    zone=SV.tz_for(item["country"],item["tz"])
+    effective_country=item["country"]
+    zone=SV.tz_for(effective_country,item["tz"])
+    if not zone:
+        import customer_timezone_inference as TZ_INFER
+        inferred=TZ_INFER.resolve_for_customer(
+            conn,row.get("customer_id"),to_addr=row.get("to_addr"),allow_fallback=True
+        )
+        if inferred and inferred.get("tz"):
+            zone=inferred["tz"]
+            effective_country=inferred.get("country") or effective_country
     when=str(row.get("send_at_beijing") or "").strip()
     if not zone or not when:
         return ["客户时区或计划发送时间缺失"]
     try:
         bj=dt.datetime.fromisoformat(when).replace(tzinfo=ZONE_BJ)
         local=bj.astimezone(ZoneInfo(zone))
-        if not SV.is_workday(local.date(), item["country"]) or not dt.time(9,0) <= local.time() <= dt.time(16,0):
+        if not SV.is_workday(local.date(), effective_country) or not dt.time(9,0) <= local.time() <= dt.time(16,0):
             return ["客户当地时间不在工作日09:00–16:00安全窗口，禁止定时发送"]
         if bj < dt.datetime.now(ZONE_BJ)+dt.timedelta(minutes=2):
             return ["计划时间已过或太近，请重新计算当地工作日时间并重新审批"]

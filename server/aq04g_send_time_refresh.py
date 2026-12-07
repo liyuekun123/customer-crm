@@ -69,8 +69,13 @@ def refresh(conn,email_id,expected_hash,durable_status,ref=None):
                  "planned_client_local":plan["send_local"],
                  "local_timezone":plan["tz"],
                  "local_send_reason":plan["reason"],
+                 "tz_inferred":bool(plan.get("inferred_tz")),
+                 "tz_source":plan.get("tz_source") or "customer_field",
+                 "schedule_fallback_default":plan.get("tz_source")=="fallback_default_europe_berlin",
                  "dispatch_authorized":False,
                  "requires_human_reapproval_due_to_time_change":row["status"]=="approved"})
+    meta.pop("send_schedule_pending_timezone",None)
+    meta.pop("send_schedule_note",None)
     meta.pop("owner_manual_send_time",None)
     meta.pop("schedule_collision_retry_needed",None)
     meta.pop("schedule_collision_error",None)

@@ -178,7 +178,17 @@ def _commercial_send_guard(crm_db:Path,job:dict,*,now_beijing=None):
                 return
             customer=conn.execute("SELECT country,tz FROM customers WHERE id=?",
                                   (approved["customer_id"],)).fetchone()
-            zone=SV.tz_for(customer["country"],customer["tz"]) if customer else None
+            effective_country=customer["country"] if customer else None
+            zone=SV.tz_for(effective_country,customer["tz"]) if customer else None
+            if not zone:
+                import customer_timezone_inference as TZ_INFER
+                inferred=TZ_INFER.resolve_for_customer(
+                    conn,approved["customer_id"],to_addr=approved.get("to_addr"),
+                    allow_fallback=True,
+                )
+                if inferred and inferred.get("tz"):
+                    zone=inferred["tz"]
+                    effective_country=inferred.get("country") or effective_country
             if not zone:
                 raise SMTPWorkerRefused("Recipient time zone not verified")
             raw=str(approved.get("send_at_beijing") or "")
@@ -188,7 +198,7 @@ def _commercial_send_guard(crm_db:Path,job:dict,*,now_beijing=None):
             if now<due or now-due>timedelta(hours=4):
                 raise SMTPWorkerRefused("Due slot too early or expired for automatic send")
             local=now.astimezone(ZoneInfo(zone))
-            if (local.weekday() not in SV.WORK_WEEKDAYS
+            if (not SV.is_workday(local.date(), effective_country)
                     or not time(*SV.EMAIL_LOCAL_HHMM)<=local.time()
                            <=time(*SV.EMAIL_LATEST_LOCAL_HHMM)):
                 raise SMTPWorkerRefused("Customer is outside local working hours")
