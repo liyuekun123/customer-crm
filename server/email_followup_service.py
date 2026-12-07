@@ -770,13 +770,19 @@ def compose_quotation_replacement(conn, customer: dict, contact: dict, task: dic
     history=EAIS._recent_history(conn,customer["id"],None)
     memory=_followup_memory(conn,task,history=history,focus_products=quote["product_codes"])
     parent=dict(latest)
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    quote_customer_contacts=load_customer_contacts(conn,customer.get("id"))
+    quote_identity=recipient_context(
+        contact,customer_contacts=quote_customer_contacts,
+        company_name=customer.get("name"))
     context={
         "task":{"id":task["id"],"task_type":"opportunity_follow_quote_sample",
                 "action":task.get("action"),"due_date":task.get("due_date")},
         "customer":{"id":customer["id"],"name":customer.get("name"),
                     "country":customer.get("country")},
-        "contact":{"name":contact.get("name"),"role":contact.get("role"),
-                   "role_class":contact.get("role_class"),"email":contact.get("email")},
+        "contact":{"id":contact.get("id"),"name":contact.get("name"),"role":contact.get("role"),
+                   "role_class":contact.get("role_class"),"email":contact.get("email"),
+                   "identity_and_greeting":quote_identity},
         "latest_outbound":{"subject":parent["subject"],
                            "body":LBC.strip_email_signature(parent.get("body_text") or ""),
                            "sent_at":parent["sent_at"],"to_addr":parent["to_addr"]},
@@ -2094,6 +2100,13 @@ def _generate_for_task_locked(
             "sender_tel":"",
             "sender_whatsapp":"",
         }
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    fup_customer_contacts = load_customer_contacts(conn, customer.get("id"))
+    fup_identity = recipient_context(
+        contact,
+        customer_contacts=fup_customer_contacts,
+        company_name=customer.get("name"),
+    )
     context = {
         "task": {
             "id": task["id"], "action": task.get("action"), "due_date": task.get("due_date"),
@@ -2109,6 +2122,7 @@ def _generate_for_task_locked(
         "contact": {
             "id": contact["id"], "name": contact.get("name"), "role": contact.get("role"),
             "role_class": contact.get("role_class"), "email": contact.get("email"),
+            "identity_and_greeting": fup_identity,
         },
         "latest_outbound": latest or {},
         "recent_history": history,

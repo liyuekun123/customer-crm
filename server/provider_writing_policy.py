@@ -38,10 +38,13 @@ thread.
    intended reader. When writing to a public/company mailbox, ALWAYS address
    ONLY ONE single highest-priority person (target_person_name); NEVER address
    two or more people together in the greeting (e.g., never 'Dear Mathias and
-   Andreas,'), even when CRM lists multiple co-directors or contacts. Do NOT fall back to a '<Company> Team' greeting and do NOT
-   write generic 'please forward this to your purchasing department' gatekeeper
-   phrasing — addressing the confirmed decision-maker directly by name improves
-   internal routing when the inbox is shared. Keep strict factual truth: never
+   Andreas,'), even when CRM lists multiple co-directors or contacts. Even on a
+   follow-up in an existing thread whose earlier email used 'Dear <Company> Team,',
+   UPGRADE the greeting to that confirmed single decision-maker once known (whether
+   from contact.identity_and_greeting.target_person_name or confirmed on the
+   company's official /contact-us page using that same public mailbox) — do NOT
+   mechanically repeat '<Company> Team' or generic 'please forward this to your
+   purchasing department' gatekeeper phrasing. Keep strict factual truth: never
    fabricate prior contact, never invent gender or honorifics when unclear, and
    never claim a shared inbox is exclusively private.
 2. UNNAMED PUBLIC / DEPARTMENT MAILBOXES (ONLY WHEN target_person_name IS ABSENT):
