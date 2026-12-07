@@ -19,16 +19,22 @@ def _role(contact, recipient_grade_verified=False):
     return "purchasing_contact"
 
 def brief(contact, *, recipient_grade_verified=False, allowed_products=None,
-          category_only_families=None):
+          category_only_families=None, identity_context=None):
     """Offer role-based starting points; the writer chooses the actual goal."""
+    from contact_identity_policy import person_name
     role=_role(contact or {},recipient_grade_verified)
     has_sku=bool(allowed_products)
-    if role=="referral_gateway" and contact.get("name"):
-        primary="Start a relevant commercial conversation with the named contact."
-        cta=("Invite a useful business conversation around their real products: "
-             "an additive grade, supply alternative, project requirement, or "
-             "a sensible next action. Give the named contact a reason to engage; "
-             "referral is an option if their colleague handles the topic.")
+    target_name=(
+        str((identity_context or {}).get("target_person_name") or "").strip()
+        or person_name((contact or {}).get("name"))
+    )
+    if role=="referral_gateway" and target_name:
+        primary=(f"Address {target_name} directly by name to start a relevant "
+                 "commercial conversation (even if the mailbox is a company/shared inbox; "
+                 "do not use '<Company> Team' or generic forwarding-request phrasing).")
+        cta=(f"Write directly to {target_name} around their business and relevant "
+             "additive supply options, giving them a practical reason to reply "
+             "without framing the note as a generic gatekeeper referral request.")
         subject="Use a factual product/application-linked supplier subject."
         depth="Include meaningful product or application detail where evidenced."
         role="named_business_contact"

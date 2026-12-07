@@ -244,13 +244,18 @@ def _ai_message(conn, customer, contact, categories):
     business={**business,"company":identity}
     import first_touch_catalog_supply_offers as OFFERS
     import ai_product_master_service as MASTER
-    from contact_identity_policy import recipient_context
+    from contact_identity_policy import load_customer_contacts, recipient_context
     catalogue=MASTER.load(conn)
     candidates=[]
     try:
         candidates=OFFERS.provider_options(conn,customer["id"],{p["code"]:p for p in catalogue})
     except Exception:
         pass  # Optional ranking must not restrict the genuine seller catalogue.
+    customer_contacts=load_customer_contacts(conn,customer.get("id"))
+    identity_ctx=recipient_context(
+        contact,customer_contacts=customer_contacts,company_name=customer.get("name"))
+    direct_person=bool(identity_ctx.get("direct_to_person"))
+    target_name=str(identity_ctx.get("target_person_name") or "").strip()
     context={
         "company_id":"LANJING",
         "company_identity":identity,
@@ -260,11 +265,16 @@ def _ai_message(conn, customer, contact, categories):
                     "country":customer.get("country"),
                     "domain":customer.get("domain"),
                     "company_type":customer.get("customer_type")},
-        "contact":{"name":contact.get("name"),
+        "contact":{"name":contact.get("name"),"role":contact.get("role"),
                    "role_class":contact.get("role_class"),"email":contact.get("email"),
-                   "identity_and_greeting":recipient_context(contact)},
-        "strategy":{"channel":"email","gateway_mode":True,
-                    "objective":"Make a relevant supplier introduction worth forwarding to purchasing; choose an easy next step."},
+                   "identity_and_greeting":identity_ctx},
+        "strategy":{"channel":"email","gateway_mode":not direct_person,
+                    "objective":(
+                        f"Address {target_name} directly by name to make a relevant "
+                        "supplier introduction (do not use '<Company> Team' or generic "
+                        "forwarding-request wording); choose an easy next step."
+                        if direct_person else
+                        "Make a relevant supplier introduction worth forwarding to purchasing; choose an easy next step.")},
         "seller_catalogue":catalogue,"allowed_products":catalogue,
         "seller_offer_candidates":candidates,"product_matches":[],
         "evidence":[{"type":"human_approved_official_business_category",

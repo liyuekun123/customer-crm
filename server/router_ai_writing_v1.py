@@ -171,7 +171,9 @@ def _authorized_first_touch_provider(c):
             "prospect":{"company_name":c.company.get("name"),
                         "country":c.company.get("country"),
                         "domain":c.company.get("domain")},
-            "strategy":{"gateway_mode":not bool(c.recipient.get("name")),
+            "strategy":{"gateway_mode":not bool(
+                            (c.recipient.get("identity_and_greeting") or {}).get("direct_to_person")
+                            or c.recipient.get("name")),
                         "first_contact_mode":"fresh_supplier_first_touch"},
             "company_id":"LANJING"}
         full=MODEL_INPUT.merge_legacy(request_body,legacy,lane="first_touch")

@@ -188,6 +188,21 @@ def build_context(
     rank={x["code"]:i for i,x in enumerate(decision["ranking"])}
     allowed_products=sorted(decision["sellable_catalogue"],key=lambda x:rank[x["code"]])
     contact_ctx = _prospect_contact_context(conn, candidate_id, contact)
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    crm_contacts = load_customer_contacts(conn, customer.get("id"))
+    identity_ctx = recipient_context(
+        {
+            **contact_ctx,
+            "id": contact.get("id"),
+            "role": contact.get("role") or contact_ctx.get("title"),
+            "role_class": contact.get("role_class"),
+        },
+        customer_contacts=crm_contacts,
+        company_name=p.get("company_name") or customer.get("name"),
+    )
+    contact_ctx["identity_and_greeting"] = identity_ctx
+    effective_gateway = bool(gateway_mode) and not bool(identity_ctx.get("direct_to_person"))
+    target_name = str(identity_ctx.get("target_person_name") or "").strip()
     company_name = LBC.COMPANY["short_name"]
     legacy_knowledge = None
     if LBC.PUBLIC_BRAND == "lanjing":
@@ -230,11 +245,16 @@ def build_context(
         "strategy": {
             "authority": "advisory; choose the objective from verified context and research",
             "channel": channel,
-            "gateway_mode": bool(gateway_mode),
+            "gateway_mode": effective_gateway,
             "objective": (
                 "Ask this official gateway to connect Alex with purchasing/sourcing/technical evaluation."
-                if gateway_mode
-                else "Start a relevant B2B sourcing conversation with the verified target contact."
+                if effective_gateway
+                else (
+                    f"Address {target_name} directly by name to start a relevant B2B sourcing conversation "
+                    "(do not use '<Company> Team' or generic forwarding-request phrasing)."
+                    if target_name
+                    else "Start a relevant B2B sourcing conversation with the verified target contact."
+                )
             ),
         },
         "product_matches": matches,
@@ -373,7 +393,8 @@ def generate(
             business["company"] = dict(identity)
             context["luoke_business_context"] = business
             strategy = dict(context.get("strategy") or {})
-            if strategy.get("gateway_mode"):
+            identity_in_ctx = (context.get("contact") or {}).get("identity_and_greeting") or {}
+            if strategy.get("gateway_mode") and not identity_in_ctx.get("direct_to_person"):
                 strategy["objective"] = (
                     "Ask the official gateway to connect the sender with "
                     "the purchasing or technical evaluation team.")

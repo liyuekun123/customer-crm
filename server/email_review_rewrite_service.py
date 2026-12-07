@@ -294,6 +294,20 @@ def _context(conn, mail, actor, guidance, request_id):
     parent=_thread_parent(conn,mail)
     threaded=bool(parent or (task and str(task.get("task_type") or "") in (
         "email_followup","lanjing_development_followup","reply_ai_clarification")))
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    rewrite_customer_contacts=load_customer_contacts(conn,customer.get("id"))
+    rewrite_identity=recipient_context(
+        {
+            "id":(contact or {}).get("id"),
+            "name":(contact or {}).get("name"),
+            "role":(contact or {}).get("role"),
+            "role_class":(contact or {}).get("role_class"),
+            "email":mail.get("to_addr") or (contact or {}).get("email"),
+        },
+        customer_contacts=rewrite_customer_contacts,
+        company_name=customer.get("name"),
+    )
+    rewrite_direct_person=bool(rewrite_identity.get("direct_to_person"))
     context={
         "company_id":"LANJING",
         "company_identity":{**LBC.COMPANY,
@@ -308,7 +322,8 @@ def _context(conn, mail, actor, guidance, request_id):
             "domain":customer.get("domain"),"company_type":customer.get("customer_type"),
         },
         "contact":{"name":(contact or {}).get("name"),"role":(contact or {}).get("role"),
-            "role_class":(contact or {}).get("role_class"),"email":mail.get("to_addr")},
+            "role_class":(contact or {}).get("role_class"),"email":mail.get("to_addr"),
+            "identity_and_greeting":rewrite_identity},
         "customer_id":customer["id"],
         "crm_customer_reference":{
             "profile_md":str(customer.get("profile_md") or "")[:22000],
@@ -357,8 +372,8 @@ def _context(conn, mail, actor, guidance, request_id):
                 "The previous unsent body may be generic/wrong; do not repeat "
                 "its default product focus. Choose the most relevant sellable "
                 "offer or family based on actual evidence and buyer situation."),
-            "gateway_mode":not bool(contact and contact.get("name")),
-            "personalized_to_named_contact":bool(contact and contact.get("name")),
+            "gateway_mode":not rewrite_direct_person,
+            "personalized_to_named_contact":rewrite_direct_person,
             "contact_sending_eligibility_not_changed":True,
             "rewrite_kind":"threaded_existing_conversation" if threaded else "new_first_touch",
         },

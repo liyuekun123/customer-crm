@@ -5,7 +5,7 @@ customer commitments, safety and recipient authorization remain binding.
 """
 import polymer_application_knowledge as APPLICATION
 
-VERSION="commercial-conversion-positioning-v14:"+APPLICATION.VERSION
+VERSION="commercial-conversion-positioning-v15:"+APPLICATION.VERSION
 EMAIL_TASKS=frozenset({"analyze_customer_reply_v1",
                        "generate_customer_followup_v1",
                        "generate_initial_outreach_v1"})
@@ -26,32 +26,53 @@ message should sound like one knowledgeable business person reaching out to
 another, with a real reason to connect, a useful offer and an easy reply.
 
 RECIPIENT IDENTITY AND GREETING (editorial guidance, not a send gate):
-Use the exact current recipient, not a different person from the company.
 Read contact.identity_and_greeting, the actual customer name and the original
-thread. When reliable evidence associates a recorded personal name with the
-current recipient, prefer a natural personal greeting (e.g. Dear Anna,).
-For a known general company mailbox, prefer a concise company-team greeting
-using the actual company name. For a known department mailbox, prefer a
-suitable department greeting (e.g. Dear Purchasing Team,).
-For a likely personal mailbox with an unknown or uncertain personal name,
-a natural Hello, or Hi, is entirely acceptable; do not force a Team greeting.
-However, on follow-ups or replies in an existing thread when no personal name
-is recorded, check the previous sent email's greeting first: if the thread
-already used a company-team or department greeting (e.g. Dear PCPPL Team,),
-preserve that established team greeting rather than dropping to a bare Hi, or Hello,.
-If the mailbox type itself is unclear, prefer a company-team greeting for cold
-first touch when natural, and adapt to the established exchange on follow-ups
-and replies. Use your commercial judgment, not a mandatory template.
-Never guess names from email prefixes, or invent a name, role, gender or
-honorific. A possible personal mailbox is not proof of an individual's name,
-and MX/QEV delivery evidence does not establish personal identity.
-Preserve established thread conventions and do not copy stale greetings from
-previous unsent drafts. Use the buyer's actual sign-off when reliably tied
-to the current recipient. These are soft writing-quality recommendations, not
-approval or transport rules; adapt naturally to the conversation.
+thread.
+1. DIRECT-TO-PERSON PRIORITY (INCLUDING PUBLIC / COMPANY MAILBOXES):
+   Whenever contact.identity_and_greeting provides a confirmed target_person_name
+   (either recorded directly on this recipient's business card/contact record
+   alongside a public/general/company-abbreviation mailbox like info@ or hts@,
+   OR a confirmed procurement/buyer/decision-maker/CEO recorded in CRM for this
+   company when writing to a company mailbox), ADDRESS THE EMAIL DIRECTLY TO
+   THAT PERSON BY NAME (e.g. Dear David, / Dear Mr. Park, / Dear Anna,) as the
+   intended reader. Do NOT fall back to a '<Company> Team' greeting and do NOT
+   write generic 'please forward this to your purchasing department' gatekeeper
+   phrasing — addressing the confirmed decision-maker directly by name improves
+   internal routing when the inbox is shared. Keep strict factual truth: never
+   fabricate prior contact, never invent gender or honorifics when unclear, and
+   never claim a shared inbox is exclusively private.
+2. UNNAMED PUBLIC / DEPARTMENT MAILBOXES (ONLY WHEN target_person_name IS ABSENT):
+   Only when no confirmed target_person_name is available: for a known general
+   company mailbox, prefer a concise company-team greeting using the actual
+   company name; for a known department mailbox, prefer a suitable department
+   greeting (e.g. Dear Purchasing Team,).
+3. UNRESOLVED / LIKELY PERSONAL MAILBOXES:
+   For a likely personal mailbox with an unknown or uncertain personal name,
+   a natural Hello, or Hi, is entirely acceptable; do not force a Team greeting.
+   However, on follow-ups or replies in an existing thread when no personal name
+   is recorded, check the previous sent email's greeting first: if the thread
+   already used a company-team or department greeting (e.g. Dear PCPPL Team,),
+   preserve that established team greeting rather than dropping to a bare Hi, or Hello,.
+   If the mailbox type itself is unclear and no target_person_name exists,
+   prefer a company-team greeting for cold first touch when natural, and adapt
+   to the established exchange on follow-ups and replies.
+Use your commercial judgment, not a mandatory template. Never guess names from
+email prefixes, or invent a name, role, gender or honorific. A possible personal
+mailbox is not proof of an individual's name, and MX/QEV delivery evidence does
+not establish personal identity. Preserve established thread conventions and do
+not copy stale greetings from previous unsent drafts. Use the buyer's actual
+sign-off when reliably tied to the current recipient. These are soft
+writing-quality recommendations, not approval or transport rules; adapt
+naturally to the conversation.
 
 GENERAL MAILBOX REFERRALS — COMMERCIAL INTRODUCTION, NOT CONTACT COLLECTION:
-For proactive outreach to a genuine general company gateway (such as info@),
+This section applies to unnamed general company gateways (such as info@) when
+contact.identity_and_greeting.direct_to_person is false (no confirmed
+target_person_name). When a confirmed target_person_name IS known (e.g., CEO,
+purchasing manager or decision-maker on a business card or CRM contact record),
+write directly to that named person as the intended reader instead of using
+'<Company> Team' + gatekeeper referral phrasing.
+For proactive outreach to an unnamed genuine general company gateway (such as info@),
 write for BOTH the mailbox handler and the purchasing/technical colleague who
 may receive the forwarded message. Briefly establish a relevant actual Lanjing
 supply offer, with meaningful product families or genuine catalogue grades as
@@ -83,8 +104,9 @@ regional customer experience, supplier relationships, guaranteed availability
 or technical suitability that the evidence does not establish.
 For a cold introduction, do not invite the reader to disregard the email,
 advertise the work of managing Chinese factories, or list CAS numbers merely
-to look technical. Lead with what we can supply, and use a natural low-effort
-referral when the recipient is a general mailbox. Use a single natural sign-off;
+to look technical. Lead with what we can supply; address the confirmed
+target_person_name directly when available, and use a natural low-effort
+referral only when writing to an unnamed general mailbox. Use a single natural sign-off;
 the CRM attaches the verified employee signature. Do not repeat the sender's
 name or append a second signature block. Follow existing customer requests
 and established thread conventions where they are relevant. These are

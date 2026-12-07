@@ -385,6 +385,27 @@ def merge_legacy(model_payload,legacy,*,lane):
         if essentials:out["stage_constraints"]=essentials
     out["luoke_business_context"]=_business_policy(legacy)
     out.update(model_payload)
+    # Preserve richer direct-to-person identity_and_greeting resolved with full
+    # customer_contacts context (e.g., confirmed CEO/buyer on a company mailbox)
+    # when targeting the exact same recipient address.
+    legacy_contact=legacy.get("contact")
+    out_contact=out.get("contact")
+    if isinstance(legacy_contact,dict) and isinstance(out_contact,dict):
+        legacy_ig=legacy_contact.get("identity_and_greeting")
+        out_ig=out_contact.get("identity_and_greeting")
+        l_email=str(legacy_contact.get("email") or "").strip().lower()
+        o_email=str(out_contact.get("email") or "").strip().lower()
+        if (
+            isinstance(legacy_ig,dict)
+            and legacy_ig.get("direct_to_person")
+            and (not isinstance(out_ig,dict) or not out_ig.get("direct_to_person"))
+            and l_email
+            and o_email
+            and l_email == o_email
+        ):
+            out["contact"]={**out_contact,"identity_and_greeting":dict(legacy_ig)}
+            if isinstance(out.get("strategy"),dict):
+                out["strategy"]={**out["strategy"],"gateway_mode":False}
     # Source-bound business operations are distinct from purchase facts and
     # official-site verification. Preserve the already validated compact
     # research context without upgrading imported hints or unknown publishers.

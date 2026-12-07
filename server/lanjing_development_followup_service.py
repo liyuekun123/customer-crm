@@ -729,6 +729,11 @@ def _generate_ai_followup(conn, customer, contact, previous, task, history, *, r
             sender_tel="",sender_whatsapp="")
         business_context={**business_context,"company":{
             **(business_context.get("company") or {}),**company_identity}}
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    followup_customer_contacts=load_customer_contacts(conn,customer.get("id"))
+    followup_identity=recipient_context(
+        contact,customer_contacts=followup_customer_contacts,
+        company_name=customer.get("name"))
     context={
         "company_id":"LANJING","company_identity":company_identity,
         "luoke_business_context":business_context,
@@ -743,7 +748,8 @@ def _generate_ai_followup(conn, customer, contact, previous, task, history, *, r
                     "country":customer.get("country"),
                     "customer_type":customer.get("customer_type")},
         "contact":{"name":contact.get("name"),"role_class":contact.get("role_class"),
-                   "role":contact.get("role")},
+                   "role":contact.get("role"),"email":contact.get("email"),
+                   "identity_and_greeting":followup_identity},
         "task":{"id":task["id"],"task_type":TYPE,"action":task.get("action"),
                 "note":task.get("note"),"due_date":task.get("due_date")},
         "latest_outbound":{"subject":previous.get("subject"),

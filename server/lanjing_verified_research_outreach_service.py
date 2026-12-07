@@ -609,10 +609,11 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
     # An identifiable director, owner or business contact can answer about
     # the category or redirect voluntarily. Generic switchboard mailboxes
     # alone should receive referral-led copy.
-    from contact_identity_policy import recipient_context
-    identity_context=recipient_context(contact)
-    gateway=(identity_context["mailbox_kind"]=="general"
-             or not bool(str(contact.get("name") or "").strip()))
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    customer_contacts=load_customer_contacts(conn,customer.get("id"),repository=repository)
+    identity_context=recipient_context(
+        contact,customer_contacts=customer_contacts,company_name=customer.get("name"))
+    gateway=not bool(identity_context.get("direct_to_person"))
     company_policy=LBC.provider_context(conn,technical=False,**({"repository":repository} if repository is not None else {}))
     # A product visible in the seller's catalog plus a documented website
     # application match is a permitted *offer*, NOT evidence of buyer demand.
@@ -729,7 +730,8 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
     commercial_brief=COMMERCIAL.brief(
         contact,recipient_grade_verified=recipient_grade_verified,
         allowed_products=offerable_products,
-        category_only_families=category_only_families)
+        category_only_families=category_only_families,
+        identity_context=identity_context)
     # A newly verified PERSON at a previously contacted company has not
     # personally received the old generic email. Give the model the actual
     # prior Lanjing outbound routing facts, not the old unsent generic draft
@@ -788,12 +790,21 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
                 "contact while explicitly introducing independent Lanjing. "
                 "Ground any commercial follow-up in documented history only."
                 if warm_context.get("personal_continuity") else
-                "Introduce Qingdao Lanjing as a supplier. Prefer a concrete "
-                "product/application connection and ask this named recipient "
-                "whether relevant preselected seller grades could be useful; "
-                "their presence in intake notes is NOT proof of buyer usage "
-                "or current demand. Request internal referral only if useful."
-                if preselected_offers and contact.get("name") else
+                "Introduce Qingdao Lanjing as a supplier. Address "
+                + (str(identity_context.get("target_person_name") or "").strip() or "this named recipient")
+                + " directly by name (do not use '<Company> Team' or generic "
+                "forwarding-request wording). Prefer a concrete product/application "
+                "connection and ask whether relevant preselected seller grades "
+                "could be useful; their presence in intake notes is NOT proof "
+                "of buyer usage or current demand."
+                if preselected_offers and identity_context.get("direct_to_person") else
+                "Introduce independent Qingdao Lanjing Chemical as a "
+                "China-based additive sourcing supplier. Address "
+                + str(identity_context.get("target_person_name") or "").strip()
+                + " directly by name without '<Company> Team' or generic "
+                "gatekeeper referral phrasing. Choose a grounded commercial "
+                "benefit and an appropriate simple next step."
+                if identity_context.get("direct_to_person") else
                 "Introduce independent Qingdao Lanjing Chemical as a "
                 "China-based additive sourcing supplier. Choose a grounded "
                 "commercial benefit and an appropriate simple next step."),
@@ -809,6 +820,7 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
         "commercial_writing_brief":commercial_brief,
         "recipient_grade_role_verified":recipient_grade_verified,
         "recipient_route":("direct_buyer_or_technical" if recipient_grade_verified
+                           else "direct_named_contact" if identity_context.get("direct_to_person")
                            else "procurement_referral_gateway"),
         "official_application_terms":warm_context.get("official_application_terms") or [],
         "research_evidence_quality":warm_context.get("official_evidence_quality") or "unclassified",
@@ -932,13 +944,21 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
                 "first_contact_mode":"company_card_notes_official_mailbox",
                 "card_business_hints":_exhibition_card_business_hints(
                     conn,customer,**({"repository":repository} if repository is not None else {})),
-                "objective":"Write a concise genuine supplier introduction "
+                "objective":(
+                    f"Write a concise genuine supplier introduction addressed directly "
+                    f"to {identity_context['target_person_name']} by name (even if the "
+                    f"published inbox is a company/shared mailbox; do not use '<Company> Team' "
+                    f"or generic forwarding-request phrasing). Choose suitable ADDITIVE SUPPLY "
+                    f"examples from Lanjing's active catalogue informed by the owner's "
+                    f"company/product notes. Do not claim any current order, use or purchase."
+                    if identity_context.get("direct_to_person") else
+                    "Write a concise genuine supplier introduction "
                     "to the company's published email address. Choose "
                     "suitable ADDITIVE SUPPLY examples from Lanjing's active "
                     "catalogue informed by the owner's company/product "
                     "notes. Do not claim any current order, use or purchase. "
                     "Offer a low-friction conversation or appropriate "
-                    "purchasing-team referral.",
+                    "purchasing-team referral."),
             })
             context["constraints"].append(
                 "The user supplied historic card/company annotations as "
@@ -961,8 +981,12 @@ def prepare_copy_context(conn,customer,contact,*,historical,warm_context,paralle
                 "copy_strategy_revision":"business_card_owner_notes_v4_tentative_supply",
                 "first_contact_mode":"named_card_first_without_verified_website",
                 "objective":(
-                    "Write a natural short first supplier introduction. Use "
-                    "owner-supplied card business/product hints to CHOOSE a "
+                    (f"Write a natural short first supplier introduction addressed directly to "
+                     f"{identity_context['target_person_name']} by name (do not use '<Company> Team' "
+                     f"or generic 'please forward to purchasing' gatekeeper phrasing). "
+                     if identity_context.get("direct_to_person") else
+                     "Write a natural short first supplier introduction. ") +
+                    "Use owner-supplied card business/product hints to CHOOSE a "
                     "relevant seller offer from Lanjing's active catalogue; "
                     "they are NOT proven current purchases, formulations or "
                     "prior enquiries. If a lightweight official company "

@@ -320,31 +320,46 @@ def _context(conn, customer_id, contact_id):
         errors.append("缺少与澜晶目录一致的历史产品证据")
     if errors:
         raise WorkspaceError("；".join(errors))
+    from contact_identity_policy import load_customer_contacts, recipient_context
+    customer_contacts = load_customer_contacts(conn, customer_id)
+    identity_ctx = recipient_context(
+        contact, customer_contacts=customer_contacts, company_name=customer.get("name")
+    )
+    direct_person = bool(identity_ctx.get("direct_to_person"))
+    target_name = str(identity_ctx.get("target_person_name") or "").strip()
     # Historical roles never establish a current buying role. Use referral mode
-    # unless a current buyer role has been explicitly recorded in Lanjing.
-    gateway = contact.get("role_class") not in {"procurement", "purchasing", "sourcing", "technical", "研发", "采购"}
+    # unless a current buyer role or confirmed target person is known.
+    gateway = (
+        not direct_person
+        and contact.get("role_class") not in {"procurement", "purchasing", "sourcing", "technical", "研发", "采购"}
+    )
     import lanjing_personal_continuity as CONTINUITY
     continuity = CONTINUITY.classify(history,recipient_email=contact.get("email") or "")
     warm = bool(continuity["has_personal_relationship"])
     historical_pack=RELATION.provider_history_pack(
         history,company_domain=customer.get("domain") or "")
     route=RELATION.relationship_routes(conn,customer,history)
+    contact_payload = {key: contact.get(key) for key in ("id", "name", "role", "role_class", "email", "source", "verified_at")}
+    contact_payload["identity_and_greeting"] = identity_ctx
     context = {
         "company_id": "LANJING", "company_identity": dict(LBC.COMPANY),
         "business_relation_state": "not_contacted",
         "prospect": {"company_name": customer["name"], "country": customer.get("country"),
                      "domain": customer.get("domain"), "company_type": customer.get("customer_type")},
-        "contact": {key: contact.get(key) for key in ("id", "name", "role", "role_class", "email", "source", "verified_at")},
+        "contact": contact_payload,
         "strategy": {"channel": "email", "gateway_mode": gateway,
                      "objective": (
                          "Transparently identify Alex Li as the previous Luoke contact, now working at independent Lanjing. "
                          "Offer updated price or continued technical/sample discussion appropriate to verified evidence."
                          if warm else
-                         ("Introduce Lanjing independently and address the existing buyer "
-                          "route; do not ask for another referral already documented."
-                          if route["has_buyer_path"] else
-                          "Introduce Lanjing as a new supplier, and if only a "
-                          "company gateway exists ask for an appropriate referral.")
+                         (f"Introduce Lanjing independently and address {target_name} directly by name "
+                          "(do not use '<Company> Team' or generic forwarding-request phrasing)."
+                          if direct_person else
+                          ("Introduce Lanjing independently and address the existing buyer "
+                           "route; do not ask for another referral already documented."
+                           if route["has_buyer_path"] else
+                           "Introduce Lanjing as a new supplier, and if only a "
+                           "company gateway exists ask for an appropriate referral."))
                      )},
         "personal_continuity":continuity,
         "full_historical_relationship":historical_pack,

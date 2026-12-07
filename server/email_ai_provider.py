@@ -2927,8 +2927,11 @@ def generate_initial_outreach(context: dict[str, Any]) -> dict[str, Any]:
         raise EmailAIError("AI provider is disabled; configure EMAIL_AI_MODE=codex or http")
     if MODE == "fake":
         company = str((context.get("prospect") or {}).get("company_name") or "your company")
-        contact = str((context.get("contact") or {}).get("name") or "").strip()
-        gateway = bool((context.get("strategy") or {}).get("gateway_mode"))
+        contact_obj = context.get("contact") or {}
+        ig = contact_obj.get("identity_and_greeting") if isinstance(contact_obj, dict) else None
+        target_person = str((ig or {}).get("target_person_name") or "").strip() if isinstance(ig, dict) else ""
+        contact = target_person or str(contact_obj.get("name") or "").strip()
+        gateway = bool((context.get("strategy") or {}).get("gateway_mode")) and not bool(target_person)
         products = [str(x.get("code") or "") for x in context.get("allowed_products") or [] if str(x.get("code") or "")]
         focus = products[:2]
         greeting = f"Dear {contact}," if contact else f"Dear {company} Team,"

@@ -116,3 +116,171 @@ class RoleOrderTests(unittest.TestCase):
         self.assertEqual(I.literal_identity("elena.rossi@example.invalid","Elena Rossi - Procurement - elena.rossi@example.invalid"),{"name":"Elena Rossi","job_title":"Procurement"})
     def test_different_person_role_not_transferred(self):
         self.assertEqual(I.literal_identity("elena.rossi@example.invalid","Procurement Bob Smith bob.smith@example.invalid Elena Rossi elena.rossi@example.invalid"),{"name":"Elena Rossi","job_title":None})
+
+
+class BilingualAndPublicMailboxDirectPersonTests(unittest.TestCase):
+    def test_bilingual_business_card_person_name_extraction(self):
+        self.assertEqual(I.person_name("David Park / 박 금 조"), "David Park")
+        self.assertEqual(I.person_name("박 금 조 / David Park"), "David Park")
+        self.assertEqual(I.person_name("David Park (박금조)"), "David Park")
+        self.assertEqual(I.person_name("张伟 / Wei Zhang"), "Wei Zhang")
+        self.assertEqual(I.person_name("David Park / CEO"), "David Park")
+        self.assertEqual(I.person_name("박금조"), "박금조")
+        # Role / department strings and multi-person strings remain rejected
+        self.assertIsNone(I.person_name("Sales / Logistics"))
+        self.assertIsNone(I.person_name("Customs / Logistics"))
+        self.assertIsNone(I.person_name("Alice Rossi / Bob Smith"))
+        self.assertIsNone(I.person_name("val@example.invalid"))
+
+    def test_case_2a_bilingual_card_on_company_mailbox(self):
+        contact = {
+            "id": "CON-HTS",
+            "name": "David Park / 박 금 조",
+            "role": "CEO / 대표이사",
+            "email": "hts@htsolution.co.kr",
+        }
+        ctx = I.recipient_context(contact, company_name="HTS / Hightech Solution / 주식회사 하이텍솔루션")
+        self.assertEqual(ctx["mailbox_kind"], "named")
+        self.assertEqual(ctx["recorded_person_name"], "David Park")
+        self.assertEqual(ctx["target_person_name"], "David Park")
+        self.assertEqual(ctx["target_person_role"], "CEO / 대표이사")
+        self.assertEqual(ctx["addressed_person_source"], "contact_record")
+        self.assertTrue(ctx["direct_to_person"])
+        self.assertIn("David Park", ctx["greeting_advice"])
+        self.assertEqual(
+            I.review_greeting(contact, "Dear Hightech Solution Team,\n\nWe supply polymer additives."),
+            "named_recipient_team_greeting",
+        )
+        self.assertIsNone(
+            I.review_greeting(contact, "Dear David,\n\nWe supply polymer additives.")
+        )
+
+    def test_case_2a_named_ceo_on_general_info_mailbox(self):
+        contact = {
+            "id": "CON-INFO-CEO",
+            "name": "Hans Mueller",
+            "role": "CEO",
+            "email": "info@acme-poly.de",
+        }
+        ctx = I.recipient_context(contact, company_name="Acme Polymer GmbH")
+        # Truthful mailbox classification stays general, while addressing is direct-to-person
+        self.assertEqual(ctx["mailbox_kind"], "general")
+        self.assertEqual(ctx["recorded_person_name"], "Hans Mueller")
+        self.assertEqual(ctx["target_person_name"], "Hans Mueller")
+        self.assertEqual(ctx["addressed_person_source"], "contact_record")
+        self.assertTrue(ctx["direct_to_person"])
+        self.assertIn("Hans Mueller", ctx["greeting_advice"])
+        self.assertIn("Do NOT use a '<Company> Team'", ctx["greeting_advice"])
+        self.assertEqual(
+            I.review_greeting(contact, "Dear Acme Polymer Team,\n\nWe supply additives."),
+            "named_recipient_team_greeting",
+        )
+        self.assertIsNone(
+            I.review_greeting(contact, "Dear Mr. Mueller,\n\nWe supply additives.")
+        )
+
+    def test_case_2b_unnamed_general_mailbox_uses_confirmed_customer_decision_maker(self):
+        public_contact = {"id": "CON-1", "name": "", "email": "info@polymers.pl"}
+        contacts = [
+            public_contact,
+            {"id": "CON-2", "name": "Marek Nowak", "role": "CEO", "email": ""},
+            {"id": "CON-3", "name": "Anna Kowalska", "role": "Purchasing Manager", "role_class": "procurement", "email": ""},
+            {"id": "CON-4", "name": "Jan Kowalski", "role": "", "email": "jan@polymers.pl"},
+        ]
+        ctx = I.recipient_context(public_contact, customer_contacts=contacts, company_name="Polymers Sp. z o.o.")
+        self.assertEqual(ctx["mailbox_kind"], "general")
+        self.assertIsNone(ctx["recorded_person_name"])
+        # Procurement outranks CEO
+        self.assertEqual(ctx["target_person_name"], "Anna Kowalska")
+        self.assertEqual(ctx["target_person_role"], "Purchasing Manager")
+        self.assertEqual(ctx["addressed_person_source"], "customer_decision_maker")
+        self.assertTrue(ctx["direct_to_person"])
+        self.assertIn("Anna Kowalska", ctx["greeting_advice"])
+        self.assertEqual(
+            I.review_greeting(
+                public_contact,
+                "Dear Polymers Team,\n\nPlease forward to purchasing.",
+                customer_contacts=contacts,
+                company_name="Polymers Sp. z o.o.",
+            ),
+            "named_recipient_team_greeting",
+        )
+
+    def test_case_2b_bounced_buyer_allowed_but_opted_out_or_left_company_excluded(self):
+        public_contact = {"id": "CON-1", "name": None, "email": "info@alpha.de"}
+        contacts = [
+            public_contact,
+            {"id": "CON-2", "name": "Opt Out Buyer", "role": "Purchasing Manager", "is_do_not_send": 1, "notes": "明确拒绝 / opt-out"},
+            {"id": "CON-3", "name": "Former Buyer", "role": "Procurement Director", "notes": "已离职 left company"},
+            {"id": "CON-4", "name": "Klaus Weber", "role": "Managing Director", "email": "k.weber@alpha.de", "is_do_not_send": 1, "verify_result": "退信"},
+        ]
+        ctx = I.recipient_context(public_contact, customer_contacts=contacts, company_name="Alpha GmbH")
+        self.assertEqual(ctx["target_person_name"], "Klaus Weber")
+        self.assertTrue(ctx["direct_to_person"])
+
+    def test_case_2b_does_not_apply_to_non_decision_maker_or_personal_unknown_email(self):
+        # Non-decision-maker with no role is NOT promoted
+        public_contact = {"id": "CON-1", "name": None, "email": "info@beta.de"}
+        contacts = [
+            public_contact,
+            {"id": "CON-2", "name": "Regular Staff", "role": "Receptionist", "email": ""},
+        ]
+        ctx = I.recipient_context(public_contact, customer_contacts=contacts, company_name="Beta GmbH")
+        self.assertIsNone(ctx["target_person_name"])
+        self.assertFalse(ctx["direct_to_person"])
+        self.assertIn("company-team greeting", ctx["greeting_advice"])
+
+        # Personal-looking unknown email must NEVER borrow a different person's name
+        unknown_personal = {"id": "CON-1", "name": None, "email": "john.smith@beta.de"}
+        ceo_contacts = [
+            unknown_personal,
+            {"id": "CON-2", "name": "Anna Kowalska", "role": "Purchasing Manager", "email": ""},
+        ]
+        ctx_personal = I.recipient_context(unknown_personal, customer_contacts=ceo_contacts, company_name="Beta GmbH")
+        self.assertIsNone(ctx_personal["target_person_name"])
+        self.assertFalse(ctx_personal["direct_to_person"])
+
+    def test_merge_legacy_preserves_case_2b_direct_to_person_and_clears_gateway_mode(self):
+        import ai_writing_input_projection as PROJ
+        legacy_ig = I.recipient_context(
+            {"id": "CON-1", "name": "", "email": "info@polymers.pl"},
+            customer_contacts=[
+                {"id": "CON-2", "name": "Anna Kowalska", "role": "Purchasing Manager", "email": ""}
+            ],
+            company_name="Polymers",
+        )
+        model_payload = {
+            "commercial_context_hash": "hash-1",
+            "customer": {"name": "Polymers"},
+            "contact": {
+                "email": "info@polymers.pl",
+                "identity_and_greeting": I.recipient_context({"email": "info@polymers.pl"}),
+            },
+            "seller_catalogue": [],
+        }
+        legacy = {
+            "contact": {"email": "info@polymers.pl", "identity_and_greeting": legacy_ig},
+            "strategy": {"channel": "email", "gateway_mode": True},
+        }
+        merged = PROJ.merge_legacy(model_payload, legacy, lane="first_touch")
+        self.assertEqual(merged["contact"]["identity_and_greeting"]["target_person_name"], "Anna Kowalska")
+        self.assertTrue(merged["contact"]["identity_and_greeting"]["direct_to_person"])
+        self.assertFalse(merged["strategy"]["gateway_mode"])
+
+    def test_provider_writing_policy_and_quality_gate_direct_to_person(self):
+        import provider_writing_policy as POL
+        import communication_quality_gate as GATE
+        text = POL.instructions("generate_initial_outreach_v1")
+        self.assertIn("DIRECT-TO-PERSON PRIORITY", text)
+        self.assertIn("target_person_name", text)
+        snapshot = {"customer": {"name": "HTS"}, "applications": [{"term": "polymer", "source_ref_id": "e1"}], "products": [], "history": {}}
+        decision = {"stage": "FIRST_TOUCH", "recipient_role": "sales_gateway", "direct_to_person": True}
+        q = GATE.evaluate(
+            snapshot,
+            decision,
+            {
+                "subject": "Polymer additives supply",
+                "body": "Dear David,\n\nWe supply polymer antioxidants and UV stabilizers for compounding lines in Asia and Europe. Would you be open to reviewing our specification sheet and price indication for your current grades?",
+            },
+        )
+        self.assertNotIn("gateway_missing_procurement_referral", q["reasons"])

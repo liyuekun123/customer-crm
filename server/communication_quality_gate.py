@@ -166,7 +166,13 @@ def evaluate(snapshot:dict,decision:dict,draft:dict) -> dict:
     if len(codes)>5:
         reasons.append("wide_portfolio_check_relevance")
     role=decision.get("recipient_role")
-    if role=="sales_gateway" and stage in (
+    direct_to_person=bool(
+        decision.get("direct_to_person")
+        or decision.get("target_person_name")
+        or ((decision.get("identity_and_greeting") or {}).get("direct_to_person")
+            if isinstance(decision.get("identity_and_greeting"), dict) else False)
+    )
+    if role=="sales_gateway" and not direct_to_person and stage in (
         "FIRST_TOUCH","NO_REPLY_D7","REFERRAL_ROTATION"):
         has_referral=bool(re.search(
             r"\b(?:forward|connect|refer|introduce|direct|purchasing|procurement)\b",body,re.I))
