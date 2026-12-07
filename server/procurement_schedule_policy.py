@@ -131,13 +131,22 @@ def _persist_interrupted(conn,r,decision,now,*,repository):
                      actor="procurement_scheduler",reason=reason+"; next_due_at="+due+"; existing provider audits retained",write_row=repository.audit_row)
     return {"customer_id":r["customer_id"],"reason":reason,"next_due_at":due}
 
-def worker_snapshot(conn,customer_id,worker,now=None):
+def worker_snapshot(conn,customer_id,worker,now=None,*,owner_user_id=None,budget_cache=None):
     """Read-only presentation: next eligibility, not a guaranteed start time."""
     from lanjing_procurement_contact_research_service import _provider_research_budget
     now=now or now_str();w=dict(worker or {})
-    c=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
-    if not c:return w
-    b=_provider_research_budget(conn,now,owner_user_id=c[0])
+    owner=owner_user_id
+    if not owner:
+        c=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",(customer_id,)).fetchone()
+        if not c:return w
+        owner=c[0]
+    cache_key=(str(owner),str(now)[:10])
+    if isinstance(budget_cache,dict) and cache_key in budget_cache:
+        b=budget_cache[cache_key]
+    else:
+        b=_provider_research_budget(conn,now,owner_user_id=owner)
+        if isinstance(budget_cache,dict):
+            budget_cache[cache_key]=b
     w["budget_used"]=b["new_or_uncertain_calls"];w["budget_limit"]=b["max_new_provider_calls"]
     if w.get("status")=="running":
         w["display_status"]="running"

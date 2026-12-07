@@ -68,11 +68,47 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
     has_handoffs=bool(DB_ACCESS.table_exists(conn,"personal_email_handoff_intents"))
     has_immediates=bool(DB_ACCESS.table_exists(conn,"personal_email_immediate_intents"))
     import lanjing_web_form_reply_evidence as WEB_FORM_REPLY
+    from approval_evidence_repository import EvidenceRepository
+    evidence_repo=EvidenceRepository(conn)
+    personal_ids=[r["id"] for r in rows if r["mailbox_account_id"]]
+    handoff_by_email={}
+    if personal_ids and has_handoffs:
+        for offset in range(0,len(personal_ids),150):
+            chunk=personal_ids[offset:offset+150]
+            ph=",".join("?" for _ in chunk)
+            for hr in conn.execute(
+                """SELECT email_id,state,remote_msgid,approved_content_hash,
+                          send_at_beijing,mailbox_account_id
+                   FROM personal_email_handoff_intents
+                   WHERE sales_owner_user_id=? AND email_id IN ("""+ph+")",
+                (uid,*chunk),
+            ):
+                handoff_by_email[hr["email_id"]]=hr
+    immediate_by_email={}
+    if personal_ids and has_immediates:
+        for offset in range(0,len(personal_ids),150):
+            chunk=personal_ids[offset:offset+150]
+            ph=",".join("?" for _ in chunk)
+            for ir in conn.execute(
+                """SELECT email_id,state FROM personal_email_immediate_intents
+                   WHERE sales_owner_user_id=? AND email_id IN ("""+ph+")",
+                (uid,*chunk),
+            ):
+                immediate_by_email[ir["email_id"]]=ir
+    budget_cache={}
     for row in rows:
+        raw_row=dict(row)
         # Preserve original immutable metadata before converting fields to
         # JSON presentation objects: the origin proof reads server audit.
-        form_reply=WEB_FORM_REPLY.verified_manual_form_response(conn,dict(row))
-        d=dict(row)
+        # Fast-skip rows that cannot be manual web-form replies (same predicates
+        # checked at the top of verified_manual_form_response).
+        if (raw_row.get("ai_provider") or raw_row.get("ai_prompt_version")
+                or raw_row.get("reply_to_inbound_id") or raw_row.get("in_reply_to")):
+            form_reply=False
+        else:
+            form_reply=WEB_FORM_REPLY.verified_manual_form_response(
+                conn,raw_row,repository=evidence_repo)
+        d=dict(raw_row)
         owner_manual_slot=LOCAL_HOURS.owner_manual_time(d)
         for field,target,default in (("attachments_json","attachments",[]),
                 ("recipient_results_json","recipient_results",[]),
@@ -108,19 +144,10 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                 (planned is None or planned<=datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)))
         except (ValueError,TypeError,OverflowError):
             d["planned_time_expired"]=bool(raw_time)
-        intent=None
-        if d["personal_email"] and has_handoffs:
-            intent=conn.execute("""SELECT state,remote_msgid,approved_content_hash,
-                               send_at_beijing,mailbox_account_id
-                               FROM personal_email_handoff_intents
-                               WHERE email_id=? AND sales_owner_user_id=?""",
-                                (d["id"],uid)).fetchone()
-        instant=None
-        if d["personal_email"] and has_immediates:
-            instant=conn.execute("""SELECT state FROM personal_email_immediate_intents
-                  WHERE email_id=? AND sales_owner_user_id=?""",(d["id"],uid)).fetchone()
-        d["personal_handoff_state"]=intent[0] if intent else None
-        d["personal_immediate_state"]=instant[0] if instant else None
+        intent=handoff_by_email.get(d["id"]) if d["personal_email"] else None
+        instant=immediate_by_email.get(d["id"]) if d["personal_email"] else None
+        d["personal_handoff_state"]=intent["state"] if intent else None
+        d["personal_immediate_state"]=instant["state"] if instant else None
         if d["personal_email"]:
             d['outbound_parent_verified']=bool(
                 (d.get('in_reply_to') or d.get('references_json'))
@@ -182,11 +209,11 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                 release_by_account[aid]=PERSONAL_RELEASE.inspect(conn,uid,aid)
             release=release_by_account[aid]
             no_intent=intent is None and instant is None
-            prepared_only=bool(intent and intent[0]=="prepared" and instant is None)
-            recoverable_unconfirmed=bool(intent and intent[0]=="needs_reconcile"
+            prepared_only=bool(intent and intent["state"]=="prepared" and instant is None)
+            recoverable_unconfirmed=bool(intent and intent["state"]=="needs_reconcile"
                                         and instant is None)
             legacy_recoverable=bool(no_intent and
-                LEGACY_RESTORE.eligible(conn,uid,dict(row),release=release))
+                LEGACY_RESTORE.eligible(conn,uid,raw_row,release=release))
             d['legacy_approval_restorable']=legacy_recoverable
             d["personal_release"]=release
             d["approval_available"]=bool(
@@ -198,8 +225,8 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                 and d.get("status")=="approved"
                 and d.get("approval_valid") and d.get("send_at_beijing"))
             d["cancel_available"]=bool(release["cancel_reconcile_available"]
-                and intent and intent[0]=="accepted" and d.get("status")=="scheduled")
-            d["reconcile_available"]=bool(intent and intent[0] in
+                and intent and intent["state"]=="accepted" and d.get("status")=="scheduled")
+            d["reconcile_available"]=bool(intent and intent["state"] in
                 ("prepared","in_flight","needs_reconcile","accepted",
                  "delivery_unknown","cancel_requested"))
             d["send_available"]=bool(release["immediate_send_available"]
@@ -296,24 +323,35 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                     ",".join("?" for _ in relevant)+")",
                     [item["customer_id"] for item in relevant])}
                 has_provider=bool(DB_ACCESS.table_exists(conn,"provider_call_audit"))
+                audit_by_cust={}
+                if has_provider:
+                    rel_cids=list(dict.fromkeys(item["customer_id"] for item in relevant))
+                    min_req=min(item["manual_info_handoff"]["requested_at"] for item in relevant)
+                    for ar in conn.execute(
+                        """SELECT customer_id,status,started_at
+                           FROM provider_call_audit
+                           WHERE task_name='discover_procurement_contacts_v1'
+                             AND started_at>=? AND customer_id IN ("""+
+                        ",".join("?" for _ in rel_cids)+")",
+                        (min_req,*rel_cids),
+                    ):
+                        audit_by_cust.setdefault(ar["customer_id"],[]).append(dict(ar))
+                from procurement_schedule_policy import worker_snapshot
                 for item in relevant:
                     progress=item["manual_info_handoff"]
-                    from procurement_schedule_policy import worker_snapshot
-                    progress["research_worker"]=worker_snapshot(conn,item["customer_id"],by_customer.get(item["customer_id"]))
+                    progress["research_worker"]=worker_snapshot(
+                        conn,item["customer_id"],by_customer.get(item["customer_id"]),
+                        owner_user_id=uid,budget_cache=budget_cache)
                     if has_provider:
-                        q=conn.execute(
-                            """SELECT COUNT(*) AS attempts,
-                                      SUM(CASE WHEN status='completed'
-                                               THEN 1 ELSE 0 END) AS completed,
-                                      MAX(started_at) AS last_started_at
-                               FROM provider_call_audit
-                               WHERE customer_id=? AND
-                                     task_name='discover_procurement_contacts_v1'
-                                 AND started_at>=?""",
-                            (item["customer_id"],progress["requested_at"])).fetchone()
-                        progress["request_research_calls"]=q["attempts"]
-                        progress["request_research_completed"]=q["completed"] or 0
-                        progress["last_research_call_at"]=q["last_started_at"]
+                        req_at=progress["requested_at"]
+                        matched=[x for x in audit_by_cust.get(item["customer_id"],[])
+                                 if (x.get("started_at") or "")>=req_at]
+                        progress["request_research_calls"]=len(matched)
+                        progress["request_research_completed"]=sum(
+                            1 for x in matched if x.get("status")=="completed")
+                        progress["last_research_call_at"]=max(
+                            (x.get("started_at") for x in matched if x.get("started_at")),
+                            default=None)
     count=lambda *states:sum(1 for i in items if i["status"] in states)
     today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     own_sent_sql=("SELECT count(*) FROM email_outbox e WHERE "+where+
@@ -352,49 +390,76 @@ def approvals(conn:sqlite3.Connection,uid:str,*,sent_history_limit:int=20):
                WHERE """+where+
             """ AND r.mode='parallel'
                ORDER BY r.requested_at DESC,r.email_id DESC LIMIT 50""",args).fetchall()
-        for source in source_rows:
-            record=dict(source)
-            progress={k:record[k] for k in (
-                "email_id","mode","max_contacts","state","requested_at",
-                "original_recipient","deadline_date","last_reason","updated_at")}
-            progress["targets"]=[]
+        if source_rows:
+            src_records=[dict(s) for s in source_rows]
+            src_email_ids=list(dict.fromkeys(r["email_id"] for r in src_records))
+            src_cust_ids=list(dict.fromkeys(r["customer_id"] for r in src_records))
+            targets_by_email={}
             if DB_ACCESS.table_exists(conn,"lanjing_manual_info_followup_targets"):
-                progress["targets"]=[dict(t) for t in conn.execute(
-                    """SELECT t.contact_id,t.new_email_id,t.state,t.reason,
+                ph=",".join("?" for _ in src_email_ids)
+                for t in conn.execute(
+                    """SELECT t.email_id,t.contact_id,t.new_email_id,t.state,t.reason,
                               t.attempts,c.name AS contact_name,
                               c.role AS contact_role,c.email AS contact_email
                        FROM lanjing_manual_info_followup_targets t
                        LEFT JOIN contacts c ON c.id=t.contact_id
-                       WHERE t.email_id=? ORDER BY t.updated_at,t.contact_id""",
-                    (record["email_id"],))]
-            if DB_ACCESS.table_exists(conn,"crm_procurement_research"):
-                row=conn.execute(
-                    """SELECT status,next_due_at,last_error,updated_at
-                       FROM crm_procurement_research WHERE customer_id=?""",
-                    (record["customer_id"],)).fetchone()
-                from procurement_schedule_policy import worker_snapshot
-                progress["research_worker"]=worker_snapshot(conn,record["customer_id"],row)
-            if DB_ACCESS.table_exists(conn,"provider_call_audit"):
-                audit=conn.execute(
-                    """SELECT COUNT(*) AS attempts,
-                              COALESCE(SUM(CASE WHEN status='completed'
-                                   THEN 1 ELSE 0 END),0) AS completed,
-                              MAX(started_at) AS last_started_at
+                       WHERE t.email_id IN ("""+ph+""")
+                       ORDER BY t.updated_at,t.contact_id""",
+                    src_email_ids,
+                ):
+                    td=dict(t)
+                    eid=td.pop("email_id")
+                    targets_by_email.setdefault(eid,[]).append(td)
+            proc_by_cust={}
+            has_proc=bool(DB_ACCESS.table_exists(conn,"crm_procurement_research"))
+            if has_proc:
+                ph=",".join("?" for _ in src_cust_ids)
+                for pr in conn.execute(
+                    """SELECT customer_id,status,next_due_at,last_error,updated_at
+                       FROM crm_procurement_research WHERE customer_id IN ("""+ph+")",
+                    src_cust_ids,
+                ):
+                    proc_by_cust[pr["customer_id"]]=dict(pr)
+            pr_audit_by_cust={}
+            has_pr_audit=bool(DB_ACCESS.table_exists(conn,"provider_call_audit"))
+            if has_pr_audit:
+                min_req=min(r["requested_at"] for r in src_records)
+                ph=",".join("?" for _ in src_cust_ids)
+                for ar in conn.execute(
+                    """SELECT customer_id,status,started_at
                        FROM provider_call_audit
-                       WHERE customer_id=? AND
-                             task_name='discover_procurement_contacts_v1'
-                         AND started_at>=?""",
-                    (record["customer_id"],record["requested_at"])).fetchone()
-                progress["request_research_calls"]=audit["attempts"]
-                progress["request_research_completed"]=audit["completed"]
-                progress["last_research_call_at"]=audit["last_started_at"]
-            parallel_research.append({
-                "id":record["email_id"],"customer_id":record["customer_id"],
-                "customer_name":record["customer_name"],
-                "to_addr":record["original_recipient"],
-                "status":record["email_status"],
-                "review_held_at":record["origin_review_held_at"],
-                "manual_info_handoff":progress})
+                       WHERE task_name='discover_procurement_contacts_v1'
+                         AND started_at>=? AND customer_id IN ("""+ph+")",
+                    (min_req,*src_cust_ids),
+                ):
+                    pr_audit_by_cust.setdefault(ar["customer_id"],[]).append(dict(ar))
+            from procurement_schedule_policy import worker_snapshot
+            for record in src_records:
+                progress={k:record[k] for k in (
+                    "email_id","mode","max_contacts","state","requested_at",
+                    "original_recipient","deadline_date","last_reason","updated_at")}
+                progress["targets"]=targets_by_email.get(record["email_id"],[])
+                if has_proc:
+                    progress["research_worker"]=worker_snapshot(
+                        conn,record["customer_id"],proc_by_cust.get(record["customer_id"]),
+                        owner_user_id=uid,budget_cache=budget_cache)
+                if has_pr_audit:
+                    req_at=record["requested_at"]
+                    matched=[x for x in pr_audit_by_cust.get(record["customer_id"],[])
+                             if (x.get("started_at") or "")>=req_at]
+                    progress["request_research_calls"]=len(matched)
+                    progress["request_research_completed"]=sum(
+                        1 for x in matched if x.get("status")=="completed")
+                    progress["last_research_call_at"]=max(
+                        (x.get("started_at") for x in matched if x.get("started_at")),
+                        default=None)
+                parallel_research.append({
+                    "id":record["email_id"],"customer_id":record["customer_id"],
+                    "customer_name":record["customer_name"],
+                    "to_addr":record["original_recipient"],
+                    "status":record["email_status"],
+                    "review_held_at":record["origin_review_held_at"],
+                    "manual_info_handoff":progress})
     return {"items":items,"sent_history":history,
             "parallel_research":parallel_research,
             "sent_history_limit":history_limit,
