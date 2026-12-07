@@ -453,6 +453,26 @@ class TestLanjingPGPerfOptimizations123(unittest.TestCase):
                             res = RD.list_prospects(limit=100, compact=1)
                     self.assertEqual(len(res["items"]), 30)
                     self.assertLessEqual(len(proxy_list.sqls), 18)
+
+                    # Regression: Today workbench & owner-work PG17 boolean predicates
+                    import queries as Q
+                    import multi_sales_original_views_m631 as ORIG
+                    conn.execute(
+                        """UPDATE customers SET status='已发邮件', tz='Asia/Seoul',
+                                  first_touch_at='2026-11-20 09:00:00', last_touch_at='2026-11-20 09:00:00'
+                           WHERE id='C-DOM'"""
+                    )
+                    conn.commit()
+                    wb_non_strict = Q.workbench(conn, compact=True)
+                    self.assertIn("counts", wb_non_strict)
+                    conn.execute(
+                        """INSERT INTO crm_users(id,username,display_name,role,status,created_at)
+                           VALUES('usr_sales_test','sales@lanjingchemical.com','Sales','sales','active','2026-12-07 09:00:00')"""
+                    )
+                    conn.commit()
+                    self.assertIn("counts", ORIG.original_workbench(conn, "usr_sales_test"))
+                    self.assertIn("counts", ORIG.original_task_worker(conn, "usr_sales_test"))
+                    self.assertIn("counts", ORIG.original_agent_queue(conn, "usr_sales_test"))
                 finally:
                     conn.close()
                 close_pg_pools()

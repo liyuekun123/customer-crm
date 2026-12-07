@@ -146,8 +146,8 @@ def postgres_config(*, schema: str | None = None, require: bool = False) -> dict
         conninfo = " ".join(parts)
 
     pool_min = _get_int("CRM_PG_POOL_MIN", 1, minimum=1)
-    pool_max = _get_int("CRM_PG_POOL_MAX", max(10, pool_min), minimum=pool_min)
-    connect_timeout = _get_int("CRM_PG_CONNECT_TIMEOUT", 5, minimum=1)
+    pool_max = _get_int("CRM_PG_POOL_MAX", max(24, pool_min), minimum=pool_min)
+    connect_timeout = _get_int("CRM_PG_CONNECT_TIMEOUT", 10, minimum=1)
     lock_timeout_ms = _get_int("CRM_PG_LOCK_TIMEOUT_MS", 5000, minimum=0)
     statement_timeout_ms = _get_int("CRM_PG_STATEMENT_TIMEOUT_MS", 60000, minimum=0)
     idle_tx_timeout_s = _get_int("CRM_PG_IDLE_TX_TIMEOUT_S", 300, minimum=0)

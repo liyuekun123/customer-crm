@@ -1354,7 +1354,7 @@ def wa_due(conn, in_hours: bool = True, wa_window: bool = True,
         for row in conn.execute(
                 f"SELECT e.customer_id, e.occurred_at_bj FROM events e "
                 f"WHERE e.direction='out' AND e.occurred_at_bj>=? AND e.occurred_at_bj<? "
-                f"AND e.customer_id IN ({qs}) AND {_alex_event_scope('e') if _alex_workbench_strict(conn) else '1'}", [lower,upper,*ids]):
+                f"AND e.customer_id IN ({qs}) AND {_alex_event_scope('e') if _alex_workbench_strict(conn) else '1=1'}", [lower,upper,*ids]):
             outs.setdefault(row["customer_id"], []).append(row["occurred_at_bj"])
 
     items, no_tz, touched, closed = [], [], [], []

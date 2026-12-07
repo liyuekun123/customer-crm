@@ -31,7 +31,7 @@ def _match(conn:sqlite3.Connection,uid:str,column:str,channel:str="email") -> tu
     # customer owner, which may change after transfer.
     if channel=="email" and uid==LEGACY_ALEX_ID:
         terms.append(column+" IS NULL")
-    return ("("+" OR ".join(terms)+")" if terms else "0",args)
+    return ("("+" OR ".join(terms)+")" if terms else "1=0",args)
 
 
 def email_row(conn,uid,alias:str,table:str):
