@@ -10,8 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import sqlite3
+import threading
+import time
 
 import sqlite_connection_policy as SQLITE
+
+SCHEMA_CACHE_TTL_SECONDS = 60.0
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_TABLE_EXISTS_CACHE: dict[tuple[str, str], float] = {}
+_TABLE_COLUMNS_CACHE: dict[tuple[str, str], tuple[frozenset[str], float]] = {}
 
 try:
     import psycopg as _psycopg
@@ -98,15 +105,63 @@ def sql_for(conn, *, sqlite: str, pg: str) -> str:
     return pg if db_dialect(conn) == "postgresql" else sqlite
 
 
+def _pg_schema_cache_key_scope(conn) -> str | None:
+    schema = str(getattr(conn, "schema", "") or "").strip()
+    if not schema:
+        return None
+    info = getattr(conn, "info", None)
+    host = str(getattr(info, "host", "") or "")
+    port = str(getattr(info, "port", "") or "")
+    dbname = str(getattr(info, "dbname", "") or "")
+    return f"pg:{host}:{port}:{dbname}:{schema}"
+
+
+def _pg_schema_cache_scope(conn) -> str | None:
+    if db_dialect(conn) != "postgresql":
+        return None
+    if getattr(conn, "_dirty_writes", False):
+        return None
+    return _pg_schema_cache_key_scope(conn)
+
+
+def invalidate_schema_cache(conn=None) -> None:
+    with _SCHEMA_CACHE_LOCK:
+        if conn is None:
+            _TABLE_EXISTS_CACHE.clear()
+            _TABLE_COLUMNS_CACHE.clear()
+            return
+        scope = _pg_schema_cache_key_scope(conn)
+        if scope is None:
+            _TABLE_EXISTS_CACHE.clear()
+            _TABLE_COLUMNS_CACHE.clear()
+            return
+        for k in [key for key in _TABLE_EXISTS_CACHE if key[0] == scope]:
+            _TABLE_EXISTS_CACHE.pop(k, None)
+        for k in [key for key in _TABLE_COLUMNS_CACHE if key[0] == scope]:
+            _TABLE_COLUMNS_CACHE.pop(k, None)
+
+
 def table_columns(conn, table: str) -> set[str]:
     ident = identifier(table)
     if db_dialect(conn) == "postgresql":
+        scope = _pg_schema_cache_scope(conn)
+        cache_key = (scope, table.lower()) if scope else None
+        now_mono = time.monotonic()
+        if cache_key is not None:
+            with _SCHEMA_CACHE_LOCK:
+                cached = _TABLE_COLUMNS_CACHE.get(cache_key)
+                if cached is not None and (now_mono - cached[1]) <= SCHEMA_CACHE_TTL_SECONDS:
+                    return set(cached[0])
         rows = conn.execute(
             """SELECT column_name FROM information_schema.columns
                WHERE table_schema = ANY(current_schemas(false)) AND table_name = %s""",
             (table,),
         ).fetchall()
-        return {str(r[0]) for r in rows}
+        cols = {str(r[0]) for r in rows}
+        if cache_key is not None and cols:
+            with _SCHEMA_CACHE_LOCK:
+                _TABLE_COLUMNS_CACHE[cache_key] = (frozenset(cols), now_mono)
+        return cols
     return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({ident})").fetchall()}
 
 
@@ -122,10 +177,22 @@ def is_lock_conflict(exc: BaseException) -> bool:
 
 def table_exists(conn,table):
     if db_dialect(conn)=="postgresql":
-        return conn.execute(
+        scope = _pg_schema_cache_scope(conn)
+        cache_key = (scope, str(table).lower()) if scope else None
+        now_mono = time.monotonic()
+        if cache_key is not None:
+            with _SCHEMA_CACHE_LOCK:
+                ts = _TABLE_EXISTS_CACHE.get(cache_key)
+                if ts is not None and (now_mono - ts) <= SCHEMA_CACHE_TTL_SECONDS:
+                    return True
+        exists = conn.execute(
             """SELECT 1 FROM information_schema.tables
                WHERE table_schema = ANY(current_schemas(false)) AND table_name = %s LIMIT 1""",
             (table,)).fetchone() is not None
+        if exists and cache_key is not None:
+            with _SCHEMA_CACHE_LOCK:
+                _TABLE_EXISTS_CACHE[cache_key] = now_mono
+        return exists
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                         (table,)).fetchone() is not None
 

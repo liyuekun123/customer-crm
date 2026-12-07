@@ -65,11 +65,11 @@ def new_evidence_since(conn,p,since):
     import qg13_held_evidence as QG13
     return QG13._new_material_evidence(conn,p,since=since) if since else False
 
-def material(conn,p):
+def material(conn,p,*,preloaded_contacts:list[dict]|None=None):
     import qg13_held_evidence as QG13
     cid=p["id"];domain=host(p.get("domain") or p.get("website"))
     facts={x["key"] for x in QG13._material_evidence_snapshot(conn,p) if x["fresh"]}
-    contacts=[dict(r) for r in conn.execute("SELECT * FROM prospect_contacts WHERE candidate_id=?",(cid,))]
+    contacts=(list(preloaded_contacts) if preloaded_contacts is not None else [dict(r) for r in conn.execute("SELECT * FROM prospect_contacts WHERE candidate_id=?",(cid,))])
     accepted=[c for c in contacts if eligible_contact(c,domain) and c.get("role_type")!="sales_referral"]
     for c in contacts:
         if (domain and host(c.get("source_url"))==domain

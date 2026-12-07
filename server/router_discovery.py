@@ -137,15 +137,7 @@ def _candidate_fields(d: dict) -> dict:
     return d
 
 
-def _candidate_source_context(conn, candidate_id: str) -> dict:
-    row = conn.execute(
-        """SELECT evidence_type,source_url,source_title,raw_text,confidence,created_at
-           FROM prospect_evidence
-           WHERE candidate_id=?
-             AND evidence_type IN ('exhibition_directory','association_directory','web_search_result')
-           ORDER BY created_at,id LIMIT 1""",
-        (candidate_id,),
-    ).fetchone()
+def _decode_source_context(row) -> dict:
     if not row:
         return {
             "source_key": "unknown",
@@ -203,15 +195,19 @@ def _candidate_source_context(conn, candidate_id: str) -> dict:
     }
 
 
-def _prospect_buyer_icp_signal(conn, candidate_id: str) -> dict:
+def _candidate_source_context(conn, candidate_id: str) -> dict:
     row = conn.execute(
-        """SELECT source_url,source_title,raw_text,confidence,created_at
+        """SELECT evidence_type,source_url,source_title,raw_text,confidence,created_at
            FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type='candidate_signal'
-             AND source_title='Audited Source Buyer ICP'
-           ORDER BY created_at DESC,id DESC LIMIT 1""",
+           WHERE candidate_id=?
+             AND evidence_type IN ('exhibition_directory','association_directory','web_search_result')
+           ORDER BY created_at,id LIMIT 1""",
         (candidate_id,),
     ).fetchone()
+    return _decode_source_context(row)
+
+
+def _decode_buyer_icp_signal(row) -> dict:
     if not row:
         return {"retained": False}
     x = dict(row)
@@ -223,14 +219,19 @@ def _prospect_buyer_icp_signal(conn, candidate_id: str) -> dict:
     }
 
 
-def _category_opportunities(conn, candidate_id: str) -> list[dict]:
-    rows = conn.execute(
-        """SELECT source_title,raw_text,metadata_json,provenance,observed_at,created_at
+def _prospect_buyer_icp_signal(conn, candidate_id: str) -> dict:
+    row = conn.execute(
+        """SELECT source_url,source_title,raw_text,confidence,created_at
            FROM prospect_evidence
-           WHERE candidate_id=? AND evidence_type='category_opportunity'
-           ORDER BY created_at DESC,id DESC""",
+           WHERE candidate_id=? AND evidence_type='candidate_signal'
+             AND source_title='Audited Source Buyer ICP'
+           ORDER BY created_at DESC,id DESC LIMIT 1""",
         (candidate_id,),
-    ).fetchall()
+    ).fetchone()
+    return _decode_buyer_icp_signal(row)
+
+
+def _decode_category_opportunities(rows) -> list[dict]:
     by_category: dict[str, dict] = {}
     for row in rows:
         x = dict(row)
@@ -251,6 +252,17 @@ def _category_opportunities(conn, candidate_id: str) -> list[dict]:
             "observed_at": x.get("observed_at") or x.get("created_at"),
         }
     return list(by_category.values())
+
+
+def _category_opportunities(conn, candidate_id: str) -> list[dict]:
+    rows = conn.execute(
+        """SELECT source_title,raw_text,metadata_json,provenance,observed_at,created_at
+           FROM prospect_evidence
+           WHERE candidate_id=? AND evidence_type='category_opportunity'
+           ORDER BY created_at DESC,id DESC""",
+        (candidate_id,),
+    ).fetchall()
+    return _decode_category_opportunities(rows)
 
 
 def _prospect(conn, candidate_id: str) -> dict:
@@ -934,6 +946,366 @@ def discovery_achievements(run_id: str = "", view: str = "all", limit: int = 200
         conn.close()
 
 
+class _BatchedDedupRepository:
+    """In-memory batch preload adapter for PDS.dedup_from_repository()."""
+
+    def __init__(self, conn, candidates: list[dict]):
+        from prospect_discovery_repository import DiscoveryRepository
+        from importers.common import norm_name
+
+        self._conn = conn
+        self._fallback = None
+        self._norm_name = norm_name
+        self._prospect_by_domain: dict[str, str] = {}
+        self._prospect_by_name: dict[str, str] = {}
+        self._prospect_by_name_domainless: dict[str, str] = {}
+        self._customer_by_domain: dict[str, str] = {}
+        self._customer_by_name: dict[str, str] = {}
+        self._alias_checked = False
+        self._alias_by_norm: dict[str, str] = {}
+
+        domains: list[str] = []
+        seen_domains: set[str] = set()
+        norm_names: list[str] = []
+        seen_names: set[str] = set()
+        need_customer_name = False
+        for c in candidates:
+            ident = PDS.normalize_candidate_identity(c.get("company_name"), c.get("website"))
+            dom = ident["domain"]
+            nn = ident["normalized_name"]
+            if dom and dom not in seen_domains:
+                seen_domains.add(dom)
+                domains.append(dom)
+            if nn and nn not in seen_names:
+                seen_names.add(nn)
+                norm_names.append(nn)
+            if not dom and nn and not PDS.company_identity_quality(c.get("company_name"), dom)["suspicious"]:
+                need_customer_name = True
+
+        if domains:
+            ph = ",".join("?" * len(domains))
+            for row in conn.execute(
+                f"SELECT id, domain FROM prospect_candidates WHERE domain IN ({ph})",
+                domains,
+            ):
+                dom = row["domain"]
+                rid = row["id"]
+                cur = self._prospect_by_domain.get(dom)
+                if cur is None or rid < cur:
+                    self._prospect_by_domain[dom] = rid
+            for row in conn.execute(
+                f"SELECT id, domain FROM customers WHERE domain IN ({ph})",
+                domains,
+            ):
+                dom = row["domain"]
+                rid = row["id"]
+                cur = self._customer_by_domain.get(dom)
+                if cur is None or rid < cur:
+                    self._customer_by_domain[dom] = rid
+
+        if norm_names:
+            ph = ",".join("?" * len(norm_names))
+            for row in conn.execute(
+                f"SELECT id, normalized_name, domain FROM prospect_candidates WHERE normalized_name IN ({ph})",
+                norm_names,
+            ):
+                nn = row["normalized_name"]
+                rid = row["id"]
+                cur = self._prospect_by_name.get(nn)
+                if cur is None or rid < cur:
+                    self._prospect_by_name[nn] = rid
+                if not str(row["domain"] or "").strip():
+                    cur_dl = self._prospect_by_name_domainless.get(nn)
+                    if cur_dl is None or rid < cur_dl:
+                        self._prospect_by_name_domainless[nn] = rid
+
+            if need_customer_name:
+                for row in conn.execute(
+                    f"SELECT id, norm_name FROM customers WHERE norm_name IN ({ph})",
+                    norm_names,
+                ):
+                    nn = row["norm_name"]
+                    rid = row["id"]
+                    cur = self._customer_by_name.get(nn)
+                    if cur is None or rid < cur:
+                        self._customer_by_name[nn] = rid
+
+        self._DiscoveryRepository = DiscoveryRepository
+
+    def prospect_domain(self, domain):
+        rid = self._prospect_by_domain.get(domain)
+        return {"id": rid} if rid else None
+
+    def prospect_name(self, name, *, without_domain):
+        rid = (
+            self._prospect_by_name_domainless.get(name)
+            if without_domain
+            else self._prospect_by_name.get(name)
+        )
+        return {"id": rid} if rid else None
+
+    def customer_domain(self, domain):
+        rid = self._customer_by_domain.get(domain)
+        return {"id": rid} if rid else None
+
+    def customer_name(self, name):
+        nn = self._norm_name(name)
+        if not nn:
+            return None
+        rid = self._customer_by_name.get(nn)
+        if rid:
+            return rid
+        if not self._alias_checked:
+            self._alias_checked = True
+            for row in self._conn.execute(
+                "SELECT id, aliases FROM customers WHERE aliases IS NOT NULL AND aliases<>''"
+            ):
+                try:
+                    aliases = json.loads(row["aliases"] or "[]")
+                except (ValueError, TypeError):
+                    aliases = []
+                if isinstance(aliases, list):
+                    rid_row = row["id"]
+                    for a in aliases:
+                        an = self._norm_name(a)
+                        if an:
+                            cur = self._alias_by_norm.get(an)
+                            if cur is None or rid_row < cur:
+                                self._alias_by_norm[an] = rid_row
+        return self._alias_by_norm.get(nn)
+
+
+def _decode_evidence_profile_rows(candidate_id: str, rows: list[dict]) -> dict:
+    out = {
+        "version": HPE.VERSION,
+        "candidate_id": candidate_id,
+        "application": None,
+        "purchase": None,
+        "candidate_products": [],
+        "needs_evidence": True,
+    }
+    for d in rows:
+        meta = HPE._json(d.get("metadata_json"), {})
+        if d["evidence_type"] == "application_signal" and out["application"] is None:
+            out["application"] = meta
+            out["candidate_products"] = meta.get("candidate_products") or []
+        elif d["evidence_type"] == "purchase_signal" and out["purchase"] is None:
+            out["purchase"] = meta
+    app = out["application"] or {}
+    purchase = out["purchase"] or {}
+    out["application_ready"] = app.get("strength") == "strong"
+    out["purchase_verified"] = bool(
+        str(purchase.get("level") or "P0") in {"P2", "P3"}
+        and purchase.get("has_confirmed_trade_buyer")
+    )
+    out["needs_purchase_evidence"] = not out["purchase_verified"]
+    out["needs_evidence"] = not (out["application_ready"] and out["purchase_verified"])
+    return out
+
+
+def _preload_prospect_list_context(
+    conn,
+    candidates: list[dict],
+    *,
+    compact: int,
+    summary_only: int,
+) -> dict:
+    cids = [c["id"] for c in candidates]
+    ph = ",".join("?" * len(cids))
+
+    scores: dict[str, dict] = {}
+    for row in conn.execute(f"SELECT * FROM prospect_scores WHERE candidate_id IN ({ph})", cids):
+        sd = dict(row)
+        sd["score_reason"] = json.loads(sd.pop("score_reason_json") or "[]")
+        sd["score_signals"] = json.loads(sd.pop("score_signals_json") or "[]")
+        scores[sd["candidate_id"]] = sd
+
+    v3_scores: dict[str, dict] = {}
+    for row in conn.execute(f"SELECT * FROM prospect_quality_scores WHERE candidate_id IN ({ph})", cids):
+        vd = dict(row)
+        vd["reason"] = HPE._json(vd.pop("reason_json"), [])
+        vd["signals"] = HPE._json(vd.pop("signal_json"), [])
+        vd["shadow_only"] = True
+        vd["changes_v2"] = False
+        vd["changes_promotion"] = False
+        v3_scores[vd["candidate_id"]] = vd
+
+    profile_rows: dict[str, list[dict]] = {}
+    for row in conn.execute(
+        f"""SELECT candidate_id, evidence_type, metadata_json, observed_at, created_at
+            FROM prospect_evidence
+            WHERE candidate_id IN ({ph})
+              AND evidence_type IN ('application_signal','purchase_signal')
+              AND provenance IN ('hq03:application:v1','hq03:purchase:v1')
+            ORDER BY COALESCE(created_at,'') DESC, id DESC""",
+        cids,
+    ):
+        d = dict(row)
+        profile_rows.setdefault(d["candidate_id"], []).append(d)
+
+    source_rows: dict[str, dict] = {}
+    for row in conn.execute(
+        f"""SELECT candidate_id, evidence_type, source_url, source_title, raw_text, confidence, created_at
+            FROM prospect_evidence
+            WHERE candidate_id IN ({ph})
+              AND evidence_type IN ('exhibition_directory','association_directory','web_search_result')
+            ORDER BY COALESCE(created_at,'') ASC, id ASC""",
+        cids,
+    ):
+        cid = row["candidate_id"]
+        if cid not in source_rows:
+            source_rows[cid] = dict(row)
+
+    icp_rows: dict[str, dict] = {}
+    for row in conn.execute(
+        f"""SELECT candidate_id, source_url, source_title, raw_text, confidence, created_at
+            FROM prospect_evidence
+            WHERE candidate_id IN ({ph})
+              AND evidence_type='candidate_signal'
+              AND source_title='Audited Source Buyer ICP'
+            ORDER BY COALESCE(created_at,'') DESC, id DESC""",
+        cids,
+    ):
+        cid = row["candidate_id"]
+        if cid not in icp_rows:
+            icp_rows[cid] = dict(row)
+
+    contacts_by_cid: dict[str, list[dict]] = {}
+    if summary_only:
+        for row in conn.execute(
+            f"""SELECT candidate_id, role_type, is_gateway, verification_status
+                FROM prospect_contacts WHERE candidate_id IN ({ph})""",
+            cids,
+        ):
+            d = dict(row)
+            cid = d.pop("candidate_id")
+            contacts_by_cid.setdefault(cid, []).append(d)
+        match_counts: dict[str, int] = {}
+        for row in conn.execute(
+            f"""SELECT candidate_id, COUNT(*) AS n
+                FROM prospect_product_matches
+                WHERE candidate_id IN ({ph})
+                GROUP BY candidate_id""",
+            cids,
+        ):
+            match_counts[row["candidate_id"]] = int(row["n"] or 0)
+        return {
+            "scores": scores,
+            "v3_scores": v3_scores,
+            "profile_rows": profile_rows,
+            "source_rows": source_rows,
+            "icp_rows": icp_rows,
+            "contacts": contacts_by_cid,
+            "match_counts": match_counts,
+        }
+
+    for row in conn.execute(
+        f"""SELECT candidate_id, id, name, job_title, department, role_type, email, phone, whatsapp, linkedin,
+                   is_gateway, gateway_reason, wa_lookup_status, wa_checked_at, wa_lookup_source,
+                   confidence, verification_status, is_primary, is_fallback
+            FROM prospect_contacts WHERE candidate_id IN ({ph})
+            ORDER BY is_primary DESC,
+                     CASE verification_status WHEN 'accepted' THEN 0 WHEN 'likely' THEN 1 ELSE 2 END,
+                     confidence DESC, id""",
+        cids,
+    ):
+        d = dict(row)
+        cid = d.pop("candidate_id")
+        contacts_by_cid.setdefault(cid, []).append(d)
+
+    matches_by_cid: dict[str, list[dict]] = {}
+    for row in conn.execute(
+        f"""SELECT candidate_id, product_code, match_type, match_score, reason, evidence_count
+            FROM prospect_product_matches WHERE candidate_id IN ({ph})
+            ORDER BY match_score DESC, product_code""",
+        cids,
+    ):
+        d = dict(row)
+        cid = d.pop("candidate_id")
+        matches_by_cid.setdefault(cid, []).append(d)
+
+    cat_opps_rows: dict[str, list[dict]] = {}
+    for row in conn.execute(
+        f"""SELECT candidate_id, source_title, raw_text, metadata_json, provenance, observed_at, created_at
+            FROM prospect_evidence
+            WHERE candidate_id IN ({ph}) AND evidence_type='category_opportunity'
+            ORDER BY COALESCE(created_at,'') DESC, id DESC""",
+        cids,
+    ):
+        d = dict(row)
+        cid = d.pop("candidate_id")
+        cat_opps_rows.setdefault(cid, []).append(d)
+
+    url_limit = 5 if compact else 200
+    evidence_urls: dict[str, list] = {}
+    for row in conn.execute(
+        f"""SELECT DISTINCT candidate_id, source_url
+            FROM prospect_evidence
+            WHERE candidate_id IN ({ph})
+            ORDER BY candidate_id, source_url""",
+        cids,
+    ):
+        cid = row["candidate_id"]
+        bucket = evidence_urls.setdefault(cid, [])
+        if len(bucket) < url_limit:
+            bucket.append(row["source_url"])
+
+    evidence_types: dict[str, list] = {}
+    for row in conn.execute(
+        f"""SELECT DISTINCT candidate_id, evidence_type
+            FROM prospect_evidence
+            WHERE candidate_id IN ({ph})
+            ORDER BY candidate_id, evidence_type""",
+        cids,
+    ):
+        evidence_types.setdefault(row["candidate_id"], []).append(row["evidence_type"])
+
+    evidence_details: dict[str, list[dict]] = {}
+    if compact:
+        ev_sql = (
+            f"""SELECT candidate_id, evidence_type, source_url, metadata_json, observed_at
+                FROM prospect_evidence
+                WHERE candidate_id IN ({ph})
+                  AND evidence_type IN ('importyeti_trade','manual_trade_public')
+                ORDER BY COALESCE(created_at,'') ASC, id ASC"""
+        )
+    else:
+        ev_sql = (
+            f"""SELECT candidate_id, evidence_type, source_url, source_title, raw_text,
+                       confidence, metadata_json, provenance, observed_at
+                FROM prospect_evidence
+                WHERE candidate_id IN ({ph})
+                ORDER BY COALESCE(created_at,'') ASC, id ASC"""
+        )
+    for ev in conn.execute(ev_sql, cids):
+        x = dict(ev)
+        cid = x.pop("candidate_id")
+        bucket = evidence_details.setdefault(cid, [])
+        if compact and len(bucket) >= 8:
+            continue
+        try:
+            x["metadata"] = json.loads(x.pop("metadata_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            x["metadata"] = {}
+        bucket.append(x)
+
+    dedup_repo = _BatchedDedupRepository(conn, candidates)
+    return {
+        "scores": scores,
+        "v3_scores": v3_scores,
+        "profile_rows": profile_rows,
+        "source_rows": source_rows,
+        "icp_rows": icp_rows,
+        "contacts": contacts_by_cid,
+        "matches": matches_by_cid,
+        "cat_opps_rows": cat_opps_rows,
+        "evidence_urls": evidence_urls,
+        "evidence_types": evidence_types,
+        "evidence_details": evidence_details,
+        "dedup_repo": dedup_repo,
+    }
+
+
 @router.get("/prospects")
 def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: str = "",
                    min_priority: int = 0, reviewable_only: bool = False,
@@ -975,29 +1347,40 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
             f"""SELECT * FROM prospect_candidates WHERE {' AND '.join(where)}
                 ORDER BY review_priority DESC,total_score DESC,updated_at DESC,id DESC LIMIT ?""", args
         ).fetchall()
+        if not rows:
+            return {"items": []}
+
+        candidates = [_candidate_fields(dict(row)) for row in rows]
+        ctx = _preload_prospect_list_context(
+            conn, candidates, compact=compact, summary_only=summary_only
+        )
+        scores_map = ctx["scores"]
+        v3_map = ctx["v3_scores"]
+        profile_rows_map = ctx["profile_rows"]
+        source_rows_map = ctx["source_rows"]
+        icp_rows_map = ctx["icp_rows"]
+        contacts_map = ctx["contacts"]
+
         items = []
-        for row in rows:
-            d = _candidate_fields(dict(row))
+        relevant_roles = _RELEVANT_CONTACT_ROLES
+        for d in candidates:
+            cid = d["id"]
+            score = scores_map.get(cid)
+            if score is None:
+                score = (PSS.get_score(conn, cid, recalculate_if_missing=not read_only) or {}) if not read_only else {}
+            source_summary = _decode_source_context(source_rows_map.get(cid))
+            buyer_icp_signal = _decode_buyer_icp_signal(icp_rows_map.get(cid))
+            evidence_profile = _decode_evidence_profile_rows(cid, profile_rows_map.get(cid) or [])
+            v3_score = v3_map.get(cid)
+            contacts = contacts_map.get(cid) or []
+
             if summary_only:
-                score = PSS.get_score(conn, d["id"],recalculate_if_missing=not read_only) or {}
-                contacts = [dict(x) for x in conn.execute(
-                    """SELECT role_type,is_gateway,verification_status
-                       FROM prospect_contacts WHERE candidate_id=?""",
-                    (d["id"],),
-                )]
                 accepted = [x for x in contacts if x.get("verification_status") == "accepted"]
-                relevant_roles = {"procurement","supply_chain","rd","technical","product","management"}
                 accepted_relevant = [x for x in accepted if x.get("role_type") in relevant_roles]
                 accepted_gateways = [x for x in accepted if x.get("is_gateway")]
-                source_summary = _candidate_source_context(conn, d["id"])
-                buyer_icp_signal = _prospect_buyer_icp_signal(conn, d["id"])
-                product_match_count = int(conn.execute(
-                    "SELECT COUNT(*) FROM prospect_product_matches WHERE candidate_id=?", (d["id"],)
-                ).fetchone()[0])
-                evidence_profile = HPE.read_profile(conn, d["id"])
-                v3_score = HPE.get_v3(conn, d["id"], recalculate_if_missing=False)
+                product_match_count = int(ctx["match_counts"].get(cid, 0))
                 items.append({
-                    "id": d["id"],
+                    "id": cid,
                     "company_name": d.get("company_name"),
                     "discovery_status": d.get("discovery_status"),
                     "next_contact_review_at": d.get("next_contact_review_at"),
@@ -1022,62 +1405,26 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
                     "v3_quality_score": v3_score,
                 })
                 continue
-            d["matches"] = [dict(x) for x in conn.execute(
-                """SELECT product_code,match_type,match_score,reason,evidence_count
-                   FROM prospect_product_matches WHERE candidate_id=?
-                   ORDER BY match_score DESC,product_code""", (d["id"],)
-            )]
-            d["category_opportunities"] = _category_opportunities(conn, d["id"])
-            d["source_summary"] = _candidate_source_context(conn, d["id"])
-            d["buyer_icp_signal"] = _prospect_buyer_icp_signal(conn, d["id"])
+
+            d["matches"] = ctx["matches"].get(cid) or []
+            d["category_opportunities"] = _decode_category_opportunities(ctx["cat_opps_rows"].get(cid) or [])
+            d["source_summary"] = source_summary
+            d["buyer_icp_signal"] = buyer_icp_signal
             d["product_match_count"] = len(d["matches"])
-            d["evidence_profile"] = HPE.read_profile(conn, d["id"])
-            d["v3_quality_score"] = HPE.get_v3(conn, d["id"], recalculate_if_missing=False)
-            d["evidence_urls"] = [x["source_url"] for x in conn.execute(
-                """SELECT DISTINCT source_url FROM prospect_evidence
-                   WHERE candidate_id=? ORDER BY source_url LIMIT ?""", (d["id"], 5 if compact else 200)
-            )]
-            d["evidence_types"] = [x["evidence_type"] for x in conn.execute(
-                "SELECT DISTINCT evidence_type FROM prospect_evidence WHERE candidate_id=? ORDER BY evidence_type", (d["id"],)
-            )]
-            d["evidence_details"] = []
-            evidence_sql = """SELECT evidence_type,source_url,source_title,raw_text,confidence,metadata_json,provenance,observed_at
-                              FROM prospect_evidence WHERE candidate_id=?"""
-            evidence_args = [d["id"]]
-            if compact:
-                evidence_sql += " AND evidence_type IN ('importyeti_trade','manual_trade_public')"
-            evidence_sql += " ORDER BY created_at,id"
-            if compact:
-                evidence_sql += " LIMIT 8"
-            for ev in conn.execute(evidence_sql, evidence_args):
-                x=dict(ev)
-                try: x["metadata"]=json.loads(x.pop("metadata_json") or "{}")
-                except (TypeError,json.JSONDecodeError): x["metadata"]={}
-                if compact:
-                    x.pop("raw_text", None)
-                    x.pop("source_title", None)
-                    x.pop("confidence", None)
-                    x.pop("provenance", None)
-                d["evidence_details"].append(x)
+            d["evidence_profile"] = evidence_profile
+            d["v3_quality_score"] = v3_score
+            d["evidence_urls"] = ctx["evidence_urls"].get(cid) or []
+            d["evidence_types"] = ctx["evidence_types"].get(cid) or []
+            d["evidence_details"] = ctx["evidence_details"].get(cid) or []
             # Current CRM duplicate warning is read-only; promotion re-checks it transactionally.
-            from prospect_discovery_service import dedup_candidate
-            dup = dedup_candidate(conn, company_name=d["company_name"], website=d.get("website"))
-            if dup.get("prospect_id") == d["id"]:
+            dup = PDS.dedup_from_repository(
+                ctx["dedup_repo"], company_name=d["company_name"], website=d.get("website")
+            )
+            if dup.get("prospect_id") == cid:
                 dup = {**dup, "status": "new", "prospect_id": None}
             d["duplicate"] = dup
-            d["v2_score"] = PSS.get_score(conn, d["id"],recalculate_if_missing=not read_only) or {}
-            contacts = [dict(x) for x in conn.execute(
-                """SELECT id,name,job_title,department,role_type,email,phone,whatsapp,linkedin,
-                          is_gateway,gateway_reason,wa_lookup_status,wa_checked_at,wa_lookup_source,
-                          confidence,verification_status,is_primary,is_fallback
-                   FROM prospect_contacts WHERE candidate_id=?
-                   ORDER BY is_primary DESC,
-                            CASE verification_status WHEN 'accepted' THEN 0 WHEN 'likely' THEN 1 ELSE 2 END,
-                            confidence DESC,id""",
-                (d["id"],),
-            )]
+            d["v2_score"] = score
             accepted = [x for x in contacts if x.get("verification_status") == "accepted"]
-            relevant_roles = {"procurement","supply_chain","rd","technical","product","management"}
             accepted_relevant = [x for x in accepted if x.get("role_type") in relevant_roles]
             gateways = [x for x in contacts if x.get("is_gateway")]
             accepted_gateways = [x for x in accepted if x.get("is_gateway")]
@@ -1111,17 +1458,14 @@ def list_prospects(status: str = "", country: str = "", q: str = "", buyer_fit: 
                     return ({k: value.get(k) for k in slim_contact_keys if k in value} if value else None)
                 for key in ("primary", "primary_relevant", "primary_gateway"):
                     d["contact_summary"][key] = slim_contact(d["contact_summary"].get(key))
-                score = d.get("v2_score") or {}
                 score_keys = {
                     "total_score", "grade", "trade_score", "product_score", "industry_score",
                     "contact_score", "china_source_score", "freshness_score", "score_version", "calculated_at",
                 }
                 d["v2_score"] = {k: score.get(k) for k in score_keys if k in score}
-                dup = d.get("duplicate") or {}
                 d["duplicate"] = {k: dup.get(k) for k in ("status", "crm_customer_id", "prospect_id") if k in dup}
                 d["matches"] = (d.get("matches") or [])[:5]
                 d["category_opportunities"] = (d.get("category_opportunities") or [])[:4]
-            if compact:
                 keys = {
                     "id", "company_name", "domain", "website", "country", "target_country",
                     "discovery_status", "buyer_fit", "buyer_fit_reason", "review_priority",

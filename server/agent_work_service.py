@@ -389,9 +389,38 @@ def _prospect_items(candidate_ids=None) -> list[dict]:
     # Search snippets/HQ03 derived P1 do not qualify as new independent facts.
     conn = get_conn()
     try:
+        all_cids = [str(p.get("id") or "") for p in items if str(p.get("id") or "")]
+        contacts_by_cid: dict[str, list[dict]] = {}
+        for off in range(0, len(all_cids), 200):
+            chunk = all_cids[off:off + 200]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(f"SELECT * FROM prospect_contacts WHERE candidate_id IN ({ph})", chunk):
+                d = dict(r)
+                contacts_by_cid.setdefault(str(d.get("candidate_id") or ""), []).append(d)
+        retry_cids = [
+            str(p.get("id") or "") for p in items
+            if str(p.get("discovery_status") or "") == "on_hold"
+            and str(p.get("contact_research_outcome") or "") == "provider_retry"
+            and str(p.get("id") or "")
+        ]
+        provider_retries_by_cid: dict[str, int] = {}
+        for off in range(0, len(retry_cids), 200):
+            chunk = retry_cids[off:off + 200]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"""SELECT entity_id, COUNT(*) AS n FROM change_log
+                    WHERE entity='prospect_candidates' AND entity_id IN ({ph})
+                      AND actor='agent_review_triage'
+                      AND field='next_contact_review_at'
+                    GROUP BY entity_id""",
+                chunk,
+            ):
+                provider_retries_by_cid[str(r["entity_id"] or "")] = int(r["n"] or 0)
         for p in items:
+            cid = str(p.get("id") or "")
+            p_contacts = contacts_by_cid.get(cid, [])
             active_status = str(p.get("discovery_status") or "") in {"discovered","qualified"}
-            readiness = QG03.candidate(conn,p) if active_status else None
+            readiness = QG03.candidate(conn,p,preloaded_contacts=p_contacts) if active_status else None
             if readiness is not None:
                 p["qg03_readiness"]=readiness
                 p["qg03_next_action"]=readiness["next_action"]
@@ -424,24 +453,24 @@ def _prospect_items(candidate_ids=None) -> list[dict]:
                 for x in pages
             )
         for p in items:
-            p["inventory_material"]=INV.material(conn,p)
+            cid = str(p.get("id") or "")
+            p["inventory_material"]=INV.material(conn,p,preloaded_contacts=contacts_by_cid.get(cid, []))
         for p in items:
             if str(p.get("discovery_status") or "") != "on_hold":
                 continue
             cid = str(p.get("id") or "")
-            official_contact = bool(conn.execute(
-                """SELECT 1 FROM prospect_contacts WHERE candidate_id=?
-                   AND verification_status='accepted'
-                   AND email IS NOT NULL AND TRIM(email)<>''
-                   AND source_type LIKE 'company_%' AND is_gateway=1
-                   LIMIT 1""", (cid,)
-            ).fetchone())
-            provider_retries = int(conn.execute(
-                """SELECT COUNT(*) FROM change_log
-                   WHERE entity='prospect_candidates' AND entity_id=?
-                     AND actor='agent_review_triage'
-                     AND field='next_contact_review_at'""",(cid,)
-            ).fetchone()[0]) if str(p.get("contact_research_outcome") or "")=="provider_retry" else 0
+            official_contact = any(
+                c.get("verification_status") == "accepted"
+                and str(c.get("email") or "").strip()
+                and str(c.get("source_type") or "").startswith("company_")
+                and int(c.get("is_gateway") or 0) == 1
+                for c in contacts_by_cid.get(cid, [])
+            )
+            provider_retries = (
+                provider_retries_by_cid.get(cid, 0)
+                if str(p.get("contact_research_outcome") or "") == "provider_retry"
+                else 0
+            )
             # Unknown legacy holds cannot be released simply by a due date.
             changed=bool(p["inventory_material"]["new_material"])
             if not str(p.get("contact_research_outcome") or "").strip():

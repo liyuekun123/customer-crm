@@ -138,7 +138,7 @@ class TestLanjingCpuHotspotFixes(unittest.TestCase):
             list_kwargs.append(kwargs)
             return {"items": [dict(sample_prospect)]}
 
-        def fake_qg03_candidate(conn, p):
+        def fake_qg03_candidate(conn, p, **_kw):
             qg03_calls.append(p["id"])
             return {
                 "official_contacts": 0,

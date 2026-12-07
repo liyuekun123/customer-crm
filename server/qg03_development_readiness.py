@@ -35,7 +35,7 @@ def evidence_profile(conn, cid, company_domain, *, repository=None):
     return PRODUCT.grade_profile(conn,{"id":cid,"domain":company_domain},repository=repository)
 
 
-def candidate(conn, row):
+def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None):
     r=dict(row)
     cid=r["id"]
     status=str(r.get("discovery_status") or "")
@@ -44,15 +44,23 @@ def candidate(conn, row):
     identity_ok=bool(host(domain) and not IDENTITY_RISK.needs_repair(r.get("company_name"),host(domain)))
     buyer=r.get("buyer_fit") in {"target_buyer","distributor_buyer"}
     country=r.get("country_validation_status")=="confirmed"
-    contacts=[dict(x) for x in conn.execute(
-        "SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted'",(cid,),
-    )]
+    if preloaded_contacts is not None:
+        contacts=[x for x in preloaded_contacts if x.get("verification_status")=="accepted"]
+        unaccepted=[
+            x for x in preloaded_contacts
+            if x.get("verification_status") in {"likely","verified","discovered"}
+            and str(x.get("email") or "").strip()
+        ]
+    else:
+        contacts=[dict(x) for x in conn.execute(
+            "SELECT * FROM prospect_contacts WHERE candidate_id=? AND verification_status='accepted'",(cid,),
+        )]
+        unaccepted=[dict(x) for x in conn.execute(
+            """SELECT * FROM prospect_contacts
+               WHERE candidate_id=? AND verification_status IN ('likely','verified','discovered')
+                 AND email IS NOT NULL AND TRIM(email)<>''""",(cid,),
+        )]
     official=[x for x in contacts if eligible_contact(x,domain)]
-    unaccepted=[dict(x) for x in conn.execute(
-        """SELECT * FROM prospect_contacts
-           WHERE candidate_id=? AND verification_status IN ('likely','verified','discovered')
-             AND email IS NOT NULL AND TRIM(email)<>''""",(cid,),
-    )]
     cache_generic_ready=sum(1 for x in unaccepted if (
         not IDENTITY_RISK.needs_repair(r.get("company_name"),host(domain))
         and OFFICIAL_GATEWAY_CACHE.proof(conn,r,x)

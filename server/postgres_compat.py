@@ -20,10 +20,19 @@ class PGCompatRow:
 
     __slots__ = ("_names", "_index", "_lower_index", "_values")
 
-    def __init__(self, names: tuple[str, ...], values: tuple):
+    def __init__(
+        self,
+        names: tuple[str, ...],
+        values: tuple,
+        *,
+        index: dict[str, int] | None = None,
+        lower_index: dict[str, int] | None = None,
+    ):
         self._names = names
-        self._index = {name: i for i, name in enumerate(names)}
-        self._lower_index = {name.lower(): i for i, name in enumerate(names)}
+        self._index = index if index is not None else {name: i for i, name in enumerate(names)}
+        self._lower_index = (
+            lower_index if lower_index is not None else {name.lower(): i for i, name in enumerate(names)}
+        )
         self._values = tuple(values)
 
     def keys(self) -> tuple[str, ...]:
@@ -66,7 +75,9 @@ def pg_compat_row_factory(cursor):
     if not desc:
         return lambda values: values
     names = tuple(col.name if hasattr(col, "name") else col[0] for col in desc)
-    return lambda values: PGCompatRow(names, values)
+    index = {name: i for i, name in enumerate(names)}
+    lower_index = {name.lower(): i for i, name in enumerate(names)}
+    return lambda values: PGCompatRow(names, values, index=index, lower_index=lower_index)
 
 
 @lru_cache(maxsize=2048)
@@ -464,6 +475,12 @@ class PGCompatConnection:
         adapted, bound = self._prepare_sql_and_params(sql, params)
         self._track_statement(head)
         cur = self._pg_conn.execute(adapted, bound) if bound is not None else self._pg_conn.execute(adapted)
+        if head.startswith(("CREATE ", "ALTER ", "DROP ", "SET SEARCH_PATH")):
+            try:
+                import database_access as _DB_ACCESS
+                _DB_ACCESS.invalidate_schema_cache(self)
+            except Exception:
+                pass
         return PGCompatCursor(cur)
 
     def executemany(self, sql: str, seq_of_params) -> PGCompatCursor:

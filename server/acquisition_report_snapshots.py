@@ -92,6 +92,7 @@ def _signals(conn):
     # do not hash volatile audit/usage counts unrelated to qualification.
     h = hashlib.sha256()
     import database_access as DB_ACCESS
+    is_pg = DB_ACCESS.db_dialect(conn) == "postgresql"
     for table in ("prospect_candidates", "prospect_evidence", "prospect_contacts",
                   "prospect_product_matches", "prospect_scores",
                   "prospect_quality_scores", "discovery_products",
@@ -99,9 +100,23 @@ def _signals(conn):
         if not DB_ACCESS.table_exists(conn, table):
             continue
         h.update(table.encode())
-        for row in conn.execute("SELECT * FROM " + table + " ORDER BY 1"):
-            h.update(repr(tuple(row)).encode("utf-8"))
+        if is_pg:
+            # Zero-TOAST MVCC watermark: detects every INSERT, same-second
+            # UPDATE (even without updated_at), and DELETE in 1 single row
+            # without reading raw_text/JSON blobs or transferring full tables.
+            row = conn.execute(
+                "SELECT COUNT(*), "
+                "COALESCE(MAX(xmin::text::bigint), 0), "
+                "COALESCE(MIN(xmin::text::bigint), 0), "
+                "COALESCE(SUM(pg_catalog.hashtext(ctid::text)::bigint), 0)::text "
+                "FROM " + table
+            ).fetchone()
+            h.update(repr(tuple(row) if row is not None else ()).encode("utf-8"))
             h.update(b"\n")
+        else:
+            for row in conn.execute("SELECT * FROM " + table + " ORDER BY 1"):
+                h.update(repr(tuple(row)).encode("utf-8"))
+                h.update(b"\n")
     # Additional human decisions/category shadow evidence are audited.
     for row in conn.execute("""SELECT id,entity,entity_id,field,new_value FROM change_log
         WHERE entity LIKE 'prospect%' ORDER BY id DESC LIMIT 100"""):
