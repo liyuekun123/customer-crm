@@ -330,6 +330,48 @@ class Phase2OutreachTests(unittest.TestCase):
         with self.assertRaises(OS.OpportunityError):
             OS.update_opportunity(self.conn, "OPP-VAL", {"payment_on_time": -1})
 
+    def test_target_market_national_public_holidays_auto_skip(self):
+        from zoneinfo import ZoneInfo
+        # Italy: Dec 8 (Immaculate Conception) is a national holiday -> skips to Dec 9
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 12, 8), "意大利"), "Immaculate Conception")
+        self.assertFalse(SV.is_workday(datetime.date(2026, 12, 8), "意大利"))
+        self.assertEqual(SV.next_workday(datetime.date(2026, 12, 8), "意大利"), datetime.date(2026, 12, 9))
+        # Send plan calculated on Dec 8 morning Rome time must advance to Dec 9
+        ref_dec8 = datetime.datetime(2026, 12, 8, 15, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        plan_it = SV.send_plan("意大利", "Europe/Rome", ref=ref_dec8)
+        self.assertTrue(plan_it["email_local"].startswith("2026-12-09 "), plan_it)
+
+        # Spain / Austria / Portugal also observe Dec 8
+        for c in ("西班牙", "奥地利", "葡萄牙"):
+            self.assertFalse(SV.is_workday(datetime.date(2026, 12, 8), c), c)
+
+        # Gregorian Easter-derived holidays (2026 Easter Sunday is April 5)
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 4, 3), "德国"), "Good Friday")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 4, 6), "意大利"), "Easter Monday")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 5, 14), "法国"), "Ascension Day")
+
+        # Key APAC & US national holidays
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 9, 25), "韩国"), "Chuseok")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 10, 9), "韩国"), "Hangul Day")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 4, 30), "越南"), "Reunification Day")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 8, 31), "马来西亚"), "Merdeka Day")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 8, 9), "新加坡"), "National Day")
+        self.assertEqual(MARKET.key_holiday(datetime.date(2026, 11, 26), "美国"), "Thanksgiving Day")
+
+        # email_local_hours_policy reports specific holiday name if scheduled on Dec 8 in Italy
+        import email_local_hours_policy as HOURS
+        self._add_customer("CUS-IT-HOL", country="意大利")
+        row = {
+            "id": "EML-IT-HOL",
+            "customer_id": "CUS-IT-HOL",
+            "to_addr": "info@example.it",
+            "send_at_beijing": "2026-12-08 16:45",
+            "reply_to_inbound_id": None,
+            "ai_metadata_json": "{}",
+        }
+        errs = HOURS.plan_errors(self.conn, row, "approve", ref=datetime.datetime(2026, 12, 7, 15, 0, tzinfo=ZoneInfo("Asia/Shanghai")))
+        self.assertTrue(any("Immaculate Conception" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

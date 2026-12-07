@@ -78,16 +78,22 @@ _WA_FOLLOWUP_MARKETS = (
 _EID_MARKETS = (
     set(_GULF) | set(_N_AFRICA) | {"TR", "ID", "MY", "PK", "BD"}
 ) - {"IL"}
-_DIWALI_MARKETS = {"IN", "LK"}
+_DIWALI_MARKETS = {"IN", "LK", "MY", "SG"}
 _CNY_MARKETS = {"CN", "TW", "HK", "SG", "MY", "VN"}
 
-# Compact multi-year key commercial holiday windows (local dates, inclusive).
+# Compact multi-year movable/lunar commercial holiday windows (local dates, inclusive).
 _KEY_HOLIDAY_WINDOWS: tuple[tuple[str, frozenset[str], tuple[tuple[str, str], ...]], ...] = (
     ("Diwali", frozenset(_DIWALI_MARKETS), (
         ("2025-10-20", "2025-10-21"),
         ("2026-11-08", "2026-11-09"),
         ("2027-10-29", "2027-10-30"),
         ("2028-10-17", "2028-10-18"),
+    )),
+    ("Holi", frozenset({"IN"}), (
+        ("2025-03-14", "2025-03-14"),
+        ("2026-03-04", "2026-03-04"),
+        ("2027-03-22", "2027-03-22"),
+        ("2028-03-11", "2028-03-11"),
     )),
     ("Eid al-Fitr", frozenset(_EID_MARKETS), (
         ("2025-03-30", "2025-04-01"),
@@ -107,7 +113,169 @@ _KEY_HOLIDAY_WINDOWS: tuple[tuple[str, frozenset[str], tuple[tuple[str, str], ..
         ("2027-02-05", "2027-02-10"),
         ("2028-01-25", "2028-01-30"),
     )),
+    ("Seollal", frozenset({"KR"}), (
+        ("2025-01-28", "2025-01-30"),
+        ("2026-02-16", "2026-02-18"),
+        ("2027-02-06", "2027-02-08"),
+        ("2028-01-26", "2028-01-28"),
+    )),
+    ("Chuseok", frozenset({"KR"}), (
+        ("2025-10-05", "2025-10-07"),
+        ("2026-09-24", "2026-09-26"),
+        ("2027-09-14", "2027-09-16"),
+        ("2028-10-02", "2028-10-04"),
+    )),
+    ("Buddha's Birthday", frozenset({"KR", "HK"}), (
+        ("2025-05-05", "2025-05-05"),
+        ("2026-05-24", "2026-05-24"),
+        ("2027-05-13", "2027-05-13"),
+        ("2028-05-02", "2028-05-02"),
+    )),
+    ("Vesak Day", frozenset({"SG", "MY", "TH"}), (
+        ("2025-05-12", "2025-05-12"),
+        ("2026-05-31", "2026-05-31"),
+        ("2027-05-20", "2027-05-20"),
+        ("2028-05-09", "2028-05-09"),
+    )),
+    ("Hung Kings' Day", frozenset({"VN"}), (
+        ("2025-04-07", "2025-04-07"),
+        ("2026-04-26", "2026-04-26"),
+        ("2027-04-16", "2027-04-16"),
+        ("2028-04-04", "2028-04-04"),
+    )),
+    ("Dragon Boat Festival", frozenset({"TW", "HK"}), (
+        ("2025-05-31", "2025-05-31"),
+        ("2026-06-19", "2026-06-19"),
+        ("2027-06-09", "2027-06-09"),
+        ("2028-05-28", "2028-05-28"),
+    )),
+    ("Mid-Autumn Festival", frozenset({"TW", "HK"}), (
+        ("2025-10-06", "2025-10-06"),
+        ("2026-09-25", "2026-09-25"),
+        ("2027-09-15", "2027-09-15"),
+        ("2028-10-03", "2028-10-03"),
+    )),
 )
+
+# Fixed-date national public holidays per ISO2 (month, day) -> holiday name.
+# Christmas (Dec 25), New Year (Jan 1) for _CHRISTMAS_LULL, and Boxing Day (Dec 26)
+# for _BOXING_DAY_MARKETS are checked first in key_holiday() to preserve exact labels.
+_FIXED_NATIONAL_HOLIDAYS: dict[str, dict[tuple[int, int], str]] = {
+    "IT": {
+        (1, 6): "Epiphany", (4, 25): "Liberation Day", (5, 1): "Labour Day",
+        (6, 2): "Republic Day", (8, 15): "Ferragosto", (11, 1): "All Saints' Day",
+        (12, 8): "Immaculate Conception",
+    },
+    "DE": {(5, 1): "Labour Day", (10, 3): "German Unity Day"},
+    "FR": {
+        (5, 1): "Labour Day", (5, 8): "Victory in Europe Day", (7, 14): "Bastille Day",
+        (8, 15): "Assumption Day", (11, 1): "All Saints' Day", (11, 11): "Armistice Day",
+    },
+    "ES": {
+        (1, 6): "Epiphany", (5, 1): "Labour Day", (8, 15): "Assumption Day",
+        (10, 12): "National Day of Spain", (11, 1): "All Saints' Day",
+        (12, 6): "Constitution Day", (12, 8): "Immaculate Conception",
+    },
+    "PL": {
+        (1, 6): "Epiphany", (5, 1): "Labour Day", (5, 3): "Constitution Day",
+        (8, 15): "Assumption Day", (11, 1): "All Saints' Day",
+        (11, 11): "Independence Day", (12, 24): "Christmas Eve",
+    },
+    "NL": {(4, 27): "King's Day"},
+    "BE": {
+        (5, 1): "Labour Day", (7, 21): "Belgian National Day",
+        (8, 15): "Assumption Day", (11, 1): "All Saints' Day", (11, 11): "Armistice Day",
+    },
+    "PT": {
+        (4, 25): "Freedom Day", (5, 1): "Labour Day", (6, 10): "Portugal Day",
+        (8, 15): "Assumption Day", (10, 5): "Republic Day",
+        (11, 1): "All Saints' Day", (12, 1): "Restoration of Independence",
+        (12, 8): "Immaculate Conception",
+    },
+    "CZ": {
+        (5, 1): "Labour Day", (5, 8): "Liberation Day", (7, 5): "Saints Cyril & Methodius Day",
+        (7, 6): "Jan Hus Day", (9, 28): "Statehood Day", (10, 28): "Independent Czechoslovak State Day",
+        (11, 17): "Struggle for Freedom Day", (12, 24): "Christmas Eve",
+    },
+    "AT": {
+        (1, 6): "Epiphany", (5, 1): "Labour Day", (8, 15): "Assumption Day",
+        (10, 26): "National Day", (11, 1): "All Saints' Day", (12, 8): "Immaculate Conception",
+    },
+    "CH": {(8, 1): "Swiss National Day"},
+    "RO": {
+        (1, 2): "Day after New Year", (1, 6): "Epiphany", (1, 24): "Unification Day",
+        (5, 1): "Labour Day", (6, 1): "Children's Day", (8, 15): "Assumption Day",
+        (11, 30): "St. Andrew's Day", (12, 1): "Great Union Day",
+    },
+    "HU": {
+        (3, 15): "National Day", (5, 1): "Labour Day",
+        (8, 20): "St. Stephen's Day", (10, 23): "National Day", (11, 1): "All Saints' Day",
+    },
+    "SK": {
+        (1, 6): "Epiphany", (5, 1): "Labour Day", (5, 8): "Victory Day",
+        (7, 5): "Saints Cyril & Methodius Day", (8, 29): "SNP Anniversary",
+        (11, 1): "All Saints' Day", (11, 17): "Freedom & Democracy Day", (12, 24): "Christmas Eve",
+    },
+    "SE": {(1, 6): "Epiphany", (5, 1): "Labour Day", (6, 6): "National Day of Sweden", (12, 24): "Christmas Eve"},
+    "FI": {(1, 6): "Epiphany", (5, 1): "May Day", (12, 6): "Independence Day"},
+    "NO": {(5, 1): "Labour Day", (5, 17): "Constitution Day"},
+    "IE": {(3, 17): "St. Patrick's Day"},
+    "GR": {(1, 6): "Epiphany", (3, 25): "Independence Day", (5, 1): "Labour Day", (8, 15): "Assumption Day", (10, 28): "Ohi Day"},
+    "KR": {
+        (1, 1): "New Year's Day", (3, 1): "Independence Movement Day", (5, 5): "Children's Day",
+        (6, 6): "Memorial Day", (8, 15): "Liberation Day", (10, 3): "National Foundation Day",
+        (10, 9): "Hangul Day", (12, 25): "Christmas Day",
+    },
+    "JP": {
+        (1, 1): "New Year's Day", (1, 2): "New Year Holiday", (1, 3): "New Year Holiday",
+        (2, 11): "National Foundation Day", (2, 23): "Emperor's Birthday",
+        (4, 29): "Showa Day", (5, 3): "Constitution Memorial Day",
+        (5, 4): "Greenery Day", (5, 5): "Children's Day", (8, 11): "Mountain Day",
+        (11, 3): "Culture Day", (11, 23): "Labour Thanksgiving Day",
+    },
+    "VN": {(1, 1): "New Year's Day", (4, 30): "Reunification Day", (5, 1): "Labour Day", (9, 2): "National Day"},
+    "MY": {(1, 1): "New Year's Day", (5, 1): "Labour Day", (8, 31): "Merdeka Day", (9, 16): "Malaysia Day", (12, 25): "Christmas Day"},
+    "SG": {(1, 1): "New Year's Day", (5, 1): "Labour Day", (8, 9): "National Day", (12, 25): "Christmas Day"},
+    "TH": {
+        (1, 1): "New Year's Day", (4, 6): "Chakri Memorial Day",
+        (4, 13): "Songkran", (4, 14): "Songkran", (4, 15): "Songkran",
+        (5, 1): "Labour Day", (5, 4): "Coronation Day", (6, 3): "Queen's Birthday",
+        (7, 28): "King's Birthday", (8, 12): "Mother's Day", (10, 13): "King Bhumibol Memorial Day",
+        (10, 23): "Chulalongkorn Day", (12, 5): "National Day", (12, 10): "Constitution Day",
+        (12, 31): "New Year's Eve",
+    },
+    "ID": {(1, 1): "New Year's Day", (5, 1): "Labour Day", (6, 1): "Pancasila Day", (8, 17): "Independence Day", (12, 25): "Christmas Day"},
+    "TW": {(1, 1): "New Year's Day", (2, 28): "Peace Memorial Day", (4, 4): "Children's Day", (4, 5): "Tomb Sweeping Day", (5, 1): "Labour Day", (10, 10): "National Day"},
+    "HK": {(1, 1): "New Year's Day", (5, 1): "Labour Day", (7, 1): "HKSAR Establishment Day", (10, 1): "National Day", (12, 25): "Christmas Day", (12, 26): "Boxing Day"},
+    "IN": {(1, 26): "Republic Day", (8, 15): "Independence Day", (10, 2): "Gandhi Jayanti", (12, 25): "Christmas Day"},
+    "TR": {(1, 1): "New Year's Day", (4, 23): "National Sovereignty Day", (5, 1): "Labour Day", (5, 19): "Youth & Sports Day", (7, 15): "Democracy Day", (8, 30): "Victory Day", (10, 29): "Republic Day"},
+    "AE": {(1, 1): "New Year's Day", (12, 2): "UAE National Day", (12, 3): "UAE National Day Holiday"},
+    "SA": {(2, 22): "Founding Day", (9, 23): "Saudi National Day"},
+    "EG": {(1, 7): "Coptic Christmas", (1, 25): "Revolution Day", (4, 25): "Sinai Liberation Day", (5, 1): "Labour Day", (6, 30): "June 30 Revolution", (7, 23): "Revolution Day", (10, 6): "Armed Forces Day"},
+    "US": {(6, 19): "Juneteenth", (7, 4): "Independence Day"},
+    "CA": {(7, 1): "Canada Day"},
+    "MX": {(5, 1): "Labour Day", (9, 16): "Independence Day"},
+    "BR": {(4, 21): "Tiradentes Day", (5, 1): "Labour Day", (9, 7): "Independence Day", (10, 12): "Our Lady of Aparecida", (11, 2): "All Souls' Day", (11, 15): "Republic Proclamation Day", (11, 20): "Black Consciousness Day"},
+    "AR": {(5, 1): "Labour Day", (5, 25): "May Revolution Day", (7, 9): "Independence Day", (12, 8): "Immaculate Conception"},
+    "CL": {(5, 1): "Labour Day", (9, 18): "Independence Day", (9, 19): "Army Day", (12, 8): "Immaculate Conception"},
+    "CO": {(5, 1): "Labour Day", (7, 20): "Independence Day", (8, 7): "Battle of Boyaca", (12, 8): "Immaculate Conception"},
+    "PE": {(5, 1): "Labour Day", (7, 28): "Independence Day", (7, 29): "Independence Day", (12, 8): "Immaculate Conception"},
+    "AU": {(1, 26): "Australia Day", (4, 25): "ANZAC Day"},
+    "NZ": {(2, 6): "Waitangi Day", (4, 25): "ANZAC Day"},
+}
+
+# Gregorian Easter-derived national holidays (computed algorithmically for any year).
+_GOOD_FRIDAY_MARKETS = frozenset({
+    "DE", "ES", "PT", "CZ", "GB", "IE", "SE", "DK", "FI", "NO", "CH",
+    "SK", "HU", "AU", "NZ", "CA", "BR", "SG", "ID", "HK", "CL", "CO", "PE", "AR",
+})
+_EASTER_MONDAY_MARKETS = frozenset({
+    "IT", "DE", "FR", "NL", "BE", "PL", "CZ", "AT", "CH", "GB", "IE",
+    "SE", "DK", "FI", "NO", "HU", "SK", "AU", "NZ", "HK",
+})
+_ASCENSION_MARKETS = frozenset({"DE", "FR", "NL", "BE", "AT", "CH", "SE", "DK", "FI", "NO"})
+_WHIT_MONDAY_MARKETS = frozenset({"DE", "FR", "NL", "BE", "AT", "CH", "DK", "NO", "HU"})
+_CORPUS_CHRISTI_MARKETS = frozenset({"PL", "PT", "AT", "BR"})
 
 _TERMS_ADVANCE = "预付30% + 见提单副本付余款，或即期信用证；要账期须走信用保险"
 _TERMS_TT = "T/T（可协商短账期）"
@@ -364,8 +532,84 @@ def work_weekdays(country: Any) -> frozenset[int]:
     return frozenset(range(7)) - weekend_weekdays(country)
 
 
+@lru_cache(maxsize=64)
+def _gregorian_easter(year: int) -> datetime.date:
+    """Anonymous Gregorian algorithm for Western Easter Sunday."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return datetime.date(year, month, day + 1)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> datetime.date:
+    """Return the nth (1-based; or -1 for last) occurrence of weekday (Mon=0..Sun=6)."""
+    if n > 0:
+        first = datetime.date(year, month, 1)
+        offset = (weekday - first.weekday()) % 7
+        return first + datetime.timedelta(days=offset + (n - 1) * 7)
+    next_month = datetime.date(year + 1, 1, 1) if month == 12 else datetime.date(year, month + 1, 1)
+    last = next_month - datetime.timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - datetime.timedelta(days=offset)
+
+
+def _floating_national_holiday(local_date: datetime.date, code: str) -> str | None:
+    y = local_date.year
+    # Easter-derived public holidays
+    if code in _GOOD_FRIDAY_MARKETS or code in _EASTER_MONDAY_MARKETS or code in _ASCENSION_MARKETS or code in _WHIT_MONDAY_MARKETS or code in _CORPUS_CHRISTI_MARKETS:
+        easter = _gregorian_easter(y)
+        delta = (local_date - easter).days
+        if delta == -2 and code in _GOOD_FRIDAY_MARKETS:
+            return "Good Friday"
+        if delta == 1 and code in _EASTER_MONDAY_MARKETS:
+            return "Easter Monday"
+        if delta == 39 and code in _ASCENSION_MARKETS:
+            return "Ascension Day"
+        if delta == 50 and code in _WHIT_MONDAY_MARKETS:
+            return "Whit Monday"
+        if delta == 60 and code in _CORPUS_CHRISTI_MARKETS:
+            return "Corpus Christi"
+    # Nth-weekday public holidays
+    if code == "US":
+        if local_date == _nth_weekday(y, 1, 0, 3):
+            return "Martin Luther King Jr. Day"
+        if local_date == _nth_weekday(y, 5, 0, -1):
+            return "Memorial Day"
+        if local_date == _nth_weekday(y, 9, 0, 1):
+            return "Labor Day"
+        if local_date == _nth_weekday(y, 11, 3, 4):
+            return "Thanksgiving Day"
+    elif code == "GB":
+        if local_date == _nth_weekday(y, 5, 0, 1):
+            return "Early May Bank Holiday"
+        if local_date == _nth_weekday(y, 5, 0, -1):
+            return "Spring Bank Holiday"
+        if local_date == _nth_weekday(y, 8, 0, -1):
+            return "Summer Bank Holiday"
+    elif code == "CA":
+        if local_date == _nth_weekday(y, 9, 0, 1):
+            return "Labour Day"
+    elif code == "JP":
+        if local_date == _nth_weekday(y, 1, 0, 2):
+            return "Coming of Age Day"
+        if local_date == _nth_weekday(y, 7, 0, 3):
+            return "Marine Day"
+        if local_date == _nth_weekday(y, 9, 0, 3):
+            return "Respect for the Aged Day"
+        if local_date == _nth_weekday(y, 10, 0, 2):
+            return "Sports Day"
+    return None
+
+
 def key_holiday(local_date: datetime.date, country: Any) -> str | None:
-    """Return holiday name when ``local_date`` falls on a major market holiday."""
+    """Return holiday name when ``local_date`` falls on a national/major market holiday."""
     code = iso2(country)
     if not code:
         return None
@@ -381,7 +625,10 @@ def key_holiday(local_date: datetime.date, country: Any) -> str | None:
         for start, end in ranges:
             if start <= iso_day <= end:
                 return name
-    return None
+    fixed = _FIXED_NATIONAL_HOLIDAYS.get(code)
+    if fixed and md in fixed:
+        return fixed[md]
+    return _floating_national_holiday(local_date, code)
 
 
 def is_workday(local_date: datetime.date, country: Any) -> bool:

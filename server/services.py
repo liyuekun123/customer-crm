@@ -316,20 +316,12 @@ def tz_for(country: Optional[str], explicit: Optional[str] = None) -> Optional[s
 
 
 def is_workday(d: datetime.date, country: Optional[str] = None) -> bool:
-    """Check local business day using market weekend (Fri-Sat in ME) and major holidays."""
+    """Check local business day using market weekend (Fri-Sat in ME) and national/major holidays."""
     try:
         import market_profile_policy as _MPP
-        if not _MPP.is_workday(d, country):
-            return False
+        return _MPP.is_workday(d, country)
     except Exception:
-        if d.weekday() >= 5:
-            return False
-    if _holidays is None or not country:
-        return True
-    try:
-        return d not in _holidays(country=None, years=[d.year])   # 仅周末兜底
-    except Exception:
-        return True
+        return d.weekday() < 5
 
 
 def _local_ok(d: datetime.date, country: Optional[str]) -> bool:
@@ -352,7 +344,7 @@ def add_workdays(d: datetime.date, days: int, country: Optional[str] = None) -> 
 
 
 def next_workday(d: datetime.date, country: Optional[str] = None) -> datetime.date:
-    for _ in range(10):
+    for _ in range(15):
         if _local_ok(d, country):
             return d
         d += datetime.timedelta(days=1)

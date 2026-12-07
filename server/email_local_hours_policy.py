@@ -169,8 +169,18 @@ def plan_errors(conn,row,action,ref=None,*,repository=None):
         localtz=ZoneInfo(zone)
         beijing=dt.datetime.fromisoformat(raw.replace("T"," ")).replace(tzinfo=BJ)
         local=beijing.astimezone(localtz)
-        if not SV.is_workday(local.date(), effective_country) or not (
-           dt.time(*SV.EMAIL_LOCAL_HHMM)<=local.time()<=dt.time(*SV.EMAIL_LATEST_LOCAL_HHMM)):
+        if not SV.is_workday(local.date(), effective_country):
+            holiday_name = None
+            try:
+                import market_profile_policy as _MPP
+                holiday_name = _MPP.key_holiday(local.date(), effective_country)
+            except Exception:
+                holiday_name = None
+            if holiday_name:
+                errors.append(f"客户当地 {local.date().isoformat()} 为法定节假日（{holiday_name}），请改到下一工作日发送")
+            else:
+                errors.append("客户开发邮件计划必须在客户当地工作日09:00–16:00内")
+        elif not (dt.time(*SV.EMAIL_LOCAL_HHMM)<=local.time()<=dt.time(*SV.EMAIL_LATEST_LOCAL_HHMM)):
             errors.append("客户开发邮件计划必须在客户当地工作日09:00–16:00内")
         current=ref or dt.datetime.now(BJ)
         if current.tzinfo is None:current=current.replace(tzinfo=BJ)
