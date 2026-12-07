@@ -95,6 +95,33 @@ DOWNSTREAM_APPLICATIONS=(
 )
 
 
+SUPPORTED_COMPILED={cat:re.compile(pat,re.I) for cat,pat in SUPPORTED.items()}
+_SUPPORTED_REQUIRED_SUBSTRINGS={
+    "Antioxidant":("thmp-aox","antioxidant","process stabiliz","antiossidant","antioxydant","antioksidan"),
+    "UV Stabilization":("uv",),
+    "UV Absorber":("uv",),
+    "HALS":("hals","hindered amine light stabiliz"),
+    "Flame Retardant":("flame","thmp-fr","retardant","ritardant","retardateur"),
+}
+_DOWNSTREAM_REQUIRED_SUBSTRINGS={
+    "Masterbatch Production":("masterbatch",),
+    "Polymer Compounding":("compound",),
+    "Polymer Additives Distribution":("additive","masterbatch","aditivos"),
+}
+_NAV_NOISE_RE=re.compile(r"(?:top of page|toggle nav|skip to content|home about|search search)",re.I)
+_STRONG_OFFERING_RE=re.compile(
+    r"(?:we (?:supply|offer|manufacture|produce|distribute)|"
+    r"(?:our|specialized|range of) (?:products|solutions)|"
+    r"(?:products?|applications?)\s*[:\-])",
+    re.I,
+)
+_MENU_TOKENS_RE=tuple(
+    re.compile(r"\b"+token+r"\b",re.I)
+    for token in ("About","News","Newsletter","Careers","Contact","Menu","Search")
+)
+_SHORT_MENU_PREFIX_RE=re.compile(r"\s*(?:home|menu|products)\b",re.I)
+
+
 def _host(value):
     try:
         val=str(value or "")
@@ -116,16 +143,20 @@ def _evidence(conn,cid,domain,*,include_downstream=False,repository=None):
         if len(text)<80 or text.lstrip().startswith(("{","[")):continue
         # A short navigation/menu fragment cannot support a commercial
         # category decision even if it contains the phrase "our products".
-        if len(text)<180 and re.match(r"\s*(?:home|menu|products)\b",text,re.I):
+        if len(text)<180 and _SHORT_MENU_PREFIX_RE.match(text):
             continue
         path=(urlparse(url).path or "/").lower()
         if set(path.split("/")) & UNTRUSTED_SECTIONS:continue
         page_fingerprints.append((e["id"],url,hashlib.sha256(text.encode()).hexdigest()))
+        text_lower=text.lower()
         # Require relevant product/application context *near* the category,
         # not merely a menu with adjacent category titles.
-        for category,pattern in SUPPORTED.items():
+        for category,pattern in SUPPORTED_COMPILED.items():
             if category in seen:continue
-            for match in re.finditer(pattern,text,re.I):
+            needles=_SUPPORTED_REQUIRED_SUBSTRINGS.get(category)
+            if needles and not any(n in text_lower for n in needles):
+                continue
+            for match in pattern.finditer(text):
                 left=max(0,match.start()-110)
                 right=min(len(text),match.end()+180)
                 snippet=" ".join(text[left:right].split())
@@ -141,19 +172,12 @@ def _evidence(conn,cid,domain,*,include_downstream=False,repository=None):
                     continue
                 between=(snippet[category_pos+len(match.group(0)):assertion.start()]
                          if assertion.start()>category_pos else "")
-                if sum(bool(re.search(r"\b"+token+r"\b",between,re.I))
-                       for token in ("About","News","Newsletter","Careers",
-                                     "Contact","Menu","Search"))>=2:
+                if between and sum(bool(tok.search(between)) for tok in _MENU_TOKENS_RE)>=2:
                     continue
                 # Do not count a lone navigation category buried among menu
                 # entries as first-party offering evidence.
-                if re.search(r"(?:top of page|toggle nav|skip to content|home about|search search)",snippet,re.I):
-                    if not re.search(
-                        r"(?:we (?:supply|offer|manufacture|produce|distribute)|"
-                        r"(?:our|specialized|range of) (?:products|solutions)|"
-                        r"(?:products?|applications?)\s*[:\-])",
-                        snippet,re.I,
-                    ):
+                if _NAV_NOISE_RE.search(snippet):
+                    if not _STRONG_OFFERING_RE.search(snippet):
                         continue
                 found.append({"category":category,"source_url":url,
                               "excerpt":snippet[:240],
@@ -164,10 +188,13 @@ def _evidence(conn,cid,domain,*,include_downstream=False,repository=None):
         # category introduction. Never infer additive usage or an SKU.
         if include_downstream and not found:
             for category, assertion in DOWNSTREAM_APPLICATIONS:
+                needles=_DOWNSTREAM_REQUIRED_SUBSTRINGS.get(category)
+                if needles and not any(n in text_lower for n in needles):
+                    continue
                 match=assertion.search(text)
                 if not match:continue
                 context=" ".join(text[max(0,match.start()-80):min(len(text),match.end()+100)].split())
-                if re.search(r"(?:top of page|toggle nav|skip to content|home about|search search)",context,re.I):
+                if _NAV_NOISE_RE.search(context):
                     continue
                 found.append({"category":category,"source_url":url,
                               "excerpt":context[:240],"purchase_proof":False,
@@ -182,7 +209,7 @@ def _evidence(conn,cid,domain,*,include_downstream=False,repository=None):
     return found,page_fingerprints
 
 
-def evaluate(conn,candidate,guard,*,now,repository=None):
+def evaluate(conn,candidate,guard,*,now,repository=None,precomputed_evidence=None,precomputed_grade=None):
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     reasons=[]
     cid=candidate["id"]
@@ -205,11 +232,17 @@ def evaluate(conn,candidate,guard,*,now,repository=None):
     accepted=[dict(x) for x in repo.rows("accepted_id",cid)]
     contacts=[x for x in accepted if eligible_contact(x,domain)]
     if not contacts:reasons.append("缺经核验、官网同域业务邮箱/转介渠道")
-    evidence,page_hashes=_evidence(conn,cid,domain,include_downstream=True,repository=repo)
+    if precomputed_evidence is not None:
+        evidence,page_hashes=precomputed_evidence
+    else:
+        evidence,page_hashes=_evidence(conn,cid,domain,include_downstream=True,repository=repo)
     if not evidence:reasons.append("官网产品正文没有可核验的添加剂类别与应用证据，导航词和招聘页不足以通过")
     # Distinguish unconfirmed matching candidates from SKU proof. The
     # official source must independently substantiate a model grade.
-    grade=READY.evidence_profile(conn,cid,domain,repository=repo)
+    if precomputed_grade is not None:
+        grade=precomputed_grade
+    else:
+        grade=READY.evidence_profile(conn,cid,domain,repository=repo)
     if grade["explicit_grade_verified"]:
         reasons.append("已有官网明确牌号证据，应通过普通产品匹配晋升而非类别审批")
     # Stored strong scores alone are not original grade proof.

@@ -72,7 +72,7 @@ def mail_for_customer(conn,uid,cid,*,active_only=True):
 
 def customer_p1(conn,uid,cid):
     _customer(conn,uid,cid)
-    result=RESTRICTED.p1_history(conn,uid,source_kind="email",limit=300)
+    result=RESTRICTED.p1_history(conn,uid,source_kind="email",customer_id=cid,limit=300)
     items=[r for r in result["items"] if r["customer_id"]==cid]
     return {"items":items,"total":len(items),"scope":"signed_employee_mailbox_only"}
 

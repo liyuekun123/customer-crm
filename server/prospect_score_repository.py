@@ -132,8 +132,13 @@ class ProspectScoreRepository:
         self.index=int(dialect=="postgresql")
         self._active_products_local=None
         self._active_by_code_local=None
+        self._preloaded_candidates=None
         self._preloaded_matches=None
         self._preloaded_original_pages=None
+        self._preloaded_scores=None
+        self._preloaded_quality_scores=None
+        self._preloaded_profiles=None
+        self._preloaded_semantic_verdict=None
 
     def _query(self,key,*args):
         return self.conn.execute(QUERIES[key][self.index],args)
@@ -159,42 +164,116 @@ class ProspectScoreRepository:
                 _ACTIVE_PRODUCTS_CACHE[ck] = (now, rows, by_code)
         return rows, by_code
 
-    def preload_candidates(self, candidate_ids):
-        """Batch-preload matches and original_pages for many candidates in 2 SQL queries."""
+    def preload_candidates(
+        self,
+        candidate_ids,
+        *,
+        include_matches=True,
+        include_original_pages=True,
+        include_candidates=False,
+        include_scores=False,
+        include_quality_scores=False,
+        include_profiles=False,
+        include_semantic_verdict=False,
+    ):
+        """Batch-preload candidate read-models in chunked IN (...) SQL queries."""
         cids = list(dict.fromkeys(str(c) for c in (candidate_ids or []) if c))
-        self._preloaded_matches = {c: [] for c in cids}
-        self._preloaded_original_pages = {c: [] for c in cids}
+        if include_matches:
+            self._preloaded_matches = {c: [] for c in cids}
+        if include_original_pages:
+            self._preloaded_original_pages = {c: [] for c in cids}
+        if include_candidates:
+            self._preloaded_candidates = {c: None for c in cids}
+        if include_scores:
+            self._preloaded_scores = {c: None for c in cids}
+        if include_quality_scores:
+            self._preloaded_quality_scores = {c: None for c in cids}
+        if include_profiles:
+            self._preloaded_profiles = {c: [] for c in cids}
+        if include_semantic_verdict:
+            self._preloaded_semantic_verdict = {c: None for c in cids}
         if not cids:
             return self
         ph = "%s" if self.index else "?"
+        order_sql = (
+            'ORDER BY created_at DESC NULLS LAST, id COLLATE "C" DESC'
+            if self.index
+            else "ORDER BY created_at DESC, id DESC"
+        )
         chunk_size = 400
         for i in range(0, len(cids), chunk_size):
             chunk = cids[i : i + chunk_size]
             marks = ",".join([ph] * len(chunk))
-            for r in self.conn.execute(
-                f"SELECT * FROM prospect_product_matches WHERE candidate_id IN ({marks})",
-                tuple(chunk),
-            ).fetchall():
-                d = dict(r)
-                self._preloaded_matches.setdefault(str(d["candidate_id"]), []).append(d)
-            order_sql = (
-                'ORDER BY created_at DESC NULLS LAST, id COLLATE "C" DESC'
-                if self.index
-                else "ORDER BY created_at DESC, id DESC"
-            )
-            for r in self.conn.execute(
-                "SELECT candidate_id,id,source_url,evidence_type,source_title,raw_text,"
-                "confidence,provenance,created_at FROM prospect_evidence "
-                f"WHERE candidate_id IN ({marks}) "
-                "AND evidence_type IN ('website_page','official_product','company_homepage','company_product_page') "
-                + order_sql,
-                tuple(chunk),
-            ).fetchall():
-                d = dict(r)
-                self._preloaded_original_pages.setdefault(str(d["candidate_id"]), []).append(d)
+            params = tuple(chunk)
+            if include_candidates:
+                for r in self.conn.execute(
+                    f"SELECT * FROM prospect_candidates WHERE id IN ({marks})",
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    self._preloaded_candidates[str(d["id"])] = d
+            if include_matches:
+                for r in self.conn.execute(
+                    f"SELECT * FROM prospect_product_matches WHERE candidate_id IN ({marks})",
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    self._preloaded_matches.setdefault(str(d["candidate_id"]), []).append(d)
+            if include_original_pages:
+                for r in self.conn.execute(
+                    "SELECT candidate_id,id,source_url,evidence_type,source_title,raw_text,"
+                    "confidence,provenance,created_at FROM prospect_evidence "
+                    f"WHERE candidate_id IN ({marks}) "
+                    "AND evidence_type IN ('website_page','official_product','company_homepage','company_product_page') "
+                    + order_sql,
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    self._preloaded_original_pages.setdefault(str(d["candidate_id"]), []).append(d)
+            if include_scores:
+                for r in self.conn.execute(
+                    f"SELECT * FROM prospect_scores WHERE candidate_id IN ({marks})",
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    self._preloaded_scores[str(d["candidate_id"])] = d
+            if include_quality_scores:
+                for r in self.conn.execute(
+                    f"SELECT * FROM prospect_quality_scores WHERE candidate_id IN ({marks})",
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    self._preloaded_quality_scores[str(d["candidate_id"])] = d
+            if include_profiles:
+                for r in self.conn.execute(
+                    "SELECT candidate_id,evidence_type,metadata_json,observed_at,created_at "
+                    "FROM prospect_evidence "
+                    f"WHERE candidate_id IN ({marks}) "
+                    "AND evidence_type IN ('application_signal','purchase_signal') "
+                    "AND provenance IN ('hq03:application:v1','hq03:purchase:v1') "
+                    + order_sql,
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    self._preloaded_profiles.setdefault(str(d["candidate_id"]), []).append(d)
+            if include_semantic_verdict:
+                for r in self.conn.execute(
+                    "SELECT candidate_id,id,raw_text,metadata_json FROM prospect_evidence "
+                    f"WHERE candidate_id IN ({marks}) "
+                    "AND evidence_type='provider_triage' AND provenance='agent_provider_triage_v1' "
+                    + order_sql,
+                    params,
+                ).fetchall():
+                    d = dict(r)
+                    cid_key = str(d["candidate_id"])
+                    if self._preloaded_semantic_verdict.get(cid_key) is None:
+                        self._preloaded_semantic_verdict[cid_key] = d
         return self
 
-    def candidate(self,cid):return self._query("candidate",cid).fetchone()
+    def candidate(self,cid):
+        if self._preloaded_candidates is not None and str(cid) in self._preloaded_candidates:
+            return self._preloaded_candidates[str(cid)]
+        return self._query("candidate",cid).fetchone()
     def matches(self,cid):
         if self._preloaded_matches is not None and str(cid) in self._preloaded_matches:
             return [dict(r) for r in self._preloaded_matches[str(cid)]]
@@ -204,7 +283,10 @@ class ProspectScoreRepository:
     def active_products(self):
         rows, _ = self._load_active_products()
         return list(rows)
-    def score(self,cid):return self._query("score",cid).fetchone()
+    def score(self,cid):
+        if self._preloaded_scores is not None and str(cid) in self._preloaded_scores:
+            return self._preloaded_scores[str(cid)]
+        return self._query("score",cid).fetchone()
 
     def rows(self,key,*args):
         if key in ("products", "research_products"):
@@ -228,12 +310,28 @@ class ProspectScoreRepository:
             cid = str(args[0])
             if cid in self._preloaded_original_pages:
                 return list(self._preloaded_original_pages[cid])
+        if key == "profiles" and len(args) == 1 and self._preloaded_profiles is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_profiles:
+                return list(self._preloaded_profiles[cid])
         return self._query(key,*args).fetchall()
 
     def row(self,key,*args):
         if key == "active_code" and len(args) == 1:
             _, by_code = self._load_active_products()
             return by_code.get(str(args[0] or "").upper())
+        if key == "candidate" and len(args) == 1 and self._preloaded_candidates is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_candidates:
+                return self._preloaded_candidates[cid]
+        if key == "quality_score" and len(args) == 1 and self._preloaded_quality_scores is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_quality_scores:
+                return self._preloaded_quality_scores[cid]
+        if key == "semantic_verdict" and len(args) == 1 and self._preloaded_semantic_verdict is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_semantic_verdict:
+                return self._preloaded_semantic_verdict[cid]
         return self._query(key,*args).fetchone()
 
     def insert_transition(self,*args):

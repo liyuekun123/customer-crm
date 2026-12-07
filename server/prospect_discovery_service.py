@@ -9,6 +9,7 @@ No network calls and no outbound messaging live here. The module only:
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 from dataclasses import dataclass
@@ -983,6 +984,12 @@ class ProductMatch:
     negative_terms: tuple[str, ...] = ()
 
 
+@functools.lru_cache(maxsize=2048)
+def _compiled_term_pattern(needle: str) -> re.Pattern:
+    pattern = re.escape(needle).replace(r"\ ", r"\s+")
+    return re.compile(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", re.IGNORECASE)
+
+
 def _term_in_text(term: str, hay: str) -> bool:
     """Match configured keywords without letting short Latin tokens hit inside words.
 
@@ -993,10 +1000,16 @@ def _term_in_text(term: str, hay: str) -> bool:
     needle = " ".join(str(term or "").lower().split())
     if not needle:
         return False
-    if re.search(r"[^\x00-\x7f]", needle):
+    if not needle.isascii():
         return needle in hay
-    pattern = re.escape(needle).replace(r"\ ", r"\s+")
-    return re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", hay, re.IGNORECASE) is not None
+    # Fast C-level substring check when hay is already lowercased/space-normalized.
+    if " " not in needle:
+        if needle not in hay and needle not in hay.lower():
+            return False
+    elif "\n" not in hay and "\t" not in hay and "  " not in hay:
+        if needle not in hay and needle not in hay.lower():
+            return False
+    return _compiled_term_pattern(needle).search(hay) is not None
 
 
 def _exact_term_context_ok(product: dict, term: str, hay: str) -> bool:

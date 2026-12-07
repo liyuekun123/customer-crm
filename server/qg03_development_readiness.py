@@ -77,7 +77,7 @@ def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None, reposi
         bool(ROLE_INTELLIGENCE.named_buyer_page_proof(conn,r,x))
         for x in contacts
     )
-    buyer_handoff=BUYER_HANDOFF.projection(conn,r)
+    buyer_handoff=BUYER_HANDOFF.projection(conn,r,preloaded_contacts=preloaded_contacts)
     import lanjing_contact_priority as PURPOSE
     relevant=[x for x in official if PURPOSE.effective_prospect_role(x) in CONTACT_ROLES]
     gateway=[x for x in official if x.get("is_gateway")]
@@ -140,7 +140,7 @@ def candidate(conn, row, *, preloaded_contacts: list[dict] | None = None, reposi
     }
 
 
-def batch_candidates(conn, rows) -> dict[str, dict]:
+def batch_candidates(conn, rows, *, repository=None) -> dict[str, dict]:
     """Evaluate readiness for many candidates with batch-preloaded contacts, matches & evidence."""
     items = [dict(r) for r in (rows or [])]
     if not items:
@@ -157,8 +157,11 @@ def batch_candidates(conn, rows) -> dict[str, dict]:
         ).fetchall():
             d = dict(raw)
             contacts_by_cid.setdefault(str(d["candidate_id"]), []).append(d)
-    from prospect_score_repository import ProspectScoreRepository
-    repo = ProspectScoreRepository(conn).preload_candidates(cids)
+    if repository is None:
+        from prospect_score_repository import ProspectScoreRepository
+        repo = ProspectScoreRepository(conn).preload_candidates(cids)
+    else:
+        repo = repository
     return {
         str(r["id"]): candidate(
             conn,

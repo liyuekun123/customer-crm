@@ -77,7 +77,10 @@ def report(conn,*,now=None,compact=False,include_autonomy=True):
     recent_new=0
     recent_promoted=0
     promoted=[]
-    gate_by_id=READINESS.batch_candidates(conn,prospects)
+    from prospect_promotion_repository import PromotionRepository
+    all_cids=[str(p["id"]) for p in prospects if p.get("id")]
+    shared_repo=PromotionRepository(conn).preload_promotion_candidates(all_cids).preload_crm_lookup()
+    gate_by_id=READINESS.batch_candidates(conn,prospects,repository=shared_repo)
     for p in prospects:
         gate=gate_by_id[str(p["id"])]
         state,next_step=_classify(p,gate)
@@ -136,32 +139,53 @@ def report(conn,*,now=None,compact=False,include_autonomy=True):
     promotion_bounce_pending=set()
     category_draft_waiting=set()
     category_draft_sent=set()
+    promoted_cids=list(dict.fromkeys(str(e["customer_id"]) for e in promoted if e.get("customer_id")))
+    outbox_statuses_by_cid: dict[str, set[str]] = {cid: set() for cid in promoted_cids}
+    customer_meta_by_cid: dict[str, dict] = {}
+    events_by_cid: dict[str, list[dict]] = {cid: [] for cid in promoted_cids}
+    if promoted_cids:
+        chunk_size=400
+        for i in range(0,len(promoted_cids),chunk_size):
+            chunk=promoted_cids[i:i+chunk_size]
+            marks=",".join(["?"]*len(chunk))
+            params=tuple(chunk)
+            for r in conn.execute(
+                f"SELECT customer_id,status FROM email_outbox WHERE customer_id IN ({marks})",
+                params,
+            ).fetchall():
+                outbox_statuses_by_cid.setdefault(str(r["customer_id"]),set()).add(r["status"])
+            for r in conn.execute(
+                f"SELECT id,notes,status FROM customers WHERE id IN ({marks})",
+                params,
+            ).fetchall():
+                customer_meta_by_cid[str(r["id"])]=dict(r)
+            for r in conn.execute(
+                "SELECT customer_id,direction,event_type,intent,channel,occurred_at_bj "
+                f"FROM events WHERE customer_id IN ({marks}) "
+                "ORDER BY COALESCE(occurred_at_bj,''),id",
+                params,
+            ).fetchall():
+                d=dict(r)
+                events_by_cid.setdefault(str(d["customer_id"]),[]).append(d)
     for entry in promoted:
         cid=entry["customer_id"]
-        statuses={r["status"] for r in conn.execute(
-            "SELECT status FROM email_outbox WHERE customer_id=?",(cid,)
-        )}
+        statuses=outbox_statuses_by_cid.get(str(cid),set())
         if "sent" in statuses or "sent_archive_failed" in statuses:
             promotion_contacted.add(cid)
         if "awaiting_approval" in statuses:promotion_waiting.add(cid)
-        notes=conn.execute("SELECT notes FROM customers WHERE id=?",(cid,)).fetchone()
-        if notes and "人工类别适配入库" in str(notes["notes"] or ""):
+        customer=customer_meta_by_cid.get(str(cid))
+        if customer and "人工类别适配入库" in str(customer.get("notes") or ""):
             if "awaiting_approval" in statuses:category_draft_waiting.add(cid)
             if "sent" in statuses or "sent_archive_failed" in statuses:category_draft_sent.add(cid)
         if "scheduled" in statuses:promotion_scheduled.add(cid)
-        customer=conn.execute("SELECT status FROM customers WHERE id=?",(cid,)).fetchone()
-        if customer and customer["status"]=="已回复":
+        if customer and customer.get("status")=="已回复":
             promotion_replied.add(cid)
         # A sent outbox row proves an outbound attempt, not delivery. Real
         # conversion feedback comes from canonical inbound CRM events; the
         # current customer status alone can miss a reply after it advances to
         # quotation/sample stages, while a bounced sent row is not successful
         # contact. Keep this entirely read-only.
-        customer_events=[dict(r) for r in conn.execute(
-            """SELECT direction,event_type,intent,channel,occurred_at_bj
-               FROM events WHERE customer_id=?
-               ORDER BY COALESCE(occurred_at_bj,''),id""",(cid,)
-        )]
+        customer_events=events_by_cid.get(str(cid),[])
         reply_events=[
             e for e in customer_events
             if str(e.get("direction") or "").lower() in {"in","inbound"}
@@ -245,7 +269,7 @@ def report(conn,*,now=None,compact=False,include_autonomy=True):
     stalled=bool(active==0 or (active>0 and ready+category==0))
     bottlenecks=[{"key":k,"label":_BLOCKER_NAMES[k],"count":n}
                  for k,n in gap_count.most_common(5) if n>0 and k in _BLOCKER_NAMES]
-    next_steps=NEXT.summarize(conn,prospects,gate_by_id,limit=8)
+    next_steps=NEXT.summarize(conn,prospects,gate_by_id,limit=8,repository=shared_repo)
     held_outcomes={
         r["contact_research_outcome"]:int(r["n"]) for r in conn.execute(
             """SELECT contact_research_outcome,COUNT(*) n

@@ -119,7 +119,8 @@ def report(conn, actor_user_id:str, *, compact=False)->dict:
 
 
 def _local_duplicate_check(conn,actor_user_id:str,candidate:dict,
-                           linked_crm_customer_id:str|None=None)->dict:
+                           linked_crm_customer_id:str|None=None,
+                           *,dup_cache:dict|None=None,repository=None)->dict:
     """Check local exact identity only; never count the candidate itself.
 
     Does not fetch public websites, rerun research or change CRM state.
@@ -132,26 +133,44 @@ def _local_duplicate_check(conn,actor_user_id:str,candidate:dict,
     domain=identity["domain"]
     normalized=identity["normalized_name"]
     if domain:
-        row=conn.execute(
-            """SELECT id FROM prospect_candidates WHERE id<>? AND domain=?
-               ORDER BY id LIMIT 1""",(cid,domain)).fetchone()
-        if row:
-            return {"status":"possible_duplicate","prospect_id":row["id"],
+        if dup_cache is not None:
+            match_id=next((x for x in dup_cache["by_domain"].get(domain,()) if x!=cid),None)
+        else:
+            row=conn.execute(
+                """SELECT id FROM prospect_candidates WHERE id<>? AND domain=?
+                   ORDER BY id LIMIT 1""",(cid,domain)).fetchone()
+            match_id=row["id"] if row else None
+        if match_id:
+            return {"status":"possible_duplicate","prospect_id":match_id,
                     "crm_customer_id":None,"check_scope":"local_exact_readonly"}
     if normalized:
-        row=conn.execute(
-            """SELECT id FROM prospect_candidates WHERE id<>? AND normalized_name=?
-               ORDER BY id LIMIT 1""",(cid,normalized)).fetchone()
-        if row:
-            return {"status":"possible_duplicate","prospect_id":row["id"],
+        if dup_cache is not None:
+            match_id=next((x for x in dup_cache["by_norm"].get(normalized,()) if x!=cid),None)
+        else:
+            row=conn.execute(
+                """SELECT id FROM prospect_candidates WHERE id<>? AND normalized_name=?
+                   ORDER BY id LIMIT 1""",(cid,normalized)).fetchone()
+            match_id=row["id"] if row else None
+        if match_id:
+            return {"status":"possible_duplicate","prospect_id":match_id,
                     "crm_customer_id":None,"check_scope":"local_exact_readonly"}
     crm_id=DISCOVERY.find_customer(
-        conn,name=candidate.get("company_name"),domain=domain)
+        conn,name=candidate.get("company_name"),domain=domain,repository=repository)
     if crm_id and crm_id!=linked_crm_customer_id:
-        owner=conn.execute(
-            "SELECT owner_user_id FROM customers WHERE id=?",(crm_id,)
-        ).fetchone()
-        visible=bool(owner and owner["owner_user_id"]==actor_user_id)
+        if dup_cache is not None:
+            owner_uid=dup_cache["customer_owners"].get(crm_id)
+            if owner_uid is None and crm_id not in dup_cache["customer_owners"]:
+                owner_row=conn.execute(
+                    "SELECT owner_user_id FROM customers WHERE id=?",(crm_id,)
+                ).fetchone()
+                owner_uid=owner_row["owner_user_id"] if owner_row else ""
+                dup_cache["customer_owners"][crm_id]=owner_uid
+            visible=bool(owner_uid and owner_uid==actor_user_id)
+        else:
+            owner=conn.execute(
+                "SELECT owner_user_id FROM customers WHERE id=?",(crm_id,)
+            ).fetchone()
+            visible=bool(owner and owner["owner_user_id"]==actor_user_id)
         return {"status":"existing_crm_customer",
                 "crm_customer_id":crm_id if visible else None,
                 "prospect_id":None,"check_scope":"local_exact_readonly"}
@@ -185,34 +204,133 @@ def prospects(conn,actor_user_id:str,*,compact:int=0,summary_only:int=1,
                 entry["promoted_customer_owned_by_other"]=True
         return {**data,"scope":"company_shared_prospect_facts",
                 "customer_links":"current_employee_only","no_research_triggered":True}
+    cids=list(dict.fromkeys(str(e["id"]) for e in data["items"] if e.get("id")))
+    if not cids:
+        return {**data,"items":[],"scope":"company_shared_prospect_facts",
+                "customer_links":"current_employee_only",
+                "no_research_triggered":True}
+    from prospect_promotion_repository import PromotionRepository
+    repo=(
+        PromotionRepository(conn)
+        .preload_candidates(
+            cids,
+            include_matches=False,
+            include_original_pages=False,
+            include_candidates=True,
+            include_scores=True,
+            include_quality_scores=True,
+            include_profiles=True,
+        )
+        .preload_crm_lookup()
+    )
+    candidates_by_id={}
+    linked_crm_ids=[]
+    matches_by_cid={c:[] for c in cids}
+    cat_ev_by_cid={c:[] for c in cids}
+    urls_by_cid={c:[] for c in cids}
+    trade_ev_by_cid={c:[] for c in cids}
+    contacts_by_cid={c:[] for c in cids}
+    chunk_size=400
+    for i in range(0,len(cids),chunk_size):
+        chunk=cids[i:i+chunk_size]
+        marks=",".join("?" for _ in chunk)
+        params=tuple(chunk)
+        for c_id in chunk:
+            cand=repo.candidate(c_id)
+            if cand:
+                d=dict(cand)
+                candidates_by_id[c_id]=d
+                if d.get("crm_customer_id"):
+                    linked_crm_ids.append(d["crm_customer_id"])
+        for r in conn.execute(
+            "SELECT candidate_id,product_code,match_type,match_score,reason,evidence_count "
+            f"FROM prospect_product_matches WHERE candidate_id IN ({marks}) "
+            "ORDER BY match_score DESC,product_code",params):
+            d=dict(r)
+            cid_k=str(d.pop("candidate_id"))
+            matches_by_cid.setdefault(cid_k,[]).append(d)
+        for r in conn.execute(
+            "SELECT candidate_id,evidence_type,source_title,source_url,metadata_json,"
+            "CASE WHEN evidence_type='category_opportunity' THEN substr(COALESCE(raw_text,''),1,320) ELSE '' END AS raw_text "
+            f"FROM prospect_evidence WHERE candidate_id IN ({marks}) "
+            "AND evidence_type IN ('category_opportunity','importyeti_trade','manual_trade_public') "
+            "ORDER BY created_at DESC,id DESC",params):
+            d=dict(r)
+            cid_k=str(d["candidate_id"])
+            if d["evidence_type"]=="category_opportunity":
+                cat_ev_by_cid.setdefault(cid_k,[]).append(d)
+            else:
+                bucket=trade_ev_by_cid.setdefault(cid_k,[])
+                if len(bucket)<8:
+                    bucket.append(d)
+        for r in conn.execute(
+            "SELECT DISTINCT candidate_id,source_url FROM prospect_evidence "
+            f"WHERE candidate_id IN ({marks}) AND source_url IS NOT NULL "
+            "ORDER BY candidate_id,source_url",params):
+            cid_k=str(r[0])
+            bucket=urls_by_cid.setdefault(cid_k,[])
+            if len(bucket)<5:
+                bucket.append(r[1])
+        for r in conn.execute(
+            "SELECT candidate_id,id,name,job_title,department,role_type,email,phone,"
+            "whatsapp,linkedin,is_gateway,confidence,verification_status,is_primary,is_fallback "
+            f"FROM prospect_contacts WHERE candidate_id IN ({marks}) "
+            "ORDER BY is_primary DESC,confidence DESC,id",params):
+            d=dict(r)
+            cid_k=str(d.pop("candidate_id"))
+            contacts_by_cid.setdefault(cid_k,[]).append(d)
+    owners={}
+    uniq_linked=list(dict.fromkeys(linked_crm_ids))
+    for i in range(0,len(uniq_linked),chunk_size):
+        chunk=uniq_linked[i:i+chunk_size]
+        marks=",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT id,owner_user_id FROM customers WHERE id IN ({marks})",tuple(chunk)):
+            owners[r[0]]=r[1]
+    domains_to_check=[]
+    norms_to_check=[]
+    for cand in candidates_by_id.values():
+        ident=DISCOVERY.normalize_candidate_identity(
+            cand.get("company_name"),cand.get("domain") or cand.get("website"))
+        if ident["domain"]:domains_to_check.append(ident["domain"])
+        if ident["normalized_name"]:norms_to_check.append(ident["normalized_name"])
+    by_domain: dict[str, list[str]] = {}
+    uniq_doms=list(dict.fromkeys(domains_to_check))
+    for i in range(0,len(uniq_doms),chunk_size):
+        chunk=uniq_doms[i:i+chunk_size]
+        marks=",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT domain,id FROM prospect_candidates WHERE domain IN ({marks}) ORDER BY id",
+            tuple(chunk)):
+            by_domain.setdefault(r[0],[]).append(r[1])
+    by_norm: dict[str, list[str]] = {}
+    uniq_norms=list(dict.fromkeys(norms_to_check))
+    for i in range(0,len(uniq_norms),chunk_size):
+        chunk=uniq_norms[i:i+chunk_size]
+        marks=",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT normalized_name,id FROM prospect_candidates WHERE normalized_name IN ({marks}) ORDER BY id",
+            tuple(chunk)):
+            by_norm.setdefault(r[0],[]).append(r[1])
+    dup_cache={"by_domain":by_domain,"by_norm":by_norm,"customer_owners":dict(owners)}
     for entry in data["items"]:
-        row=conn.execute(
-            "SELECT * FROM prospect_candidates WHERE id=?",(entry["id"],)
-        ).fetchone()
-        if not row:continue
-        candidate=dict(row)
+        cid_k=str(entry["id"])
+        candidate_raw=candidates_by_id.get(cid_k)
+        if not candidate_raw:continue
+        candidate=dict(candidate_raw)
         crm_id=candidate.get("crm_customer_id")
         if crm_id:
-            owner=conn.execute("SELECT owner_user_id FROM customers WHERE id=?",
-                               (crm_id,)).fetchone()
-            if not owner or owner[0]!=actor_user_id:
+            if owners.get(crm_id)!=actor_user_id:
                 # The fact that the prospect has been converted is company
                 # shared; another employee's customer record is not.
                 candidate["crm_customer_id"]=None
                 entry["crm_customer_id"]=None
                 entry["promoted_customer_owned_by_other"]=True
         item={**candidate,**entry}
-        item["matches"]=[dict(r) for r in conn.execute(
-            """SELECT product_code,match_type,match_score,reason,evidence_count
-               FROM prospect_product_matches WHERE candidate_id=?
-               ORDER BY match_score DESC,product_code""",(entry["id"],))]
+        item["matches"]=matches_by_cid.get(cid_k,[])
         item["product_match_count"]=len(item["matches"])
         categories={}
-        for ev in conn.execute(
-            """SELECT source_title,metadata_json,raw_text
-               FROM prospect_evidence WHERE candidate_id=?
-                 AND evidence_type='category_opportunity'
-               ORDER BY created_at DESC,id DESC""",(entry["id"],)):
+        for ev in cat_ev_by_cid.get(cid_k,[]):
             try:meta=json.loads(ev["metadata_json"] or "{}")
             except (TypeError,ValueError):meta={}
             cat=str(meta.get("category") or ev["source_title"] or "").strip()
@@ -220,32 +338,20 @@ def prospects(conn,actor_user_id:str,*,compact:int=0,summary_only:int=1,
                 categories[cat]={"category":cat,
                                  "reason":str(ev["raw_text"] or "")[:300]}
         item["category_opportunities"]=list(categories.values())
-        item["evidence_urls"]=[r[0] for r in conn.execute(
-            """SELECT DISTINCT source_url FROM prospect_evidence
-               WHERE candidate_id=? AND source_url IS NOT NULL
-               ORDER BY source_url LIMIT 5""",(entry["id"],))]
+        item["evidence_urls"]=urls_by_cid.get(cid_k,[])
         item["evidence_details"]=[]
-        for ev in conn.execute(
-            """SELECT evidence_type,source_url,metadata_json
-               FROM prospect_evidence WHERE candidate_id=?
-                 AND evidence_type IN ('importyeti_trade','manual_trade_public')
-               ORDER BY created_at DESC,id DESC LIMIT 8""",(entry["id"],)):
+        for ev in trade_ev_by_cid.get(cid_k,[]):
             try:meta=json.loads(ev["metadata_json"] or "{}")
             except (ValueError,TypeError):meta={}
             item["evidence_details"].append({
                 "evidence_type":ev["evidence_type"],
                 "source_url":ev["source_url"],"metadata":meta})
-        item["v2_score"]=SCORE.get_score(
-            conn,entry["id"],recalculate_if_missing=False) or {}
-        item["evidence_profile"]=EVIDENCE.read_profile(conn,entry["id"])
+        item["v2_score"]=SCORE.get_score_from_repository(
+            repo,cid_k,recalculate_if_missing=False) or {}
+        item["evidence_profile"]=EVIDENCE.read_profile(conn,cid_k,repository=repo)
         item["v3_quality_score"]=EVIDENCE.get_v3(
-            conn,entry["id"],recalculate_if_missing=False) or {}
-        contacts=[dict(r) for r in conn.execute(
-            """SELECT id,name,job_title,department,role_type,email,phone,
-                  whatsapp,linkedin,is_gateway,confidence,
-                  verification_status,is_primary,is_fallback
-               FROM prospect_contacts WHERE candidate_id=?
-               ORDER BY is_primary DESC,confidence DESC,id""",(entry["id"],))]
+            conn,cid_k,recalculate_if_missing=False,repository=repo) or {}
+        contacts=contacts_by_cid.get(cid_k,[])
         accepted=[c for c in contacts if c["verification_status"]=="accepted"]
         relevant=[c for c in accepted if c.get("role_type") in (
             "procurement","supply_chain","rd","technical","product",
@@ -262,7 +368,8 @@ def prospects(conn,actor_user_id:str,*,compact:int=0,summary_only:int=1,
         }
         item["contacts"]=contacts
         item["duplicate"]=_local_duplicate_check(
-            conn,actor_user_id,candidate,linked_crm_customer_id=crm_id)
+            conn,actor_user_id,candidate,linked_crm_customer_id=crm_id,
+            dup_cache=dup_cache,repository=repo)
         result.append(item)
     return {**data,"items":result,"scope":"company_shared_prospect_facts",
             "customer_links":"current_employee_only",

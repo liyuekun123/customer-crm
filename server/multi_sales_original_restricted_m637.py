@@ -136,7 +136,7 @@ def backups(conn,uid):
             "scope":"database_backups_administrator_only"}
 
 
-def p1_history(conn,uid,*,q="",phase="",source_kind="",status="",risk_code="",limit=200):
+def p1_history(conn,uid,*,q="",phase="",source_kind="",status="",risk_code="",customer_id="",limit=200):
     VIEWS._verified(conn,uid)
     if source_kind not in ("","email","whatsapp") or len(q)>160:
         raise ValueError("Invalid P1 history filter")
@@ -146,12 +146,18 @@ def p1_history(conn,uid,*,q="",phase="",source_kind="",status="",risk_code="",li
         return {"ok":True,"items":[],"total":0,"phase_counts":{},
                 "scope":"verified_personal_email_p1_only"}
     where,args=PRIVATE.email_row(conn,uid,"o","email_outbox")
-    rows=conn.execute("""SELECT t.id,t.customer_id,t.status,t.action,
+    cid_filter=str(customer_id or "").strip()
+    sql="""SELECT t.id,t.customer_id,t.status,t.action,
         t.created_at,t.updated_at,t.done_at,c.name AS customer_name,c.country
         FROM tasks t JOIN customers c ON c.id=t.customer_id
-        WHERE t.note LIKE '【系统高风险异常待处理】%'
-        ORDER BY t.created_at DESC,t.id DESC LIMIT ?""",
-        (max(1,min(int(limit),500))*3,)).fetchall()
+        WHERE t.note LIKE '【系统高风险异常待处理】%'"""
+    sql_args=[]
+    if cid_filter:
+        sql+=" AND t.customer_id=?"
+        sql_args.append(cid_filter)
+    sql+=" ORDER BY t.created_at DESC,t.id DESC LIMIT ?"
+    sql_args.append(max(1,min(int(limit),500))*3)
+    rows=conn.execute(sql,tuple(sql_args)).fetchall()
     items=[]
     for rec in rows:
         item=dict(rec)

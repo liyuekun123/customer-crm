@@ -315,6 +315,427 @@ try{const res=await fetch("/api/admin/mail-gates?days=1&page=1&page_size=1",
     };
   }
 
+  // 1) Pause background /api/ui-pulse polling when browser tab is hidden.
+  //    The existing visibilitychange listener in app.js resumes immediately on tab focus.
+  if (typeof window.pollUiPulse === "function") {
+    const origPollUiPulse = window.pollUiPulse;
+    window.pollUiPulse = async function visibilityAwarePollUiPulse(opts = {}) {
+      if (document.hidden) {
+        try { clearTimeout(uiPulseTimer); uiPulseTimer = null; } catch (_) {}
+        return;
+      }
+      return origPollUiPulse.call(this, opts);
+    };
+  }
+
+  // 2) Parallelize Today page modules (1 parallel wave instead of 3 serial waves)
+  //    and coalesce repaints so the workbench appears immediately without 6x full DOM wipes.
+  if (typeof window.renderToday === "function" && typeof window.renderTodayContent === "function") {
+    window.renderToday = async function fastRenderToday() {
+      if (todayRenderBusy) { todayRenderPending = true; return; }
+      todayRenderBusy = true;
+      const body = $("#todayBody");
+      if (!body) { todayRenderBusy = false; return; }
+      const hadContent = !!body.querySelector(".today-kpi");
+      if (!hadContent) body.innerHTML = '<div class="empty">加载今日业务数据…</div>';
+      const actor = currentSignedActorId;
+      const stillCurrent = () => currentView === "today" && (!actor || currentSignedActorId === actor);
+      const qs = `?wa_in_hours=${waFilter.inHours ? 1 : 0}&wa_window=${waFilter.waWindow ? 1 : 0}`;
+      const core = [
+        { url: "/api/workbench" + qs + "&compact=1", label: "今日工作总览" },
+        { url: "/api/today/owner-work", label: "本人任务及 Agent 工作" },
+        { url: "/api/ai-reply/clarifications", label: "AI 待答问题" },
+      ];
+      const optional = [
+        { url: "/api/agent-daily-activity?limit=30", label: "Agent 今日活动" },
+        { url: "/api/daily-acquisition/today-results", label: "潜客开发结果" },
+        { url: "/api/outreach-plan", label: "今日外联计划" },
+      ];
+      const primary = new Array(core.length);
+      const secondary = new Array(optional.length);
+      let rendered = false;
+      let paintTimer = null;
+
+      function doPaint() {
+        if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
+        if (!stillCurrent()) return;
+        if (!primary[0]?.value?.counts) return;
+        const savedScrollY = window.scrollY;
+        const owner = primary[1];
+        const task = { value: owner?.value?.task_work, error: owner?.error };
+        const agent = { value: owner?.value?.agent_work, error: owner?.error };
+        const health = owner?.value?.health;
+        const healthResult = { value: health?.data, meta: health };
+        const partialNotice = todayLoadNotice([...core, ...optional], [...primary, ...secondary]);
+        renderTodayContent(
+          body,
+          rendered || hadContent,
+          savedScrollY,
+          [primary[0], task, agent, primary[2]],
+          [healthResult, ...secondary],
+          partialNotice
+        );
+        rendered = true;
+      }
+
+      function schedulePaint(immediate = false) {
+        if (!stillCurrent() || !primary[0]?.value?.counts) return;
+        if (immediate || !rendered) {
+          doPaint();
+          return;
+        }
+        if (paintTimer) return;
+        paintTimer = setTimeout(doPaint, 60);
+      }
+
+      try {
+        const corePromises = core.map((entry, idx) =>
+          readTodayModule(entry.url).then((result) => {
+            primary[idx] = result;
+            schedulePaint(idx === 0);
+          })
+        );
+        const optPromises = optional.map((entry, idx) =>
+          readTodayModule(entry.url).then((result) => {
+            secondary[idx] = result;
+            schedulePaint(false);
+          })
+        );
+        await Promise.all(corePromises);
+        if (!stillCurrent()) return;
+        if (!primary[0]?.value?.counts) {
+          if (hadContent && currentSignedActorId && todayHeaderSnapshot?.actor === currentSignedActorId) {
+            body.querySelector("[data-today-stale-notice]")?.remove();
+            body.insertAdjacentHTML(
+              "afterbegin",
+              `<div class="alert warn" data-today-stale-notice>今日总览刷新失败，以下为上一次已加载的数据。${esc(todayRecoveryMessage(primary) || "请重新加载确认最新状态。")} <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`
+            );
+          } else {
+            body.innerHTML = todayPartialHtml(
+              [{ label: "今日工作总览" }, { label: "人工任务总览" }, { label: "Agent 工作队列" }, { label: "AI 待答问题" }],
+              [primary[0], { value: primary[1]?.value?.task_work, error: primary[1]?.error }, { value: primary[1]?.value?.agent_work, error: primary[1]?.error }, primary[2]]
+            );
+          }
+          bindTodayLoadControls(body);
+          return;
+        }
+        doPaint();
+        await Promise.all(optPromises);
+        if (!stillCurrent()) return;
+        doPaint();
+      } catch (error) {
+        if (stillCurrent()) {
+          if (!rendered) {
+            body.innerHTML = todayPartialHtml(
+              [{ label: "今日工作总览" }, { label: "人工任务总览" }, { label: "Agent 工作队列" }, { label: "AI 待答问题" }],
+              [primary[0], { value: primary[1]?.value?.task_work, error: primary[1]?.error }, { value: primary[1]?.value?.agent_work, error: primary[1]?.error }, primary[2]]
+            );
+          }
+          body.insertAdjacentHTML(
+            "afterbegin",
+            `<div class="alert warn">今日部分数据读取失败：${esc(error.message || error)}。 <button class="mini ghost" type="button" data-today-retry>重新加载</button></div>`
+          );
+          bindTodayLoadControls(body);
+        }
+      } finally {
+        if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
+        if (stillCurrent()) rememberTodayRecovery(actor, [...primary, ...secondary]);
+        todayRenderBusy = false;
+        if (todayRenderPending) {
+          todayRenderPending = false;
+          if (stillCurrent()) void window.renderToday();
+        }
+      }
+    };
+  }
+
+  // 3) Progressive non-blocking selectCustomer: paint immediately once the 5 core
+  //    endpoints resolve, and hydrate the 6 secondary/advisory panels asynchronously.
+  let customerDetailSerial = 0;
+  if (typeof window.selectCustomer === "function") {
+    window.selectCustomer = async function fastSelectCustomer(id, opts = {}) {
+      const serial = ++customerDetailSerial;
+      currentId = id;
+      const opportunityId = opts.opportunityId || null;
+      if (opts.history !== false && !routeRestoring) updateRoute("customers", { customer: id, opportunity: opportunityId });
+      const keepScroll = opts && opts.keepScroll ? $("#detail").scrollTop : 0;
+      markActiveCustomerInList(id);
+
+      const secondaryState = {
+        p1h: { done: false, value: { items: [] } },
+        policyShadow: { done: false, value: null },
+        legacyKnowledge: { done: false, value: null },
+        initialOutreach: { done: false, value: null },
+        retainedGrowth: { done: false, value: null },
+        intakeProgress: { done: false, value: null },
+      };
+
+      const secondaryPromises = {
+        p1h: api(`/api/customers/${id}/p1-history`).catch(() => ({ items: [] })).then((v) => { secondaryState.p1h = { done: true, value: v || { items: [] } }; return v; }),
+        policyShadow: api(`/api/customers/${id}/policy-v2-shadow`).catch(() => null).then((v) => { secondaryState.policyShadow = { done: true, value: v }; return v; }),
+        legacyKnowledge: api(`/api/lanjing/accounts/${id}/historical-context`).catch(() => null).then((v) => { secondaryState.legacyKnowledge = { done: true, value: v }; return v; }),
+        initialOutreach: api(`/api/customers/${id}/initial-outreach-readiness`).catch(() => null).then((v) => { secondaryState.initialOutreach = { done: true, value: v }; return v; }),
+        retainedGrowth: api(`/api/v3/customers/${id}/growth`).catch(() => null).then((v) => { secondaryState.retainedGrowth = { done: true, value: v }; return v; }),
+        intakeProgress: api(`/api/intake/customers/${id}/progress`).catch(() => null).then((v) => { secondaryState.intakeProgress = { done: true, value: v }; return v; }),
+      };
+
+      const [t, det, qs, ems, oppCards] = await Promise.all([
+        api(`/api/customers/${id}/timeline`),
+        api(`/api/customers/${id}`),
+        api(`/api/quotes?customer=${id}`).catch(() => ({ items: [] })),
+        api(`/api/customers/${id}/email-outbox?active_only=1`).catch(() => ({ items: [] })),
+        api(`/api/v3/customers/${id}/opportunity-cards`).catch((e) => ({
+          items: [], total: 0, unavailable: true, error: e?.message || String(e),
+        })),
+      ]);
+      if (serial !== customerDetailSerial || currentId !== id) return;
+
+      const c = det.customer; currentCustomer = c;
+      const researchContacts = Array.isArray(det.prospect_research_contacts) ? det.prospect_research_contacts : [];
+      const linkedSources = Array.isArray(det.linked_source_customers) ? det.linked_source_customers : [];
+      currentTimelineEvents = t.events || [];
+      currentEngagementByEvent = new Map();
+      currentContacts = det.contacts || []; currentChanges = [];
+      currentTasks = t.tasks || []; currentEmails = ems.items || [];
+      currentQuotes = qs.items || []; currentOpportunities = oppCards.items || [];
+
+      const bindIntakeRelease = () => {
+        $("#btnIntakeManualRelease")?.addEventListener("click", async () => {
+          if (!confirm("仅允许你手动创建首封待审批草稿，仍需通过真实禁联检查和最终邮件人工审批。确认执行准入核验？")) return;
+          const btn = $("#btnIntakeManualRelease");
+          if (btn) btn.disabled = true;
+          try {
+            await post(`/api/intake/customers/${id}/manual-first-touch-release`, {});
+            toast("已核准人工首封准备。请在客户详情的「邮件草稿」点击「＋ 新建邮件草稿」，之后仍须审批。", "ok");
+            await selectCustomer(id, { keepScroll: true });
+          } catch (e) {
+            toast("准入核验未通过：" + e.message, "bad");
+            if (btn) btn.disabled = false;
+          }
+        });
+      };
+
+      const bindInitialOutreach = (initialOutreach) => {
+        if (!initialOutreach) return;
+        $$("#detail [data-first-stage]").forEach((b) => b.addEventListener("click", async () => {
+          const suggestion = initialOutreach.historical_contact_suggestions?.[Number(b.dataset.firstStage)];
+          if (!suggestion) return;
+          b.disabled = true;
+          try {
+            await guard(() => post(`/api/customers/${id}/initial-outreach-contacts`, {
+              legacy_contact_id: suggestion.legacy_contact_id, email: suggestion.email,
+            }), "已加入待核验联系人，请在联系人模块核验邮箱");
+            await selectCustomer(id, { keepScroll: true });
+          } finally { b.disabled = false; }
+        }));
+        $("#btnGenerateInitialOutreach")?.addEventListener("click", async (ev) => {
+          const contactId = $("#firstOutreachContact")?.value;
+          if (!contactId) return;
+          const button = ev.currentTarget;
+          button.disabled = true;
+          button.textContent = "正在根据证据生成…";
+          try {
+            const result = await guard(() => post(`/api/customers/${id}/generate-initial-outreach`, { contact_id: contactId }));
+            toast(`邮件 ${result.outbox_id} 已进入待审批`, "ok");
+            await selectCustomer(id, { keepScroll: true });
+          } finally {
+            button.disabled = false;
+            button.textContent = "生成首封待审批邮件";
+          }
+        });
+      };
+
+      const head = `
+        <div class="detail-head customer-detail-head">
+          <button id="btnBack" class="ghost mobile-only">← 返回客户列表</button>
+          <div class="head-row customer-detail-titlebar">
+            <h1>${esc(c.name)}</h1>
+            <div class="actions customer-detail-actions">
+              <select id="statusSel" title="客户状态">${(c.status && !TAX.statuses.includes(c.status) ? [c.status, ...TAX.statuses] : TAX.statuses).map((s) =>
+                `<option ${s === c.status ? "selected" : ""}>${esc(s)}</option>`).join("")}</select>
+              <button id="btnAdd" class="primary">＋ 记录互动</button>
+              <button id="btnQuote" class="ghost">报价</button>
+              <span id="slotLuokeArchiveLink">${secondaryState.legacyKnowledge.done ? luokeArchiveLink(c, secondaryState.legacyKnowledge.value) : ""}</span>
+              <button id="btnRefresh" class="ghost" title="重新拉取该客户最新信息（在 CRM 维护后点此刷新查看）"><span class="ico">↻</span> 刷新</button>
+            </div>
+          </div>
+          <div class="cmeta customer-detail-meta">
+            <span>${esc(c.id)}</span>
+            ${c.owner ? `<span class="pill st">负责人：${esc(c.owner)}</span>` : ""}
+            ${c.country ? `<span>${esc(c.country)}${c.region ? " · " + esc(c.region) : ""}</span>` : `<span class="pill warn">缺国家</span>`}
+            <button class="mini" id="btnCustomerLocation" type="button">设置国家／时区</button>
+            <span class="pill st">${esc(c.stage || "—")}</span>
+            ${c.customer_type ? `<span>${esc(c.customer_type)}</span>` : ""}
+            ${c.priority ? `<span class="pill ${esc(c.priority)}">${esc(c.priority)}</span>` : `<span class="pill warn">缺优先级</span>`}
+            ${c.score ? `<span>${c.score} 分</span>` : ""}
+            ${c.tz ? `<span class="faint">${esc(c.tz)}</span>` : ""}
+            ${c.domain ? `<span>· ${esc(c.domain)}</span>` : ""}
+            ${c.n_inbound_real > 0 ? `<span class="pill reply">有效回复 ${c.n_inbound_real}</span>` : ""}
+            ${c.excluded ? (c.source_primary === "Customer Intake" && c.status === "待背调"
+              ? `<span class="pill warn">已建档 · 技术核验暂挂（非客户排除）</span>`
+              : c.exclude_reason === "需审查洛可历史联系限制（不代表澜晶已接触）"
+              ? `<span class="pill warn">历史联系限制待审 · 当前禁止开发</span>`
+              : `<span class="pill ex">已排除：${esc(c.exclude_reason || "")}</span>`) : ""}
+            ${c.merged_into ? `<span class="pill ex">已合并到 ${esc(c.merged_into)}</span>` : ""}
+            ${c.merged_into ? `<button class="mini" id="btnGoCanonicalCustomer" type="button">查看主客户 ${esc(c.merged_into)}</button>` : ""}
+          </div>
+          ${c.notes ? `<div class="notes">${esc(c.notes)}</div>` : ""}
+          ${c.status === "不再开发" ? `<section class="stop-development-panel">
+            <div class="stop-development-panel-head"><b>停止开发信息</b><button class="mini" id="btnEditStopDevelopment" type="button">${c.stop_reason ? "编辑" : "补充停止原因"}</button></div>
+            <div class="stop-development-field"><span>停止开发原因</span><b>${esc(c.stop_reason || "尚未填写")}</b></div>
+            <div class="stop-development-field"><span>停止开发备注</span><div class="stop-development-note">${esc(c.stop_note || "尚未填写人工判断依据")}</div></div>
+          </section>` : ""}
+          ${cadenceHtml(c)}
+        </div>`;
+
+      const openTasks = t.tasks.filter((k) => k.status === "open").length;
+
+      $("#detail").innerHTML = `<div class="customer-detail-v2">` + head
+        + `<div id="slotIntakeProgress">${secondaryState.intakeProgress.done ? intakeProgressHtml(secondaryState.intakeProgress.value) : ""}</div>`
+        + `<div id="slotInitialOutreach">${secondaryState.initialOutreach.done ? lanjingInitialOutreachHtml(secondaryState.initialOutreach.value) : ""}</div>`
+        + (typeof externalAdvisoriesHtml === "function" ? externalAdvisoriesHtml(det.external_advisories, c) : "")
+        + `<div id="slotPolicyShadow">${secondaryState.policyShadow.done ? policyShadowHtml(secondaryState.policyShadow.value) : ""}</div>`
+        + `<div id="slotProfileBox">${profileHtml(c, secondaryState.legacyKnowledge.done ? secondaryState.legacyKnowledge.value : null)}</div>`
+        + `<div id="slotLuokeArchivePanel">${secondaryState.legacyKnowledge.done ? luokeArchivePanel(c, secondaryState.legacyKnowledge.value) : ""}</div>`
+        + linkedSourceCustomersHtml(linkedSources)
+        + `<div class="section-title">推荐发送时间（自动处理夏令时）</div>${sendPlanHtml(c.send)}`
+        + `<div class="section-title">联系人 · ${currentContacts.length + researchContacts.length}
+             ${researchContacts.length ? `<span class="faint">正式 ${currentContacts.length} · 研究 ${researchContacts.length}</span>` : ""}
+             <button class="mini" id="btnAddContact">＋ 添加联系人</button>
+             <button class="mini" id="btnCustomerTrackingSwitch" title="客户关闭优先于全局开启">客户邮件追踪开关</button>
+             <button class="mini" id="btnVerifyAll">全部核验邮箱</button>
+             <button class="mini" id="btnResearchBuyers" title="适用于所有客户及个人联系人，不要求先发送或暂停邮件">重新背调采购／供应商合作联系人</button>
+             ${c.domain ? `<button class="mini ghost" id="btnHunterEnrichCustomerContacts" title="调用 Hunter Domain Search（消耗 1 Credit）拉取该域名公开联系人，自动与现有联系人去重，仅补充新联系人及缺失信息">Hunter 补联系人 (1 Credit)</button>` : ""}</div>
+           ${c.manual_buyer_research ?
+              `<div class="faint" style="margin:4px 0 10px">人工发起的联系人研究：
+                ${esc(({budget_wait:"今日额度耗尽",queued:"排队中",running:"研究中",provider_wait:"等待 Provider 恢复",owner_wait:"研究权限待确认",deferred:"等待重试",retry:"等待重试",done:"本轮已完成",done_no_buyer:"本轮暂无合格采购联系人"})[c.manual_buyer_research.research_worker?.display_status]||c.manual_buyer_research.state||"research")} ·
+                申请时间 ${esc(c.manual_buyer_research.last_requested_at||"—")}
+                ${c.manual_buyer_research.research_worker?.next_due_at?" · 最早下次可执行："+esc(c.manual_buyer_research.research_worker.next_due_at):""}
+                · 发起人 ${esc(c.manual_buyer_research.requested_by||"—")}
+                · 原邮件不受影响
+              </div>`:""}
+           <div class="contacts" id="contactsBox">${qevRecoveryProgressHtml(c.contact_recovery_jobs)}${contactsHtml(c, currentContacts)}${prospectResearchContactsHtml(researchContacts)}</div>`
+        + `<div class="section-title opportunity-section-title">商机 · ${oppCards.total || 0} 个 <button class="mini" id="btnAddOpportunity">＋ 新建商机</button></div><div id="opportunityCardsBox">${opportunityCardsHtml(oppCards)}</div>`
+        + `<div id="slotRetainedGrowth">${secondaryState.retainedGrowth.done ? retainedGrowthHtml(secondaryState.retainedGrowth.value) : ""}</div>`
+        + `<div class="section-title">待办 · ${openTasks} 项未完成</div><div class="timeline">${tasksHtml(t.tasks)}</div>`
+        + `<div class="section-title">邮件草稿 · ${currentEmails.length}<button class="mini" id="btnEmailDraft">＋ 新建邮件草稿</button></div><div class="timeline" id="emailDraftsBox">${emailDraftsHtml(currentEmails)}</div>`
+        + `<div class="section-title">报价历史 · ${(qs.items || []).length}</div><div id="quotesBox">${quotesHtml(qs.items || [])}</div>`
+        + `<div class="section-title">时间线 · ${t.events.length} 条
+             <select id="timelineSalesFilter" aria-label="按销售负责人筛选时间线">
+               <option value="">全部员工</option>
+               ${[...new Map(t.events.filter((e) => e.sales_owner_user_id && e.sales_owner_name)
+                 .map((e) => [e.sales_owner_user_id, e.sales_owner_name])).entries()]
+                 .map(([uid, name]) => `<option value="${esc(uid)}">${esc(name)}</option>`).join("")}
+             </select></div><div class="timeline" id="customerTimelineEvents">${eventsHtml(t.events)}</div>`
+        + `<div id="slotCustomerP1">${secondaryState.p1h.done ? customerP1HistoryHtml(secondaryState.p1h.value?.items || []) : ""}</div>`
+        + `<details class="sect customer-system-history" id="customerSystemHistory"><summary>变更历史 · 展开后加载</summary><div id="customerChangesBody"><div class="faint">仅在展开时读取系统变更日志。</div></div></details></div>`;
+
+      bindDetail(id, c);
+      $$("#detail [data-linked-source]").forEach((b) => b.addEventListener("click", () => selectCustomer(b.dataset.linkedSource)));
+      void loadCustomerEngagement(id);
+      if (secondaryState.legacyKnowledge.done) {
+        bindLuokeArchiveInline(id);
+        $$("#detail [data-legacy-merge]").forEach((b) => b.addEventListener("click", () => selectCustomer(b.dataset.legacyMerge)));
+      }
+      if (secondaryState.intakeProgress.done) bindIntakeRelease();
+      if (secondaryState.initialOutreach.done) bindInitialOutreach(secondaryState.initialOutreach.value);
+      applyEmployeeCustomerPermissions(c);
+
+      $("#timelineSalesFilter")?.addEventListener("change", (ev) => {
+        const uid = ev.currentTarget.value;
+        const filtered = uid ? t.events.filter((e) => e.sales_owner_user_id === uid) : t.events;
+        const panel = $("#customerTimelineEvents");
+        if (panel) panel.innerHTML = eventsHtml(filtered);
+      });
+      $("#btnGoCanonicalCustomer")?.addEventListener("click", () => selectCustomer(c.merged_into));
+
+      const history = $("#customerSystemHistory");
+      if (history) history.addEventListener("toggle", async () => {
+        if (!history.open || history.dataset.loaded) return;
+        history.dataset.loaded = "1";
+        const box = $("#customerChangesBody");
+        if (box) box.innerHTML = `<div class="faint">正在加载变更历史…</div>`;
+        try {
+          const ch = await api(`/api/customers/${id}/changes`);
+          currentChanges = ch.items || [];
+          history.querySelector("summary").textContent = `变更历史 · ${currentChanges.length} 条`;
+          if (box) box.innerHTML = changesHtml(currentChanges);
+        } catch (e) {
+          history.dataset.loaded = "";
+          if (box) box.innerHTML = `<div class="alert bad">变更历史加载失败：${esc(e.message)}</div>`;
+        }
+      });
+
+      document.body.classList.add("show-detail");
+      $("#detail").scrollTop = keepScroll;
+      if (opportunityId) requestAnimationFrame(() => focusOpportunityTarget(opportunityId, { smooth: opts.history !== false }));
+
+      // Hydrate any secondary sections that arrived after core paint without blocking first paint.
+      const stillSame = () => serial === customerDetailSerial && currentId === id;
+      if (!secondaryState.intakeProgress.done) {
+        void secondaryPromises.intakeProgress.then((val) => {
+          if (!stillSame()) return;
+          const slot = $("#slotIntakeProgress");
+          if (slot) {
+            slot.innerHTML = intakeProgressHtml(val);
+            bindIntakeRelease();
+            applyEmployeeCustomerPermissions(c);
+          }
+        });
+      }
+      if (!secondaryState.initialOutreach.done) {
+        void secondaryPromises.initialOutreach.then((val) => {
+          if (!stillSame()) return;
+          const slot = $("#slotInitialOutreach");
+          if (slot) {
+            slot.innerHTML = lanjingInitialOutreachHtml(val);
+            bindInitialOutreach(val);
+            applyEmployeeCustomerPermissions(c);
+          }
+        });
+      }
+      if (!secondaryState.policyShadow.done) {
+        void secondaryPromises.policyShadow.then((val) => {
+          if (!stillSame()) return;
+          const slot = $("#slotPolicyShadow");
+          if (slot) slot.innerHTML = policyShadowHtml(val);
+        });
+      }
+      if (!secondaryState.legacyKnowledge.done) {
+        void secondaryPromises.legacyKnowledge.then((val) => {
+          if (!stillSame()) return;
+          const linkSlot = $("#slotLuokeArchiveLink");
+          if (linkSlot) linkSlot.innerHTML = luokeArchiveLink(c, val);
+          const profileSlot = $("#slotProfileBox");
+          if (profileSlot && val) {
+            const nextHtml = profileHtml(c, val);
+            if (profileSlot.innerHTML !== nextHtml) profileSlot.innerHTML = nextHtml;
+          }
+          const panelSlot = $("#slotLuokeArchivePanel");
+          if (panelSlot) {
+            panelSlot.innerHTML = luokeArchivePanel(c, val);
+            bindLuokeArchiveInline(id);
+            $$("#detail [data-legacy-merge]").forEach((b) => b.addEventListener("click", () => selectCustomer(b.dataset.legacyMerge)));
+          }
+        });
+      }
+      if (!secondaryState.retainedGrowth.done) {
+        void secondaryPromises.retainedGrowth.then((val) => {
+          if (!stillSame()) return;
+          const slot = $("#slotRetainedGrowth");
+          if (slot) slot.innerHTML = retainedGrowthHtml(val);
+        });
+      }
+      if (!secondaryState.p1h.done) {
+        void secondaryPromises.p1h.then((val) => {
+          if (!stillSame()) return;
+          const slot = $("#slotCustomerP1");
+          if (slot) slot.innerHTML = customerP1HistoryHtml(val?.items || []);
+        });
+      }
+    };
+  }
+
   // Instant visual feedback when clicking refresh-local or approve buttons.
   document.addEventListener("click", (e) => {
     const btn = e.target && e.target.closest ? e.target.closest("#approvalsBody [data-approval-refresh-local]") : null;

@@ -299,6 +299,17 @@ QUERIES.update({
 })
 
 
+class _MemCursor:
+    def __init__(self, rows):
+        self._rows = list(rows)
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+    def fetchall(self):
+        return list(self._rows)
+    def __iter__(self):
+        return iter(self._rows)
+
+
 class PromotionRepository(ProspectScoreRepository):
     def __init__(self,conn,*,dialect=None,id_allocator=None):
         from database_access import db_dialect
@@ -307,6 +318,116 @@ class PromotionRepository(ProspectScoreRepository):
             dialect=actual
         super().__init__(conn,dialect=dialect)
         self.id_allocator=id_allocator
+        self._shadow_table_exists=None
+        self._preloaded_shadows=None
+        self._preloaded_accepted_id=None
+        self._crm_lookup_cache=None
+
+    def preload_promotion_candidates(
+        self,
+        candidate_ids,
+        *,
+        include_scores=False,
+        include_profiles=False,
+        include_shadows=True,
+        include_accepted_contacts=True,
+    ):
+        """Batch-preload read-only promotion/category evaluation tables in O(1) SQL."""
+        cids = list(dict.fromkeys(str(c) for c in (candidate_ids or []) if c))
+        self.preload_candidates(
+            cids,
+            include_candidates=True,
+            include_scores=include_scores,
+            include_quality_scores=True,
+            include_profiles=include_profiles,
+            include_semantic_verdict=True,
+        )
+        ph = "%s" if self.index else "?"
+        chunk_size = 400
+        if include_shadows:
+            has_shadow = self.conn.execute(QUERIES["shadow_table"][self.index]).fetchone() is not None
+            self._shadow_table_exists = has_shadow
+            self._preloaded_shadows = {c: None for c in cids}
+            if has_shadow and cids:
+                for i in range(0, len(cids), chunk_size):
+                    chunk = cids[i : i + chunk_size]
+                    marks = ",".join([ph] * len(chunk))
+                    for r in self.conn.execute(
+                        f"SELECT * FROM prospect_category_fit_shadow WHERE candidate_id IN ({marks})",
+                        tuple(chunk),
+                    ).fetchall():
+                        d = dict(r)
+                        self._preloaded_shadows[str(d["candidate_id"])] = d
+        if include_accepted_contacts:
+            self._preloaded_accepted_id = {c: [] for c in cids}
+            if cids:
+                order_sql = 'ORDER BY id COLLATE "C"' if self.index else "ORDER BY id"
+                for i in range(0, len(cids), chunk_size):
+                    chunk = cids[i : i + chunk_size]
+                    marks = ",".join([ph] * len(chunk))
+                    for r in self.conn.execute(
+                        "SELECT * FROM prospect_contacts "
+                        f"WHERE candidate_id IN ({marks}) AND verification_status='accepted' "
+                        + order_sql,
+                        tuple(chunk),
+                    ).fetchall():
+                        d = dict(r)
+                        self._preloaded_accepted_id.setdefault(str(d["candidate_id"]), []).append(d)
+        return self
+
+    def preload_crm_lookup(self):
+        """Opt-in in-memory index for read-only batch duplicate checks (no write-path use)."""
+        if self._crm_lookup_cache is not None:
+            return self
+        by_domain = {}
+        by_norm_name = {}
+        domain_rows = []
+        alias_rows = []
+        for r in self.conn.execute(
+            "SELECT id,domain,norm_name,aliases FROM customers"
+        ).fetchall():
+            d = dict(r)
+            cid = d["id"]
+            dom = d.get("domain")
+            if dom:
+                by_domain.setdefault(dom, {"id": cid})
+                dom_l = str(dom).lower()
+                domain_rows.append((dom_l, {"id": cid, "norm_name": d.get("norm_name"), "aliases": d.get("aliases")}))
+            nn = d.get("norm_name")
+            if nn:
+                by_norm_name.setdefault(nn, {"id": cid})
+            al = d.get("aliases")
+            if al:
+                alias_rows.append({"id": cid, "aliases": al})
+        contact_email_rows = []
+        by_phone = {}
+        for r in self.conn.execute(
+            "SELECT c.customer_id,lower(COALESCE(c.email,'')) AS email_l,"
+            "COALESCE(c.phone,'') AS phone,COALESCE(c.whatsapp,'') AS whatsapp,"
+            "u.norm_name,u.aliases "
+            "FROM contacts c JOIN customers u ON u.id=c.customer_id "
+            "WHERE (c.email IS NOT NULL AND c.email<>'') "
+            "   OR (c.phone IS NOT NULL AND c.phone<>'') "
+            "   OR (c.whatsapp IS NOT NULL AND c.whatsapp<>'')"
+        ).fetchall():
+            d = dict(r)
+            if d.get("email_l"):
+                contact_email_rows.append((
+                    str(d["email_l"]),
+                    {"customer_id": d["customer_id"], "norm_name": d.get("norm_name"), "aliases": d.get("aliases")},
+                ))
+            for ph_val in (d.get("phone"), d.get("whatsapp")):
+                if ph_val:
+                    by_phone.setdefault(str(ph_val), {"customer_id": d["customer_id"]})
+        self._crm_lookup_cache = {
+            "by_domain": by_domain,
+            "by_norm_name": by_norm_name,
+            "domain_rows": domain_rows,
+            "alias_rows": alias_rows,
+            "contact_email_rows": contact_email_rows,
+            "by_phone": by_phone,
+        }
+        return self
 
     def idgen(self,table,prefix):
         from db import IdGen
@@ -315,11 +436,70 @@ class PromotionRepository(ProspectScoreRepository):
         return _AllocatedId(self.id_allocator,table,prefix)
 
     def _lookup(self,key,*args):
+        cache = self._crm_lookup_cache
+        if cache is not None:
+            if key == "crm_domain" and len(args) == 1:
+                hit = cache["by_domain"].get(args[0])
+                return _MemCursor([hit] if hit else [])
+            if key == "crm_name" and len(args) == 1:
+                hit = cache["by_norm_name"].get(args[0])
+                return _MemCursor([hit] if hit else [])
+            if key == "crm_aliases" and not args:
+                return _MemCursor(cache["alias_rows"])
+            if key == "crm_domain_stem" and len(args) == 1:
+                pat = str(args[0] or "").lower()
+                if pat.endswith("%"):
+                    prefix = pat[:-1]
+                    return _MemCursor([row for dom_l, row in cache["domain_rows"] if dom_l.startswith(prefix)])
+            if key == "crm_contact_stem" and len(args) == 1:
+                pat = str(args[0] or "").lower()
+                if pat.startswith("%") and pat.endswith("%"):
+                    needle = pat[1:-1]
+                    return _MemCursor([row for email_l, row in cache["contact_email_rows"] if needle in email_l])
+            if key == "crm_email_domain" and len(args) == 1:
+                pat = str(args[0] or "").lower()
+                if pat.startswith("%"):
+                    suffix = pat[1:]
+                    for email_l, row in cache["contact_email_rows"]:
+                        if email_l.endswith(suffix):
+                            return _MemCursor([{"customer_id": row["customer_id"]}])
+                    return _MemCursor([])
+            if key == "crm_phone" and len(args) == 2:
+                hit = cache["by_phone"].get(str(args[0] or "")) or cache["by_phone"].get(str(args[1] or ""))
+                return _MemCursor([hit] if hit else [])
         return self.conn.execute(QUERIES[key][self.index],args)
 
     def _query(self,key,*args):
         if key in QUERIES:return self._lookup(key,*args)
         return super()._query(key,*args)
+
+    def rows(self,key,*args):
+        if key == "category_pages" and len(args) == 1 and self._preloaded_original_pages is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_original_pages:
+                return [
+                    r for r in self._preloaded_original_pages[cid]
+                    if r.get("evidence_type") == "website_page"
+                ]
+        if key == "accepted_id" and len(args) == 1 and self._preloaded_accepted_id is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_accepted_id:
+                return list(self._preloaded_accepted_id[cid])
+        return super().rows(key,*args)
+
+    def row(self,key,*args):
+        if key == "shadow_table" and not args and self._shadow_table_exists is not None:
+            return {"1": 1} if self._shadow_table_exists else None
+        if key == "shadow" and len(args) == 1 and self._preloaded_shadows is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_shadows:
+                return self._preloaded_shadows[cid]
+        if key == "quality_grade" and len(args) == 1 and self._preloaded_quality_scores is not None:
+            cid = str(args[0])
+            if cid in self._preloaded_quality_scores:
+                q = self._preloaded_quality_scores[cid]
+                return {"grade": q.get("grade")} if q else None
+        return super().row(key,*args)
 
     def provider_audit_rows(self,since,task_name=None):
         fields={r[1] for r in self.rows("provider_audit_fields")}

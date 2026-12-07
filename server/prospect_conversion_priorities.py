@@ -78,21 +78,25 @@ def _action(p,gate,category_findings,category_shadow,grade):
     return "existing_promotion_guard","优先走现有正式客户准入预检，仍需独立审核"
 
 
-def summarize(conn,rows,gates,*,limit=7):
+def summarize(conn,rows,gates,*,limit=7,repository=None):
     """Candidate IDs are preserved and never modified."""
     candidate_ids=[p["id"] for p in rows]
     if not candidate_ids:
         return {"priorities":[],"counts":{},"qualified_for_category_promotion":0}
+    active_ids=[p["id"] for p in rows if p.get("discovery_status") not in ("rejected","promoted_to_crm")]
+    if repository is not None:
+        repo = repository
+    else:
+        from prospect_promotion_repository import PromotionRepository
+        repo = PromotionRepository(conn).preload_promotion_candidates(active_ids).preload_crm_lookup()
     score_by_candidate={}
     shadow_by_candidate={}
     for p in rows:
         if p.get("discovery_status") in ("rejected","promoted_to_crm"):continue
         cid=p["id"]
-        grade=conn.execute(
-            "SELECT grade FROM prospect_quality_scores WHERE candidate_id=?",(cid,),
-        ).fetchone()
+        grade=repo.row("quality_grade",cid)
         score_by_candidate[cid]=grade["grade"] if grade else "unknown"
-        shadow_by_candidate[cid]=CATEGORY.read_shadow(conn,cid)
+        shadow_by_candidate[cid]=CATEGORY.read_shadow(conn,cid,repository=repo)
     ranked=[]
     counts=Counter()
     category_hint=0
@@ -104,9 +108,9 @@ def summarize(conn,rows,gates,*,limit=7):
         # Use the SAME strict official-copy/category policy as the human
         # preflight (including supported local-language wording); a loose
         # keyword hit in a menu must not be counted as progress evidence.
-        official_proof,_=PRODUCTION._evidence(
+        official_proof,page_hashes=PRODUCTION._evidence(
             conn,cid,PRODUCTION._host(p.get("domain") or p.get("website")),
-            include_downstream=True
+            include_downstream=True,repository=repo
         )
         proof=[{**x,"tier":"first_party_category_offering",
                 "sku_purchase_proven":False} for x in official_proof]
@@ -120,11 +124,16 @@ def summarize(conn,rows,gates,*,limit=7):
             alias=CRM_COMMON.find_customer(
                 conn,name=p.get("company_name"),domain=domain,
                 email=p.get("email"),phone=p.get("phone"),
+                repository=repo,
             )
-            matches=[dict(x) for x in conn.execute(
-                "SELECT product_code,match_type,match_score FROM prospect_product_matches WHERE candidate_id=?",
-                (cid,),
-            )]
+            matches=[
+                {
+                    "product_code": x.get("product_code"),
+                    "match_type": x.get("match_type"),
+                    "match_score": x.get("match_score"),
+                }
+                for x in repo.matches(cid)
+            ]
             hard=[]
             if p["discovery_status"]=="on_hold":
                 hard.append("候选处于暂缓状态，请先恢复审核状态")
@@ -137,7 +146,12 @@ def summarize(conn,rows,gates,*,limit=7):
                 "hard_blocks":hard,"override_blocks":(
                     ["审核优先级低于45"] if int(p.get("review_priority") or 0)<45 else []
                 ),
-            },now="")
+            },now="",repository=repo,
+            precomputed_evidence=(official_proof,page_hashes),
+            precomputed_grade={
+                "explicit_grade_verified":bool(gate.get("explicit_grade_codes")),
+                "explicit_official_grade_codes":gate.get("explicit_grade_codes") or [],
+            })
             if advisory["eligible"]:
                 ready_for_human.append({
                     "id":cid,"name":p.get("company_name"),

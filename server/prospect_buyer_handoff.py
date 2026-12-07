@@ -39,7 +39,7 @@ def evidence(conn, candidate: dict, contact: dict) -> dict | None:
     return ROLE.named_buyer_page_proof(conn, candidate, contact)
 
 
-def projection(conn, candidate: dict) -> dict:
+def projection(conn, candidate: dict, *, preloaded_contacts: list[dict] | None = None) -> dict:
     """One read model suitable for QG-03 and Agent Work handoff diagnostics."""
     if not _active_buyer(candidate):
         return {
@@ -50,14 +50,32 @@ def projection(conn, candidate: dict) -> dict:
             "send_authorized": False,
         }
     accepted, cached, refs = 0, 0, []
-    for row in conn.execute(
-        """SELECT * FROM prospect_contacts
-           WHERE candidate_id=? AND verification_status IN ('accepted','verified')
-             AND name IS NOT NULL AND email IS NOT NULL
-           ORDER BY is_primary DESC, confidence DESC, id LIMIT 80""",
-        (candidate["id"],),
-    ):
-        contact = dict(row)
+    if preloaded_contacts is not None:
+        contact_rows = [
+            c for c in preloaded_contacts
+            if c.get("verification_status") in ("accepted", "verified")
+            and c.get("name") is not None and c.get("email") is not None
+        ]
+        contact_rows.sort(
+            key=lambda c: (
+                -(int(c.get("is_primary") or 0)),
+                -(float(c.get("confidence") or 0)),
+                str(c.get("id") or ""),
+            )
+        )
+        contact_rows = contact_rows[:80]
+    else:
+        contact_rows = [
+            dict(row)
+            for row in conn.execute(
+                """SELECT * FROM prospect_contacts
+                   WHERE candidate_id=? AND verification_status IN ('accepted','verified')
+                     AND name IS NOT NULL AND email IS NOT NULL
+                   ORDER BY is_primary DESC, confidence DESC, id LIMIT 80""",
+                (candidate["id"],),
+            )
+        ]
+    for contact in contact_rows:
         proof = evidence(conn, candidate, contact)
         if not proof:
             continue
