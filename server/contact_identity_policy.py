@@ -58,9 +58,11 @@ _EXECUTIVE_ROLE_RE = re.compile(
     r"general\s+manager|president|pr[ée]sident(?:e)?|directeur\s+g[ée]n[ée]ral|"
     r"g[ée]rant|vice\s+president|v\.?p\.?|owner|founder|"
     r"co-?founder|proprietor|partner|board\s+member|executive\s+director|"
-    r"director|head\s+of|plant\s+manager|operations\s+director|"
-    r"gesch[äa]ftsf[üu]hrer|vertreten\s+durch|vorstand|inhaber|"
-    r"amministratore(?:\s+unico|\s+delegato)?|gerente\s+general)\b|"
+    r"director|head\s+of|plant\s+manager|operations\s+director|chairman|"
+    r"gesch[äa]ftsf[üu]hrer(?:in)?|vertreten\s+durch|vorstand|inhaber|"
+    r"amministratore(?:\s+unico|\s+delegato)?|"
+    r"representante\s+legal|administrador(?:\s+exclusivo|\s+[úu]nico)?|"
+    r"socio\s+fundador|gerente(?:\s+general)?)\b|"
     r"대표이사|대표|사장|总经理|总裁|董事长|法人|老板|总监|负责人)",
     re.I,
 )
@@ -78,7 +80,8 @@ _PERSON_INVALID_RE = re.compile(
 )
 _OPT_OUT_RE = re.compile(
     r"(?:拒收|禁联|退订|明确拒绝|拉黑|\bopt[\s-]*out\b|\bunsubscribe\b|"
-    r"\bdo\s+not\s+contact\b|\brefused\b|\bblacklist\b|\bcomplaint\b|\bstop\b)",
+    r"\bdo\s+not\s+contact\b|\brefused\b|\bblacklist\b|\bcomplaint\b|"
+    r"\b(?:please\s+)?stop\s+(?:emailing|contacting|sending|messaging)\b)",
     re.I,
 )
 _BOUNCE_ONLY_RE = re.compile(
@@ -171,7 +174,13 @@ def is_company_mailbox(email, company_name=None):
     local, _, domain = addr.partition("@")
     if domain in _FREE_WEBMAIL_DOMAINS:
         return False
-    if re.search(r"(?:^|[-_.])(?:admin|info|sales|office|desk|hq|enquiry|inquiry|contact|support|management)$", local):
+    if re.search(
+        r"(?:^|[-_.])(?:admin|info|sales|office|desk|hq|enquiry|inquiry|"
+        r"contact|contactus|support|management|customerservice|"
+        r"ventas|ventasnacionales|compras|contacto|atencion|"
+        r"commercial|commerciale|vendite|acquisti|einkauf|vertrieb|verkauf)$",
+        local,
+    ):
         return True
     domain_label = domain.split(".")[0] if domain else ""
     local_alnum = re.sub(r"[^a-z0-9]", "", local)

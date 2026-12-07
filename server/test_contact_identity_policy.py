@@ -342,3 +342,35 @@ class BilingualAndPublicMailboxDirectPersonTests(unittest.TestCase):
         self.assertEqual(ctx_sg["target_person_name"], "Yang Kim Lau")
         self.assertTrue(ctx_sg["direct_to_person"])
 
+        # German feminine Geschäftsführerin, Spanish ventas@ + Representante Legal,
+        # and "One-Stop" in scraped notes must not trigger false opt-out
+        ctx_de_f = I.recipient_context(
+            {"id": "CON-5", "name": "", "email": "info@hl-grosshandel.invalid"},
+            customer_contacts=[
+                {"id": "CON-5", "name": "", "email": "info@hl-grosshandel.invalid"},
+                {"id": "CON-6", "name": "Helga Lochner", "role": "Geschäftsführerin", "email": ""},
+            ],
+            company_name="HL-Handelsgesellschaft mbH",
+        )
+        self.assertEqual(ctx_de_f["target_person_name"], "Helga Lochner")
+
+        ctx_es = I.recipient_context(
+            {"id": "CON-7", "name": "", "email": "ventas@utc-chile.invalid"},
+            customer_contacts=[
+                {"id": "CON-7", "name": "", "email": "ventas@utc-chile.invalid"},
+                {"id": "CON-8", "name": "Francisco José Torres Lema", "role": "Representante Legal / Administrador Exclusivo", "email": ""},
+            ],
+            company_name="UTC Chile",
+        )
+        self.assertEqual(ctx_es["target_person_name"], "Francisco José Torres Lema")
+
+        ctx_onestop = I.recipient_context(
+            {"id": "CON-9", "name": "", "email": "info@dunwoody.invalid"},
+            customer_contacts=[
+                {"id": "CON-9", "name": "", "email": "info@dunwoody.invalid"},
+                {"id": "CON-10", "name": "Mr Eugene Karall Jr", "role": "President", "email": "", "notes": "Your One-Stop Packaging Solution"},
+            ],
+            company_name="Dunwoody Booth Packaging",
+        )
+        self.assertEqual(ctx_onestop["target_person_name"], "Mr Eugene Karall Jr")
+
