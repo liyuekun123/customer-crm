@@ -80,12 +80,71 @@ def plan(conn,t,*,repository=None):
 
 def candidates(conn):
     return [dict(x) for x in conn.execute("""SELECT t.* FROM tasks t JOIN customers c ON c.id=t.customer_id
-        WHERE t.status='open' AND c.source_primary='Prospect Discovery'
+        WHERE t.status='open' AND c.source_primary IN ('Prospect Discovery','Hunter Discover AI')
         AND c.excluded=0 AND COALESCE(c.merged_into,'')=''
         AND t.task_type='prospect_business_research_v2'
         AND t.processing_state IN ('research_due','research_retry_due')
         AND (t.lease_until IS NULL OR t.lease_until='' OR t.lease_until<=?)
         ORDER BY t.created_at,t.id""",(now_str(),))]
+
+
+def _ensure_official_contact_mx(conn, cid: str, *, max_checks: int = 2, mx_checker=None) -> int:
+    """Run bounded DNS MX check on unverified official same-domain contacts for a
+    post-promotion prospect so completed procurement research can advance into
+    human commercial review without ever bypassing QEV or human approval.
+    """
+    link = STAGE.linked(conn, cid)
+    if not link:
+        return 0
+    import emailcheck as EC
+    import lanjing_contact_priority as PURPOSE
+    check_fn = mx_checker or EC.check
+    rows = [
+        dict(r) for r in conn.execute(
+            """SELECT * FROM contacts
+               WHERE customer_id=? AND COALESCE(is_do_not_send,0)=0
+                 AND email IS NOT NULL AND email <> ''
+                 AND (verify_result IS NULL OR verify_result='')
+                 AND email_mx IS NULL
+               ORDER BY id""",
+            (cid,),
+        ).fetchall()
+    ]
+    checked = 0
+    stamp = now_str()
+    for c in rows:
+        if checked >= max_checks:
+            break
+        if not PURPOSE.cold_referral_eligible(c):
+            continue
+        if not STAGE.source_proof(conn, link, c):
+            continue
+        res = check_fn(c["email"])
+        result = str((res or {}).get("result") or "")
+        mx_status = str((res or {}).get("mx_status") or "")
+        note = str((res or {}).get("note") or "")
+        if result == "通过" and mx_status == "ok":
+            new_note = c.get("verify_note") or note or "MX 可达"
+            conn.execute(
+                "UPDATE contacts SET email_mx=1, verify_result='通过', verified_at=?, verify_note=? WHERE id=?",
+                (stamp, new_note, c["id"]),
+            )
+            SV.log_change(
+                conn, "contacts", c["id"], "verify_result", c.get("verify_result") or "", "通过",
+                reason="v3_post_promotion_official_contact_mx_check", actor="prospect_post_promotion_v3",
+            )
+            checked += 1
+        elif result in {"无MX", "语法非法"}:
+            conn.execute(
+                "UPDATE contacts SET email_mx=0, verify_result=?, verified_at=?, verify_note=? WHERE id=?",
+                (result, stamp, note or result, c["id"]),
+            )
+            SV.log_change(
+                conn, "contacts", c["id"], "verify_result", c.get("verify_result") or "", result,
+                reason="v3_post_promotion_official_contact_mx_check", actor="prospect_post_promotion_v3",
+            )
+            checked += 1
+    return checked
 
 def preview(conn):
     return [{"task_id":t["id"],"customer_id":t["customer_id"],**plan(conn,t)} for t in candidates(conn)]
@@ -174,6 +233,12 @@ def reconcile(conn,limit=50):
             if not e["ready"]:
                 if t["processing_state"] in {WAIT,COMMERCIAL_REVIEW}:
                     transition(conn,t,DUE if e["reason"]=="missing_official_business_evidence" else REVIEW,e["reason"]);changed+=1
+                elif (
+                    t["processing_state"]==REVIEW
+                    and e["reason"]=="missing_official_business_evidence"
+                    and "promotion_link_unverified" in str(t.get("note") or "")
+                ):
+                    transition(conn,t,DUE,e["reason"]);counts["reopened_after_link_fix"]+=1;changed+=1
                 if is_pg:
                     conn.execute("RELEASE SAVEPOINT v3_reconcile_item")
                 continue
@@ -181,6 +246,10 @@ def reconcile(conn,limit=50):
                 transition(conn,t,WAIT,e["reason"],refs=e["refs"]);counts["evidence_reused"]+=1;changed+=1
                 t["processing_state"] = WAIT
             STAGE.seed(conn,cid)
+            if t["processing_state"]==WAIT:
+                mx_done=_ensure_official_contact_mx(conn,cid,max_checks=2)
+                if mx_done:
+                    counts["official_contact_mx_checked"]+=mx_done
             a=STAGE.assessment(conn,cid)
             # Human category approvals retain their existing category-specific
             # first-touch worker, which also enforces procurement-first admission.

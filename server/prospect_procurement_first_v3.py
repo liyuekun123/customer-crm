@@ -11,6 +11,40 @@ from db import now_str
 FLAG="CRM_PROSPECT_PROCUREMENT_FIRST_V3"
 BUYER={"named_procurement","procurement_department"}
 RELATED={"named_technical","named_management","technical_department"}
+PROSPECT_SOURCES={"Prospect Discovery","Hunter Discover AI"}
+_NONPERSON_MARKETING_TOKENS=frozenset((
+    "products","product","quality","trust","experience","home","contact","about",
+    "chemical","chemicals","solutions","solution","services","service","menu",
+    "welcome","plastics","plastic","polymers","polymer","masterbatch","speciality",
+    "specialty","years","southern","northern","eastern","western","global","world",
+    "group","company","industries","industry","manufacturing","packaging","supply",
+    "hotline","support","careers","privacy","cookie","cookies","terms","copyright",
+))
+_NONPERSON_EXACT_PHRASES=frozenset((
+    "high quality high","hong kong high","years experience high","you can trust",
+    "home products","southern products","speciality chemical","specialty chemical",
+    "contact us","about us","read more","learn more","our team","view all",
+))
+
+
+def is_nonperson_marketing_name(name: str | None) -> bool:
+    """Reject obvious scraped marketing/UI slogans mistaken for person names."""
+    clean = " ".join(str(name or "").split()).strip()
+    if not clean:
+        return True
+    low = clean.casefold()
+    if low in _NONPERSON_EXACT_PHRASES:
+        return True
+    words = re.findall(r"[a-z]+", low)
+    if not words:
+        return False
+    if len(words) >= 2 and (words[0] == words[-1] or len(set(words)) == 1):
+        return True
+    if any(w in _NONPERSON_MARKETING_TOKENS for w in words):
+        return True
+    if low.startswith(("you can ", "we are ", "our ", "why ", "how ", "get ", "high ")):
+        return True
+    return False
 
 def enabled():
     return os.environ.get(FLAG)=="1"
@@ -84,7 +118,11 @@ def source_proof(conn,p,contact,*,repository=None):
     source=str(contact.get("source") or "")
     notes=norm(contact.get("notes"))
     if purpose in {"named_procurement","named_technical","named_management"}:
-        if (note=="current_first_party_named_role_and_mx_verified"
+        first_party_note_ok = (
+            note == "current_first_party_named_role_and_mx_verified"
+            or (note == "MX 可达" and "证据等级：已读取源页面" in str(contact.get("notes") or ""))
+        )
+        if (first_party_note_ok
                 and source.startswith("External Agent API:public_procurement_research:")
                 and same_domain(source.split("public_procurement_research:",1)[1],p["domain"])
                 and norm(contact.get("name")) in notes
@@ -142,7 +180,7 @@ def assessment(conn,cid,*,repository=None,evidence=None):
     p=linked(conn,cid,repository=repo)
     if not p:
         customer=repo._lookup("procurement_customer_source",*(cid,)).fetchone()
-        if customer and customer["source_primary"]=="Prospect Discovery":
+        if customer and customer["source_primary"] in PROSPECT_SOURCES:
             return {"scoped":True,"ready":False,"state":"promotion_link_unverified","selected_contact_id":None}
         return {"scoped":False,"ready":True,"state":"not_prospect"}
     row=repo._lookup("procurement_row",*(cid,)).fetchone() if table(conn,"crm_procurement_research",repository=repo) else None
@@ -184,7 +222,10 @@ def assessment(conn,cid,*,repository=None,evidence=None):
     generic=sorted([x for x in proved if P.classification(x)=="general_inquiry"],key=P.priority)
     # All role evidence and technical checks are exposed separately; never
     # call a name-only lead verified, or infer a person from a shared alias.
+    # Ignore obvious scraped marketing/UI slogans without an email so they
+    # cannot pollute named-lead counts or block verified routes.
     hints=[x for x in contacts if x.get("name") and not x.get("is_do_not_send")
+        and (x.get("email") or not is_nonperson_marketing_name(x.get("name")))
         and (P.BUYER.search(str(x.get("role") or "")) or P.RELATED.search(str(x.get("role") or "")) or P.MANAGEMENT.search(str(x.get("role") or "")))]
     pending_buyer=[x for x in contacts if not x.get("is_do_not_send") and P.classification(x) in BUYER and x.get("email") and x not in buyers and norm(x.get("email_status")) not in {"hard_bounce","invalid","bounce","退信","封禁"}]
     ready=[];state="research_due"
@@ -253,7 +294,7 @@ def reconcile(conn,limit=5):
     if table(conn,"crm_procurement_research"):
         for r in conn.execute("""SELECT c.id FROM customers c JOIN prospect_candidates p ON p.crm_customer_id=c.id AND c.source_ref=p.id
              LEFT JOIN crm_procurement_research r ON r.customer_id=c.id
-             WHERE c.source_primary='Prospect Discovery' AND p.discovery_status='promoted_to_crm'
+             WHERE c.source_primary IN ('Prospect Discovery','Hunter Discover AI') AND p.discovery_status='promoted_to_crm'
                AND c.excluded=0 AND coalesce(c.merged_into,'')='' AND c.status IN ('待背调','待开发','已发邮件','已发WhatsApp','已双渠道发送')
                AND r.customer_id IS NULL ORDER BY c.created_at,c.id LIMIT ?""",(limit,)).fetchall():
             seed(conn,r["id"]);seeded.append(r["id"])

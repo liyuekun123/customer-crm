@@ -397,6 +397,144 @@ class ProspectConversionOptimizationTests(unittest.TestCase):
         self.assertEqual(res3["skipped"][0]["reason"], "insufficient_entity_corroboration_beyond_domain_country")
 
     # ------------------------------------------------------------------
+    # P0-P2 targeted fixes: official MX bridge, first-party MX note proof,
+    # non-person marketing phrase filter, and Hunter Discover AI post_link
+    # ------------------------------------------------------------------
+    def test_p0_p1_p2_mx_source_proof_nonperson_filter_and_hunter_link(self):
+        import prospect_procurement_first_v3 as PF
+        import emailcheck as EC
+
+        # P1: non-person marketing phrases filtered while real names pass
+        for bad in (
+            "High Quality High", "Hong Kong High", "Years Experience High",
+            "You Can Trust", "Home Products", "Southern Products", "Speciality Chemical",
+        ):
+            self.assertTrue(PF.is_nonperson_marketing_name(bad), bad)
+        for good in ("Popa Daniel", "Claudia Butusina", "Peter Nemitz", "Tang Ying See", "Markus Schöppner"):
+            self.assertFalse(PF.is_nonperson_marketing_name(good), good)
+
+        stamp = db.now_str()
+        # P0 Half A: promoted research-only customer with verify_result=NULL official email + done_no_buyer
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,notes,created_at,updated_at)
+               VALUES('CUS-P0A','Hanpak','越南','hanpak.com.vn','待背调','usr_alex','Prospect Discovery','PRO-P0A','research_only',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-P0A','Hanpak','hanpak','Vietnam','Vietnam','confirmed','https://hanpak.com.vn','hanpak.com.vn','target_buyer','promoted_to_crm','CUS-P0A',?,?)""",
+            (stamp, stamp),
+        )
+        quote = "Hanpak manufactures PE stretch film and agricultural film in Vietnam."
+        self.conn.execute(
+            "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at) VALUES('PEV-P0A-1','PRO-P0A','website_page','https://hanpak.com.vn/products',?,0.9,'website_research',?)",
+            (quote, stamp),
+        )
+        self.conn.execute(
+            "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at) VALUES('PEV-P0A-2','PRO-P0A','provider_triage','https://hanpak.com.vn/products',?,0.9,'agent_provider_triage_v1',?)",
+            (json.dumps({"decision": "relevant_buyer", "auto_relevant": True, "evidence_refs": [{"source_url": "https://hanpak.com.vn/products", "excerpt": quote}]}), stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_contacts(id,candidate_id,role_type,email,is_gateway,source_type,source_url,source_text,
+               confidence,verification_status,is_primary,created_at,updated_at)
+               VALUES('PCO-P0A','PRO-P0A','general','info@hanpak.com.vn',1,'company_contact_page','https://hanpak.com.vn/contact','Contact info@hanpak.com.vn',0.85,'accepted',1,?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,role_class,email,verify_result,email_mx,verified_at,is_do_not_send,source,notes)
+               VALUES('CON-P0A','CUS-P0A','general','info@hanpak.com.vn',NULL,NULL,NULL,0,'Prospect Discovery / company_contact_page','Contact info@hanpak.com.vn')""",
+        )
+        # Also seed a garbage marketing no-email contact -> must NOT pollute hints
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,verify_result,is_do_not_send,source)
+               VALUES('CON-P0A-DIRTY','CUS-P0A','High Quality High','Quality','技术研发',NULL,'待核验',0,'External Agent API:public_procurement_research:https://hanpak.com.vn/')""",
+        )
+        self.conn.execute(
+            "INSERT INTO crm_prospect_research_snapshots(customer_id,candidate_id,version,snapshot_json,snapshot_hash,evidence_count,captured_at) VALUES('CUS-P0A','PRO-P0A','v1',?,'hp0a',2,?)",
+            (json.dumps({"product_admission_v3": {"research_only": True}}), stamp),
+        )
+        self.conn.execute(
+            "INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,queries_json,created_at,updated_at) VALUES('CUS-P0A','v1','done_no_buyer',1,?,?,?)",
+            (json.dumps([{"category": "ai_live_public_source", "status": "completed"}]), stamp, stamp),
+        )
+        self.conn.execute(
+            "INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at) VALUES('prospect_candidates','PRO-P0A','discovery_status','discovered','promoted_to_crm','daily_acquisition','test',?)",
+            (stamp,),
+        )
+        self.conn.execute(
+            """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,created_at,updated_at)
+               VALUES('TSK-P0A','CUS-P0A','V3 采购等待',?,'action','B','open',0,?,?,0,?,?)""",
+            (stamp[:10], POST.TYPE, POST.WAIT, stamp, stamp),
+        )
+
+        # P0 Half B: Balcar-like first-party named procurement contact whose verify_note is 'MX 可达' + '证据等级：已读取源页面'
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,notes,created_at,updated_at)
+               VALUES('CUS-P0B','Balcar','罗马尼亚','balcar.ro','待背调','usr_alex','Prospect Discovery','PRO-P0B','research_only',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-P0B','Balcar','balcar','Romania','Romania','confirmed','https://balcar.ro','balcar.ro','target_buyer','promoted_to_crm','CUS-P0B',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,verify_result,email_mx,verified_at,verify_note,is_do_not_send,source,notes)
+               VALUES('CON-P0B','CUS-P0B','Popa Daniel','Purchasing','采购','daniel.popa@balcar.ro','通过',1,?,'MX 可达',0,
+                      'External Agent API:public_procurement_research:https://balcar.ro/',
+                      '来源：https://balcar.ro/\n证据：Popa Daniel Purchasing & Logistic daniel.popa@balcar.ro\n证据等级：已读取源页面')""",
+            (stamp,),
+        )
+
+        # P2: Hunter Discover AI customer stuck in v3_business_evidence_review with promotion_link_unverified
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,notes,created_at,updated_at)
+               VALUES('CUS-P2H','SAM-A C&I','韩国','samacni.co.kr','待背调','usr_alex','Hunter Discover AI','PRO-P2H','hunter',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-P2H','SAM-A C&I','sam-a c&i','South Korea','South Korea','confirmed','https://samacni.co.kr','samacni.co.kr','target_buyer','promoted_to_crm','CUS-P2H',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,note,created_at,updated_at)
+               VALUES('TSK-P2H','CUS-P2H','V3 证据补充',?,'action','B','open',0,?,?,'P0-E\nV3 post-promotion: promotion_link_unverified',?,?)""",
+            (stamp[:10], POST.TYPE, POST.REVIEW, stamp, stamp),
+        )
+        self.conn.commit()
+
+        with mock.patch.dict(os.environ, {"CRM_PROSPECT_PROCUREMENT_FIRST_V3": "1", "CRM_PROSPECT_POST_PROMOTION_V3": "1", "CRM_PROSPECT_CATEGORY_RESEARCH_V2": "1"}):
+            # Verify P0 Half B source_proof & buyer_route_ready
+            a_b = PF.assessment(self.conn, "CUS-P0B")
+            self.assertEqual(a_b["state"], "buyer_route_ready")
+            self.assertEqual(a_b["selected_contact_id"], "CON-P0B")
+
+            # Verify P2 linked recognizes Hunter Discover AI
+            self.assertIsNotNone(PF.linked(self.conn, "CUS-P2H"))
+
+            # Run POST.reconcile with mocked DNS MX check -> P0A advances to v3_commercial_review, P2H reopens to DUE!
+            with mock.patch.object(EC, "check", return_value={"result": "通过", "mx_status": "ok", "note": "MX 可达"}):
+                rec = POST.reconcile(self.conn, limit=20)
+            self.assertGreaterEqual(rec["counts"].get("official_contact_mx_checked", 0), 1)
+            self.assertGreaterEqual(rec["counts"].get("routed_to_commercial_review", 0), 1)
+            self.assertGreaterEqual(rec["counts"].get("reopened_after_link_fix", 0), 1)
+
+            t_p0a = dict(self.conn.execute("SELECT processing_state FROM tasks WHERE id='TSK-P0A'").fetchone())
+            self.assertEqual(t_p0a["processing_state"], POST.COMMERCIAL_REVIEW)
+            c_p0a = dict(self.conn.execute("SELECT verify_result, email_mx FROM contacts WHERE id='CON-P0A'").fetchone())
+            self.assertEqual(c_p0a["verify_result"], "通过")
+            self.assertEqual(c_p0a["email_mx"], 1)
+            a_p0a = PF.assessment(self.conn, "CUS-P0A")
+            self.assertEqual(a_p0a["named_leads_without_ready_email"], [])
+
+            t_p2h = dict(self.conn.execute("SELECT processing_state FROM tasks WHERE id='TSK-P2H'").fetchone())
+            self.assertEqual(t_p2h["processing_state"], POST.DUE)
+
+    # ------------------------------------------------------------------
     # Real FastAPI HTTP Auth & RBAC test (anonymous 401, wrong sales 403,
     # owning sales 200, admin 200) — NEVER defaults to Alex!
     # ------------------------------------------------------------------
