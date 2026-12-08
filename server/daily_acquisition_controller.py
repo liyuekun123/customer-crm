@@ -1305,8 +1305,10 @@ def run_once(
         }
 
     elif lane == "promotion":
+        promo_plan = snap.get("promotion_quota_plan") or {}
+        per_tick_promo_cap = min(cap, 2) if promo_plan.get("enabled") else cap
         requested = min(
-            cap,
+            per_tick_promo_cap,
             int(deficits.get("promoted") or 0),
             int(inventory.get("promotable_backlog") or 0),
         )

@@ -1399,6 +1399,116 @@ class ProspectConversionOptimizationTests(unittest.TestCase):
             self.assertEqual(len(call_log), prev_calls)
             self.assertEqual(rec2["counts"].get("ai_commercial_cooldown_skip"), 1)
 
+    # ------------------------------------------------------------------
+    # Dynamic reservoir-proportional promotion quota + pacing + backpressure
+    # ------------------------------------------------------------------
+    def test_dynamic_reservoir_promotion_quota_pacing_and_backpressure(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        import daily_acquisition_service as DAS
+
+        tz = ZoneInfo("Asia/Shanghai")
+        policy = DAS._normalize_policy({
+            "daily_promoted_target": 5,
+            "daily_promoted_dynamic_enabled": True,
+            "daily_promoted_floor": 5,
+            "daily_promoted_reservoir_ratio": 0.15,
+            "daily_promoted_hard_cap": 15,
+            "daily_promoted_backpressure_in_flight_cap": 15,
+            "daily_promoted_backpressure_approval_min_remaining": 3,
+            "daily_promoted_pacing_end_hour": 20,
+        })
+        healthy_budget = {
+            "remaining": {"email": 50, "total": 66},
+            "accounts": [
+                {"owner_user_id": "usr_alex", "remaining": {"email": 25}},
+                {"owner_user_id": "usr_b", "remaining": {"email": 25}},
+            ],
+        }
+        t_evening = dt.datetime(2026, 12, 8, 20, 30, 0, tzinfo=tz)
+        t_midnight = dt.datetime(2026, 12, 8, 0, 15, 0, tzinfo=tz)
+        t_midday = dt.datetime(2026, 12, 8, 10, 0, 0, tzinfo=tz)
+
+        # 1) Small reservoir (20) -> floor 5
+        p_small = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=0, promotable_backlog=20,
+            budget=healthy_budget, as_of=t_evening,
+        )
+        self.assertEqual(p_small["effective_daily_target"], 5)
+        self.assertEqual(p_small["released_target_now"], 5)
+        self.assertFalse(p_small["backpressure_active"])
+
+        # 2) Medium reservoir (50) -> ceil(50 * 0.15) = 8
+        p_med = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=0, promotable_backlog=50,
+            budget=healthy_budget, as_of=t_evening,
+        )
+        self.assertEqual(p_med["effective_daily_target"], 8)
+
+        # 3) Current reservoir (81 left + 5 promoted today = pool 86) -> 13 (stable mid-day!)
+        p_86 = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=5, promotable_backlog=81,
+            budget=healthy_budget, as_of=t_evening,
+        )
+        self.assertEqual(p_86["pool_size"], 86)
+        self.assertEqual(p_86["effective_daily_target"], 13)
+        self.assertEqual(p_86["remaining_released_now"], 8)
+
+        # 4) Large reservoir (140) -> hard cap 15
+        p_big = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=0, promotable_backlog=140,
+            budget=healthy_budget, as_of=t_evening,
+        )
+        self.assertEqual(p_big["effective_daily_target"], 15)
+
+        # 5) Smooth hourly pacing: 00:15 releases only 2 of 13; 10:00 releases 8 of 13; 20:30 releases all 13
+        p_00 = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=0, promotable_backlog=86,
+            budget=healthy_budget, as_of=t_midnight,
+        )
+        self.assertEqual(p_00["effective_daily_target"], 13)
+        self.assertEqual(p_00["released_target_now"], 2)
+        p_10 = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=2, promotable_backlog=84,
+            budget=healthy_budget, as_of=t_midday,
+        )
+        self.assertEqual(p_10["effective_daily_target"], 13)
+        self.assertEqual(p_10["released_target_now"], 8)
+        self.assertEqual(p_10["remaining_released_now"], 6)
+
+        # 6) Backpressure A: approval queue near cap (<=3 remaining for all accounts) -> throttled to floor 5
+        full_budget = {
+            "remaining": {"email": 4, "total": 4},
+            "accounts": [
+                {"owner_user_id": "usr_alex", "remaining": {"email": 2}},
+                {"owner_user_id": "usr_b", "remaining": {"email": 2}},
+            ],
+        }
+        p_bp_app = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=policy, promoted_today=0, promotable_backlog=90,
+            budget=full_budget, as_of=t_evening,
+        )
+        self.assertTrue(p_bp_app["backpressure_active"])
+        self.assertEqual(p_bp_app["effective_daily_target"], 5)
+
+        # 7) Backpressure B: high 72h in-flight newly promoted (>=15) -> throttled to floor 5
+        with mock.patch.object(DAS, "_recent_in_flight_promotions", return_value=16):
+            p_bp_inf = DAS.compute_dynamic_promotion_plan(
+                self.conn, policy=policy, promoted_today=0, promotable_backlog=90,
+                budget=healthy_budget, as_of=t_evening,
+            )
+            self.assertTrue(p_bp_inf["backpressure_active"])
+            self.assertEqual(p_bp_inf["effective_daily_target"], 5)
+
+        # 8) Disabled flag -> falls back to static daily_promoted_target
+        static_policy = DAS._normalize_policy({"daily_promoted_target": 3, "daily_promoted_dynamic_enabled": False})
+        p_off = DAS.compute_dynamic_promotion_plan(
+            self.conn, policy=static_policy, promoted_today=0, promotable_backlog=100,
+            budget=healthy_budget, as_of=t_evening,
+        )
+        self.assertFalse(p_off["enabled"])
+        self.assertEqual(p_off["effective_daily_target"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

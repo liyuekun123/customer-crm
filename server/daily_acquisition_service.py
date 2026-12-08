@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -40,6 +41,16 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_research_hard_cap": 50,
     "daily_qualified_target": 5,
     "daily_promoted_target": 3,
+    # Dynamic reservoir-proportional promotion quota (user-approved 2026-12-08):
+    # effective_target = min(hard_cap, max(floor, ceil((promotable_backlog + promoted_today) * ratio)))
+    # with smooth hourly release (00:00..20:00) and downstream backpressure throttle to floor.
+    "daily_promoted_dynamic_enabled": False,
+    "daily_promoted_floor": 5,
+    "daily_promoted_reservoir_ratio": 0.15,
+    "daily_promoted_hard_cap": 15,
+    "daily_promoted_backpressure_in_flight_cap": 15,
+    "daily_promoted_backpressure_approval_min_remaining": 3,
+    "daily_promoted_pacing_end_hour": 20,
     "max_discovery_backlog": 40,
     "max_research_backlog": 20,
     "max_promotable_backlog": 10,
@@ -74,6 +85,10 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     int_keys = {
         "daily_discovered_target", "daily_researched_target", "daily_research_hard_cap",
         "daily_qualified_target", "daily_promoted_target",
+        "daily_promoted_floor", "daily_promoted_hard_cap",
+        "daily_promoted_backpressure_in_flight_cap",
+        "daily_promoted_backpressure_approval_min_remaining",
+        "daily_promoted_pacing_end_hour",
         "max_discovery_backlog",
         "max_research_backlog", "max_promotable_backlog",
         "reserve_whatsapp_approval_slots",
@@ -81,7 +96,7 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     }
     bool_keys = {
         "enabled", "prefer_email_first_touch", "allow_auto_whatsapp_draft",
-        "allow_auto_linkedin",
+        "allow_auto_linkedin", "daily_promoted_dynamic_enabled",
     }
     for key in int_keys:
         try:
@@ -90,6 +105,15 @@ def _normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
             out[key] = int(DEFAULT_POLICY[key])
     for key in bool_keys:
         out[key] = bool(out[key])
+    try:
+        ratio_val = float(out.get("daily_promoted_reservoir_ratio", DEFAULT_POLICY["daily_promoted_reservoir_ratio"]))
+    except (TypeError, ValueError):
+        ratio_val = float(DEFAULT_POLICY["daily_promoted_reservoir_ratio"])
+    out["daily_promoted_reservoir_ratio"] = round(min(0.5, max(0.0, ratio_val)), 4)
+    out["daily_promoted_floor"] = max(1, int(out["daily_promoted_floor"] or 5))
+    out["daily_promoted_hard_cap"] = max(out["daily_promoted_floor"], int(out["daily_promoted_hard_cap"] or 15))
+    out["daily_promoted_backpressure_in_flight_cap"] = max(1, int(out["daily_promoted_backpressure_in_flight_cap"] or 15))
+    out["daily_promoted_pacing_end_hour"] = max(1, min(24, int(out["daily_promoted_pacing_end_hour"] or 20)))
     out["daily_research_hard_cap"] = max(
         int(out["daily_researched_target"]), int(out["daily_research_hard_cap"])
     )
@@ -528,6 +552,165 @@ def _deficits(policy: dict[str, Any], metrics: dict[str, int]) -> dict[str, int]
     }
 
 
+def _recent_in_flight_promotions(
+    conn,
+    *,
+    as_of: datetime.datetime | None = None,
+    timezone: str = DEFAULT_TIMEZONE,
+    window_hours: int = 72,
+) -> int:
+    """Count newly promoted customers (last 72h) still waiting for their first draft."""
+    zone = ZoneInfo(timezone)
+    current = as_of or datetime.datetime.now(zone)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=zone)
+    else:
+        current = current.astimezone(zone)
+    cutoff = (current - datetime.timedelta(hours=max(1, int(window_hours)))).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        row = conn.execute(
+            """SELECT COUNT(DISTINCT t.customer_id)
+                 FROM tasks t
+                 JOIN customers c ON c.id = t.customer_id
+                WHERE t.status = 'open'
+                  AND COALESCE(c.excluded, 0) = 0
+                  AND COALESCE(c.merged_into, '') = ''
+                  AND c.source_primary IN ('Prospect Discovery', 'Hunter Discover AI')
+                  AND t.task_type IN ('prospect_post_promotion_v3', 'first_touch')
+                  AND COALESCE(c.created_at, '') >= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM email_outbox e
+                       WHERE e.customer_id = t.customer_id
+                         AND e.status IN ('awaiting_approval', 'approved', 'scheduled', 'sending', 'sent')
+                  )""",
+            (cutoff,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def compute_dynamic_promotion_plan(
+    conn,
+    *,
+    policy: dict[str, Any],
+    promoted_today: int,
+    promotable_backlog: int,
+    budget: dict[str, Any],
+    as_of: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Compute reservoir-proportional dynamic daily promotion quota with smooth pacing & backpressure.
+
+    Formula:
+      pool_size = promotable_backlog + promoted_today
+      uncapped_target = min(hard_cap, max(floor, ceil(pool_size * ratio)))
+      effective_daily_target = floor if backpressure_active else uncapped_target
+    Pacing:
+      Releases smoothly across local hours 00:00..pacing_end_hour (default 20:00),
+      never bursting the full day's quota at midnight.
+    """
+    promoted_done = max(0, int(promoted_today or 0))
+    backlog_now = max(0, int(promotable_backlog or 0))
+    static_target = max(0, int(policy.get("daily_promoted_target") or 0))
+    if not policy.get("daily_promoted_dynamic_enabled"):
+        rem = max(0, static_target - promoted_done)
+        return {
+            "enabled": False,
+            "mode": "static",
+            "floor": static_target,
+            "hard_cap": static_target,
+            "ratio": 0.0,
+            "reservoir_backlog": backlog_now,
+            "pool_size": backlog_now + promoted_done,
+            "promoted_today": promoted_done,
+            "uncapped_daily_target": static_target,
+            "effective_daily_target": static_target,
+            "released_target_now": static_target,
+            "remaining_daily": rem,
+            "remaining_released_now": rem,
+            "backpressure_active": False,
+            "backpressure_reasons": [],
+            "in_flight_72h": 0,
+            "pacing_hour": None,
+            "pacing_end_hour": None,
+        }
+
+    floor = max(1, int(policy.get("daily_promoted_floor") or 5))
+    hard_cap = max(floor, int(policy.get("daily_promoted_hard_cap") or 15))
+    ratio = float(policy.get("daily_promoted_reservoir_ratio") or 0.15)
+    pool_size = backlog_now + promoted_done
+    raw_prop = math.ceil(pool_size * ratio) if ratio > 0 else floor
+    uncapped_target = min(hard_cap, max(floor, raw_prop))
+
+    tz_name = str(policy.get("timezone") or DEFAULT_TIMEZONE)
+    zone = ZoneInfo(tz_name)
+    current = as_of or datetime.datetime.now(zone)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=zone)
+    else:
+        current = current.astimezone(zone)
+
+    in_flight_cap = max(1, int(policy.get("daily_promoted_backpressure_in_flight_cap") or 15))
+    min_approval_rem = max(0, int(policy.get("daily_promoted_backpressure_approval_min_remaining") or 3))
+    in_flight_72h = _recent_in_flight_promotions(conn, as_of=current, timezone=tz_name)
+
+    accounts = budget.get("accounts") or []
+    if accounts:
+        approval_congested = all(
+            int((acc.get("remaining") or {}).get("email") or 0) <= min_approval_rem
+            for acc in accounts
+        )
+    else:
+        approval_congested = int((budget.get("remaining") or {}).get("email") or 0) <= min_approval_rem
+    in_flight_congested = in_flight_72h >= in_flight_cap
+
+    bp_reasons: list[str] = []
+    if approval_congested:
+        bp_reasons.append("approval_queue_near_cap")
+    if in_flight_congested:
+        bp_reasons.append(f"in_flight_72h_high:{in_flight_72h}>={in_flight_cap}")
+    backpressure_active = bool(bp_reasons)
+
+    effective_daily_target = floor if backpressure_active else uncapped_target
+
+    end_hour = max(1, min(24, int(policy.get("daily_promoted_pacing_end_hour") or 20)))
+    local_hour = int(current.hour)
+    if local_hour >= end_hour:
+        released_target_now = effective_daily_target
+    else:
+        fraction = min(1.0, (local_hour + 1) / float(end_hour))
+        min_initial = min(2, effective_daily_target)
+        released_target_now = min(
+            effective_daily_target,
+            max(min_initial, math.ceil(effective_daily_target * fraction)),
+        )
+
+    remaining_daily = max(0, effective_daily_target - promoted_done)
+    remaining_released_now = max(0, released_target_now - promoted_done)
+
+    return {
+        "enabled": True,
+        "mode": "dynamic_reservoir_v1",
+        "floor": floor,
+        "hard_cap": hard_cap,
+        "ratio": ratio,
+        "reservoir_backlog": backlog_now,
+        "pool_size": pool_size,
+        "promoted_today": promoted_done,
+        "uncapped_daily_target": uncapped_target,
+        "effective_daily_target": effective_daily_target,
+        "released_target_now": released_target_now,
+        "remaining_daily": remaining_daily,
+        "remaining_released_now": remaining_released_now,
+        "backpressure_active": backpressure_active,
+        "backpressure_reasons": bp_reasons,
+        "in_flight_72h": in_flight_72h,
+        "in_flight_cap": in_flight_cap,
+        "pacing_hour": local_hour,
+        "pacing_end_hour": end_hour,
+    }
+
+
 def _decision(
     *,
     policy: dict[str, Any],
@@ -762,6 +945,16 @@ def preview(
     budget = APPROVAL.snapshot(conn)
     capacity = _acquisition_capacity(policy, budget, metrics)
     deficits = _deficits(policy, metrics)
+    promotion_quota_plan = compute_dynamic_promotion_plan(
+        conn,
+        policy=policy,
+        promoted_today=int(metrics.get("promoted") or 0),
+        promotable_backlog=int(inventory.get("promotable_backlog") or 0),
+        budget=budget,
+        as_of=as_of,
+    )
+    if promotion_quota_plan["enabled"]:
+        deficits["promoted"] = int(promotion_quota_plan["remaining_released_now"])
     # A live executable backlog, not a daily numerical goal.
     deficits["first_touch_drafts"] = min(inventory["first_touch_executable_backlog"],capacity["usable_slots"]["email"],capacity["usable_slots"]["total"])
     health = _system_health(runtime)
@@ -804,6 +997,7 @@ def preview(
         ),
         "metrics": metrics,
         "research_budget_continuity": research_continuity,
+        "promotion_quota_plan": promotion_quota_plan,
         "provider_usage_and_outcomes": provider_monitor,
         "system_activity_metrics": system_activity_metrics,
         "deficits": deficits,
@@ -853,7 +1047,11 @@ def ensure_today_run(
         "target_discovered": int(policy["daily_discovered_target"]),
         "target_researched": int(policy["daily_researched_target"]),
         "target_qualified": int(policy["daily_qualified_target"]),
-        "target_promoted": int(policy["daily_promoted_target"]),
+        "target_promoted": int(
+            (snap.get("promotion_quota_plan") or {}).get("effective_daily_target")
+            if (snap.get("promotion_quota_plan") or {}).get("enabled")
+            else policy["daily_promoted_target"]
+        ),
         "target_first_touch_drafts": 0,  # retired legacy NOT NULL reporting column; not a limit
         "actual_discovered": int(metrics["discovered"]),
         "actual_researched": int(metrics["researched"]),
@@ -880,6 +1078,7 @@ def ensure_today_run(
                 "acquisition_capacity": snap["acquisition_capacity"],
                 "system_health": snap["system_health"],
                 "decision": decision,
+                "promotion_quota_plan": snap.get("promotion_quota_plan"),
             },
             ensure_ascii=False,
             sort_keys=True,
