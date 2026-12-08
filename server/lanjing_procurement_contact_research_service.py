@@ -316,7 +316,92 @@ def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
     if not (fetched and RESEARCH_CONTEXT.domain_match(source_url,domain)):
         result=[lead for lead in result if _company_attributed(
             lead.get("excerpt") or "",customer,source_url,False)]
-    return result
+    return _filter_and_calibrate_leads_with_decision(result)
+
+
+def _apply_gemini_contact_role_guard(
+    lead: dict,
+    *,
+    snippet: str = "",
+    budget: dict | None = None,
+) -> dict | None:
+    """Apply Gemini Decision 1 contact-role/non-person/DPO guard and calibrate role_class.
+
+    Fail-safe: if Gemini Decision is unavailable or errors out, returns lead unchanged.
+    """
+    if not isinstance(lead, dict):
+        return lead
+    if _is_privacy_officer_role(lead.get("role")):
+        return None
+    if budget is not None:
+        if int(budget.get("used") or 0) >= int(budget.get("max") or 8):
+            return lead
+    try:
+        import gemini_decision_engine as _GDEC
+        if not _GDEC.available():
+            return lead
+        if budget is not None:
+            budget["used"] = int(budget.get("used") or 0) + 1
+        rv = _GDEC.classify_contact_role(
+            str(lead.get("name") or ""),
+            str(lead.get("role") or ""),
+            page_url=str(lead.get("source_url") or ""),
+            snippet=str(snippet or lead.get("excerpt") or "")[:600],
+        )
+        if not rv:
+            return lead
+        if rv.get("reject_as_privacy_or_irrelevant"):
+            return None
+        updated = dict(lead)
+        updated["decision_role_bucket"] = rv.get("role_bucket")
+        updated["decision_buyer_prob"] = rv.get("is_decision_maker_or_buyer_prob")
+        rec_class = rv.get("recommended_role_class")
+        cur_class = str(updated.get("role_class") or "").strip()
+        if rec_class and cur_class in ("", "商务") and rec_class != cur_class:
+            updated["role_class"] = rec_class
+            _GDEC.record_role_upgrade()
+        return updated
+    except Exception as _gdec_exc:
+        try:
+            import gemini_decision_engine as _GDEC_ERR
+            _GDEC_ERR.warn_rate_limited(
+                f"contact_guard_{type(_gdec_exc).__name__}",
+                "Gemini Decision contact guard error (%s); keeping lead cleanly",
+                type(_gdec_exc).__name__,
+            )
+        except Exception:
+            pass
+        return lead
+
+
+def _filter_and_calibrate_leads_with_decision(leads: list[dict], *, max_calls: int = 8) -> list[dict]:
+    if not leads:
+        return leads
+    try:
+        import gemini_decision_engine as _GDEC
+        if not _GDEC.available():
+            return [x for x in leads if not _is_privacy_officer_role(x.get("role"))]
+    except Exception:
+        return leads
+    # Prioritize name-only leads and fallback "商务" roles first within bounded budget.
+    indexed = list(enumerate(leads))
+    priority = sorted(
+        indexed,
+        key=lambda pair: (
+            0 if not pair[1].get("email") else 1,
+            0 if str(pair[1].get("role_class") or "") in ("", "商务") else 1,
+            pair[0],
+        ),
+    )
+    budget = {"used": 0, "max": max_calls}
+    kept: dict[int, dict] = {}
+    for idx, lead in priority:
+        checked = _apply_gemini_contact_role_guard(
+            lead, snippet=str(lead.get("excerpt") or ""), budget=budget
+        )
+        if checked is not None:
+            kept[idx] = checked
+    return [kept[i] for i in range(len(leads)) if i in kept]
 
 
 def _norm_role_phrase(value):
@@ -367,6 +452,37 @@ def _independently_supported_official_personal_email(original, customer, url, pr
         "excerpt":window[:600]}
 
 
+_PRIVACY_POLICY_URL_RE=re.compile(
+    r"(?:privacy[-_]?policy|aviso[-_]?de[-_]?privacidad|politica[-_]?de[-_]?privacidad|"
+    r"datenschutz|confidentialite|politique[-_]?de[-_]?confidentialite|"
+    r"informativa[-_]?privacy|cookie[-_]?policy|gdpr|proteccion[-_]?de[-_]?datos|"
+    r"privacidad|privacyverklaring|polityka[-_]?prywatnosci|ochrana[-_]?osobnich[-_]?udaju|"
+    r"personuppgift|integritetspolicy)",
+    re.I,
+)
+_PRIVACY_OFFICER_ROLE_RE=re.compile(
+    r"(?:data\s+protection|privacy\s+(?:officer|lead|manager|contact|compliance)|"
+    r"\bdpo\b|gdpr|protecci[oó]n\s+de\s+(?:sus\s+)?datos\s+personales|"
+    r"datos\s+personales|datenschutzbeauftragte|d[eé]l[eé]gu[eé]\s+[aà]\s+la\s+protection\s+des\s+donn[eé]es|"
+    r"responsabile\s+(?:della\s+)?protezione\s+dei\s+dati|inspektor\s+ochrony\s+danych|"
+    r"functionaris\s+gegevensbescherming|dataskyddsombud|encargado\s+de\s+datos|"
+    r"delegado\s+de\s+protecci[oó]n\s+de\s+datos|arco\s+rights)",
+    re.I,
+)
+
+
+def _is_privacy_policy_url(url: str) -> bool:
+    u = str(url or "").strip()
+    if not u:
+        return False
+    p = urlparse(u)
+    return bool(_PRIVACY_POLICY_URL_RE.search(f"{p.path or ''} {p.query or ''}"))
+
+
+def _is_privacy_officer_role(role: str | None) -> bool:
+    return bool(_PRIVACY_OFFICER_ROLE_RE.search(str(role or "")))
+
+
 def _independently_supported_ai_person(original, customer, url, proposed):
     """Check model-suggested people by LITERAL original text, not a job whitelist.
 
@@ -374,7 +490,7 @@ def _independently_supported_ai_person(original, customer, url, proposed):
     enumerated by an English regex. This only establishes a sourced historical
     lead. It NEVER proves current affiliation, mailbox ownership or authority.
     """
-    if not _safe_url(url):
+    if not _safe_url(url) or _is_privacy_policy_url(url) or _is_privacy_officer_role(proposed.get("job_title")):
         return None
     text=" ".join(str(original or "").split())[:160000]
     if not _company_attributed(text,customer,url,True):
@@ -452,7 +568,7 @@ def _independently_supported_ai_person(original, customer, url, proposed):
             email=None
         email=email or None
         excerpt=_excerpt_around_match(text,match.start(),match.end(),email=email,limit=900)
-        return {
+        lead = {
             "name":name,"email":email,"role":literal_role,
             "role_class":_role_class(literal_role),"source_url":url,
             "category":"ai_original_source","fetched":True,
@@ -463,6 +579,7 @@ def _independently_supported_ai_person(original, customer, url, proposed):
                 else "cross_domain_requires_verification" if email
                 else "identity_unverified"),
             "excerpt":excerpt}
+        return _apply_gemini_contact_role_guard(lead, snippet=excerpt[:600])
     return None
 
 
@@ -754,6 +871,7 @@ def _extract(text,customer,source_url,category,*,fetched):
     """Extract only literal addresses/identities present in source text."""
     name=customer["name"]
     candidates=[]
+    if _is_privacy_policy_url(source_url):return candidates
     if not _company_attributed(text,customer,source_url,fetched):return candidates
     emails=list(dict.fromkeys(x.group(0).lower() for x in PWR.EMAIL_RE.finditer(text)))[:150]
     domain=str(customer.get("domain") or "").lower().removeprefix("www.")

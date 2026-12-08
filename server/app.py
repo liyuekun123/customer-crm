@@ -712,7 +712,20 @@ def health():
     try:
         c = conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
         e = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        return {"ok": True, "db": DB_PATH, "customers": c, "events": e, "runtime_control": RUNTIME_CONTROL.status()}
+        gdec_info = None
+        try:
+            import gemini_decision_engine as _GDEC
+            gdec_info = _GDEC.public_stats()
+        except Exception:
+            gdec_info = None
+        return {
+            "ok": True,
+            "db": DB_PATH,
+            "customers": c,
+            "events": e,
+            "runtime_control": RUNTIME_CONTROL.status(),
+            "gemini_decision": gdec_info,
+        }
     finally:
         conn.close()
 

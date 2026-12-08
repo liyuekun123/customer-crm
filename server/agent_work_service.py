@@ -1801,12 +1801,36 @@ def _persist_provider_triage(conn, candidate_id: str, result: dict, evidence_has
     now = now_str()
     payload = dict(result)
     payload["evidence_hash"] = evidence_hash
-    provider_audit_id=str(
-        ((payload.get("_provider_audit") or {}).get("audit_id") or "")
+    audit_meta = payload.get("_provider_audit") if isinstance(payload.get("_provider_audit"), dict) else {}
+    provider_audit_id = str(audit_meta.get("audit_id") or "")
+    triage_engine = str(audit_meta.get("provider") or "full_ai_provider")
+    effective_model = str(
+        audit_meta.get("model") or status.get("effective_model") or status.get("model") or ""
     )
+    usage = audit_meta.get("usage") if isinstance(audit_meta.get("usage"), dict) else {}
+    input_tokens = int(usage.get("total_input_tokens") or usage.get("total_tokens") or 0)
+    latency_ms = int(audit_meta.get("latency_ms") or 0)
     # Link actual audit id to the independently checked official quote.
     # Never infer a historical call-to-prospect association by timestamp.
-    payload.pop("_provider_audit",None)
+    payload.pop("_provider_audit", None)
+    meta_obj = {
+        "evidence_hash": evidence_hash,
+        "provider_audit_id": provider_audit_id or None,
+        "triage_engine": triage_engine,
+        "provider_mode": (
+            "gemini_decision" if triage_engine == "gemini_decision" else status.get("mode")
+        ),
+        "model": effective_model or None,
+        "prompt_version": (
+            "gemini-decision-v2"
+            if triage_engine == "gemini_decision"
+            else getattr(AIP, "PROSPECT_TRIAGE_PROMPT_VERSION", None)
+        ),
+    }
+    if input_tokens > 0:
+        meta_obj["input_tokens"] = input_tokens
+    if latency_ms > 0:
+        meta_obj["latency_ms"] = latency_ms
     conn.execute(
         """INSERT INTO prospect_evidence
            (id,candidate_id,product_code,evidence_type,source_url,source_title,raw_text,
@@ -1816,13 +1840,7 @@ def _persist_provider_triage(conn, candidate_id: str, result: dict, evidence_has
             IdGen(conn, "prospect_evidence", "PEV").next(), candidate_id, source_url,
             "AI Provider prospect triage", json.dumps(payload, ensure_ascii=False),
             float(payload.get("confidence") or 0),
-            json.dumps({
-                "evidence_hash": evidence_hash,
-                "provider_audit_id":provider_audit_id or None,
-                "provider_mode": status.get("mode"),
-                "model": status.get("effective_model") or status.get("model"),
-                "prompt_version": getattr(AIP, "PROSPECT_TRIAGE_PROMPT_VERSION", None),
-            }, ensure_ascii=False),
+            json.dumps(meta_obj, ensure_ascii=False),
             "agent_provider_triage_v1", now, now,
         ),
     )
@@ -1847,6 +1865,78 @@ def _provider_triage_decision(conn, candidate_id: str) -> dict:
         cached["auto_nonbuyer"] = decision == "nonbuyer" and confidence >= _PROVIDER_TRIAGE_NONBUYER_MIN and bool(valid_refs)
         cached["auto_relevant"] = decision == "relevant_buyer" and confidence >= _PROVIDER_TRIAGE_RELEVANT_MIN and bool(valid_refs)
         return cached
+    # Fast Gemini Decision 1 pre-screening on official website evidence (Paid Tier):
+    # resolves clear chemical relevant_buyer / nonbuyer cases without consuming heavy-LLM
+    # quota; uncertain or peer-competitor cases fall through to the full AI Provider below.
+    try:
+        import gemini_decision_engine as _GDEC
+        if _GDEC.available():
+            cand = context.get("prospect") if isinstance(context.get("prospect"), dict) else {}
+            ev_items = list(context.get("official_evidence") or [])
+            excerpt_parts = [
+                f"[{it.get('source_url') or ''}] {str(it.get('text') or '')[:900]}"
+                for it in ev_items[:5]
+                if str(it.get("text") or "").strip()
+            ]
+            if excerpt_parts:
+                gdec = _GDEC.screen_prospect_website(
+                    str(cand.get("company_name") or cand.get("name") or ""),
+                    str(cand.get("domain") or ""),
+                    str(cand.get("country") or ""),
+                    "\n\n".join(excerpt_parts),
+                )
+                if gdec and gdec.get("decision") in {"relevant_buyer", "nonbuyer"}:
+                    raw_refs = []
+                    for it in ev_items[:3]:
+                        u = str(it.get("source_url") or "").strip()
+                        q = " ".join(str(it.get("text") or "").split())[:180].strip()
+                        if u and q:
+                            raw_refs.append({"source_url": u, "excerpt": q})
+                    valid_refs = _provider_triage_valid_refs(context, raw_refs)
+                    if valid_refs:
+                        g_decision = str(gdec["decision"])
+                        g_conf = float(gdec.get("confidence") or 0.0)
+                        g_role = str(gdec.get("business_role") or "unknown")[:160]
+                        g_reason = (
+                            f"Gemini Decision 1 化工官网初筛：{g_role}（置信度 {g_conf:.2f}，"
+                            f"买方合并概率 {gdec.get('buyer_total_prob', 0):.2f}，"
+                            f"品类匹配 {gdec.get('product_fit_score', 0):.2f}/3，"
+                            f"买家概率 {gdec.get('is_real_b2b_buyer_prob', 0):.2f}）"
+                        )
+                        result = {
+                            "decision": g_decision,
+                            "confidence": g_conf,
+                            "business_role": g_role,
+                            "reason": g_reason,
+                            "evidence_refs": valid_refs,
+                            "evidence_hash": evidence_hash,
+                            "auto_nonbuyer": g_decision == "nonbuyer" and g_conf >= _PROVIDER_TRIAGE_NONBUYER_MIN,
+                            "auto_relevant": g_decision == "relevant_buyer" and g_conf >= _PROVIDER_TRIAGE_RELEVANT_MIN,
+                            "_provider_audit": {
+                                "provider": "gemini_decision",
+                                "model": gdec.get("model") or "gemini-decision-1",
+                                "usage": gdec.get("usage") or {},
+                                "latency_ms": int(gdec.get("latency_ms") or 0),
+                            },
+                        }
+                        return _persist_provider_triage(conn, candidate_id, result, evidence_hash)
+                    _GDEC.warn_rate_limited(
+                        "triage_empty_valid_refs",
+                        "Gemini Decision triage produced no valid_refs for candidate=%s; falling back",
+                        candidate_id,
+                    )
+                    _GDEC.record_prospect_fallthrough()
+    except Exception as _gdec_exc:
+        try:
+            import gemini_decision_engine as _GDEC_ERR
+            _GDEC_ERR.warn_rate_limited(
+                f"triage_exc_{type(_gdec_exc).__name__}",
+                "Gemini Decision triage exception (%s) on candidate=%s; falling back cleanly",
+                type(_gdec_exc).__name__,
+                candidate_id,
+            )
+        except Exception:
+            pass
     status = AIP.provider_status()
     if not status.get("configured"):
         return {

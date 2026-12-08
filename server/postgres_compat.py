@@ -48,6 +48,16 @@ class PGCompatRow:
             raise KeyError(key)
         return self._values[idx]
 
+    def get(self, key, default=None):
+        if isinstance(key, int):
+            return self._values[key] if -len(self._values) <= key < len(self._values) else default
+        if not isinstance(key, str):
+            return default
+        idx = self._index.get(key)
+        if idx is None:
+            idx = self._lower_index.get(key.lower())
+        return default if idx is None else self._values[idx]
+
     def __contains__(self, key) -> bool:
         if not isinstance(key, str):
             return False

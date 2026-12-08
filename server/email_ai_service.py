@@ -1495,6 +1495,118 @@ def analyze_inbound(
     analysis_id = existing.get("id") if existing else IdGen(conn, "email_reply_analysis", "AIR").next()
     if conn.in_transaction:
         conn.commit()
+
+    # Fast pre-LLM inbound triage via Gemini Decision 1 (+ deterministic hidden-email guard):
+    # prevents generating broken email reply drafts to platform hidden-email notices
+    # (e.g. Alibaba / Made-in-China / Global Sources) or auto-replies while preserving CRM audit.
+    if not feedback_text:
+        _subj = str(inbound.get("subject") or "")
+        _body = str(inbound.get("body_text") or "")
+        _from = str(inbound.get("from_addr") or "").strip().lower()
+        _from_dom = _from.rpartition("@")[2] if "@" in _from else ""
+        _det_hidden = bool(
+            re.search(
+                r"(?i)(?:email address of this buyer is hidden|please don'?t reply in email directly|该买家隐藏了邮箱号码|请勿直接回复该邮件)",
+                _subj + "\n" + _body,
+            )
+            and (
+                _from.startswith(("feedback@", "noreply@", "no-reply@", "notice@", "notification@"))
+                or any(dom in _from_dom for dom in ("alibaba.com", "made-in-china.com", "globalsources.com"))
+            )
+        )
+        _gdec_inbound = None
+        try:
+            import gemini_decision_engine as _GDEC
+            if _GDEC.available():
+                _gdec_inbound = _GDEC.classify_inbound_message(
+                    _subj, _body, from_domain=_from_dom, sender_hint=_from.partition("@")[0]
+                )
+        except Exception as _gdec_exc:
+            try:
+                import gemini_decision_engine as _GDEC_ERR
+                _GDEC_ERR.warn_rate_limited(
+                    f"inbound_triage_{type(_gdec_exc).__name__}",
+                    "Lanjing Gemini Decision inbound triage error (%s) on inbound=%s; falling back cleanly",
+                    type(_gdec_exc).__name__,
+                    inbound_id,
+                )
+            except Exception:
+                pass
+            _gdec_inbound = None
+        _blocked_by_decision = bool(
+            _det_hidden
+            or (_gdec_inbound and _gdec_inbound.get("block_email_reply_draft"))
+        )
+        if _blocked_by_decision:
+            _block_reason = (
+                "platform_hidden_email_no_direct_reply"
+                if (_det_hidden or (_gdec_inbound and _gdec_inbound.get("is_platform_hidden_email")))
+                else str((_gdec_inbound or {}).get("block_reason") or "auto_reply_or_bounce")
+            )
+            _is_hidden = _block_reason == "platform_hidden_email_no_direct_reply"
+            _summary = (
+                "平台站内询盘通知（买家邮箱已隐藏，禁止直接回复邮件；请登录平台后台站内联系买家）"
+                if _is_hidden
+                else "系统自动通知/自动回复（无需生成外发邮件草稿）"
+            )
+            _intent = "平台站内询盘（隐藏邮箱）" if _is_hidden else "系统/自动回复"
+            _next_step = (
+                "请登录阿里巴巴/平台后台通过「View Details」直接站内回复买家，勿回复平台通知邮箱"
+                if _is_hidden
+                else "无需回复，人工核对后可关闭提醒"
+            )
+            _conf = float((_gdec_inbound or {}).get("message_category_confidence") or (0.99 if _det_hidden else 0.9))
+            _raw_payload = {
+                "triage_engine": "gemini_decision_1" if _gdec_inbound else "deterministic_hidden_email_guard",
+                "decision_result": _gdec_inbound,
+                "deterministic_hidden_email": _det_hidden,
+                "blocked_reason": _block_reason,
+            }
+            _vals = (
+                "gemini_decision" if _gdec_inbound else "rule_guard",
+                "gemini-decision-1" if _gdec_inbound else "hidden-email-guard-v1",
+                AIP.PROMPT_VERSION, ihash, "needs_review",
+                _summary, _intent, "[]", "[]", "[]", "[]",
+                _next_step, "", "", json.dumps([_block_reason], ensure_ascii=False),
+                _conf, json.dumps(_raw_payload, ensure_ascii=False),
+                None, None, 0, None, now, now,
+            )
+            if existing:
+                conn.execute(
+                    """UPDATE email_reply_analysis SET
+                           provider=?,model=?,prompt_version=?,input_hash=?,status=?,summary=?,
+                           suggested_intent=?,requested_products_json=?,unsupported_products_json=?,
+                           requested_actions_json=?,questions_json=?,suggested_next_step=?,
+                           reply_subject=?,reply_body=?,risk_flags_json=?,confidence=?,
+                           provider_payload_json=?,reply_outbox_id=?,error=?,
+                           failure_count=?,next_retry_at=?,updated_at=?,analyzed_at=?
+                       WHERE id=?""",
+                    (*_vals, analysis_id),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO email_reply_analysis(
+                           id,inbound_id,customer_id,event_id,provider,model,prompt_version,input_hash,
+                           status,summary,suggested_intent,requested_products_json,
+                           unsupported_products_json,requested_actions_json,questions_json,
+                           suggested_next_step,reply_subject,reply_body,risk_flags_json,confidence,
+                           provider_payload_json,reply_outbox_id,error,failure_count,next_retry_at,
+                           created_at,updated_at,analyzed_at
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        analysis_id, inbound_id, inbound["customer_id"], inbound.get("event_id"),
+                        *_vals[:21], now, now, now,
+                    ),
+                )
+            NS.resolve_notification(conn, f"email-ai-reply:{inbound_id}")
+            saved = get_analysis(conn, inbound_id) or {"id": analysis_id, "status": "needs_review"}
+            saved["created_draft"] = False
+            saved["blocked_by_decision_engine"] = True
+            saved["block_reason"] = _block_reason
+            return saved
+        if _gdec_inbound:
+            context["gemini_decision_triage"] = _gdec_inbound
+
     try:
         import ai_writing_correspondence_adapter as THREE_LAYER_REPLY
         raw=THREE_LAYER_REPLY.generate(
