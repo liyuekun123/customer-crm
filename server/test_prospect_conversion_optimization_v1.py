@@ -1509,6 +1509,65 @@ class ProspectConversionOptimizationTests(unittest.TestCase):
         self.assertFalse(p_off["enabled"])
         self.assertEqual(p_off["effective_daily_target"], 3)
 
+    # ------------------------------------------------------------------
+    # No redundant second 3-day hold (`已挂起`) on post-procurement-research
+    # info@ drafts already finalized by prospect_procurement_first_v3
+    # ------------------------------------------------------------------
+    def test_generic_review_does_not_double_hold_v3_finalized_info_draft(self):
+        import email_outbox_service as EOS
+        import lanjing_generic_recipient_review as GRR
+
+        stamp = db.now_str()
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,created_at,updated_at)
+               VALUES('CUS-DH','PCW Test GmbH','德国','pcw-test.de','待开发','usr_alex','Prospect Discovery','PRO-DH',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-DH','PCW Test GmbH','pcw test gmbh','Germany','Germany','confirmed','https://pcw-test.de','pcw-test.de','target_buyer','promoted_to_crm','CUS-DH',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_contacts(id,candidate_id,role_type,email,is_gateway,source_type,source_url,source_text,
+               confidence,verification_status,is_primary,created_at,updated_at)
+               VALUES('PCO-DH','PRO-DH','general','info@pcw-test.de',1,'company_homepage','https://pcw-test.de/',
+                      'Contact info@pcw-test.de',0.8,'accepted',1,?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,role_class,email,verify_result,email_mx,verified_at,is_do_not_send,source,notes)
+               VALUES('CON-DH','CUS-DH','general','info@pcw-test.de','通过',1,?,0,'Prospect Discovery / company_homepage','Prospect PRO-DH')""",
+            (stamp,),
+        )
+        self.conn.execute(
+            "INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,queries_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            ("CUS-DH", "v1", "done_no_buyer", 1, json.dumps([{"category": "ai_live_public_source", "status": "completed"}]), stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,created_at,updated_at)
+               VALUES('TSK-DH','CUS-DH','首触达',?,'email','A','open',1,'first_touch','awaiting_approval',1,?,?)""",
+            (stamp[:10], stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO email_outbox(id,customer_id,task_id,contact_id,to_addr,subject,body_text,status,approval_status,created_at,updated_at)
+               VALUES('EML-DH','CUS-DH','TSK-DH','CON-DH','info@pcw-test.de','Polymer additives for PCW','Dear PCW Team,','awaiting_approval','awaiting_approval',?,?)""",
+            (stamp, stamp),
+        )
+        mail = dict(self.conn.execute("SELECT * FROM email_outbox WHERE id='EML-DH'").fetchone())
+        self.conn.execute("UPDATE email_outbox SET content_hash=? WHERE id='EML-DH'", (EOS.compute_content_hash(mail),))
+        self.conn.commit()
+
+        with mock.patch.dict(os.environ, {"CRM_PROSPECT_PROCUREMENT_FIRST_V3": "1"}):
+            res = GRR.reconcile_pending(self.conn, limit=50)
+            self.assertIn("EML-DH", res["protected"])
+            self.assertNotIn("EML-DH", res["held"])
+            m_after = dict(self.conn.execute("SELECT review_held_at, status, approval_status FROM email_outbox WHERE id='EML-DH'").fetchone())
+            self.assertIsNone(m_after["review_held_at"])
+            self.assertEqual(m_after["status"], "awaiting_approval")
+            self.assertEqual(m_after["approval_status"], "awaiting_approval")
+
 
 if __name__ == "__main__":
     unittest.main()

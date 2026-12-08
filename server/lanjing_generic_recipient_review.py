@@ -541,6 +541,47 @@ def _eligible_cold_review(conn, mail: dict) -> bool:
            LIMIT 1""",(mail["id"],)).fetchone()
 
 
+def _is_procurement_first_v3_finalized_info(conn, mail: dict) -> bool:
+    """Return True when prospect_procurement_first_v3 ALREADY completed pre-write
+    procurement research and finalized this exact info@ contact as referral_ready,
+    so reconcile_pending never puts the newly written draft through a redundant
+    second 3-day hold (`已挂起`). Never exempts sales@ mailboxes.
+    """
+    try:
+        import prospect_procurement_first_v3 as PF
+        if not PF.enabled():
+            return False
+        a = PF.assessment(conn, mail["customer_id"])
+        if not (
+            a.get("scoped")
+            and a.get("ready")
+            and a.get("state") == "referral_ready"
+            and a.get("coverage_basis") == "completed_research_with_sources"
+        ):
+            return False
+        sel_cid = a.get("selected_contact_id")
+        if not sel_cid:
+            return False
+        if mail.get("contact_id") and str(mail.get("contact_id")) == str(sel_cid):
+            return True
+        ct = conn.execute(
+            "SELECT email FROM contacts WHERE id=? AND customer_id=?",
+            (sel_cid, mail["customer_id"]),
+        ).fetchone()
+        return bool(
+            ct
+            and str(ct["email"] or "").strip().casefold()
+            == str(mail.get("to_addr") or "").strip().casefold()
+        )
+    except Exception as exc:
+        import logging
+        logging.getLogger("crm.generic_review").warning(
+            "procurement_first_v3 prewrite check failed for %s (%s); keeping conservative hold",
+            mail.get("id"), type(exc).__name__,
+        )
+        return False
+
+
 def reconcile_pending(conn, *, today: date | None = None,
                       limit: int = 50) -> dict:
     """Durably hold/release only safe generic review drafts.
@@ -588,8 +629,9 @@ def reconcile_pending(conn, *, today: date | None = None,
             protected.append(mail["id"])
             continue
         # A newly-created 4193 draft may be the END of the pre-AI research
-        # window. Do not immediately put that paid-for fallback draft through
-        # a SECOND three-day hold. It remains unapproved until owner review.
+        # window (either legacy prewrite_reviews OR prospect_procurement_first_v3).
+        # Do not immediately put that paid-for fallback draft through a SECOND
+        # three-day hold. It remains unapproved until owner review.
         if kind=="info" and not mail.get("review_held_at"):
             prewrite=conn.execute(
                 """SELECT state FROM lanjing_generic_prewrite_reviews
@@ -597,6 +639,9 @@ def reconcile_pending(conn, *, today: date | None = None,
                 (mail["customer_id"],
                  str(mail["to_addr"] or "").strip().lower())).fetchone()
             if prewrite and prewrite["state"]=="fallback_ready":
+                protected.append(mail["id"])
+                continue
+            if _is_procurement_first_v3_finalized_info(conn, mail):
                 protected.append(mail["id"])
                 continue
         existing=conn.execute(
