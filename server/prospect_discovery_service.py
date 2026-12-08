@@ -156,6 +156,136 @@ COUNTRY_PROFILES = {
     "Slovenia": {"phone_prefix":"+386","tld":".si","text":(" slovenia"," šentjur"," sentjur"," ljubljana"," maribor")},
 }
 
+# Deterministic, country-specific statutory corporate suffixes, tax/registry IDs,
+# and unambiguous national postal formats used as a 4th independent country signal
+# (`legal_entity`) in validate_candidate_country(). Generic cross-border forms
+# such as "Ltd", "Inc", "Co., Ltd" or "S.A." are intentionally excluded.
+COUNTRY_LEGAL_ENTITY_SIGNALS: dict[str, tuple[tuple[str, re.Pattern], ...]] = {
+    "Germany": (
+        ("ust-idnr", re.compile(r"\b(?:ust[- ]?id(?:nr\.?)?|umsatzsteuer[- ]?id)\s*:?\s*de\s*\d{9}\b", re.I)),
+        ("handelsregister", re.compile(r"\b(?:handelsregister|amtsgericht)\b.{0,40}\bhr[ab]\s*\d+", re.I)),
+        ("gmbh_co_kg", re.compile(r"\bgmbh\s*&\s*co\.?\s*kg\b", re.I)),
+        ("gmbh", re.compile(r"\bgmbh\b", re.I)),
+    ),
+    "Italy": (
+        ("partita_iva", re.compile(r"\b(?:partita\s+iva|p\.?\s*iva)\s*:?\s*(?:it)?\s*\d{11}\b", re.I)),
+        ("registro_imprese", re.compile(r"\b(?:registro\s+(?:delle\s+)?imprese|codice\s+fiscale|rea\s+[a-z]{2}[-\s]?\d{4,7})\b", re.I)),
+        ("srl_spa", re.compile(r"\bs\.r\.l\.?\b|\bs\.p\.a\.?\b", re.I)),
+    ),
+    "Poland": (
+        ("sp_z_oo", re.compile(r"\bsp\.\s*z\s*o\.o\.?\b", re.I)),
+        ("nip_pl", re.compile(r"\bnip\s*:?\s*(?:pl)?\s*\d{3}[-\s]?\d{3}[-\s]?\d{2}[-\s]?\d{2}\b", re.I)),
+        ("krs_regon", re.compile(r"\bkrs\s*:?\s*\d{10}\b|\bregon\s*:?\s*\d{9}\b", re.I)),
+    ),
+    "Czech Republic": (
+        ("sro_cz", re.compile(r"\bs\.r\.o\.?\b", re.I)),
+        ("ico_dic_cz", re.compile(r"\bičo\s*:?\s*\d{8}\b|\bdič\s*:?\s*cz\d{8,10}\b|obchodní\s+rejstřík", re.I)),
+    ),
+    "France": (
+        ("siret_siren", re.compile(r"\b(?:siret|siren)\s*:?\s*\d[\d\s]{8,16}\b", re.I)),
+        ("sas_sarl", re.compile(r"\bs\.a\.s\.?\b|\bs\.a\.r\.l\.?\b|\brcs\s+[a-zéèêàç-]+\s+[ab]?\s*\d{6,9}\b", re.I)),
+    ),
+    "Spain": (
+        ("cif_nif_es", re.compile(r"\b(?:cif|nif)\s*:?\s*[a-z]\s*-?\s*\d{7,8}[a-z0-9]?\b|registro\s+mercantil", re.I)),
+        ("sl_slu", re.compile(r"\bs\.l\.u\.?\b|\bs\.l\.\b", re.I)),
+    ),
+    "Netherlands": (
+        ("kvk_nl", re.compile(r"\bkvk(?:\s*(?:nr\.?|nummer))?\s*:?\s*\d{8}\b|\bbtw[-\s]*(?:nr\.?|nummer)\s*:?\s*nl\d", re.I)),
+        ("bv_nl", re.compile(r"\bb\.v\.\b", re.I)),
+    ),
+    "Belgium": (
+        ("btw_tva_be", re.compile(r"\b(?:btw|tva)\s*:?\s*be\s*0?\d{3}\.?\d{3}\.?\d{3}\b|\b(?:bvba|sprl)\b", re.I)),
+    ),
+    "Romania": (
+        ("cui_ro", re.compile(r"\bcui\s*:?\s*(?:ro)?\s*\d{6,10}\b|registrul\s+comer[tț]ului|\bj\d{1,2}/\d+/\d{4}\b", re.I)),
+    ),
+    "Portugal": (
+        ("nipc_pt", re.compile(r"\bnipc\s*:?\s*\d{9}\b|\blda\.?\b", re.I)),
+    ),
+    "United Kingdom": (
+        ("companies_house_uk", re.compile(r"\b(?:companies\s+house|registered\s+in\s+(?:england|scotland|wales))\b", re.I)),
+        ("vat_gb", re.compile(r"\bvat\s*(?:no\.?|number|reg\.?)?\s*:?\s*gb\s*\d{9}\b", re.I)),
+    ),
+    "South Korea": (
+        ("kr_biz_no", re.compile(r"사업자등록번호|사업자번호|통신판매업")),
+        ("kr_corp_form", re.compile(r"주식회사|\(주\)|㈜")),
+    ),
+    "Malaysia": (
+        ("sdn_bhd", re.compile(r"\bsdn\.?\s*bhd\.?\b|\bsendirian\s+berhad\b", re.I)),
+    ),
+    "Singapore": (
+        ("pte_ltd_sg", re.compile(r"\bpte\.?\s*ltd\.?\b|\buen\s*:?\s*\d{8,9}[a-z]\b", re.I)),
+    ),
+    "Vietnam": (
+        ("vn_corp_form", re.compile(r"công\s+ty\s+(?:tnhh|cổ\s+phần)|cong\s+ty\s+(?:tnhh|co\s+phan)|mã\s+số\s+thuế|\bmst\s*:?\s*\d{10}\b", re.I)),
+    ),
+    "Thailand": (
+        ("th_corp_form", re.compile(r"เลขประจำตัวผู้เสียภาษี|เลขทะเบียนนิติบุคคล|บริษัท.{1,60}จำกัด")),
+    ),
+    "Indonesia": (
+        ("id_corp_form", re.compile(r"\bperseroan\s+terbatas\b|\bnpwp\s*:?\s*\d{2}\.?\d{3}|\bpt\.?\s+[a-z][a-z0-9\s.&-]{2,40}\btbk\b", re.I)),
+    ),
+    "Japan": (
+        ("jp_corp_form", re.compile(r"株式会社|有限会社|法人番号|〒\d{3}-\d{4}")),
+    ),
+    "Taiwan": (
+        ("tw_corp_form", re.compile(r"統一編號|股份有限公司")),
+    ),
+    "India": (
+        ("in_gstin_cin", re.compile(r"\bgstin\s*:?\s*\d{2}[a-z]{5}\d{4}[a-z]\d[a-z\d]z[a-z\d]\b|\bcin\s*:?\s*[ul]\d{5}[a-z]{2}\d{4}[a-z]{3}\d{6}\b", re.I)),
+    ),
+    "Brazil": (
+        ("cnpj_br", re.compile(r"\bcnpj\s*:?\s*\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b|\bcnpj\b|inscri[cç][aã]o\s+estadual", re.I)),
+        ("ltda_br", re.compile(r"\bltda\.?\b", re.I)),
+    ),
+    "Mexico": (
+        ("sa_de_cv_mx", re.compile(r"\bs\.a\.?\s*de\s*c\.v\.?\b|\bs\.?\s*de\s*r\.l\.?\s*de\s*c\.v\.?\b", re.I)),
+    ),
+    "Argentina": (
+        ("cuit_ar", re.compile(r"\bcuit\s*:?\s*\d{2}-\d{8}-\d\b", re.I)),
+    ),
+    "Chile": (
+        ("rut_cl", re.compile(r"\brut\s*:?\s*\d{1,2}\.\d{3}\.\d{3}-[0-9k]\b", re.I)),
+    ),
+    "Turkey": (
+        ("tr_corp_form", re.compile(r"\bsan\.?\s*(?:ve\s*)?tic\.?\s*(?:a\.?[sş]\.?|ltd\.?\s*[sş]ti\.?)\b|\bltd\.?\s*[sş]ti\.?\b|ticaret\s+sicil", re.I)),
+    ),
+    "Australia": (
+        ("abn_pty_au", re.compile(r"\bpty\.?\s*ltd\.?\b|\babn\s*:?\s*\d{2}\s*\d{3}\s*\d{3}\s*\d{3}\b|\bacn\s*:?\s*\d{3}\s*\d{3}\s*\d{3}\b", re.I)),
+    ),
+    "South Africa": (
+        ("pty_ltd_za", re.compile(r"\(pty\)\s*ltd\b|\bpty\s*\(\s*ltd\s*\)", re.I)),
+    ),
+    "United States": (
+        ("us_state_zip", re.compile(
+            r",\s*(?:al|ak|az|ar|ca|co|ct|de|fl|ga|hi|id|il|in|ia|ks|ky|la|me|md|ma|mi|mn|ms|mo|mt|ne|nv|nh|nj|nm|ny|nc|nd|oh|ok|or|pa|ri|sc|sd|tn|tx|ut|vt|va|wa|wv|wi|wy)\s+\d{5}(?:-\d{4})?\b",
+            re.I,
+        )),
+    ),
+    "Canada": (
+        ("ca_postal", re.compile(r"\b(?:on|qc|bc|ab|mb|sk|ns|nb|nl|pe)\s+[a-z]\d[a-z]\s*\d[a-z]\d\b", re.I)),
+    ),
+    "UAE": (
+        ("uae_freezone", re.compile(r"\b(?:fzco|fze|jafza|dmcc)\b|p\.?o\.?\s*box\s*\d{3,6}\s*,?\s*(?:dubai|sharjah|abu\s+dhabi|ajman)", re.I)),
+    ),
+    "Iran": (
+        ("ir_reg", re.compile(r"شناسه\s+ملی|شماره\s+ثبت|سهامی\s+خاص")),
+    ),
+    "Russia": (
+        ("ru_ogrn_inn", re.compile(r"\bогрн\s*:?\s*\d{13}\b|\bинн\s*:?\s*\d{10}\b")),
+    ),
+}
+
+
+def _match_legal_entity_signal(country: str, raw_text: str) -> str | None:
+    patterns = COUNTRY_LEGAL_ENTITY_SIGNALS.get(country)
+    if not patterns or not raw_text:
+        return None
+    for label, regex in patterns:
+        if regex.search(raw_text):
+            return label
+    return None
+
 
 def _json_list(row: dict, key: str) -> list[str]:
     raw = row.get(key)
@@ -852,7 +982,8 @@ def validate_candidate_country(target_country: str, domain: str | None, research
         return {"status": "unknown", "country": None, "reason": "未配置国家校验规则", "signals": []}
 
     domain = str(domain or "").lower()
-    text = " " + " ".join(str(research.get("combined_text") or "").lower().split()) + " "
+    raw_combined = " ".join(str(research.get("combined_text") or "").split())
+    text = " " + raw_combined.lower() + " "
     def _normalize_phone(value):
         raw = str(value or "").replace(" ", "").replace("-", "")
         if raw.startswith("00"):
@@ -873,6 +1004,10 @@ def validate_candidate_country(target_country: str, domain: str | None, research
     if target_text:
         signals.append({"kind": "text", "value": target_text, "country": target_country})
         target_kinds.add("text")
+    target_legal = _match_legal_entity_signal(target_country, raw_combined)
+    if target_legal:
+        signals.append({"kind": "legal_entity", "value": target_legal, "country": target_country})
+        target_kinds.add("legal_entity")
 
     for other_country, profile in COUNTRY_PROFILES.items():
         if other_country == target_country:
@@ -884,6 +1019,9 @@ def validate_candidate_country(target_country: str, domain: str | None, research
         other_text = next((term.strip() for term in profile["text"] if term in text), None)
         if other_text:
             conflicts.append({"kind": "text", "value": other_text, "country": other_country})
+        other_legal = _match_legal_entity_signal(other_country, raw_combined)
+        if other_legal:
+            conflicts.append({"kind": "legal_entity", "value": other_legal, "country": other_country})
 
     conflict_kinds: dict[str, set[str]] = {}
     for signal in conflicts:
@@ -909,6 +1047,22 @@ def validate_candidate_country(target_country: str, domain: str | None, research
         return {
             "status": "mismatch", "country": conflict_country,
             "reason": f"目标国家 {target_country} 仅有单一弱信号，但官网存在 {conflict_country} 强定位证据：" + ", ".join(sorted(kinds)),
+            "signals": signals + conflicts,
+        }
+    # A legal_entity text hit alone must never override a foreign ccTLD or phone
+    # conflict when target_country has neither TLD nor phone evidence. If another
+    # country also has >=2 text/legal signals (multinational footprint), stay `likely`.
+    if target_kinds <= {"text", "legal_entity"} and strong_conflict:
+        conflict_country, kinds = strong_conflict
+        if "tld" in kinds or "phone" in kinds:
+            return {
+                "status": "mismatch", "country": conflict_country,
+                "reason": f"目标国家 {target_country} 缺少域名/电话锚点，且官网存在 {conflict_country} 强定位证据：" + ", ".join(sorted(kinds)),
+                "signals": signals + conflicts,
+            }
+        return {
+            "status": "likely", "country": target_country,
+            "reason": f"官网同时存在 {target_country} 与 {conflict_country} 的多国主体信号，暂保持 likely 待核验",
             "signals": signals + conflicts,
         }
     # Global sites often list many served/export markets. A lone target-country

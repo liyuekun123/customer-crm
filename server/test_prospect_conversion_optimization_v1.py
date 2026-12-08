@@ -946,6 +946,307 @@ class ProspectConversionOptimizationTests(unittest.TestCase):
                     finally:
                         db.DB_PATH = old_path
 
+    # ------------------------------------------------------------------
+    # Item 2: Multilingual B2B finder eligibility + QEV-enriched source_proof
+    # ------------------------------------------------------------------
+    def test_item2_multilingual_b2b_finder_and_qev_enriched_source_proof(self):
+        import procurement_b2b_email_finder_service as B2B
+        import prospect_procurement_first_v3 as PF
+        import quickemailverification_service as QEV
+
+        QEV.ensure_schema(self.conn)
+        stamp = db.now_str()
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,priority,status,owner_user_id,source_primary,source_ref,created_at,updated_at)
+               VALUES('CUS-MDE','Nemitz GmbH','德国','nemitzgmbh.de','B','待背调','usr_alex','Prospect Discovery','PRO-MDE',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,priority,status,owner_user_id,source_primary,created_at,updated_at)
+               VALUES('CUS-OLD','Old Euro GmbH','德国','oldeuro.de','A','待开发','usr_alex','展会名单',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-MDE','Nemitz GmbH','nemitz gmbh','Germany','Germany','confirmed','https://nemitzgmbh.de','nemitzgmbh.de','target_buyer','promoted_to_crm','CUS-MDE',?,?)""",
+            (stamp, stamp),
+        )
+        # Valid German MD (Geschäftsführung) under role_class='商务'
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,is_do_not_send,source,notes)
+               VALUES('CON-MDE-1','CUS-MDE','Markus Schöppner','Geschäftsführung','商务',NULL,0,
+                      'External Agent API:public_procurement_research:https://nemitzgmbh.de/impressum/',
+                      '来源：https://nemitzgmbh.de/impressum/')""",
+        )
+        # Sales title (Vertrieb) and website publisher (Directeur de publication) MUST be rejected
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,is_do_not_send,source,notes)
+               VALUES('CON-MDE-SALES','CUS-MDE','Hans Sales','Vertriebsleiter','商务',NULL,0,
+                      'External Agent API:public_procurement_research:https://nemitzgmbh.de/team/',
+                      '来源：https://nemitzgmbh.de/team/')""",
+        )
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,is_do_not_send,source,notes)
+               VALUES('CON-MDE-PUB','CUS-MDE','Jean Editor','Directeur de publication','商务',NULL,0,
+                      'External Agent API:public_procurement_research:https://nemitzgmbh.de/legal/',
+                      '来源：https://nemitzgmbh.de/legal/')""",
+        )
+        # Older non-prospect German customer with English CEO
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,is_do_not_send,source,notes)
+               VALUES('CON-OLD-1','CUS-OLD','Klaus Weber','Managing Director','管理层',NULL,0,
+                      'External Agent API:public_procurement_research:https://oldeuro.de/about/',
+                      '来源：https://oldeuro.de/about/')""",
+        )
+        self.conn.commit()
+
+        targets = B2B.find_eligible_targets(self.conn, limit=10)
+        cids = [t["contact_id"] for t in targets]
+        self.assertIn("CON-MDE-1", cids)
+        self.assertNotIn("CON-MDE-SALES", cids)
+        self.assertNotIn("CON-MDE-PUB", cids)
+        # Fresh promoted prospect ranks ahead of older non-prospect customer in same eu_focus market
+        self.assertEqual(cids[0], "CON-MDE-1")
+        self.assertEqual(targets[0]["role_class"], "管理层")
+        self.assertTrue(targets[0]["fresh_prospect"])
+
+        # Now test QEV-verified enrichment source_proof in prospect_procurement_first_v3
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,name,role,role_class,email,email_type,email_mx,verify_result,verified_at,verify_note,is_do_not_send,source,notes)
+               VALUES('CON-MDE-QEV','CUS-MDE','Peter Nemitz','Purchasing Manager','采购','peter.nemitz@nemitzgmbh.de','personal',1,'通过',?,
+                      'B2B邮箱查寻(hunter) + QEV实测通过',0,'External Agent API:public_procurement_research:https://nemitzgmbh.de/impressum/',
+                      '【B2B邮箱查寻】经 hunter 查得 peter.nemitz@nemitzgmbh.de，QEV 实测通过')""",
+            (stamp,),
+        )
+        self.conn.commit()
+        p = dict(self.conn.execute("SELECT * FROM prospect_candidates WHERE id='PRO-MDE'").fetchone())
+        ct = dict(self.conn.execute("SELECT * FROM contacts WHERE id='CON-MDE-QEV'").fetchone())
+
+        # Without QEV table row, must fail closed
+        self.assertFalse(PF.source_proof(self.conn, p, ct))
+
+        # With accept_all=1 QEV row, must still fail closed
+        self.conn.execute(
+            """INSERT INTO crm_qev_verifications(email,status,verdict,accept_all,disposable,safe_to_send,checked_at,updated_at)
+               VALUES('peter.nemitz@nemitzgmbh.de','verified','valid',1,0,1,?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.commit()
+        self.assertFalse(PF.source_proof(self.conn, p, ct))
+
+        # With strict valid + accept_all=0 + disposable=0 + safe_to_send=1, passes source_proof!
+        self.conn.execute(
+            "UPDATE crm_qev_verifications SET accept_all=0 WHERE email='peter.nemitz@nemitzgmbh.de'"
+        )
+        self.conn.commit()
+        self.assertTrue(PF.source_proof(self.conn, p, ct))
+        with mock.patch.dict(os.environ, {"CRM_PROSPECT_PROCUREMENT_FIRST_V3": "1"}):
+            a = PF.assessment(self.conn, "CUS-MDE")
+            self.assertEqual(a["state"], "buyer_route_ready")
+            self.assertEqual(a["selected_contact_id"], "CON-MDE-QEV")
+
+    # ------------------------------------------------------------------
+    # Item 3a: Truncated prospect_contacts.source_text falls back to
+    #          stored same-domain website_page in prospect_evidence
+    # ------------------------------------------------------------------
+    def test_item3a_truncated_official_contact_uses_stored_website_page(self):
+        import prospect_procurement_first_v3 as PF
+
+        stamp = db.now_str()
+        self.conn.execute(
+            """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,created_at,updated_at)
+               VALUES('CUS-ACME','Acme Plastic','意大利','acmeplastic.it','待背调','usr_alex','Prospect Discovery','PRO-ACME',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+               country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+               VALUES('PRO-ACME','Acme Plastic','acme plastic','Italy','Italy','confirmed','https://acmeplastic.it','acmeplastic.it','target_buyer','promoted_to_crm','CUS-ACME',?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_contacts(id,candidate_id,role_type,email,is_gateway,source_type,source_url,source_text,
+               confidence,verification_status,is_primary,created_at,updated_at)
+               VALUES('PCO-ACME','PRO-ACME','general','info@acmeplastic.it',1,'company_homepage','https://acmeplastic.it/',
+                      'Acme Plastic - Polimeri e Masterbatch Menu Home Chi siamo',0.7,'accepted',1,?,?)""",
+            (stamp, stamp),
+        )
+        self.conn.execute(
+            """INSERT INTO contacts(id,customer_id,role_class,email,verify_result,email_mx,verified_at,is_do_not_send,source,notes)
+               VALUES('CON-ACME','CUS-ACME','general','info@acmeplastic.it','通过',1,?,0,'Prospect Discovery / company_homepage','Prospect PRO-ACME')""",
+            (stamp,),
+        )
+        self.conn.commit()
+        p = dict(self.conn.execute("SELECT * FROM prospect_candidates WHERE id='PRO-ACME'").fetchone())
+        ct = dict(self.conn.execute("SELECT * FROM contacts WHERE id='CON-ACME'").fetchone())
+
+        # Without stored website_page containing the literal email -> False
+        self.assertFalse(PF.official_prospect_contact(self.conn, p, ct))
+
+        # Foreign-domain website_page -> still False
+        self.conn.execute(
+            "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,created_at) VALUES('PEV-FOREIGN','PRO-ACME','website_page','https://otherdir.com/acme','Contact info@acmeplastic.it',0.8,?)",
+            (stamp,),
+        )
+        self.conn.commit()
+        self.assertFalse(PF.official_prospect_contact(self.conn, p, ct))
+
+        # Same-domain website_page containing literal email -> True!
+        self.conn.execute(
+            "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,created_at) VALUES('PEV-OWN','PRO-ACME','website_page','https://acmeplastic.it/','Footer: info@acmeplastic.it P.IVA 01872930357',0.8,?)",
+            (stamp,),
+        )
+        self.conn.commit()
+        self.assertTrue(PF.official_prospect_contact(self.conn, p, ct))
+        self.assertTrue(PF.source_proof(self.conn, p, ct))
+
+    # ------------------------------------------------------------------
+    # Item 3b: Statutory legal_entity country signal + conflict & hard-exclusion guards
+    # ------------------------------------------------------------------
+    def test_item3b_country_legal_entity_signal_and_hard_exclusions(self):
+        import prospect_discovery_service as PDS
+
+        # Germany: phone + GmbH -> confirmed
+        res_de = PDS.validate_candidate_country(
+            "Germany", "constab.com",
+            {"combined_text": "CONSTAB Polyolefin Additives GmbH, Handelsregister HRB 1234", "phones": ["+49 2952 8190"]},
+        )
+        self.assertEqual(res_de["status"], "confirmed")
+        self.assertIn("legal_entity", {s["kind"] for s in res_de["signals"] if s["country"] == "Germany"})
+
+        # South Korea: .kr + 사업자등록번호 -> confirmed
+        res_kr = PDS.validate_candidate_country(
+            "South Korea", "samhwaci.co.kr",
+            {"combined_text": "주식회사 삼화씨아이 사업자등록번호 123-45-67890", "phones": []},
+        )
+        self.assertEqual(res_kr["status"], "confirmed")
+
+        # US: text + State ZIP -> confirmed
+        res_us = PDS.validate_candidate_country(
+            "United States", "otechcompounds.com",
+            {"combined_text": "OTECH Compounds United States, 123 Polymer Way, Houston, TX 77001", "phones": []},
+        )
+        self.assertEqual(res_us["status"], "confirmed")
+
+        # Multinational with both Italy (italia+S.r.l.) and Germany (deutschland+GmbH), no .it/+39 -> stays likely
+        res_multi = PDS.validate_candidate_country(
+            "Italy", "gabriel-chemie.com",
+            {"combined_text": "Gabriel-Chemie Italia S.r.l. Milano and Gabriel-Chemie Deutschland GmbH", "phones": []},
+        )
+        self.assertEqual(res_multi["status"], "likely")
+
+        # Foreign ccTLD (.cn) overrides US text + ZIP -> mismatch China!
+        res_cn = PDS.validate_candidate_country(
+            "United States", "fakeus.cn",
+            {"combined_text": "Export to USA, Houston, TX 77001", "phones": []},
+        )
+        self.assertEqual(res_cn["status"], "mismatch")
+        self.assertEqual(res_cn["country"], "China")
+
+        # Hard-excluded Russia/Iran remain strictly blocked
+        res_ru = PDS.validate_candidate_country(
+            "Germany", "polyru.com",
+            {"combined_text": "Москва Россия ОГРН 1027700132195", "phones": ["+7 495 1234567"]},
+        )
+        excl = PDS.detect_hard_excluded_country(res_ru)
+        self.assertTrue(excl["blocked"])
+        self.assertEqual(excl["country"], "Russia")
+
+    # ------------------------------------------------------------------
+    # Item 4: Mail-hub outage decoupled read-only acquisition (fail-closed)
+    # ------------------------------------------------------------------
+    def test_item4_mail_decoupled_acquisition_fail_closed_and_isolated(self):
+        import datetime as dt
+        import daily_acquisition_controller as DAC
+        import prospect_mail_decoupled_acquisition as MDA
+
+        MDA.reset_cooldown_for_tests()
+        now = dt.datetime(2026, 12, 8, 18, 30, 0)
+        t1 = (now - dt.timedelta(minutes=12)).strftime("%Y-%m-%d %H:%M:%S")
+        t2 = (now - dt.timedelta(minutes=4)).strftime("%Y-%m-%d %H:%M:%S")
+
+        # 1) Healthy orchestrator -> must NOT trigger
+        self.conn.execute(
+            """INSERT INTO worker_orchestrator_runs(id,mode,status,started_at,finished_at,completed_steps,stopped_after,error,created_at,updated_at)
+               VALUES('ORC-OK-1','execute','completed',?,?,12,NULL,NULL,?,?)""",
+            (t1, t1, t1, t1),
+        )
+        self.conn.execute(
+            """INSERT INTO worker_orchestrator_runs(id,mode,status,started_at,finished_at,completed_steps,stopped_after,error,created_at,updated_at)
+               VALUES('ORC-OK-2','execute','completed',?,?,12,NULL,NULL,?,?)""",
+            (t2, t2, t2, t2),
+        )
+        self.conn.commit()
+        with mock.patch("company_runtime_scope.active_company", return_value="LANJING"), \
+             mock.patch("crm_runtime_control.automation_enabled", return_value=True), \
+             mock.patch("release_drain.holding", return_value=False):
+            out_healthy = MDA.maybe_run(self.conn, now=now)
+            self.assertFalse(out_healthy["triggered"])
+
+            # 2) Non-mail failure (process_restart_recovery) -> must NOT trigger
+            self.conn.execute("DELETE FROM worker_orchestrator_runs")
+            for idx, ts in enumerate((t1, t2), start=1):
+                self.conn.execute(
+                    """INSERT INTO worker_orchestrator_runs(id,mode,status,started_at,finished_at,completed_steps,stopped_after,error,created_at,updated_at)
+                       VALUES(?,'execute','failed',?,?,6,'process_restart_recovery','restarted',?,?)""",
+                    (f"ORC-RST-{idx}", ts, ts, ts, ts),
+                )
+            self.conn.commit()
+            out_rst = MDA.maybe_run(self.conn, now=now)
+            self.assertFalse(out_rst["triggered"])
+            self.assertIn("non_mail_failure_step", str(out_rst.get("reason") or ""))
+
+            # 3) Consecutive recent inbound_sync failures -> triggers isolated_evidence_only=True!
+            self.conn.execute("DELETE FROM worker_orchestrator_runs")
+            for idx, ts in enumerate((t1, t2), start=1):
+                self.conn.execute(
+                    """INSERT INTO worker_orchestrator_runs(id,mode,status,started_at,finished_at,completed_steps,stopped_after,error,created_at,updated_at)
+                       VALUES(?,'execute','failed',?,?,1,'inbound_sync','503 mail hub unavailable',?,?)""",
+                    (f"ORC-MAIL-{idx}", ts, ts, ts, ts),
+                )
+            self.conn.commit()
+
+            calls = []
+            def _fake_runner(**kwargs):
+                calls.append(kwargs)
+                return {"ok": True, "action": "research", "selected": 2, "creates_outbound_drafts": False}
+
+            out_trig = MDA.maybe_run(self.conn, now=now, runner=_fake_runner)
+            self.assertTrue(out_trig["triggered"])
+            self.assertTrue(out_trig["isolated_evidence_only"])
+            self.assertFalse(out_trig["outbound_created"])
+            self.assertFalse(out_trig["approved"])
+            self.assertFalse(out_trig["scheduled"])
+            self.assertFalse(out_trig["sent"])
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0]["isolated_evidence_only"])
+
+            # Immediate second call within 600s cooldown -> skipped!
+            out_cool = MDA.maybe_run(self.conn, now=now + dt.timedelta(seconds=60), runner=_fake_runner)
+            self.assertFalse(out_cool["triggered"])
+            self.assertEqual(out_cool["reason"], "cooldown_active")
+            self.assertEqual(len(calls), 1)
+
+        # 4) Verify DAC.run_once(isolated_evidence_only=True) blocks first_touch_draft & promotion
+        fake_snap = {
+            "policy": {"daily_research_hard_cap": 150, "max_discovery_backlog": 30},
+            "metrics": {"researched": 150, "research_budget_consumed": 150},
+            "research_budget_continuity": {"released_remaining_slots": 0, "remaining_slots": 0},
+            "deficits": {"discovered": 0, "researched": 0, "promoted": 5},
+            "inventory": {"research_backlog": 10, "discovery_backlog": 30, "promotable_backlog": 20, "first_touch_executable_backlog": 5},
+            "decision": {"mode": "active", "lane": "first_touch_draft"},
+        }
+        with mock.patch.object(DAC, "_refresh_daily_run", return_value={"preview": fake_snap, "run": {"id": "ACQ-TEST"}}), \
+             mock.patch.object(DAC, "_supply_recovery_overlay", return_value=(None, {"recommended_lane": "none"})), \
+             mock.patch.object(DAC, "_effective_supply_lane", return_value={"selected_lane": "first_touch_draft", "applied": False}), \
+             mock.patch.object(DAC, "_finish_no_work", return_value=(fake_snap, {"id": "ACQ-TEST"})):
+            iso_res = DAC.run_once(limit=3, isolated_evidence_only=True)
+            self.assertTrue(iso_res["isolated_evidence_only"])
+            self.assertEqual(iso_res["action"], "isolated_mail_outage_no_readonly_work")
+            self.assertFalse(iso_res.get("creates_outbound_drafts"))
+            self.assertEqual(iso_res["selected"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

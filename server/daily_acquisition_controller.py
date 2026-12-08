@@ -1030,9 +1030,19 @@ def _apply_supply_discovery_scope(
 
 
 def run_once(
-    *, limit: int = 5, runtime: dict[str, Any] | None = None
+    *,
+    limit: int = 5,
+    runtime: dict[str, Any] | None = None,
+    isolated_evidence_only: bool = False,
 ) -> dict[str, Any]:
-    """Execute at most one bounded acquisition lane."""
+    """Execute at most one bounded acquisition lane.
+
+    When `isolated_evidence_only=True` (used during upstream 4192/4193 mail-hub
+    outages), ONLY strictly read-only/non-sending evidence lanes (`research` or
+    `discovery`) may execute. CRM promotion and first-touch draft creation are
+    hard-blocked so prospect discovery/research never stalls while outbound
+    remains fail-closed.
+    """
     cap = max(1, min(int(limit or 5), 20))
     initial = _refresh_daily_run(runtime)
     snap = initial["preview"]
@@ -1043,6 +1053,7 @@ def run_once(
             "ok": True,
             "version": VERSION,
             "execution_enabled": False,
+            "isolated_evidence_only": bool(isolated_evidence_only),
             "action": "disabled",
             "selected": 0,
             "safety": _safety(False),
@@ -1065,8 +1076,55 @@ def run_once(
 
     decision = snap.get("decision") or {}
     lane = supply_overlay.get("selected_lane")
+    deficits = snap.get("deficits") or {}
+    inventory = snap.get("inventory") or {}
+
+    if isolated_evidence_only:
+        if lane not in {"research", "discovery"}:
+            metrics_iso = snap.get("metrics") or {}
+            policy_iso = snap.get("policy") or {}
+            cont_iso = snap.get("research_budget_continuity") or {}
+            res_rem_iso = int(
+                cont_iso.get(
+                    "released_remaining_slots",
+                    cont_iso.get(
+                        "remaining_slots",
+                        max(
+                            0,
+                            int(policy_iso.get("daily_research_hard_cap") or 0)
+                            - int(
+                                metrics_iso.get(
+                                    "research_budget_consumed",
+                                    metrics_iso.get("researched", 0),
+                                )
+                                or 0
+                            ),
+                        ),
+                    ),
+                )
+                or 0
+            )
+            backlog_room_iso = max(
+                0,
+                int(policy_iso.get("max_discovery_backlog") or 0)
+                - int(
+                    inventory.get(
+                        "discovery_executable_backlog",
+                        inventory.get("discovery_backlog"),
+                    )
+                    or 0
+                ),
+            )
+            if int(inventory.get("research_backlog") or 0) > 0 and res_rem_iso > 0:
+                lane = "research"
+            elif backlog_room_iso > 0 and int(deficits.get("discovered") or 0) > 0:
+                lane = "discovery"
+            else:
+                lane = "isolated_mail_outage_no_readonly_work"
+
     if (
-        (decision.get("mode") in {"paused", "completed"} or not lane)
+        not isolated_evidence_only
+        and (decision.get("mode") in {"paused", "completed"} or not lane)
         and not supply_overlay.get("applied")
     ):
         action = str(
@@ -1081,6 +1139,7 @@ def run_once(
             "ok": True,
             "version": VERSION,
             "execution_enabled": True,
+            "isolated_evidence_only": False,
             "action": action,
             "selected": 0,
             "daily_run": run,
@@ -1093,8 +1152,6 @@ def run_once(
             "preview": preview,
         }
 
-    deficits = snap.get("deficits") or {}
-    inventory = snap.get("inventory") or {}
     discovery_backoff = None
     if lane == "discovery":
         # Reads only autonomous completed runs; NEVER delay the higher-value
@@ -1384,6 +1441,14 @@ def run_once(
             "creates_outbound_drafts": False,
         }
 
+    elif lane == "isolated_mail_outage_no_readonly_work":
+        result = {
+            "action": "isolated_mail_outage_no_readonly_work",
+            "selected": 0,
+            "stop_reason": "mail_outage_readonly_idle",
+            "creates_outbound_drafts": False,
+        }
+
     else:
         result = {
             "action": "lane_not_enabled",
@@ -1393,7 +1458,13 @@ def run_once(
         }
 
     _no_work = (
-        result["action"] in {"discovery_cooldown", "discovery_scope_cooldown", "lane_not_enabled"}
+        result["action"]
+        in {
+            "discovery_cooldown",
+            "discovery_scope_cooldown",
+            "lane_not_enabled",
+            "isolated_mail_outage_no_readonly_work",
+        }
         or (
             int(result.get("selected") or 0) == 0
             and int(result.get("created") or 0) == 0
@@ -1418,6 +1489,7 @@ def run_once(
         "ok": True,
         "version": VERSION,
         "execution_enabled": True,
+        "isolated_evidence_only": bool(isolated_evidence_only),
         **result,
         "supply_recovery": {
             "snapshot_state": (supply_snapshot or {}).get("state"),

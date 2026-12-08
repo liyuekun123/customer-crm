@@ -36,9 +36,51 @@ import quickemailverification_service as QEV
 import services as SV
 from db import get_conn, now_str
 
-VERSION = "procurement-b2b-email-finder-v1"
+VERSION = "procurement-b2b-email-finder-v2"
 B2B_FINDER_MARKER = "【B2B邮箱查寻】"
 HUMAN_REVIEW_LABEL = PQ.HUMAN_REVIEW_LABEL
+
+_MULTILINGUAL_SALES_BLOCK = (
+    "sales director", "sales manager", "head of sales", "vp sales",
+    "vertrieb", "verkauf", "vendite", "ventes", "ventas", "vendas",
+    "sprzedaż", "sprzedaz", "directeur commercial", "direttore commerciale",
+    "directeur de publication", "responsable de publication",
+)
+_MULTILINGUAL_BUYER_ROLES = (
+    "einkauf", "beschaffung", "materialwirtschaft",
+    "acquisti", "approvvigionament",
+    "achats", "approvisionnement",
+    "compras", "aprovisionamiento",
+    "zakupy", "zaopatrzenie",
+    "nákup", "nakup",
+    "inkoop", "invoer",
+    "pembelian", "perolehan",
+    "mua hàng", "mua hang",
+    "구매", "자재",
+)
+_MULTILINGUAL_TECH_ROLES = (
+    "forschung", "entwicklung", "technik", "qualitäts", "qualitaets",
+    "ricerca", "sviluppo", "tecnico",
+    "recherche", "développement", "developpement",
+    "investigación", "investigacion", "técnico", "tecnico",
+    "badania", "rozwój", "rozwoj",
+    "vývoj", "vyvoj", "technick",
+    "technisch", "연구", "기술",
+)
+_MULTILINGUAL_EXEC_ROLES = (
+    "geschäftsführer", "geschaeftsfuehrer", "geschäftsführung", "geschaeftsfuehrung",
+    "vorstand", "inhaber", "prokurist", "betriebsleiter", "werksleiter",
+    "amministratore", "titolare", "direttore generale",
+    "gérant", "gerant", "président", "president", "directeur général", "directeur general",
+    "gerente", "director general",
+    "prezes", "zarząd", "zarzad", "właściciel", "wlasciciel", "członek zarządu",
+    "jednatel", "ředitel", "reditel",
+    "directie", "bestuurder", "algemeen directeur",
+    "direktor", "direktør", "adm. direktør",
+    "pengarah", "giám đốc", "giam doc",
+    "대표이사", "대표",
+)
+_PROSPECT_SOURCES = frozenset(("Prospect Discovery", "Hunter Discover AI"))
 
 HUNTER_KEY_ENV = "CRM_HUNTER_API_KEY"
 APOLLO_KEY_ENV = "CRM_APOLLO_API_KEY"
@@ -99,6 +141,70 @@ def _split_first_last_display(raw_name: str) -> tuple[str, str] | None:
     return first.capitalize(), last.capitalize()
 
 
+def _multilingual_role_rank(contact: dict[str, Any]) -> int | None:
+    """Extend PQ._role_rank with European/APAC statutory procurement, R&D & MD titles."""
+    base = PQ._role_rank(contact)
+    if base is not None:
+        return base
+    role = str(contact.get("role") or "").strip().lower()
+    if not role:
+        return None
+    if any(k in role for k in _MULTILINGUAL_SALES_BLOCK):
+        return None
+    if any(k in role for k in _MULTILINGUAL_BUYER_ROLES):
+        return 0
+    if any(k in role for k in _MULTILINGUAL_TECH_ROLES):
+        return 2
+    if any(k in role for k in _MULTILINGUAL_EXEC_ROLES):
+        return 3
+    return None
+
+
+def _is_corroborated_b2b_target(contact: dict[str, Any]) -> tuple[bool, str, int | None]:
+    """Check corroborated identity + role, allowing multilingual buyer/tech/MD titles."""
+    ok, basis = PQ.is_corroborated_target_contact(contact)
+    if ok:
+        return True, basis, PQ._role_rank(contact)
+    if basis != "role_not_relevant":
+        return False, basis, None
+    m_rank = _multilingual_role_rank(contact)
+    if m_rank is None:
+        return False, "role_not_relevant", None
+    source = str(contact.get("source") or "").strip()
+    notes = str(contact.get("notes") or "").strip()
+    if PQ.INFERRED_MARKER in notes:
+        return False, "already_attempted_pattern_qev", None
+    has_url = bool(PQ._URL_RE.search(notes))
+    has_linkedin = "linkedin.com/in/" in notes.lower()
+    trusted_source = (
+        source.startswith((
+            "External Agent API:public_procurement_research:",
+            "Agent官网研究:",
+            "Prospect Discovery",
+            "LinkedIn",
+        ))
+        or any(tok in source for tok in ("名片", "展会", "官网", "LinkedIn"))
+    )
+    if has_linkedin:
+        return True, "linkedin_profile_corroborated_multilingual", m_rank
+    if trusted_source and (has_url or "核验" in notes or "来源：" in notes or "证据：" in notes):
+        return True, "public_research_corroborated_multilingual", m_rank
+    if has_url:
+        return True, "sourced_url_corroborated_multilingual", m_rank
+    return False, "missing_corroborated_source", None
+
+
+def _effective_role_class(role: str | None, existing_role_class: str | None, role_rank: int) -> str:
+    rc = str(existing_role_class or "").strip()
+    if role_rank == 0:
+        return "采购"
+    if role_rank == 2:
+        return "技术研发"
+    if role_rank in (3, 4) and rc in ("", "商务", "未分类", "未知", "其他"):
+        return "管理层"
+    return PQ._inferred_role_class(role, rc)
+
+
 def _today_finder_usage(conn) -> int:
     day_prefix = QEV._now().strftime("%Y-%m-%d") + " 00:00:00"
     row = conn.execute(
@@ -129,7 +235,7 @@ def find_eligible_targets(
         params.append(customer_id)
 
     customers = [dict(r) for r in conn.execute(
-        f"""SELECT cu.id, cu.name, cu.domain, cu.country, cu.priority, cu.status, cu.owner_user_id
+        f"""SELECT cu.*
               FROM customers cu
              WHERE {' AND '.join(where)}
                AND EXISTS (
@@ -142,6 +248,16 @@ def find_eligible_targets(
              ORDER BY cu.id""",
         tuple(params),
     ).fetchall()]
+
+    active_pr_ids: set[str] = set()
+    try:
+        for pr in conn.execute(
+            "SELECT customer_id FROM crm_procurement_research "
+            "WHERE status IN ('pending','due','retry','deferred','done_no_buyer')"
+        ).fetchall():
+            active_pr_ids.add(str(pr["customer_id"]))
+    except Exception:
+        pass
 
     ranked_rows: list[tuple[tuple, dict[str, Any]]] = []
     prio_rank = {"A": 0, "B": 1, "C": 2}
@@ -157,6 +273,15 @@ def find_eligible_targets(
         if PQ._domain_cached_accept_all(conn, clean_dom):
             continue
 
+        fresh_prospect_rank = (
+            0
+            if (
+                str(cust.get("source_primary") or "").strip() in _PROSPECT_SOURCES
+                or str(cust["id"]) in active_pr_ids
+            )
+            else 1
+        )
+
         contacts = [dict(r) for r in conn.execute(
             "SELECT * FROM contacts WHERE customer_id = ? ORDER BY id",
             (cust["id"],),
@@ -170,16 +295,14 @@ def find_eligible_targets(
             notes = str(c.get("notes") or "")
             if B2B_FINDER_MARKER in notes:
                 continue
-            ok, basis = PQ.is_corroborated_target_contact(c)
-            if not ok:
-                continue
-            r_rank = PQ._role_rank(c)
-            if r_rank is None:
+            ok, basis, r_rank = _is_corroborated_b2b_target(c)
+            if not ok or r_rank is None:
                 continue
             fl = _split_first_last_display(c.get("name") or "")
             if not fl:
                 continue
             first_name, last_name = fl
+            eff_rc = _effective_role_class(c.get("role"), c.get("role_class"), r_rank)
             item = {
                 "customer_id": cust["id"],
                 "customer_name": cust["name"],
@@ -187,11 +310,13 @@ def find_eligible_targets(
                 "market_bucket": m_bucket,
                 "domain": clean_dom,
                 "priority": cust.get("priority") or "",
+                "source_primary": cust.get("source_primary") or "",
+                "fresh_prospect": fresh_prospect_rank == 0,
                 "contact_id": c["id"],
                 "contact_name": c["name"],
                 "first_name": first_name,
                 "last_name": last_name,
-                "role_class": c.get("role_class") or "",
+                "role_class": eff_rc,
                 "role": c.get("role") or "",
                 "role_rank": r_rank,
                 "corroboration": basis,
@@ -199,6 +324,7 @@ def find_eligible_targets(
             }
             sort_key = (
                 m_rank,
+                fresh_prospect_rank,
                 prio_rank.get(str(cust.get("priority") or "").upper(), 3),
                 r_rank,
                 cust["id"],

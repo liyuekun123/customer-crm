@@ -88,29 +88,78 @@ def official_prospect_contact(conn,p,contact,*,repository=None):
     from prospect_promotion_repository import PromotionRepository
     repo=repository or PromotionRepository(conn,dialect="sqlite")
     email=norm(contact.get("email"))
+    purpose=P.classification(contact)
+    cached_pages=None
     for row in repo.rows("official_accepted_contact",p["id"],email):
         r=dict(row)
         if not str(r.get("source_type") or "").startswith("company_"):continue
         if not same_domain(r.get("source_url"),p["domain"]):continue
         excerpt=norm(r.get("source_text"))
-        if email not in excerpt:continue
+        matched_text=excerpt
+        if email not in excerpt:
+            # General/department company_* contacts often have source_text truncated
+            # to the homepage header before the footer email; verify the literal
+            # email on a stored same-domain website_page in prospect_evidence.
+            # Named contacts keep the strict excerpt + page-span proof below.
+            if purpose not in {"general_inquiry","procurement_department","technical_department"}:
+                continue
+            if cached_pages is None:
+                try:
+                    cached_pages=[dict(x) for x in repo.rows("category_pages",p["id"])] if table(conn,"prospect_evidence",repository=repo) else []
+                except Exception:
+                    cached_pages=[]
+            page_hit=next(
+                (norm(pg.get("raw_text")) for pg in cached_pages
+                 if same_domain(pg.get("source_url"),p["domain"]) and email in norm(pg.get("raw_text"))),
+                None,
+            )
+            if not page_hit:continue
+            matched_text=page_hit
         role=norm(r.get("job_title") or r.get("department"))
         name=norm(r.get("name"))
-        if P.classification(contact) in {"named_procurement","named_technical","named_management"}:
+        if purpose in {"named_procurement","named_technical","named_management"}:
             if not name or name!=norm(contact.get("name")) or name not in excerpt or not role or role not in excerpt or role!=norm(contact.get("role")):continue
             # Reuse the discovery role verifier's tight page-span proof; the
             # linked customer has since been promoted, not a second prospect.
             import prospect_contact_role_intelligence as RI
-            if P.classification(contact)=="named_management":
+            if purpose=="named_management":
                 # Management is not a purchasing role; require a fresh
                 # independent named-role verifier instead of a loose excerpt.
                 continue
             if not RI.named_buyer_page_proof(conn,{**p,"discovery_status":"qualified"},r,repository=repo):continue
-        if P.classification(contact)=="procurement_department" and not (P.BUYER.search(excerpt) or P.BUYER_ALIAS.fullmatch(email.partition("@")[0])):continue
+        if purpose=="procurement_department" and not (P.BUYER.search(matched_text) or P.BUYER_ALIAS.fullmatch(email.partition("@")[0])):continue
         return True
     return False
 
-def source_proof(conn,p,contact,*,repository=None):
+def _qev_verified_enrichment_proof(conn,email,contact,*,repository=None,evidence=None):
+    """Accept QEV-verified corporate personal emails enriched via B2B finder or pattern QEV."""
+    if not technical(contact):
+        return False
+    raw_notes=str(contact.get("notes") or "")
+    if ("【B2B邮箱查寻】" not in raw_notes and "【企业邮箱推断+QEV验证】" not in raw_notes):
+        return False
+    if email not in norm(raw_notes):
+        return False
+    name=str(contact.get("name") or "").strip()
+    if not name or is_nonperson_marketing_name(name):
+        return False
+    if not table(conn,"crm_qev_verifications",repository=repository):
+        return False
+    if evidence is None:
+        from approval_evidence_repository import EvidenceRepository
+        evidence=EvidenceRepository(conn)
+    q=evidence.qev(email)
+    if not q:
+        return False
+    qd=dict(q)
+    return bool(
+        str(qd.get("verdict") or "").strip().lower()=="valid"
+        and qd.get("accept_all")==0
+        and qd.get("disposable")==0
+        and qd.get("safe_to_send")==1
+    )
+
+def source_proof(conn,p,contact,*,repository=None,evidence=None):
     purpose=P.classification(contact)
     email=norm(contact.get("email"))
     if not email or not same_domain(email.rpartition("@")[2],p["domain"]):return False
@@ -127,6 +176,8 @@ def source_proof(conn,p,contact,*,repository=None):
                 and same_domain(source.split("public_procurement_research:",1)[1],p["domain"])
                 and norm(contact.get("name")) in notes
                 and norm(contact.get("role")) in notes and email in notes):
+            return True
+        if _qev_verified_enrichment_proof(conn,email,contact,repository=repository,evidence=evidence):
             return True
     if purpose=="procurement_department" and note.startswith("公开名录采购部门邮箱MX技术通过") and "证据等级：已读取源页面" in str(contact.get("notes") or ""):
         return True
@@ -210,7 +261,7 @@ def assessment(conn,cid,*,repository=None,evidence=None):
                 q=evidence.qev(d["email"])
                 if not QEV.assess_cached(conn,q,d["email"],customer_id=cid,contact_id=ct["id"],repository=evidence)["allowed"]:held.add(ct["id"])
     usable=[x for x in usable if x["id"] not in held]
-    proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x,repository=repo)]
+    proved=[x for x in usable if P.cold_referral_eligible(x) and source_proof(conn,p,x,repository=repo,evidence=evidence)]
     qev_ready=[]
     if table(conn,"crm_qev_verifications",repository=repo):
         for x in usable:

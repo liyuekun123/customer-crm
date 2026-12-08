@@ -20,6 +20,7 @@ import agent_work_service as AWS
 import agent_work_sync as AWSYNC
 import notification_service as NS
 import crm_runtime_control as RUNTIME_CONTROL
+import prospect_mail_decoupled_acquisition as MAIL_DECOUPLED_ACQ
 from db import get_conn
 
 WATCH_INTERVAL_SECONDS = max(30, int(os.getenv("CRM_AGENT_WATCHDOG_INTERVAL_SECONDS", "180")))
@@ -398,14 +399,20 @@ def check_once() -> dict[str, Any]:
             _resolve(conn, "agent-watchdog:coverage-gap")
 
         conn.commit()
+        decoupled = None
+        try:
+            decoupled = MAIL_DECOUPLED_ACQ.maybe_run(conn)
+        except Exception as exc:
+            decoupled = {"ok": False, "triggered": False, "error": f"{type(exc).__name__}:{exc}"}
         _set(
             running=True,
             checked_at=_now(),
             last_error=None,
             **{k: v for k, v in state.items() if k != "counts"},
             counts=state.get("counts"),
+            mail_decoupled_acquisition=decoupled,
         )
-        return {"ok": True, **state}
+        return {"ok": True, **state, "mail_decoupled_acquisition": decoupled}
     finally:
         conn.close()
 
