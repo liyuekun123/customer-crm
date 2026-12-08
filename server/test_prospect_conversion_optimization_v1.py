@@ -1247,6 +1247,158 @@ class ProspectConversionOptimizationTests(unittest.TestCase):
             self.assertFalse(iso_res.get("creates_outbound_drafts"))
             self.assertEqual(iso_res["selected"], 0)
 
+    # ------------------------------------------------------------------
+    # Google Decision 1 autonomous commercial review (approve / reject / hold)
+    # ------------------------------------------------------------------
+    def test_google_decision_autonomous_commercial_review_release_reject_and_hold(self):
+        import gemini_decision_engine as GDEC
+        import prospect_post_promotion_v3 as POST
+        import prospect_product_readiness_v3 as PRODUCT
+
+        # 1) Verify calibrated threshold math inside GDEC.adjudicate_commercial_release()
+        with mock.patch.object(
+            GDEC,
+            "evaluate",
+            return_value={
+                "answers": {
+                    "commercial_action": {"choice": "approve_first_touch_draft", "confidence": 0.91},
+                    "is_genuine_additive_buyer": {"noul": 0.89},
+                    "fit_and_contact_quality": {"score": 2.6},
+                    "is_competitor_or_irrelevant_reseller": {"noul": 0.05},
+                },
+                "_latency_ms": 180,
+            },
+        ):
+            v_ok = GDEC.adjudicate_commercial_release(
+                "Acme Plastic", "acmeplastic.it", "Italy", "Polimeri e Masterbatch", "info@"
+            )
+            self.assertEqual(v_ok["decision"], "approve_first_touch_draft")
+
+        # Borderline competitor probability (>0.18) must fail-closed to hold
+        with mock.patch.object(
+            GDEC,
+            "evaluate",
+            return_value={
+                "answers": {
+                    "commercial_action": {"choice": "approve_first_touch_draft", "confidence": 0.85},
+                    "is_genuine_additive_buyer": {"noul": 0.82},
+                    "fit_and_contact_quality": {"score": 2.2},
+                    "is_competitor_or_irrelevant_reseller": {"noul": 0.35},
+                },
+                "_latency_ms": 150,
+            },
+        ):
+            v_border = GDEC.adjudicate_commercial_release(
+                "Peer Chem", "peerchem.de", "Germany", "We make our own antioxidants", "info@"
+            )
+            self.assertEqual(v_border["decision"], "hold_insufficient_evidence")
+
+        # 2) End-to-end reconcile() with 3 research_only customers: approve, reject, hold
+        stamp = db.now_str()
+        cases = [
+            ("PRO-GD-1", "CUS-GD-1", "TSK-GD-1", "acme-gd.it", "Acme GD SRL", "info@acme-gd.it"),
+            ("PRO-GD-2", "CUS-GD-2", "TSK-GD-2", "peer-gd.de", "Peer Competitor GmbH", "info@peer-gd.de"),
+            ("PRO-GD-3", "CUS-GD-3", "TSK-GD-3", "ambig-gd.fr", "Ambiguous SAS", "info@ambig-gd.fr"),
+        ]
+        for idx, (pid, cid, tid, dom, cname, mail) in enumerate(cases, start=1):
+            self.conn.execute(
+                """INSERT INTO customers(id,name,country,domain,status,owner_user_id,source_primary,source_ref,notes,created_at,updated_at)
+                   VALUES(?,?,'意大利',?,'待背调','usr_alex','Prospect Discovery',?,'Prospect Discovery 官网类别证据入库（继续背调）；',?,?)""",
+                (cid, cname, dom, pid, stamp, stamp),
+            )
+            self.conn.execute(
+                """INSERT INTO prospect_candidates(id,company_name,normalized_name,country,target_country,
+                   country_validation_status,website,domain,buyer_fit,discovery_status,crm_customer_id,created_at,updated_at)
+                   VALUES(?,?,?,'Italy','Italy','confirmed',?,?,'target_buyer','promoted_to_crm',?,?,?)""",
+                (pid, cname, cname.lower(), f"https://{dom}", dom, cid, stamp, stamp),
+            )
+            quote = f"{cname} manufactures polymer masterbatch and compounds for packaging."
+            self.conn.execute(
+                "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at) VALUES(?,?,'website_page',?,?,0.9,'website_research',?)",
+                (f"PEV-GD-{idx}-1", pid, f"https://{dom}/products", quote, stamp),
+            )
+            verdict = {"decision": "relevant_buyer", "auto_relevant": True, "evidence_refs": [{"source_url": f"https://{dom}/products", "excerpt": quote}]}
+            self.conn.execute(
+                "INSERT INTO prospect_evidence(id,candidate_id,evidence_type,source_url,raw_text,confidence,provenance,created_at) VALUES(?,?,'provider_triage',?,?,0.9,'agent_provider_triage_v1',?)",
+                (f"PEV-GD-{idx}-2", pid, f"https://{dom}/products", json.dumps(verdict), stamp),
+            )
+            self.conn.execute(
+                """INSERT INTO prospect_contacts(id,candidate_id,role_type,email,is_gateway,source_type,source_url,source_text,
+                   confidence,verification_status,is_primary,created_at,updated_at)
+                   VALUES(?,?,'general',?,1,'company_contact_page',?,?,0.85,'accepted',1,?,?)""",
+                (f"PCO-GD-{idx}", pid, mail, f"https://{dom}/contact", f"Contact {mail}", stamp, stamp),
+            )
+            self.conn.execute(
+                """INSERT INTO contacts(id,customer_id,role_class,email,verify_result,email_mx,verified_at,is_do_not_send,source,notes)
+                   VALUES(?,?,'general',?,'通过',1,?,0,'Prospect Discovery / company_contact_page',?)""",
+                (f"CON-GD-{idx}", cid, mail, stamp, f"Prospect {pid} / contact PCO-GD-{idx}"),
+            )
+            self.conn.execute(
+                "INSERT INTO crm_prospect_research_snapshots(customer_id,candidate_id,version,snapshot_json,snapshot_hash,evidence_count,captured_at) VALUES(?,?,?,?,?,?,?)",
+                (cid, pid, "v1", json.dumps({"product_admission_v3": {"research_only": True}}), f"gd-hash-{idx}", 2, stamp),
+            )
+            self.conn.execute(
+                "INSERT INTO crm_procurement_research(customer_id,version,status,attempt_count,queries_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (cid, "v1", "done_no_buyer", 1, json.dumps([{"category": "ai_live_public_source", "status": "completed"}]), stamp, stamp),
+            )
+            self.conn.execute(
+                """INSERT INTO change_log(entity,entity_id,field,old_value,new_value,actor,reason,changed_at)
+                   VALUES('prospect_candidates',?,'discovery_status','qualified','promoted_to_crm','daily_acquisition','test',?)""",
+                (pid, stamp),
+            )
+            self.conn.execute(
+                """INSERT INTO tasks(id,customer_id,action,due_date,kind,priority,status,is_send,task_type,processing_state,requires_approval,created_at,updated_at)
+                   VALUES(?,?,'商业审核',?,'action','A','open',0,?,?,1,?,?)""",
+                (tid, cid, stamp[:10], POST.TYPE, POST.COMMERCIAL_REVIEW, stamp, stamp),
+            )
+        self.conn.commit()
+
+        decision_map = {
+            "Acme GD SRL": {"model": "gemini-decision-1", "decision": "approve_first_touch_draft", "action_confidence": 0.94, "is_genuine_additive_buyer_prob": 0.92, "fit_and_contact_quality_score": 2.7, "is_competitor_or_irrelevant_reseller_prob": 0.03, "latency_ms": 120},
+            "Peer Competitor GmbH": {"model": "gemini-decision-1", "decision": "reject_nonbuyer_or_competitor", "action_confidence": 0.95, "is_genuine_additive_buyer_prob": 0.08, "fit_and_contact_quality_score": 0.3, "is_competitor_or_irrelevant_reseller_prob": 0.93, "latency_ms": 110},
+            "Ambiguous SAS": {"model": "gemini-decision-1", "decision": "hold_insufficient_evidence", "action_confidence": 0.62, "is_genuine_additive_buyer_prob": 0.55, "fit_and_contact_quality_score": 1.5, "is_competitor_or_irrelevant_reseller_prob": 0.25, "latency_ms": 115},
+        }
+        call_log = []
+        def _fake_adj(**kwargs):
+            call_log.append(kwargs["company_name"])
+            return decision_map[kwargs["company_name"]]
+
+        with mock.patch.dict(os.environ, {
+            "CRM_PROSPECT_PROCUREMENT_FIRST_V3": "1",
+            "CRM_PROSPECT_POST_PROMOTION_V3": "1",
+            "CRM_PROSPECT_CATEGORY_RESEARCH_V2": "1",
+            "CRM_AI_COMMERCIAL_REVIEW_AUTO_RELEASE": "1",
+        }), mock.patch.object(GDEC, "available", return_value=True), \
+            mock.patch.object(GDEC, "adjudicate_commercial_release", side_effect=_fake_adj):
+            rec = POST.reconcile(self.conn, limit=10)
+            self.assertEqual(rec["counts"].get("ai_commercial_released"), 1)
+            self.assertEqual(rec["counts"].get("ai_commercial_rejected"), 1)
+            self.assertEqual(rec["counts"].get("ai_commercial_held"), 1)
+            self.assertFalse(rec["sent"])
+
+            # CUS-GD-1: released to approval-only first_touch, STILL 0 outbox auto-sent!
+            self.assertFalse(PRODUCT.research_only_admission(self.conn, "CUS-GD-1"))
+            t1 = dict(self.conn.execute("SELECT task_type, status, requires_approval FROM tasks WHERE id='TSK-GD-1'").fetchone())
+            self.assertEqual(t1["task_type"], "first_touch")
+            self.assertEqual(t1["status"], "open")
+            self.assertEqual(t1["requires_approval"], 1)
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM email_outbox").fetchone()[0], 0)
+
+            # CUS-GD-2: closed as v3_ai_commercial_rejected
+            t2 = dict(self.conn.execute("SELECT task_type, status, processing_state FROM tasks WHERE id='TSK-GD-2'").fetchone())
+            self.assertEqual(t2["status"], "closed")
+            self.assertEqual(t2["processing_state"], POST.AI_COMMERCIAL_REJECTED)
+
+            # CUS-GD-3: held in v3_commercial_review with 24h cooldown -> second reconcile skips API call!
+            t3 = dict(self.conn.execute("SELECT status, processing_state, next_worker_at FROM tasks WHERE id='TSK-GD-3'").fetchone())
+            self.assertEqual(t3["status"], "open")
+            self.assertEqual(t3["processing_state"], POST.COMMERCIAL_REVIEW)
+            self.assertTrue(bool(t3["next_worker_at"]))
+            prev_calls = len(call_log)
+            rec2 = POST.reconcile(self.conn, limit=10)
+            self.assertEqual(len(call_log), prev_calls)
+            self.assertEqual(rec2["counts"].get("ai_commercial_cooldown_skip"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

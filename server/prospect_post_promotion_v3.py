@@ -21,7 +21,15 @@ RUNNING="v3_business_evidence_running"
 REVIEW="v3_business_evidence_review"
 WAIT="v3_procurement_wait"
 COMMERCIAL_REVIEW="v3_commercial_review"
+AI_COMMERCIAL_REJECTED="v3_ai_commercial_rejected"
+AI_RELEASE_ACTOR="ai_google_decision:gemini-decision-1"
+AI_COMMERCIAL_REVIEW_ENV="CRM_AI_COMMERCIAL_REVIEW_AUTO_RELEASE"
+MAX_AI_COMMERCIAL_DECISIONS_PER_TICK=3
 MAX_ATTEMPTS=2
+
+def _ai_commercial_review_enabled() -> bool:
+    raw = str(os.environ.get(AI_COMMERCIAL_REVIEW_ENV, "1")).strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 def enabled():
     return STAGE.enabled() and os.environ.get("CRM_PROSPECT_POST_PROMOTION_V3")=="1"
@@ -196,6 +204,7 @@ def reconcile(conn,limit=50):
     rows=[dict(x) for x in conn.execute("""SELECT t.* FROM tasks t WHERE t.task_type=? AND t.status='open'
         AND t.processing_state IN (?,?,?,?) ORDER BY t.updated_at,t.id""",(TYPE,WAIT,DUE,REVIEW,COMMERCIAL_REVIEW))]
     changed=0
+    ai_decisions_used=0
     for t in rows:
         if changed>=limit:break
         cid=t["customer_id"]
@@ -255,15 +264,34 @@ def reconcile(conn,limit=50):
             # first-touch worker, which also enforces procurement-first admission.
             if a["ready"] and actors(conn,cid)&FT.AUTO_ACTORS:
                 if PRODUCT.research_only_admission(conn,cid):
-                    # Research-only category admissions must pass explicit human
-                    # commercial review before first-touch draft generation.
+                    # Route into COMMERCIAL_REVIEW first, then let Google Decision
+                    # autonomously adjudicate release/reject (never auto-approving
+                    # or auto-sending any email; human gate stays on final drafts).
                     if t["processing_state"]!=COMMERCIAL_REVIEW:
                         transition(
                             conn,t,COMMERCIAL_REVIEW,
                             f"category_research_ready_for_commercial_review:{a['state']}:{a.get('selected_contact_id') or ''}",
                             refs=e.get("refs"),
                         )
+                        t["processing_state"] = COMMERCIAL_REVIEW
                         counts["routed_to_commercial_review"]+=1;changed+=1
+                    if _ai_commercial_review_enabled() and ai_decisions_used < MAX_AI_COMMERCIAL_DECISIONS_PER_TICK:
+                        now_ts = now_str()
+                        if t.get("next_worker_at") and str(t["next_worker_at"]) > now_ts:
+                            counts["ai_commercial_cooldown_skip"] += 1
+                        else:
+                            ai_res = _run_ai_commercial_adjudication(
+                                conn, cid, t, evidence_result=e, assessment_result=a,
+                            )
+                            st = str(ai_res.get("status") or "")
+                            if st != "unavailable":
+                                ai_decisions_used += 1
+                            if st == "released":
+                                counts["ai_commercial_released"] += 1; changed += 1
+                            elif st == "rejected":
+                                counts["ai_commercial_rejected"] += 1; changed += 1
+                            elif st == "held":
+                                counts["ai_commercial_held"] += 1; changed += 1
                 else:
                     link=STAGE.linked(conn,cid)
                     if FT.promote_next_action(conn,cid,link["id"],t["id"],actor="daily_acquisition",category_mode=False,research_only=False)=="first_touch":
@@ -459,6 +487,200 @@ def release_research_only_commercial_review(
         "auto_approved": False,
         "auto_sent": False,
     }
+
+
+def _run_ai_commercial_adjudication(
+    conn,
+    customer_id: str,
+    task: dict,
+    *,
+    evidence_result: dict,
+    assessment_result: dict,
+) -> dict:
+    """Autonomous Google Decision 1 adjudication for `v3_commercial_review`.
+
+    Fail-closed on API unavailability or borderline confidence. Never bypasses
+    deterministic identity/contact/DNC/QEV gates and NEVER auto-approves or
+    auto-sends any outbound email.
+    """
+    import gemini_decision_engine as GDEC
+
+    if not GDEC.available():
+        return {"status": "unavailable"}
+
+    link = STAGE.linked(conn, customer_id)
+    if not link:
+        return {"status": "unavailable"}
+    cand_row = conn.execute(
+        "SELECT * FROM prospect_candidates WHERE id=?", (link["id"],)
+    ).fetchone()
+    cust_row = conn.execute(
+        "SELECT * FROM customers WHERE id=?", (customer_id,)
+    ).fetchone()
+    snap_row = conn.execute(
+        "SELECT snapshot_json FROM crm_prospect_research_snapshots WHERE customer_id=?",
+        (customer_id,),
+    ).fetchone()
+    if not cand_row or not cust_row or not snap_row:
+        return {"status": "unavailable"}
+    cand = dict(cand_row)
+    cust = dict(cust_row)
+    raw_snap_before = snap_row["snapshot_json"]
+
+    pages = PRODUCT.original_pages(conn, cand)
+    excerpt_parts = [
+        f"[{pg.get('source_url') or ''}] {str(pg.get('text') or '')[:1400]}"
+        for pg in pages[:4]
+    ]
+    website_excerpt = "\n\n".join(excerpt_parts)
+    if not website_excerpt.strip():
+        return {"status": "unavailable"}
+
+    ct_summary = "none"
+    sel_cid = assessment_result.get("selected_contact_id")
+    if sel_cid:
+        crow = conn.execute(
+            "SELECT name,role,role_class,email_type,verify_result,email_mx FROM contacts WHERE id=? AND customer_id=?",
+            (sel_cid, customer_id),
+        ).fetchone()
+        if crow:
+            cd = dict(crow)
+            ct_summary = (
+                f"purpose={assessment_result.get('purpose')}, "
+                f"state={assessment_result.get('state')}, "
+                f"role={cd.get('role') or cd.get('role_class') or 'general'}, "
+                f"mx={cd.get('email_mx')}, verify={cd.get('verify_result')}"
+            )
+    triage_refs = "; ".join(
+        str(r.get("excerpt") or "")[:180]
+        for r in (evidence_result.get("refs") or [])[:3]
+        if isinstance(r, dict)
+    )
+
+    verdict = GDEC.adjudicate_commercial_release(
+        company_name=str(cust.get("name") or cand.get("company_name") or ""),
+        domain=str(cust.get("domain") or cand.get("domain") or ""),
+        country=str(cust.get("country") or cand.get("target_country") or ""),
+        website_excerpt=website_excerpt,
+        contact_summary=ct_summary,
+        buyer_fit=str(cand.get("buyer_fit") or ""),
+        triage_summary=triage_refs,
+    )
+    if not verdict:
+        return {"status": "unavailable"}
+
+    decision = str(verdict.get("decision") or "hold_insufficient_evidence")
+    stamp = now_str()
+    compact_evidence = {
+        "model": verdict.get("model"),
+        "decision": decision,
+        "action_confidence": verdict.get("action_confidence"),
+        "buyer_prob": verdict.get("is_genuine_additive_buyer_prob"),
+        "quality_score": verdict.get("fit_and_contact_quality_score"),
+        "competitor_prob": verdict.get("is_competitor_or_irrelevant_reseller_prob"),
+        "latency_ms": verdict.get("latency_ms"),
+    }
+    snap = PRODUCT.obj(raw_snap_before)
+    admission = dict(snap.get("product_admission_v3") or {})
+
+    if decision == "approve_first_touch_draft":
+        if (admission.get("commercial_review_release") or {}).get("released") is True:
+            return {"status": "already_released", "verdict": compact_evidence}
+        admission["research_only"] = True
+        admission["commercial_review_release"] = {
+            "released": True,
+            "decision": "approve_first_touch_draft",
+            "released_by": AI_RELEASE_ACTOR,
+            "released_role": "ai_google_decision",
+            "released_at": stamp,
+            "note": (
+                f"Google Decision({verdict.get('model')}) 自动商业放行："
+                f"conf={verdict.get('action_confidence')}, "
+                f"buyer={verdict.get('is_genuine_additive_buyer_prob')}, "
+                f"score={verdict.get('fit_and_contact_quality_score')}/3"
+            ),
+            "decision_evidence": compact_evidence,
+            "selected_contact_id": sel_cid,
+            "contact_purpose": assessment_result.get("purpose"),
+            "procurement_state": assessment_result.get("state"),
+            "evidence_reason": evidence_result.get("reason"),
+            "sku_purchase_proven": False,
+            "auto_approve": False,
+            "auto_send": False,
+        }
+        snap["product_admission_v3"] = admission
+        updated = conn.execute(
+            "UPDATE crm_prospect_research_snapshots SET snapshot_json=? WHERE customer_id=? AND snapshot_json=?",
+            (json.dumps(snap, ensure_ascii=False), customer_id, raw_snap_before),
+        ).rowcount
+        if updated != 1:
+            return {"status": "conflict"}
+        next_act = FT.promote_next_action(
+            conn, customer_id, link["id"], task["id"],
+            actor="daily_acquisition", category_mode=False, research_only=False,
+        )
+        if next_act != "first_touch":
+            raise ValueError("AI commercial release failed to convert task to first_touch")
+        SV.log_change(
+            conn, "customers", customer_id, "research_only_commercial_release",
+            "research_only", "commercial_released",
+            reason=admission["commercial_review_release"]["note"],
+            actor=AI_RELEASE_ACTOR,
+            evidence=compact_evidence,
+        )
+        return {"status": "released", "verdict": compact_evidence}
+
+    if decision == "reject_nonbuyer_or_competitor":
+        admission["commercial_review_release"] = {
+            "released": False,
+            "decision": "reject_nonbuyer_or_competitor",
+            "adjudicated_by": AI_RELEASE_ACTOR,
+            "adjudicated_at": stamp,
+            "decision_evidence": compact_evidence,
+            "auto_approve": False,
+            "auto_send": False,
+        }
+        snap["product_admission_v3"] = admission
+        conn.execute(
+            "UPDATE crm_prospect_research_snapshots SET snapshot_json=? WHERE customer_id=? AND snapshot_json=?",
+            (json.dumps(snap, ensure_ascii=False), customer_id, raw_snap_before),
+        )
+        transition(
+            conn, task, AI_COMMERCIAL_REJECTED,
+            f"ai_google_decision_reject:conf={verdict.get('action_confidence')}:buyer={verdict.get('is_genuine_additive_buyer_prob')}",
+            close=True,
+        )
+        conn.execute(
+            "UPDATE tasks SET processing_state=? WHERE id=?",
+            (AI_COMMERCIAL_REJECTED, task["id"]),
+        )
+        SV.log_change(
+            conn, "customers", customer_id, "research_only_commercial_release",
+            "research_only", "ai_commercial_rejected",
+            reason=f"Google Decision 自动否决非目标买家/竞品(conf={verdict.get('action_confidence')})",
+            actor=AI_RELEASE_ACTOR,
+            evidence=compact_evidence,
+        )
+        return {"status": "rejected", "verdict": compact_evidence}
+
+    # Borderline / hold_insufficient_evidence: stay in COMMERCIAL_REVIEW with 24h cooldown
+    next_due = (dt.datetime.now() + dt.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    transition(
+        conn, task, COMMERCIAL_REVIEW,
+        f"ai_google_decision_hold:conf={verdict.get('action_confidence')}:score={verdict.get('fit_and_contact_quality_score')}",
+    )
+    conn.execute(
+        "UPDATE tasks SET next_worker_at=? WHERE id=?",
+        (next_due, task["id"]),
+    )
+    SV.log_change(
+        conn, "tasks", task["id"], "ai_commercial_review_hold",
+        "pending", "held_24h",
+        reason=f"Google Decision 边界样本暂缓24h(conf={verdict.get('action_confidence')})",
+        actor=AI_RELEASE_ACTOR,
+        evidence=compact_evidence,
+    )
+    return {"status": "held", "verdict": compact_evidence}
 
 def blocks_business(conn,cid,*,repository=None):
     if repository is not None:

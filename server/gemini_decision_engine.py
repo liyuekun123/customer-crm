@@ -64,6 +64,10 @@ _LAST_STATS: dict[str, Any] = {
     "prospect_hit_relevant": 0,
     "prospect_hit_nonbuyer": 0,
     "prospect_fallthrough": 0,
+    "commercial_calls": 0,
+    "commercial_approved": 0,
+    "commercial_rejected": 0,
+    "commercial_held": 0,
 }
 
 # Lightweight PII & pricing scrubber (defense-in-depth even on Paid Tier)
@@ -685,6 +689,146 @@ def screen_prospect_website(
         "is_real_b2b_buyer_prob": round(real_buyer_prob, 4),
         "is_seo_keyword_stuffed_name": seo_name_prob >= 0.80,
         "is_seo_keyword_stuffed_name_prob": round(seo_name_prob, 4),
+        "latency_ms": int(resp.get("_latency_ms") or 0),
+        "usage": resp.get("usage") or {},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4: Autonomous Commercial Review Adjudication (Research-Only Release)
+# ---------------------------------------------------------------------------
+
+def adjudicate_commercial_release(
+    company_name: str,
+    domain: str,
+    country: str,
+    website_excerpt: str,
+    contact_summary: str,
+    *,
+    buyer_fit: str = "",
+    triage_summary: str = "",
+    seller_profile: str = "",
+) -> dict[str, Any] | None:
+    """Calibrated Google Decision 1 adjudication for post-promotion commercial review.
+
+    Decides whether a category-evidenced promoted prospect should:
+    - `approve_first_touch_draft`: release to `first_touch` so AI drafts an
+      awaiting-approval email (NEVER auto-approves or auto-sends);
+    - `reject_nonbuyer_or_competitor`: stop outreach as competitor/non-buyer;
+    - `hold_insufficient_evidence`: stay held (fail-closed) when borderline.
+    """
+    default_seller = (
+        "Qingdao Lanjing Chemical Co., Ltd., a China B2B supplier of polymer and coatings additives: "
+        "antioxidants (AO-1010, AO-1076, AO-168, AO-626, B215, B225), UV absorbers (UV-326, 327, 328, 329, 531, 1130, 1577), "
+        "HALS light stabilizers (622, 770, 944, 292, 783), optical brighteners (OB, OB-1), flame retardants, "
+        "nucleating/clarifying agents, and polymer processing lubricants."
+    )
+    text = (
+        f"Our supplier profile: {seller_profile or default_seller}\n\n"
+        f"Promoted prospect company: {company_name or ''}\n"
+        f"Domain: {domain or ''}\n"
+        f"Country: {country or ''}\n"
+        f"Buyer fit tag: {buyer_fit or 'unknown'}\n"
+        f"Verified recipient channel: {contact_summary or 'none'}\n"
+        f"Prior triage note: {triage_summary or 'none'}\n\n"
+        f"Official website evidence:\n{website_excerpt or ''}"
+    )
+    questions = {
+        "commercial_action": {
+            "type": "choice",
+            "instructions": (
+                "Decide whether Qingdao Lanjing Chemical should proceed to prepare an awaiting-approval "
+                "first-touch B2B sales email draft for this promoted company based strictly on the official "
+                "website evidence and recipient channel."
+            ),
+            "criteria": {
+                "approve_first_touch_draft": (
+                    "Genuine downstream polymer/plastics/masterbatch/compound/film/extrusion/packaging/"
+                    "pipe/cable/coatings/adhesives/rubber manufacturer OR industrial chemical/polymer "
+                    "distributor whose business plausibly consumes or distributes polymer additives "
+                    "(antioxidants, UV stabilizers, HALS, optical brighteners, flame retardants, lubricants) "
+                    "with a legitimate non-sales company contact."
+                ),
+                "reject_nonbuyer_or_competitor": (
+                    "Competing polymer-additive manufacturer/exporter selling its own branded antioxidants/"
+                    "stabilizers/flame retardants, OR a pure B2B directory/marketplace, OR an unrelated "
+                    "non-polymer/non-chemical business (IT, finance, retail reseller with zero manufacturing "
+                    "or chemical distribution)."
+                ),
+                "hold_insufficient_evidence": (
+                    "Evidence is too thin, ambiguous, garbled, or contradictory to confidently confirm "
+                    "buyer relevance or identity."
+                ),
+            },
+        },
+        "is_genuine_additive_buyer": {
+            "type": "noul",
+            "instructions": (
+                "Does the official website evidence clearly show that this company either manufactures "
+                "polymer/plastics/packaging/coatings/rubber products OR distributes industrial polymer "
+                "resins/chemicals/additives?"
+            ),
+        },
+        "fit_and_contact_quality": {
+            "type": "score",
+            "instructions": (
+                "Rate commercial outreach quality for Lanjing Chemical's polymer additives (0 to 3)."
+            ),
+            "criteria": [
+                "Non-buyer, competing additive factory, directory, or unusable identity",
+                "Weak or tangential fit (e.g. purely finished-goods retailer without manufacturing or chemical trade)",
+                "Solid downstream plastics/film/packaging/extrusion/coatings manufacturer or resin/chemical distributor with valid contact",
+                "Strong direct fit (masterbatch producer, polymer compounder, specialty polymer-additives distributor, or clear resin/additive portfolio)",
+            ],
+        },
+        "is_competitor_or_irrelevant_reseller": {
+            "type": "noul",
+            "instructions": (
+                "Is this company either a competing polymer-additive producer OR an irrelevant non-manufacturing "
+                "retail/service business that would not buy polymer additives?"
+            ),
+        },
+    }
+    _inc("commercial_calls", 1)
+    resp = evaluate(text, questions, max_chars=5200, redact=True)
+    if not resp:
+        return None
+    ans = resp["answers"]
+    action, action_conf, action_probs = _choice_result(ans, "commercial_action")
+    buyer_prob = _noul_prob(ans, "is_genuine_additive_buyer")
+    quality_score = _score_value(ans, "fit_and_contact_quality")
+    competitor_prob = _noul_prob(ans, "is_competitor_or_irrelevant_reseller")
+
+    if (
+        action == "approve_first_touch_draft"
+        and action_conf >= 0.80
+        and buyer_prob >= 0.78
+        and quality_score >= 2.0
+        and competitor_prob <= 0.18
+    ):
+        decision = "approve_first_touch_draft"
+        _inc("commercial_approved", 1)
+    elif (
+        action == "reject_nonbuyer_or_competitor"
+        and action_conf >= 0.85
+        and buyer_prob <= 0.20
+        and quality_score <= 1.0
+    ):
+        decision = "reject_nonbuyer_or_competitor"
+        _inc("commercial_rejected", 1)
+    else:
+        decision = "hold_insufficient_evidence"
+        _inc("commercial_held", 1)
+
+    return {
+        "model": DEFAULT_MODEL,
+        "decision": decision,
+        "raw_action": action,
+        "action_confidence": round(action_conf, 4),
+        "action_probs": {k: round(v, 4) for k, v in action_probs.items()},
+        "is_genuine_additive_buyer_prob": round(buyer_prob, 4),
+        "fit_and_contact_quality_score": round(quality_score, 3),
+        "is_competitor_or_irrelevant_reseller_prob": round(competitor_prob, 4),
         "latency_ms": int(resp.get("_latency_ms") or 0),
         "usage": resp.get("usage") or {},
     }
