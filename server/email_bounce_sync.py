@@ -22,6 +22,8 @@ _INTERVAL = max(15.0, float(os.environ.get("EMAIL_BOUNCE_SYNC_INTERVAL", "60")))
 _ENABLED = os.environ.get("EMAIL_BOUNCE_SYNC_ENABLED", "1").strip().lower() in {"1", "true", "yes"}
 _LIMIT = max(1, min(int(os.environ.get("EMAIL_BOUNCE_SYNC_LIMIT", "20")), 100))
 _BOOTSTRAP_LOOKBACK = max(1, min(int(os.environ.get("EMAIL_BOUNCE_BOOTSTRAP_LOOKBACK", "20")), 100))
+_POISON_THRESHOLD = max(2, min(10, int(os.environ.get("EMAIL_BOUNCE_POISON_THRESHOLD", "3"))))
+_POISON_FAIL_COUNTS: dict[tuple[str, str, int], int] = {}
 _MAILBOX_SCOPE_ID = os.environ.get("CRM_MAILBOX_ID", "").strip().lower()
 _SCOPE = f"bounces:{_FOLDER}" + (":" + _MAILBOX_SCOPE_ID if _MAILBOX_SCOPE_ID else "")
 _stop = threading.Event()
@@ -340,6 +342,7 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
             "applied": 0, "contact_only": 0, "duplicates": 0,
             "unmatched": 0, "ambiguous": 0, "ignored": 0,
             "last_uid": after_uid, "stopped_on_error": False,
+            "poison_uids_quarantined": [],
             "unparsed_retries": retry_summary,
             "unparsed_finalization": finalization_summary,
         }
@@ -398,9 +401,46 @@ def sync_once(*, limit: int | None = None) -> dict[str, Any]:
                 _set_state(conn, last_uid=uid, uidvalidity=current_validity,
                            last_error=None, synced=True)
                 conn.commit()
+                _POISON_FAIL_COUNTS.pop((_FOLDER, str(current_validity or ""), uid), None)
                 summary["last_uid"] = uid
             except Exception as e:
                 conn.rollback()
+                pkey = (_FOLDER, str(current_validity or ""), uid)
+                fail_cnt = int(_POISON_FAIL_COUNTS.get(pkey) or 0) + 1
+                _POISON_FAIL_COUNTS[pkey] = fail_cnt
+                err_brief = f"{type(e).__name__}: {str(e)[:240]}"
+                if fail_cnt >= _POISON_THRESHOLD:
+                    # Quarantine poison UID after repeated identical failures so 1 malformed
+                    # bounce cannot fail-close the entire CRM orchestrator indefinitely.
+                    try:
+                        NS.upsert_notification(
+                            conn,
+                            dedupe_key=f"email-bounce-poison:{_FOLDER}:{current_validity}:{uid}",
+                            kind="email_bounce_poison_pill",
+                            severity="error",
+                            title=f"退信同步已隔离异常邮件 UID {uid}",
+                            body=(
+                                f"文件夹 {_FOLDER} (uidvalidity={current_validity}) 邮件 UID {uid} "
+                                f"连续 {fail_cnt} 次解析/入库失败（{err_brief}）。"
+                                "系统已自动跳过并隔离该异常 UID 以防整条编排链路停摆，未修改任何联系人退信状态，请尽快排查修复。"
+                            ),
+                        )
+                        _set_state(
+                            conn,
+                            last_uid=uid,
+                            uidvalidity=current_validity,
+                            last_error=f"quarantined_poison_uid:{uid}:{err_brief[:160]}",
+                            synced=True,
+                        )
+                        conn.commit()
+                        _POISON_FAIL_COUNTS.pop(pkey, None)
+                        summary["last_uid"] = uid
+                        summary["poison_uids_quarantined"].append(
+                            {"uid": uid, "attempts": fail_cnt, "error": err_brief}
+                        )
+                        continue
+                    except Exception:
+                        conn.rollback()
                 summary["stopped_on_error"] = True
                 summary["error"] = f"UID {uid}: {e}"
                 break

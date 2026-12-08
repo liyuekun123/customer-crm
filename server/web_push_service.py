@@ -59,6 +59,8 @@ SUPPLY_NOTIFICATION_PUSH = {
     "acquisition_supply_stalled": ("p1", "Luoke CRM · 自动获客停滞", 1),
     "acquisition_supply_starvation": ("p1", "Luoke CRM · 自动获客供给不足", 1),
     "acquisition_quality_starvation": ("needs_human", "Luoke CRM · 获客质量需要人工检查", 2),
+    "orchestrator_supervisor_failure": ("p1", "CRM 后台编排异常/停摆", 1),
+    "email_bounce_poison_pill": ("p1", "CRM 退信同步隔离异常邮件", 1),
 }
 
 
@@ -296,7 +298,9 @@ def _active_sources(conn) -> dict[str, dict[str, Any]]:
                'acquisition_supply_stalled',
                'acquisition_supply_starvation',
                'acquisition_quality_starvation',
-               'acquisition_v3_health_attention'
+               'acquisition_v3_health_attention',
+               'orchestrator_supervisor_failure',
+               'email_bounce_poison_pill'
              )
            ORDER BY updated_at,id"""
     ):

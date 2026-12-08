@@ -718,6 +718,57 @@ def health():
             gdec_info = _GDEC.public_stats()
         except Exception:
             gdec_info = None
+        orc_runs = []
+        failed_steps = []
+        critical_alerts = []
+        orc_supervisor = None
+        try:
+            orc_supervisor = ORCHESTRATOR_SUPERVISOR.status()
+        except Exception:
+            orc_supervisor = None
+        try:
+            orc_runs = [
+                {
+                    "id": r["id"],
+                    "status": r["status"],
+                    "started_at": str(r["started_at"] or ""),
+                    "finished_at": str(r["finished_at"] or ""),
+                    "stopped_after": r["stopped_after"],
+                    "error": str(r["error"] or "")[:200] or None,
+                }
+                for r in conn.execute(
+                    "SELECT id, status, started_at, finished_at, stopped_after, error "
+                    "FROM worker_orchestrator_runs ORDER BY started_at DESC LIMIT 5"
+                ).fetchall()
+            ]
+            failed_steps = [
+                {
+                    "run_id": r["run_id"],
+                    "step_name": r["step_name"],
+                    "finished_at": str(r["finished_at"] or ""),
+                    "error": str(r["error"] or "")[:240],
+                }
+                for r in conn.execute(
+                    "SELECT run_id, step_name, finished_at, error "
+                    "FROM worker_orchestrator_steps WHERE status='failed' "
+                    "ORDER BY finished_at DESC LIMIT 3"
+                ).fetchall()
+            ]
+            critical_alerts = [
+                {
+                    "kind": r["kind"],
+                    "title": str(r["title"] or "")[:120],
+                    "body": str(r["body"] or "")[:240],
+                    "updated_at": str(r["updated_at"] or ""),
+                }
+                for r in conn.execute(
+                    "SELECT kind, title, body, updated_at FROM crm_notifications "
+                    "WHERE is_resolved=0 AND kind IN ('orchestrator_supervisor_failure','email_bounce_poison_pill') "
+                    "ORDER BY updated_at DESC LIMIT 5"
+                ).fetchall()
+            ]
+        except Exception:
+            pass
         return {
             "ok": True,
             "db": DB_PATH,
@@ -725,6 +776,10 @@ def health():
             "events": e,
             "runtime_control": RUNTIME_CONTROL.status(),
             "gemini_decision": gdec_info,
+            "orchestrator_supervisor": orc_supervisor,
+            "orchestrator_runs": orc_runs,
+            "failed_steps": failed_steps,
+            "unresolved_critical_alerts": critical_alerts,
         }
     finally:
         conn.close()
