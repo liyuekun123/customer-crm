@@ -315,8 +315,104 @@ try{const res=await fetch("/api/admin/mail-gates?days=1&page=1&page_size=1",
     };
   }
 
-  // 1) Pause background /api/ui-pulse polling when browser tab is hidden.
-  //    The existing visibilitychange listener in app.js resumes immediately on tab focus.
+  // 1) Smart approvals auto-load & visibility-aware /api/ui-pulse polling:
+  //    - Pause background polling when tab is hidden.
+  //    - When returning to the tab (visibilitychange / window focus), do NOT pass
+  //      initial=true if we already had a pulse snapshot; otherwise the top badge
+  //      updates to "待审批 • 2" while the visible approvals list stays frozen at 0.
+  //    - Track the last rendered approvals count/version so any drift between the
+  //      badge and the visible approvals list self-heals on the next idle pulse,
+  //      even after a modal or card detail prevented an earlier refresh.
+  //    - Tighten heartbeat to 15s while actively viewing the approvals tab.
+  //    - Clicking the active "待审批" tab immediately refreshes the queue.
+  let approvalsRenderedCount = null;
+  let approvalsRenderedVersion = null;
+  let lastDriftRefreshVersion = null;
+  let lastDriftRefreshAt = 0;
+  let pulseInFlight = null;
+  let lastFocusPulseAt = 0;
+
+  function computeRenderedPendingApprovalCount() {
+    const emailCount = (Array.isArray(approvalItems) ? approvalItems : []).filter((x) => {
+      if (x.review_held_at) return false;
+      if (x.status === "draft" || x.status === "awaiting_approval") return true;
+      return x.legacy_unbound_cutover_blocked === true && x.status === "approved";
+    }).length;
+    const waCount = (Array.isArray(waApprovalItems) ? waApprovalItems : []).filter(
+      (x) => x.status === "draft" || x.status === "awaiting_approval"
+    ).length;
+    return emailCount + waCount;
+  }
+
+  if (typeof window.renderApprovals === "function") {
+    const origRenderApprovals = window.renderApprovals;
+    window.renderApprovals = async function trackedRenderApprovals(options = {}) {
+      const pulseBefore = uiPulseSnapshot && uiPulseSnapshot.approvals
+        ? {
+            count: Number(uiPulseSnapshot.approvals.count || 0),
+            version: uiPulseSnapshot.approvals.version || null,
+          }
+        : null;
+      const result = await origRenderApprovals.call(this, options);
+      const body = $("#approvalsBody");
+      if (body && body.querySelector(".approval-head")) {
+        const renderedCount = computeRenderedPendingApprovalCount();
+        approvalsRenderedCount = renderedCount;
+        const pulseNow = uiPulseSnapshot && uiPulseSnapshot.approvals ? uiPulseSnapshot.approvals : null;
+        if (pulseBefore && pulseNow && pulseNow.version === pulseBefore.version && Number(pulseNow.count || 0) === renderedCount) {
+          approvalsRenderedVersion = pulseBefore.version;
+        } else if (pulseNow && Number(pulseNow.count || 0) === renderedCount && pulseNow.version) {
+          approvalsRenderedVersion = pulseNow.version;
+        } else {
+          approvalsRenderedVersion = null;
+        }
+        if (typeof hideApprovalLiveNotice === "function" && (!pulseNow || renderedCount >= Number(pulseNow.count || 0))) {
+          hideApprovalLiveNotice();
+        }
+      }
+      return result;
+    };
+  }
+
+  if (typeof window.refreshVisibleApprovalsIfIdle === "function") {
+    window.refreshVisibleApprovalsIfIdle = async function smartRefreshVisibleApprovalsIfIdle({
+      initial = false,
+      approvalChanged = false,
+      transportChanged = false,
+    } = {}) {
+      if (currentView !== "approvals" || document.hidden || approvalsRenderBusy) return false;
+      const body = $("#approvalsBody");
+      if (!body) return false;
+      const pulseApprovals = (uiPulseSnapshot && uiPulseSnapshot.approvals) || {};
+      const pulseCount = Number(pulseApprovals.count || 0);
+      const pulseVersion = pulseApprovals.version || null;
+      const viewDrifted = (
+        (approvalsRenderedCount !== null && pulseCount !== approvalsRenderedCount)
+        || (approvalsRenderedVersion !== null && !!pulseVersion && pulseVersion !== approvalsRenderedVersion)
+      );
+      if ((initial && !viewDrifted) || (!approvalChanged && !transportChanged && !viewDrifted)) return false;
+      if ($("#modal")?.classList.contains("show")) return false;
+      const activeEl = document.activeElement;
+      if (activeEl && body.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)) {
+        return false;
+      }
+      // Never freeze an empty (0-item) approvals page just because an outer recovery/history
+      // <details> is expanded; only defer for an expanded individual email card when cards exist.
+      const cardDetailsOpen = !!body.querySelector(".approval-card details[open]");
+      if (cardDetailsOpen && Number(approvalsRenderedCount || 0) > 0) return false;
+      const nowMs = Date.now();
+      if (!approvalChanged && !transportChanged && viewDrifted
+          && lastDriftRefreshVersion === pulseVersion
+          && (nowMs - lastDriftRefreshAt) < 15000) {
+        return false;
+      }
+      lastDriftRefreshVersion = pulseVersion;
+      lastDriftRefreshAt = nowMs;
+      await renderApprovals({ preservePosition: true });
+      return true;
+    };
+  }
+
   if (typeof window.pollUiPulse === "function") {
     const origPollUiPulse = window.pollUiPulse;
     window.pollUiPulse = async function visibilityAwarePollUiPulse(opts = {}) {
@@ -324,9 +420,57 @@ try{const res=await fetch("/api/admin/mail-gates?days=1&page=1&page_size=1",
         try { clearTimeout(uiPulseTimer); uiPulseTimer = null; } catch (_) {}
         return;
       }
-      return origPollUiPulse.call(this, opts);
+      if (pulseInFlight) return pulseInFlight;
+      // Returning to the browser tab fires visibilitychange -> pollUiPulse({ initial: true }).
+      // Once we already have a baseline snapshot, treat tab return as a real delta poll so
+      // newly arrived emails auto-load instead of updating only the navbar badge.
+      const effectiveOpts = (opts && opts.initial && uiPulseSnapshot)
+        ? { ...opts, initial: false }
+        : opts;
+      pulseInFlight = (async () => {
+        try {
+          await origPollUiPulse.call(this, effectiveOpts);
+          const pulseApprovals = (uiPulseSnapshot && uiPulseSnapshot.approvals) || {};
+          const pulseCount = Number(pulseApprovals.count || 0);
+          if (currentView === "approvals" && !document.hidden) {
+            if (approvalsRenderedCount !== null && pulseCount > approvalsRenderedCount
+                && typeof showApprovalLiveNotice === "function") {
+              const notice = $("#approvalLiveNotice");
+              if (!notice || notice.hidden) {
+                showApprovalLiveNotice(pulseCount - approvalsRenderedCount, pulseCount);
+              }
+            }
+            // Faster 15s cadence while actively on the approvals page.
+            try {
+              clearTimeout(uiPulseTimer);
+              uiPulseTimer = setTimeout(() => window.pollUiPulse(), 15000);
+            } catch (_) {}
+          }
+        } finally {
+          pulseInFlight = null;
+        }
+      })();
+      return pulseInFlight;
     };
+
+    window.addEventListener("focus", () => {
+      if (document.hidden || !uiPulseSnapshot) return;
+      const nowMs = Date.now();
+      if ((nowMs - lastFocusPulseAt) < 4000) return;
+      lastFocusPulseAt = nowMs;
+      void window.pollUiPulse({ initial: false });
+    });
   }
+
+  // Clicking the active "待审批" tab refreshes the queue immediately instead of no-op.
+  // Capture phase checks currentView BEFORE app.js's tab listener switches views.
+  document.addEventListener("click", (e) => {
+    const tab = e.target && e.target.closest ? e.target.closest('.tab[data-view="approvals"]') : null;
+    if (!tab) return;
+    if (currentView === "approvals" && !approvalsRenderBusy && !$("#modal")?.classList.contains("show")) {
+      void renderApprovals({ preservePosition: true });
+    }
+  }, true);
 
   // 2) Parallelize Today page modules (1 parallel wave instead of 3 serial waves)
   //    and coalesce repaints so the workbench appears immediately without 6x full DOM wipes.

@@ -14,7 +14,14 @@ class EvidenceRepository:
         self.transactional=transactional
         self._p3_role=False
         if dialect=="postgresql":
-            role=conn.execute("SELECT session_user::text").fetchone()[0]
+            cached_role=getattr(conn,"_evidence_cached_non_p3_role",None)
+            if cached_role:
+                role=cached_role
+            else:
+                role=conn.execute("SELECT session_user::text").fetchone()[0]
+                if role and not str(role).startswith("p3_"):
+                    try:setattr(conn,"_evidence_cached_non_p3_role",str(role))
+                    except (AttributeError,TypeError):pass
             self._p3_role=bool(role and str(role).startswith("p3_"))
             if self._p3_role:
                 from postgres_rehearsal_adapter import require_transaction
@@ -48,8 +55,12 @@ class EvidenceRepository:
             present={r[0] for r in self.conn.execute("""SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n
                  ON n.oid=c.relnamespace WHERE n.nspname='p3_evidence' AND c.relkind='r'""")}
         else:
-            present={r[0] for r in self.conn.execute("""SELECT table_name FROM information_schema.tables
-                 WHERE table_schema = ANY(current_schemas(false)) AND table_type='BASE TABLE'""")}
+            present=getattr(self.conn,"_evidence_cached_public_tables",None)
+            if present is None:
+                present=frozenset(r[0] for r in self.conn.execute("""SELECT table_name FROM information_schema.tables
+                     WHERE table_schema = ANY(current_schemas(false)) AND table_type='BASE TABLE'"""))
+                try:setattr(self.conn,"_evidence_cached_public_tables",present)
+                except (AttributeError,TypeError):pass
         # Missing migrated evidence tables must never weaken a gate.
         if not set(names)<=present:raise RuntimeError("Required PG evidence schema missing")
         return set(names)

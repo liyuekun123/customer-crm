@@ -115,18 +115,63 @@ def outcome_stats(conn,*,repository=None):
     SMTP accepted without DSN is not proof of final delivery."""
     from collections import Counter
     from qev_repository import QEVRepository
+    from temporary_delivery_policy import category
+    from email_bounce_service import proven_missing_mailbox
     repo=repository or QEVRepository(conn)
     stats=Counter()
     if "crm_qev_verifications" not in {r[0] for r in repo.query("badge_tables")}:return {}
-    for r in repo.query("delivery_outcomes",*()):
+    rows=list(repo.query("delivery_outcomes",*()))
+    if not rows:return {}
+    has_temp="email_temporary_delivery_failures" in {r[0] for r in repo.query("tables")}
+    temp_by_key=None
+    perm_by_key=None
+    if repository is None:
+        outbox_ids=list({
+            r["id"] for r in rows
+            if r["verdict"] in ("valid","invalid","unknown") and r["id"]
+        })
+        temp_by_key={}
+        perm_by_key={}
+        for offset in range(0,len(outbox_ids),200):
+            chunk=outbox_ids[offset:offset+200]
+            marks=",".join("?" for _ in chunk)
+            if has_temp:
+                order="occurred_at DESC NULLS LAST, id DESC" if repo.index else "occurred_at DESC, id DESC"
+                for tr in conn.execute(
+                    f"SELECT outbox_id, lower(trim(recipient)) AS recip, status_code "
+                    f"FROM email_temporary_delivery_failures "
+                    f"WHERE outbox_id IN ({marks}) ORDER BY {order}",
+                    chunk,
+                ):
+                    key=(tr["outbox_id"],tr["recip"])
+                    if key not in temp_by_key:
+                        temp_by_key[key]=(tr["status_code"],)
+            b_order="bounced_at DESC NULLS LAST, id DESC" if repo.index else "bounced_at DESC, id DESC"
+            for br in conn.execute(
+                f"SELECT outbox_id, lower(trim(recipient)) AS recip, status_code, diagnostic, action "
+                f"FROM email_bounces "
+                f"WHERE outbox_id IN ({marks}) AND match_status='applied' ORDER BY {b_order}",
+                chunk,
+            ):
+                key=(br["outbox_id"],br["recip"])
+                if key not in perm_by_key:
+                    perm_by_key[key]={
+                        "status_code":br["status_code"],
+                        "diagnostic":br["diagnostic"],
+                        "action":br["action"],
+                    }
+    for r in rows:
         if r["verdict"] not in ("valid","invalid","unknown"):
             stats["unresolved_at_send"]+=1;continue
         prefix=r["verdict"]
         stats[prefix+"_sent"]+=1
-        from temporary_delivery_policy import category
-        from email_bounce_service import proven_missing_mailbox
-        temp=repo.query("delivery_temporary",*(r["id"],r["to_addr"])).fetchone() if "email_temporary_delivery_failures" in {r[0] for r in repo.query("tables")} else None
-        permanent=repo.query("delivery_permanent",*(r["id"],r["to_addr"])).fetchone()
+        if temp_by_key is not None and perm_by_key is not None:
+            key=(r["id"],str(r["to_addr"] or "").strip().lower())
+            temp=temp_by_key.get(key) if has_temp else None
+            permanent=perm_by_key.get(key)
+        else:
+            temp=repo.query("delivery_temporary",*(r["id"],r["to_addr"])).fetchone() if has_temp else None
+            permanent=repo.query("delivery_permanent",*(r["id"],r["to_addr"])).fetchone()
         if permanent:
             b=dict(permanent)
             cat="recipient_not_found" if proven_missing_mailbox(b) else category(b["status_code"],b["diagnostic"])
