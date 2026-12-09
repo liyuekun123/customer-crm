@@ -448,7 +448,10 @@ def _insert_signal(conn, candidate_id: str, evidence_type: str, source_url: str,
 def persist_profile(conn, candidate: dict, app: dict, purchase: dict, *, repository=None,next_id=None) -> dict:
     repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
     if repo.index and next_id is None:
-        raise ValueError("PostgreSQL signal ID allocator required")
+        if hasattr(conn, "begin_write"):
+            next_id = IdGen(conn, "prospect_evidence", "PEV").next
+        else:
+            raise ValueError("PostgreSQL signal ID allocator required")
     repo.clear_profile(candidate["id"])
     app_url = (app.get("official_excerpts") or [{}])[0].get("source_url") or candidate.get("website") or "https://local.invalid/hq03"
     app_id = _insert_signal(
@@ -675,7 +678,10 @@ def get_v3(conn, candidate_id: str, *, recalculate_if_missing: bool = False, rep
 def persist_purchase_only(conn, candidate: dict, app: dict, purchase: dict, *, repository=None,next_id=None) -> str:
     repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
     if repo.index and next_id is None:
-        raise ValueError("PostgreSQL signal ID allocator required")
+        if hasattr(conn, "begin_write"):
+            next_id = IdGen(conn, "prospect_evidence", "PEV").next
+        else:
+            raise ValueError("PostgreSQL signal ID allocator required")
     repo.clear_profile(candidate["id"],purchase_only=True)
     strongest = purchase.get("strongest") or {}
     fallback_url = (app.get("official_excerpts") or [{}])[0].get("source_url") or candidate.get("website") or "https://local.invalid/hq03"
@@ -690,8 +696,13 @@ def persist_purchase_only(conn, candidate: dict, app: dict, purchase: dict, *, r
 
 def research_trade_only(conn, candidate_id: str, *, searcher=None,repository=None,next_id=None) -> dict:
     repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
-    if repo.conn is not conn or (repo.index and next_id is None):
+    if repo.conn is not conn:
         raise ValueError("Research repository and ID allocator required")
+    if repo.index and next_id is None:
+        if hasattr(conn, "begin_write"):
+            next_id = IdGen(conn, "prospect_evidence", "PEV").next
+        else:
+            raise ValueError("Research repository and ID allocator required")
     row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
@@ -718,7 +729,8 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None,repository=Non
     purchase_id = persist_purchase_only(conn, candidate, app, purchase,repository=repo,next_id=next_id)
     profile = read_profile(conn, candidate_id,repository=repo)
     v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile,repository=repo),repository=repo)
-    if not repo.index:conn.commit()
+    if not repo.index or (hasattr(conn, "begin_write") and repository is None):
+        conn.commit()
     after = dict(repo.row("research_state",candidate_id))
     return {
         "ok": True,
@@ -741,8 +753,13 @@ def research_trade_only(conn, candidate_id: str, *, searcher=None,repository=Non
 
 def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=None,repository=None,next_id=None) -> dict:
     repo=repository or ProspectScoreRepository(conn,dialect="sqlite")
-    if repo.conn is not conn or (repo.index and next_id is None):
+    if repo.conn is not conn:
         raise ValueError("Research repository and ID allocator required")
+    if repo.index and next_id is None:
+        if hasattr(conn, "begin_write"):
+            next_id = IdGen(conn, "prospect_evidence", "PEV").next
+        else:
+            raise ValueError("Research repository and ID allocator required")
     row = repo.candidate(candidate_id)
     if not row:
         raise ValueError("prospect not found")
@@ -760,7 +777,8 @@ def research_candidate(conn, candidate_id: str, *, researcher=None, searcher=Non
     ids = persist_profile(conn, candidate, app, purchase,repository=repo,next_id=next_id)
     profile = read_profile(conn, candidate_id,repository=repo)
     v3 = persist_v3(conn, calculate_v3(conn, candidate_id, profile,repository=repo),repository=repo)
-    if not repo.index:conn.commit()
+    if not repo.index or (hasattr(conn, "begin_write") and repository is None):
+        conn.commit()
 
     after_row = dict(repo.row("research_state",candidate_id))
     safety = {

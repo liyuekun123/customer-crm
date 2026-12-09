@@ -20,7 +20,7 @@ import database_access as DB_ACCESS
 
 
 class _PgDirectRecoveryRepo:
-    """Routes direct PG recovery_query calls to audited postgres_intake_recovery_queries."""
+    """Routes direct PG recovery_query and helper calls to PG-compatible queries."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -30,6 +30,26 @@ class _PgDirectRecoveryRepo:
         from postgres_intake_recovery_queries import QUERIES
 
         return self.conn.execute(QUERIES[key], args)
+
+    def domain_history(self, cid):
+        return self.conn.execute(
+            "SELECT result_json FROM crm_intake_research_jobs WHERE customer_id=%s",
+            (cid,),
+        ).fetchone()
+
+    def card_rows(self, cid, limit):
+        return self.conn.execute(
+            """SELECT id,email,source,notes FROM contacts WHERE customer_id=%s
+               AND trim(COALESCE(email,''))<>'' ORDER BY id COLLATE "C" LIMIT %s""",
+            (cid, limit),
+        ).fetchall()
+
+    def card_import_audit(self, ct):
+        return self.conn.execute(
+            """SELECT 1 FROM change_log WHERE entity='contacts' AND entity_id=%s
+               AND field='email' AND actor='web' AND reason LIKE %s LIMIT 1""",
+            (ct, "历史展会名片联系人逐条导入%"),
+        ).fetchone()
 
 
 def _recovery_repo(conn, repository):
@@ -3276,22 +3296,33 @@ def _persist_official_result(conn,job,customer,result,domain_resolution_history,
             if inferred and inferred.get("tz"):
                 inferred_country = inferred.get("country") or None
                 inferred_tz = inferred.get("tz") or None
-                conn.execute(
-                    """UPDATE customers
-                          SET country=CASE WHEN trim(COALESCE(country,''))='' AND ? IS NOT NULL THEN ? ELSE country END,
-                              tz=CASE WHEN trim(COALESCE(tz,''))='' AND ? IS NOT NULL THEN ? ELSE tz END,
-                              updated_at=?
-                        WHERE id=?""",
-                    (inferred_country, inferred_country, inferred_tz, inferred_tz, now_str(), job["customer_id"]),
-                )
-                SV.log_change(
-                    conn, "customers", job["customer_id"], "tz", None,
-                    f"{inferred_country or ''}|{inferred_tz or ''}",
-                    reason=f"官网研究自动推断客户国家与时区 ({inferred.get('source')})",
-                    actor="lanjing_intake_research_worker",
-                )
-        except Exception:
-            pass
+                sets = []
+                params = []
+                if inferred_country:
+                    sets.append("country=CASE WHEN trim(COALESCE(country,''))='' THEN ? ELSE country END")
+                    params.append(inferred_country)
+                if inferred_tz:
+                    sets.append("tz=CASE WHEN trim(COALESCE(tz,''))='' THEN ? ELSE tz END")
+                    params.append(inferred_tz)
+                if sets:
+                    sets.append("updated_at=?")
+                    params.extend([now_str(), job["customer_id"]])
+                    conn.execute(
+                        "UPDATE customers SET " + ", ".join(sets) + " WHERE id=?",
+                        tuple(params),
+                    )
+                    SV.log_change(
+                        conn, "customers", job["customer_id"], "tz", None,
+                        f"{inferred_country or ''}|{inferred_tz or ''}",
+                        reason=f"官网研究自动推断客户国家与时区 ({inferred.get('source')})",
+                        actor="lanjing_intake_research_worker",
+                    )
+        except Exception as geo_exc:
+            import logging
+            logging.getLogger(__name__).warning(
+                "intake_research geo inference skipped for %s: %s: %s",
+                job.get("customer_id"), type(geo_exc).__name__, geo_exc,
+            )
     summary={
         "status":result.get("status"),
         "created_contacts":result.get("created_count",0),

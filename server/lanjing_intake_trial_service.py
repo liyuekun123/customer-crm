@@ -2710,14 +2710,21 @@ def _maybe_persist_inferred_customer_geo(conn, cid, customer, contact, provider_
     found_tz = inferred.get("tz") or None
     if found_country and COUNTRY.country_blocked(found_country):
         return {**customer, "country": found_country, "tz": found_tz}, True
-    conn.execute(
-        """UPDATE customers
-              SET country=CASE WHEN trim(COALESCE(country,''))='' AND ? IS NOT NULL THEN ? ELSE country END,
-                  tz=CASE WHEN trim(COALESCE(tz,''))='' AND ? IS NOT NULL THEN ? ELSE tz END,
-                  updated_at=?
-            WHERE id=?""",
-        (found_country, found_country, found_tz, found_tz, now_str(), cid),
-    )
+    sets = []
+    params = []
+    if found_country:
+        sets.append("country=CASE WHEN trim(COALESCE(country,''))='' THEN ? ELSE country END")
+        params.append(found_country)
+    if found_tz:
+        sets.append("tz=CASE WHEN trim(COALESCE(tz,''))='' THEN ? ELSE tz END")
+        params.append(found_tz)
+    if sets:
+        sets.append("updated_at=?")
+        params.extend([now_str(), cid])
+        conn.execute(
+            "UPDATE customers SET " + ", ".join(sets) + " WHERE id=?",
+            tuple(params),
+        )
     SV.log_change(
         conn, "customers", cid, "tz", None,
         f"{found_country or ''}|{found_tz or ''}",
