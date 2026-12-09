@@ -60,7 +60,11 @@ _HUNTER_PATTERN_MAP = {
 
 
 def ensure_schema(conn) -> None:
-    """Create compact enrichment audit table (SQLite + PostgreSQL compatible)."""
+    """Create compact enrichment audit table (SQLite runtime; PG17 managed via migrator)."""
+    import database_access as DB_ACCESS
+
+    if DB_ACCESS.db_dialect(conn) == "postgresql":
+        return
     conn.execute(
         """CREATE TABLE IF NOT EXISTS crm_procurement_enrichment_audit (
                customer_id TEXT NOT NULL,
