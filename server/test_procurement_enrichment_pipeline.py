@@ -545,6 +545,74 @@ class ProcurementEnrichmentPipelineTests(unittest.TestCase):
         self.assertIsNone(CDP.headless_fetch_html("https://www.linkedin.com/in/someone/"))
         self.assertIsNone(CDP.headless_fetch_html("https://example.com/catalog.pdf"))
 
+    def test_tomba_domain_and_person_finder_e2e(self):
+        self._seed_prospect_customer(
+            cid="CUS-9108",
+            pid="PRO-9108",
+            name="Tomba Poly GmbH",
+            domain="tombapoly.de",
+            country="德国",
+            info_email="info@tombapoly.de",
+            info_accept_all=0,
+            hints=[
+                {
+                    "name": "Stefan Klein",
+                    "reported_role": "Leiter Einkauf",
+                    "source_url": "https://tombapoly.de/impressum",
+                    "source_opened": True,
+                }
+            ],
+        )
+
+        def fake_tomba_domain(dom, key, secret):
+            return {
+                "data": {
+                    "pattern": "{f}.{last}",
+                    "catch_all": False,
+                    "emails": [
+                        {
+                            "email": "s.klein@tombapoly.de",
+                            "first_name": "Stefan",
+                            "last_name": "Klein",
+                            "position": "Leiter Einkauf",
+                            "score": 95,
+                            "verification": {"status": True},
+                            "sources": [{"uri": "https://tombapoly.de/kontakt"}],
+                        }
+                    ],
+                }
+            }
+
+        def fake_qev(email, _k=None):
+            ok = (email == "s.klein@tombapoly.de")
+            return {
+                "email": email,
+                "result": "valid" if ok else "invalid",
+                "reason": "accepted_email" if ok else "rejected_email",
+                "accept_all": False,
+                "disposable": False,
+                "safe_to_send": ok,
+                "success": "true",
+            }
+
+        res = B2B.run_batch(
+            limit=3,
+            customer_id="CUS-9108",
+            conn_factory=self._conn_factory,
+            tomba_domain_transport=fake_tomba_domain,
+            tomba_transport=lambda f, l, d, k, s: {"data": {}},
+            qev_transport=fake_qev,
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["verified"], 1)
+        self.assertEqual(res["verified_contacts"][0]["email"], "s.klein@tombapoly.de")
+        self.assertEqual(res["domain_searches"][0]["provider"], "tomba_domain_search")
+        # V3 now routes directly to Stefan Klein (buyer_route_ready)!
+        a = PF.assessment(self.conn, "CUS-9108")
+        self.assertTrue(a["ready"])
+        self.assertEqual(a["state"], "buyer_route_ready")
+
 
 if __name__ == "__main__":
     unittest.main()

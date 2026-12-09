@@ -37,7 +37,7 @@ import quickemailverification_service as QEV
 import services as SV
 from db import get_conn, now_str
 
-VERSION = "procurement-b2b-email-finder-v3"
+VERSION = "procurement-b2b-email-finder-v4"
 B2B_FINDER_MARKER = "【B2B邮箱查寻】"
 HUMAN_REVIEW_LABEL = PQ.HUMAN_REVIEW_LABEL
 
@@ -85,28 +85,36 @@ _PROSPECT_SOURCES = frozenset(("Prospect Discovery", "Hunter Discover AI"))
 
 HUNTER_KEY_ENV = "CRM_HUNTER_API_KEY"
 APOLLO_KEY_ENV = "CRM_APOLLO_API_KEY"
+TOMBA_KEY_ENV = "CRM_TOMBA_API_KEY"
+TOMBA_SECRET_ENV = "CRM_TOMBA_SECRET_KEY"
 ORDER_ENV = "CRM_B2B_EMAIL_FINDER_ORDER"
 DAILY_CAP_ENV = "CRM_B2B_FINDER_DAILY_CAP"
 INCLUDE_LOW_PRIORITY_ENV = "CRM_B2B_FINDER_INCLUDE_LOW_PRIORITY"
 
 HUNTER_ENDPOINT = "https://api.hunter.io/v2/email-finder"
 HUNTER_DOMAIN_SEARCH_ENDPOINT = "https://api.hunter.io/v2/domain-search"
+TOMBA_FINDER_ENDPOINT = "https://api.tomba.io/v1/email-finder"
+TOMBA_DOMAIN_SEARCH_ENDPOINT = "https://api.tomba.io/v1/domain-search"
 APOLLO_ENDPOINT = "https://api.apollo.io/api/v1/people/match"
 
 DEFAULT_DAILY_FINDER_CAP = 20
 MIN_HUNTER_SCORE = 70
 HTTP_TIMEOUT_SECONDS = 20
 
+_SUPPORTED_PROVIDERS = ("tomba", "hunter", "apollo")
+
 
 def configured_providers() -> list[str]:
     """Return configured B2B finder providers in priority order (never exposes keys)."""
-    raw_order = str(os.environ.get(ORDER_ENV) or "hunter,apollo").strip().lower()
-    wanted = [x.strip() for x in raw_order.split(",") if x.strip() in ("hunter", "apollo")]
+    raw_order = str(os.environ.get(ORDER_ENV) or "tomba,hunter,apollo").strip().lower()
+    wanted = [x.strip() for x in raw_order.split(",") if x.strip() in _SUPPORTED_PROVIDERS]
     if not wanted:
-        wanted = ["hunter", "apollo"]
+        wanted = list(_SUPPORTED_PROVIDERS)
     enabled: list[str] = []
     for name in wanted:
-        if name == "hunter" and str(os.environ.get(HUNTER_KEY_ENV) or "").strip():
+        if name == "tomba" and str(os.environ.get(TOMBA_KEY_ENV) or "").strip() and str(os.environ.get(TOMBA_SECRET_ENV) or "").strip():
+            enabled.append("tomba")
+        elif name == "hunter" and str(os.environ.get(HUNTER_KEY_ENV) or "").strip():
             enabled.append("hunter")
         elif name == "apollo" and str(os.environ.get(APOLLO_KEY_ENV) or "").strip():
             enabled.append("apollo")
@@ -561,7 +569,7 @@ def status_snapshot(conn) -> dict[str, Any]:
         "include_low_priority": include_low,
         "eligible_by_market": buckets,
         "active_eligible_total": active_eligible,
-        "required_env_vars": [HUNTER_KEY_ENV, APOLLO_KEY_ENV],
+        "required_env_vars": [TOMBA_KEY_ENV, TOMBA_SECRET_ENV, HUNTER_KEY_ENV, APOLLO_KEY_ENV],
     }
 
 
@@ -677,6 +685,138 @@ def _parse_hunter_domain_search(body: dict[str, Any], domain: str) -> dict[str, 
     }
 
 
+def _http_tomba_finder(
+    first_name: str, last_name: str, domain: str, api_key: str, secret_key: str
+) -> dict[str, Any]:
+    qs = urllib.parse.urlencode({
+        "domain": domain,
+        "first_name": first_name,
+        "last_name": last_name,
+    })
+    req = urllib.request.Request(
+        f"{TOMBA_FINDER_ENDPOINT}?{qs}",
+        headers={
+            "Accept": "application/json",
+            "X-Tomba-Key": api_key,
+            "X-Tomba-Secret": secret_key,
+            "User-Agent": "LanjingCRM/1.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        return _read_json_body(resp, max_bytes=524288)
+
+
+def _http_tomba_domain_search(
+    domain: str, api_key: str, secret_key: str, *, limit: int = 10
+) -> dict[str, Any]:
+    qs = urllib.parse.urlencode({
+        "domain": domain,
+        "limit": max(1, min(20, int(limit))),
+    })
+    req = urllib.request.Request(
+        f"{TOMBA_DOMAIN_SEARCH_ENDPOINT}?{qs}",
+        headers={
+            "Accept": "application/json",
+            "X-Tomba-Key": api_key,
+            "X-Tomba-Secret": secret_key,
+            "User-Agent": "LanjingCRM/1.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        return _read_json_body(resp, max_bytes=1048576)
+
+
+def _parse_tomba_finder_response(body: dict[str, Any], domain: str) -> dict[str, Any]:
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        return {"email": "", "score": 0, "linkedin_url": None, "status": "no_match"}
+    li_url = LH.extract_linkedin_profile_url(data.get("linkedin"))
+    addr = QEV.normalize(data.get("email"))
+    score = int(data.get("score") or data.get("confidence_score") or 0)
+    ver = data.get("verification") if isinstance(data.get("verification"), dict) else {}
+    ver_raw = ver.get("status")
+    ver_status = "valid" if ver_raw is True else ("invalid" if ver_raw is False else str(ver_raw or "").lower())
+    if not addr or "@" not in addr:
+        return {"email": "", "score": score, "linkedin_url": li_url, "status": "no_match"}
+    local, dom = addr.split("@", 1)
+    if dom != domain or PQ._is_generic_local_part(local):
+        return {"email": "", "score": score, "linkedin_url": li_url, "status": "domain_or_generic_rejected"}
+    if score < MIN_HUNTER_SCORE or ver_status == "invalid":
+        return {"email": "", "score": score, "linkedin_url": li_url, "status": f"low_confidence({score},{ver_status})"}
+    return {
+        "email": addr,
+        "score": score,
+        "linkedin_url": li_url,
+        "status": ver_status or "found",
+        "meta": f"tomba(score={score},status={ver_status or 'ok'})",
+    }
+
+
+def _parse_tomba_domain_search(body: dict[str, Any], domain: str) -> dict[str, Any]:
+    """Extract corporate email pattern and ranked buyer/R&D/exec personal emails from Tomba."""
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        return {"pattern": "", "accept_all": None, "candidates": [], "total_emails": 0}
+    org = data.get("organization") if isinstance(data.get("organization"), dict) else {}
+    pattern = str(data.get("pattern") or org.get("pattern") or "").strip()
+    accept_all = data.get("accept_all") if data.get("accept_all") is not None else data.get("catch_all")
+    raw_emails = data.get("emails") if isinstance(data.get("emails"), list) else []
+    candidates: list[dict[str, Any]] = []
+    for entry in raw_emails:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("type") or "").lower() not in ("", "personal"):
+            continue
+        addr = QEV.normalize(entry.get("email") or entry.get("value"))
+        if not addr or "@" not in addr:
+            continue
+        local, dom = addr.split("@", 1)
+        if dom != domain or PQ._is_generic_local_part(local):
+            continue
+        conf = int(entry.get("score") or entry.get("confidence_score") or entry.get("confidence") or 0)
+        ver = entry.get("verification") if isinstance(entry.get("verification"), dict) else {}
+        ver_raw = ver.get("status")
+        ver_status = "valid" if ver_raw is True else ("invalid" if ver_raw is False else str(ver_raw or "").lower())
+        if conf < MIN_HUNTER_SCORE or ver_status == "invalid":
+            continue
+        first = str(entry.get("first_name") or "").strip()
+        last = str(entry.get("last_name") or "").strip()
+        full_name = f"{first} {last}".strip()
+        if not full_name or PQ.parse_person_name(full_name) is None:
+            continue
+        position = str(entry.get("position") or entry.get("department") or "").strip()
+        r_rank = _multilingual_role_rank({"role": position, "role_class": ""})
+        if r_rank is None:
+            continue
+        li_url = LH.extract_linkedin_profile_url(entry.get("linkedin"))
+        sources = entry.get("sources") if isinstance(entry.get("sources"), list) else []
+        src_uri = ""
+        for s in sources:
+            if isinstance(s, dict) and s.get("uri"):
+                src_uri = str(s["uri"]).strip()
+                break
+        candidates.append({
+            "email": addr,
+            "name": full_name,
+            "role": position,
+            "role_class": _effective_role_class(position, "", r_rank),
+            "role_rank": r_rank,
+            "confidence": conf,
+            "linkedin_url": li_url,
+            "source_url": src_uri or f"https://{domain}",
+            "meta": f"tomba_domain(score={conf},status={ver_status or 'ok'})",
+        })
+    candidates.sort(key=lambda x: (x["role_rank"], -x["confidence"], x["email"]))
+    return {
+        "pattern": pattern,
+        "accept_all": accept_all,
+        "candidates": candidates,
+        "total_emails": len(raw_emails),
+    }
+
+
 def _http_apollo_match(
     first_name: str, last_name: str, domain: str, company_name: str, api_key: str
 ) -> dict[str, Any]:
@@ -759,6 +899,8 @@ def run_batch(
     include_domain_search: bool = True,
     include_research_hints: bool = True,
     conn_factory=None,
+    tomba_transport=None,
+    tomba_domain_transport=None,
     hunter_transport=None,
     hunter_domain_transport=None,
     apollo_transport=None,
@@ -766,7 +908,7 @@ def run_batch(
     mx_resolver=None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run bounded Hunter.io / Apollo.io domain & person email lookup + strict QEV verification.
+    """Run bounded Tomba.io / Hunter.io / Apollo.io domain & person email lookup + strict QEV verification.
 
     Never approves, schedules, or sends any email.
     """
@@ -774,8 +916,10 @@ def run_batch(
         return {"ok": True, "skipped": "not_lanjing", "verified": 0, "sent": False}
 
     providers = configured_providers()
+    if (tomba_transport is not None or tomba_domain_transport is not None) and "tomba" not in providers:
+        providers.insert(0, "tomba")
     if (hunter_transport is not None or hunter_domain_transport is not None) and "hunter" not in providers:
-        providers.insert(0, "hunter")
+        providers.append("hunter")
     if apollo_transport is not None and "apollo" not in providers:
         providers.append("apollo")
 
@@ -817,7 +961,13 @@ def run_batch(
                 "sent": False,
             }
         # Skip providers already known to be in 402/429 quota cooldown (unless explicit test transport).
-        if hunter_transport is None and hunter_domain_transport is None and apollo_transport is None:
+        if (
+            tomba_transport is None
+            and tomba_domain_transport is None
+            and hunter_transport is None
+            and hunter_domain_transport is None
+            and apollo_transport is None
+        ):
             providers = [p for p in providers if not provider_in_quota_cooldown(conn, p)]
             if not providers:
                 return {
@@ -850,6 +1000,11 @@ def run_batch(
                 "verified": 0,
                 "sent": False,
             }
+        domain_capable = [p for p in providers if p in ("tomba", "hunter")]
+        explicit_person_only_mock = (
+            (hunter_transport is not None and hunter_domain_transport is None and tomba_domain_transport is None)
+            or (tomba_transport is not None and tomba_domain_transport is None and hunter_domain_transport is None)
+        )
         domain_targets = (
             find_domain_search_targets(
                 conn,
@@ -857,7 +1012,7 @@ def run_batch(
                 limit=max(1, min(budget, 4)),
                 include_low_priority=include_low_priority,
             )
-            if (include_domain_search and "hunter" in providers and (hunter_domain_transport is not None or hunter_transport is None))
+            if (include_domain_search and domain_capable and not explicit_person_only_mock)
             else []
         )
         targets = find_eligible_targets(
@@ -870,8 +1025,12 @@ def run_batch(
     finally:
         conn.close()
 
+    tomba_key = str(os.environ.get(TOMBA_KEY_ENV) or "").strip()
+    tomba_secret = str(os.environ.get(TOMBA_SECRET_ENV) or "").strip()
     hunter_key = str(os.environ.get(HUNTER_KEY_ENV) or "").strip()
     apollo_key = str(os.environ.get(APOLLO_KEY_ENV) or "").strip()
+    call_tomba = tomba_transport or _http_tomba_finder
+    call_tomba_domain = tomba_domain_transport or _http_tomba_domain_search
     call_hunter = hunter_transport or _http_hunter_finder
     call_hunter_domain = hunter_domain_transport or _http_hunter_domain_search
     call_apollo = apollo_transport or _http_apollo_match
@@ -884,24 +1043,38 @@ def run_batch(
     catchall_domains: set[str] = set()
     halted_providers: set[str] = set()
 
-    # Phase A: Domain-level Hunter search (discovers exact corporate email pattern + indexed buyers).
+    # Phase A: Domain-level B2B search (Tomba / Hunter — discovers corporate pattern + indexed buyers).
     for d_item in domain_targets:
-        if attempts_used >= budget or "hunter" in halted_providers:
+        if attempts_used >= budget:
             break
         dom = d_item["domain"]
         cid = d_item["customer_id"]
-        try:
-            body = call_hunter_domain(dom, hunter_key)
-            parsed = _parse_hunter_domain_search(body, dom)
-        except urllib.error.HTTPError as exc:
-            if exc.code in (401, 402, 403, 429):
-                halted_providers.add("hunter")
-                if exc.code in (402, 429):
-                    _record_provider_quota_exhausted(open_conn, "hunter", exc.code)
-            domain_searches.append({"customer_id": cid, "domain": dom, "status": f"http_{exc.code}"})
-            continue
-        except Exception as exc:
-            domain_searches.append({"customer_id": cid, "domain": dom, "status": type(exc).__name__})
+        active_dom_provs = [p for p in providers if p in ("tomba", "hunter") and p not in halted_providers]
+        if not active_dom_provs:
+            break
+        parsed = None
+        used_dom_prov = ""
+        for d_prov in active_dom_provs:
+            try:
+                if d_prov == "tomba":
+                    body = call_tomba_domain(dom, tomba_key, tomba_secret)
+                    parsed = _parse_tomba_domain_search(body, dom)
+                else:
+                    body = call_hunter_domain(dom, hunter_key)
+                    parsed = _parse_hunter_domain_search(body, dom)
+                used_dom_prov = f"{d_prov}_domain_search"
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 402, 403, 429):
+                    halted_providers.add(d_prov)
+                    if exc.code in (402, 429):
+                        _record_provider_quota_exhausted(open_conn, d_prov, exc.code)
+                domain_searches.append({"customer_id": cid, "domain": dom, "provider": d_prov, "status": f"http_{exc.code}"})
+                continue
+            except Exception as exc:
+                domain_searches.append({"customer_id": cid, "domain": dom, "provider": d_prov, "status": type(exc).__name__})
+                continue
+        if parsed is None:
             continue
 
         attempts_used += 1
@@ -977,10 +1150,10 @@ def run_batch(
                 "*",
                 "verified" if matched_in_domain else ("catchall_blocked" if dom in catchall_domains else "no_match"),
                 email_found=matched_in_domain,
-                provider="hunter_domain_search",
+                provider=used_dom_prov or "domain_search",
                 meta={
                     "pattern": parsed["pattern"],
-                    "hunter_accept_all": parsed["accept_all"],
+                    "provider_accept_all": parsed["accept_all"],
                     "total_emails": parsed["total_emails"],
                     "relevant_candidates": len(parsed["candidates"]),
                     "qev_checked": qev_checked,
@@ -993,6 +1166,7 @@ def run_batch(
         domain_searches.append({
             "customer_id": cid,
             "domain": dom,
+            "provider": used_dom_prov,
             "pattern": parsed["pattern"],
             "total_emails": parsed["total_emails"],
             "verified_email": matched_in_domain,
@@ -1016,7 +1190,10 @@ def run_batch(
 
         for prov in active_providers:
             try:
-                if prov == "hunter":
+                if prov == "tomba":
+                    body = call_tomba(item["first_name"], item["last_name"], dom, tomba_key, tomba_secret)
+                    parsed = _parse_tomba_finder_response(body, dom)
+                elif prov == "hunter":
                     body = call_hunter(item["first_name"], item["last_name"], dom, hunter_key)
                     parsed = _parse_hunter_response(body, dom)
                 else:
