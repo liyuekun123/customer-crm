@@ -646,7 +646,13 @@ def _parse_hunter_domain_search(body: dict[str, Any], domain: str) -> dict[str, 
         first = str(entry.get("first_name") or "").strip()
         last = str(entry.get("last_name") or "").strip()
         full_name = f"{first} {last}".strip()
-        if not full_name or PQ.parse_person_name(full_name) is None:
+        dom_stem = domain.split(".", 1)[0].lower()
+        if (
+            not full_name
+            or PQ.parse_person_name(full_name) is None
+            or (len(dom_stem) >= 4 and (first.lower() in dom_stem or last.lower() in dom_stem) and len(first) >= 3)
+            or any(tok in {"malaysia", "germany", "italy", "france", "spain", "singapore", "vietnam", "korea", "china", "india", "usa", "europe", "asia"} for tok in full_name.lower().split())
+        ):
             continue
         position = str(entry.get("position") or entry.get("department") or "").strip()
         r_rank = _multilingual_role_rank({"role": position, "role_class": ""})
@@ -784,7 +790,13 @@ def _parse_tomba_domain_search(body: dict[str, Any], domain: str) -> dict[str, A
         first = str(entry.get("first_name") or "").strip()
         last = str(entry.get("last_name") or "").strip()
         full_name = f"{first} {last}".strip()
-        if not full_name or PQ.parse_person_name(full_name) is None:
+        dom_stem = domain.split(".", 1)[0].lower()
+        if (
+            not full_name
+            or PQ.parse_person_name(full_name) is None
+            or (len(dom_stem) >= 4 and (first.lower() in dom_stem or last.lower() in dom_stem) and len(first) >= 3)
+            or any(tok in {"malaysia", "germany", "italy", "france", "spain", "singapore", "vietnam", "korea", "china", "india", "usa", "europe", "asia"} for tok in full_name.lower().split())
+        ):
             continue
         position = str(entry.get("position") or entry.get("department") or "").strip()
         r_rank = _multilingual_role_rank({"role": position, "role_class": ""})
