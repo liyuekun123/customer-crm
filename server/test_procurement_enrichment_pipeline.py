@@ -1,0 +1,319 @@
+"""End-to-end tests for the unified procurement enrichment pipeline:
+AI research hints (LinkedIn/Impressum/403) -> Hunter Domain & Person B2B ->
+Non-catch-all Pattern+QEV (with German umlauts) -> V3 pre-write gate.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import db
+import lanjing_procurement_contact_research_service as PR
+import procurement_b2b_email_finder_service as B2B
+import procurement_email_pattern_qev_service as PQ
+import procurement_enrichment_hints as HINTS
+import prospect_procurement_first_v3 as PF
+import quickemailverification_service as QEV
+import shared_business_transport as SBT
+
+
+class ProcurementEnrichmentPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db_path = self.tmp.name
+        self._old_db = os.environ.get("CRM_DB")
+        self._old_engine = os.environ.get("CRM_DB_ENGINE")
+        self._old_company = os.environ.get("CRM_ACTIVE_COMPANY")
+        self._old_v3 = os.environ.get(PF.FLAG)
+        os.environ["CRM_DB"] = self.db_path
+        os.environ["CRM_DB_ENGINE"] = "sqlite"
+        os.environ["CRM_ACTIVE_COMPANY"] = "LANJING"
+        os.environ[PF.FLAG] = "1"
+        db.DB_PATH = self.db_path
+        db.init_db()
+        self.conn = db.get_conn()
+        QEV.ensure_schema(self.conn)
+        HINTS.ensure_schema(self.conn)
+        self._ensure_prospect_tables()
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        if os.path.exists(self.db_path):
+            os.unlink(self.db_path)
+        for k, v in (
+            ("CRM_DB", self._old_db),
+            ("CRM_DB_ENGINE", self._old_engine),
+            ("CRM_ACTIVE_COMPANY", self._old_company),
+            (PF.FLAG, self._old_v3),
+        ):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _conn_factory(self):
+        c = sqlite3.connect(self.db_path)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def _ensure_prospect_tables(self):
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS crm_procurement_research (
+            customer_id TEXT PRIMARY KEY, version TEXT, status TEXT,
+            attempt_count INTEGER DEFAULT 1, next_due_at TEXT,
+            queries_json TEXT, findings_json TEXT, covered_sources_json TEXT,
+            last_error TEXT, created_at TEXT, updated_at TEXT
+        )""")
+
+    def _seed_prospect_customer(
+        self,
+        *,
+        cid: str,
+        pid: str,
+        name: str,
+        domain: str,
+        country: str,
+        info_email: str,
+        info_accept_all: int,
+        hints: list[dict] | None = None,
+    ):
+        ts = db.now_str()
+        self.conn.execute(
+            """INSERT INTO customers (id, name, country, domain, priority, status, source_primary, source_ref, excluded, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'A', '待开发', 'Prospect Discovery', ?, 0, ?, ?)""",
+            (cid, name, country, domain, pid, ts, ts),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_candidates (id, company_name, domain, website, country, crm_customer_id, discovery_status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'promoted_to_crm', ?, ?)""",
+            (pid, name, domain, f"https://{domain}/", country, cid, ts, ts),
+        )
+        self.conn.execute(
+            """INSERT INTO contacts (id, customer_id, role_class, email, email_type, is_primary, is_do_not_send, source, verified_at, email_mx, verify_result, verify_note, notes)
+               VALUES (?, ?, 'general', ?, 'general', 1, 0, 'Prospect Discovery / company_homepage', ?, 1, '通过', 'MX 可达', ?)""",
+            (f"CON-{cid[-4:]}", cid, info_email, ts, f"Prospect {pid} / https://{domain}/"),
+        )
+        self.conn.execute(
+            """INSERT INTO prospect_contacts (id, candidate_id, role_type, email, source_type, source_url, source_text, confidence, verification_status, created_at, updated_at)
+               VALUES (?, ?, 'general', ?, 'company_homepage', ?, ?, 0.8, 'accepted', ?, ?)""",
+            (f"PC-{cid[-4:]}", pid, info_email, f"https://{domain}/", f"Contact us: {info_email}", ts, ts),
+        )
+        self.conn.execute(
+            """INSERT INTO crm_qev_verifications (email, status, verdict, accept_all, disposable, safe_to_send, updated_at)
+               VALUES (?, 'uncertain', 'valid', ?, 0, 0, ?)""",
+            (info_email, info_accept_all, ts),
+        )
+        queries = [
+            {
+                "category": "ai_live_public_source",
+                "status": "completed",
+                "results": 0,
+                "unopened_research_hints": hints or [],
+                "candidate_dispositions": [],
+            }
+        ]
+        self.conn.execute(
+            """INSERT INTO crm_procurement_research (customer_id, version, status, attempt_count, queries_json, findings_json, covered_sources_json, created_at, updated_at)
+               VALUES (?, 'v3', 'done_no_buyer', 1, ?, '[]', '["ai_live_public_source"]', ?, ?)""",
+            (cid, json.dumps(queries, ensure_ascii=False), ts, ts),
+        )
+        self.conn.commit()
+
+    def test_short_3letter_company_name_and_multilingual_role_class(self):
+        self.assertTrue(PR._company_mentioned("Anbieter: PCW GmbH Am Alten Celluloidwerk 7", "PCW GmbH"))
+        self.assertEqual(PR._role_class("Geschäftsführer"), "管理层")
+        self.assertEqual(PR._role_class("Leiter Einkauf & Materialwirtschaft"), "采购")
+        self.assertEqual(PR._role_class("Leiter Forschung & Entwicklung"), "技术研发")
+        self.assertEqual(PR._role_class("Presidente"), "管理层")
+
+    def test_grounding_redirect_allowed_single_hop_only(self):
+        grounding = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ12345"
+        self.assertTrue(SBT.is_grounding_redirect(grounding))
+        # One hop from Google grounding redirect to a normal public HTTPS site is allowed.
+        p = SBT.validated_url("https://ats-pack.com/azienda/", root=grounding)
+        self.assertEqual(p.hostname, "ats-pack.com")
+        # Normal cross-host redirect remains strictly blocked.
+        with self.assertRaises(ValueError):
+            SBT.validated_url("https://other.example/page", root="https://ats-pack.com/")
+        # Private IP literal remains strictly blocked even from grounding redirect.
+        with self.assertRaises(ValueError):
+            SBT.validated_url("https://127.0.0.1/admin", root=grounding)
+
+    def test_german_umlaut_candidate_rendering(self):
+        cands = PQ.render_candidate_emails("Daniel Müller", "f.last", "pcw.gmbh")
+        self.assertIn("d.mueller@pcw.gmbh", cands)
+        self.assertIn("d.muller@pcw.gmbh", cands)
+
+    def test_e2e_hint_blocks_info_then_promotes_qev_verified_personal_email(self):
+        self._seed_prospect_customer(
+            cid="CUS-9101",
+            pid="PRO-9101",
+            name="PCW GmbH",
+            domain="pcw.gmbh",
+            country="德国",
+            info_email="info@pcw.gmbh",
+            info_accept_all=0,
+            hints=[
+                {
+                    "name": "Daniel Müller",
+                    "reported_role": "Geschäftsführer",
+                    "source_url": "https://pcw.gmbh/impressum/",
+                    "source_opened": True,
+                    "model_excerpt_for_followup": "Vertreten durch: Daniel Müller | Geschäftsführer",
+                }
+            ],
+        )
+        # 1. With B2B/QEV configured, V3 MUST NOT release info@ prematurely!
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a_before = PF.assessment(self.conn, "CUS-9101")
+        self.assertFalse(a_before["ready"])
+        self.assertEqual(a_before["state"], "enrichment_pending")
+        self.assertEqual(a_before["enrichment_pending"]["reason"], "domain_b2b_pending")
+
+        # 2. Run B2B Finder (Hunter Domain Search returns pattern '{f}.{last}', person finder misses).
+        def fake_domain(domain, api_key):
+            return {"data": {"pattern": "{f}.{last}", "accept_all": False, "emails": []}}
+
+        def fake_person(first, last, domain, api_key):
+            return {"data": {"email": None, "score": 0}}
+
+        def fake_qev(email, api_key=None):
+            if email == "d.mueller@pcw.gmbh":
+                return {
+                    "email": email,
+                    "result": "valid",
+                    "reason": "accepted_email",
+                    "accept_all": False,
+                    "disposable": False,
+                    "safe_to_send": True,
+                    "success": "true",
+                }
+            return {
+                "email": email,
+                "result": "invalid",
+                "reason": "rejected_email",
+                "accept_all": False,
+                "disposable": False,
+                "safe_to_send": False,
+                "success": "true",
+            }
+
+        res_b2b = B2B.run_batch(
+            limit=5,
+            customer_id="CUS-9101",
+            conn_factory=self._conn_factory,
+            hunter_domain_transport=fake_domain,
+            hunter_transport=fake_person,
+            qev_transport=fake_qev,
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        self.assertTrue(res_b2b["ok"])
+        self.assertEqual(len(res_b2b["domain_searches"]), 1)
+        self.assertEqual(res_b2b["domain_searches"][0]["pattern"], "{f}.{last}")
+
+        # Still pending pattern_qev before releasing info@.
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a_mid = PF.assessment(self.conn, "CUS-9101")
+        self.assertFalse(a_mid["ready"])
+        self.assertEqual(a_mid["state"], "enrichment_pending")
+        self.assertEqual(a_mid["enrichment_pending"]["reason"], "pattern_qev_pending")
+
+        # 3. Run Pattern+QEV (uses Hunter pattern '{f}.{last}' + umlaut 'd.mueller@pcw.gmbh' -> QEV valid!).
+        res_pq = PQ.run_batch(
+            limit=4,
+            customer_id="CUS-9101",
+            conn_factory=self._conn_factory,
+            transport=fake_qev,
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        self.assertEqual(res_pq["verified"], 1)
+        self.assertEqual(res_pq["verified_contacts"][0]["email"], "d.mueller@pcw.gmbh")
+
+        # 4. Now V3 selects Daniel Müller's verified personal email instead of info@!
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a_after = PF.assessment(self.conn, "CUS-9101")
+        self.assertTrue(a_after["ready"])
+        self.assertEqual(a_after["state"], "related_route_ready")
+        sel = self.conn.execute("SELECT name, email FROM contacts WHERE id=?", (a_after["selected_contact_id"],)).fetchone()
+        self.assertEqual(sel["email"], "d.mueller@pcw.gmbh")
+        self.assertEqual(sel["name"], "Daniel Müller")
+
+    def test_e2e_no_hints_releases_info_only_after_domain_b2b_exhausted(self):
+        self._seed_prospect_customer(
+            cid="CUS-9102",
+            pid="PRO-9102",
+            name="ASEP Industries",
+            domain="asepindustries.com.my",
+            country="马来西亚",
+            info_email="info@asepindustries.com.my",
+            info_accept_all=0,
+            hints=[],
+        )
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a_before = PF.assessment(self.conn, "CUS-9102")
+        self.assertFalse(a_before["ready"])
+        self.assertEqual(a_before["state"], "enrichment_pending")
+
+        res_b2b = B2B.run_batch(
+            limit=3,
+            customer_id="CUS-9102",
+            conn_factory=self._conn_factory,
+            hunter_domain_transport=lambda d, k: {"data": {"pattern": None, "accept_all": False, "emails": []}},
+            qev_transport=lambda e, _k=None: {"email": e, "result": "invalid", "accept_all": False, "disposable": False, "safe_to_send": False, "success": "true"},
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        self.assertTrue(res_b2b["ok"])
+
+        # After domain B2B finds nothing and there are no named hints, info@ is cleanly released!
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a_after = PF.assessment(self.conn, "CUS-9102")
+        self.assertTrue(a_after["ready"])
+        self.assertEqual(a_after["state"], "referral_ready")
+
+    def test_unverified_hint_never_materializes_and_catchall_does_not_stall(self):
+        self._seed_prospect_customer(
+            cid="CUS-9103",
+            pid="PRO-9103",
+            name="TechnoCompound",
+            domain="technocompound.com",
+            country="德国",
+            info_email="info@technocompound.com",
+            info_accept_all=1,
+            hints=[
+                {
+                    "name": "Markus Dös",
+                    "reported_role": "Leiter Einkauf & Materialwirtschaft",
+                    "source_url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/FAKE",
+                    "source_opened": False,
+                    "model_excerpt_for_followup": "Markus Dös – Head of Purchasing",
+                }
+            ],
+        )
+        # Domain B2B runs first, then because domain is accept_all=1, Pattern+QEV is skipped
+        # and Markus Dös is NEVER inserted with an unverified email.
+        B2B.run_batch(
+            limit=3,
+            customer_id="CUS-9103",
+            conn_factory=self._conn_factory,
+            hunter_domain_transport=lambda d, k: {"data": {"pattern": "{first}.{last}", "accept_all": True, "emails": []}},
+            qev_transport=lambda e, _k=None: {"email": e, "result": "valid", "accept_all": True, "disposable": False, "safe_to_send": False, "success": "true"},
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        cnt = self.conn.execute("SELECT COUNT(*) FROM contacts WHERE customer_id='CUS-9103'").fetchone()[0]
+        self.assertEqual(cnt, 1)  # Only original info@, never unverified personal email!
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a = PF.assessment(self.conn, "CUS-9103")
+        self.assertTrue(a["ready"])
+        self.assertEqual(a["state"], "referral_ready")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,6 +13,12 @@ def enabled():
 def host(url):
     try:return (urlsplit(url if "://" in url else "https://"+url).hostname or "").lower().rstrip(".").removeprefix("www.")
     except (ValueError,TypeError):return ""
+def is_grounding_redirect(url):
+    try:
+        p=urlsplit(str(url or ""))
+        return p.scheme=="https" and host(url)=="vertexaisearch.cloud.google.com" and p.path.startswith("/grounding-api-redirect/")
+    except (ValueError,TypeError):
+        return False
 def validated_url(url,root=None):
     p=urlsplit(url)
     h=p.hostname or ""
@@ -22,7 +28,8 @@ def validated_url(url,root=None):
     try:ipaddress.ip_address(h)
     except ValueError:pass
     else:raise ValueError("shared_evidence_ip_literal")
-    if root and host(url)!=host(root):raise ValueError("shared_evidence_cross_company_redirect")
+    if root and host(url)!=host(root) and not is_grounding_redirect(root):
+        raise ValueError("shared_evidence_cross_company_redirect")
     return p
 @lru_cache(maxsize=256)
 def _resolve(hostname,bucket):
@@ -99,7 +106,10 @@ def fetch(url,*,resolver=None,connection=None,document=False):
             except ssl.SSLCertVerificationError:raise
             except (OSError,http.client.HTTPException) as exc:last=exc
             finally:conn.close()
-        if redirect:url=redirect;continue
+        if redirect:
+            if is_grounding_redirect(root):
+                root=redirect
+            url=redirect;continue
         if last:raise last
         raise ValueError("shared_evidence_transport_failed")
     raise ValueError("shared_evidence_redirect_limit")

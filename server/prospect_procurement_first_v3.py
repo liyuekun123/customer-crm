@@ -280,6 +280,7 @@ def assessment(conn,cid,*,repository=None,evidence=None):
         and (P.BUYER.search(str(x.get("role") or "")) or P.RELATED.search(str(x.get("role") or "")) or P.MANAGEMENT.search(str(x.get("role") or "")))]
     pending_buyer=[x for x in contacts if not x.get("is_do_not_send") and P.classification(x) in BUYER and x.get("email") and x not in buyers and norm(x.get("email_status")) not in {"hard_bounce","invalid","bounce","退信","封禁"}]
     ready=[];state="research_due"
+    enrichment_state={"pending":False,"reason":"not_evaluated","unattempted_domain_b2b":False,"unattempted_named_count":0}
     complete=research_complete(research)
     limited=set()
     if not complete and not buyers and not related and not pending_buyer:
@@ -287,8 +288,34 @@ def assessment(conn,cid,*,repository=None,evidence=None):
     if buyers:ready=buyers;state="buyer_route_ready"
     elif (complete or limited) and not pending_buyer and not any(
             P.BUYER.search(str(x.get("role") or "")) for x in hints):
-        ready=(related or generic) if complete else [x for x in generic if x["id"] in limited]
-        state=("related_route_ready" if related else "referral_ready" if ready else "human_contact_review")
+        if related:
+            ready=related
+            state="related_route_ready"
+        else:
+            # Before falling back to generic info@ referral, enforce that B2B
+            # domain/person lookup and non-catch-all pattern+QEV have run.
+            try:
+                import procurement_b2b_email_finder_service as B2B
+                import procurement_enrichment_hints as HINTS
+                enrichment_state=HINTS.enrichment_pending_summary(
+                    conn,
+                    cid,
+                    p.get("domain"),
+                    research,
+                    contacts,
+                    b2b_configured=bool(B2B.configured_providers()),
+                    qev_configured=bool(QEV.configured()),
+                )
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("prospect_procurement_first_v3 enrichment check failed for %s: %s", cid, exc)
+                enrichment_state={"pending":False,"reason":"enrichment_check_error:"+type(exc).__name__,"unattempted_domain_b2b":False,"unattempted_named_count":0}
+            if enrichment_state.get("pending"):
+                ready=[]
+                state="enrichment_pending"
+            else:
+                ready=generic if complete else [x for x in generic if x["id"] in limited]
+                state="referral_ready" if ready else "human_contact_review"
     elif pending_buyer and research and research["status"] in {"done","done_no_buyer"}:state="buyer_verification_pending"
     elif research:
         state={"done":"buyer_evidence_review","done_no_buyer":"coverage_or_contact_review","deferred":"research_deferred","retry":"research_retry","identity_hold":"identity_hold","running":"researching","superseded":"identity_hold"}.get(research["status"],"research_due")
@@ -297,6 +324,7 @@ def assessment(conn,cid,*,repository=None,evidence=None):
     if post and post["processing_state"] in (POST.DUE,POST.RUNNING,POST.REVIEW):
         state=post["processing_state"];ready=[]
     return {"scoped":True,"candidate_id":p["id"],"ready":bool(ready),"state":state,
+        "enrichment_pending":enrichment_state,
         "post_promotion_state":post["processing_state"] if post else None,
         "business_next_due_at":post["next_worker_at"] if post else None,
         "business_reason":str(post["note"] or "").rsplit("V3 post-promotion: ",1)[-1][:200] if post else None,

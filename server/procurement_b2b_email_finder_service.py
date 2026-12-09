@@ -31,12 +31,13 @@ from typing import Any
 import company_runtime_scope as SCOPE
 import market_profile_policy as MARKET
 import procurement_email_pattern_qev_service as PQ
+import procurement_enrichment_hints as HINTS
 import procurement_linkedin_handoff_service as LH
 import quickemailverification_service as QEV
 import services as SV
 from db import get_conn, now_str
 
-VERSION = "procurement-b2b-email-finder-v2"
+VERSION = "procurement-b2b-email-finder-v3"
 B2B_FINDER_MARKER = "【B2B邮箱查寻】"
 HUMAN_REVIEW_LABEL = PQ.HUMAN_REVIEW_LABEL
 
@@ -89,6 +90,7 @@ DAILY_CAP_ENV = "CRM_B2B_FINDER_DAILY_CAP"
 INCLUDE_LOW_PRIORITY_ENV = "CRM_B2B_FINDER_INCLUDE_LOW_PRIORITY"
 
 HUNTER_ENDPOINT = "https://api.hunter.io/v2/email-finder"
+HUNTER_DOMAIN_SEARCH_ENDPOINT = "https://api.hunter.io/v2/domain-search"
 APOLLO_ENDPOINT = "https://api.apollo.io/api/v1/people/match"
 
 DEFAULT_DAILY_FINDER_CAP = 20
@@ -213,7 +215,92 @@ def _today_finder_usage(conn) -> int:
         "AND field IN ('email', 'notes')",
         (day_prefix,),
     ).fetchone()
-    return int(row[0] or 0) if row else 0
+    base = int(row[0] or 0) if row else 0
+    audit_extra = 0
+    try:
+        if HINTS._table_exists(conn, "crm_procurement_enrichment_audit"):
+            ar = conn.execute(
+                "SELECT COUNT(*) FROM crm_procurement_enrichment_audit "
+                "WHERE stage IN ('domain_b2b', 'person_b2b') AND attempted_at >= ?",
+                (day_prefix,),
+            ).fetchone()
+            audit_extra = int(ar[0] or 0) if ar else 0
+    except Exception:
+        audit_extra = 0
+    return max(base, audit_extra)
+
+
+def find_domain_search_targets(
+    conn,
+    *,
+    customer_id: str | None = None,
+    limit: int = 20,
+    include_low_priority: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Find fresh/scoped customers whose domain has not had a Hunter Domain Search yet."""
+    allow_low = _include_low_priority_setting() if include_low_priority is None else bool(include_low_priority)
+    where = [
+        "COALESCE(cu.excluded, 0) = 0",
+        "COALESCE(TRIM(cu.domain), '') <> ''",
+    ]
+    params: list[Any] = []
+    if customer_id:
+        where.append("cu.id = ?")
+        params.append(customer_id)
+    else:
+        where.append(
+            "(COALESCE(cu.source_primary, '') IN ('Prospect Discovery', 'Hunter Discover AI') "
+            "OR EXISTS (SELECT 1 FROM crm_procurement_research pr "
+            "WHERE pr.customer_id = cu.id AND pr.status IN ('done_no_buyer', 'pending', 'due', 'retry')))"
+        )
+
+    customers = [dict(r) for r in conn.execute(
+        f"SELECT cu.* FROM customers cu WHERE {' AND '.join(where)} ORDER BY cu.id",
+        tuple(params),
+    ).fetchall()]
+
+    ranked: list[tuple[tuple, dict[str, Any]]] = []
+    prio_rank = {"A": 0, "B": 1, "C": 2}
+    for cust in customers:
+        if str(cust.get("status") or "").strip() in PQ._TERMINAL_CUSTOMER_STATUSES:
+            continue
+        clean_dom = PQ._clean_domain(cust.get("domain"))
+        if not clean_dom:
+            continue
+        m_rank, m_bucket = _market_rank(cust.get("country"))
+        if m_bucket == "low_priority" and not allow_low and not customer_id:
+            continue
+        attempts = HINTS.get_attempts(conn, cust["id"], clean_dom)
+        if any(a["stage"] == "domain_b2b" and a["candidate_key"] == "*" for a in attempts):
+            continue
+        contacts = [dict(r) for r in conn.execute(
+            "SELECT * FROM contacts WHERE customer_id = ? ORDER BY id",
+            (cust["id"],),
+        ).fetchall()]
+        # Skip domain search if customer already has a verified direct buyer/tech personal email.
+        if any(
+            QEV.normalize(c.get("email"))
+            and not PQ._is_generic_local_part(QEV.normalize(c.get("email")).split("@", 1)[0])
+            and str(c.get("verify_result") or "") == "通过"
+            and not c.get("is_do_not_send")
+            and (_multilingual_role_rank(c) is not None and _multilingual_role_rank(c) <= 2)
+            for c in contacts
+        ):
+            continue
+        fresh_rank = 0 if str(cust.get("source_primary") or "").strip() in _PROSPECT_SOURCES else 1
+        item = {
+            "customer_id": cust["id"],
+            "customer_name": cust["name"],
+            "country": cust.get("country") or "",
+            "market_bucket": m_bucket,
+            "domain": clean_dom,
+            "priority": cust.get("priority") or "",
+            "existing_emails": sorted({QEV.normalize(c.get("email")) for c in contacts if QEV.normalize(c.get("email"))}),
+        }
+        ranked.append(((m_rank, fresh_rank, prio_rank.get(str(cust.get("priority") or "").upper(), 3), cust["id"]), item))
+
+    ranked.sort(key=lambda x: x[0])
+    return [row for _, row in ranked[:max(1, int(limit))]]
 
 
 def find_eligible_targets(
@@ -222,8 +309,9 @@ def find_eligible_targets(
     customer_id: str | None = None,
     limit: int = 50,
     include_low_priority: bool | None = None,
+    include_research_hints: bool = True,
 ) -> list[dict[str, Any]]:
-    """Read-only scan of corroborated named contacts without email, ordered by market ROI."""
+    """Read-only scan of corroborated named contacts & AI research hints without email, ordered by market ROI."""
     allow_low = _include_low_priority_setting() if include_low_priority is None else bool(include_low_priority)
     where = [
         "COALESCE(cu.excluded, 0) = 0",
@@ -234,30 +322,41 @@ def find_eligible_targets(
         where.append("cu.id = ?")
         params.append(customer_id)
 
+    has_pr_table = HINTS._table_exists(conn, "crm_procurement_research")
+    hint_clause = (
+        "OR EXISTS (SELECT 1 FROM crm_procurement_research pr "
+        "WHERE pr.customer_id = cu.id AND pr.status IN ('done_no_buyer', 'done', 'pending', 'due', 'retry'))"
+        if (include_research_hints and has_pr_table)
+        else ""
+    )
     customers = [dict(r) for r in conn.execute(
         f"""SELECT cu.*
               FROM customers cu
              WHERE {' AND '.join(where)}
-               AND EXISTS (
-                   SELECT 1 FROM contacts c
-                    WHERE c.customer_id = cu.id
-                      AND COALESCE(TRIM(c.email), '') = ''
-                      AND COALESCE(TRIM(c.name), '') <> ''
-                      AND COALESCE(c.is_do_not_send, 0) = 0
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM contacts c
+                        WHERE c.customer_id = cu.id
+                          AND COALESCE(TRIM(c.email), '') = ''
+                          AND COALESCE(TRIM(c.name), '') <> ''
+                          AND COALESCE(c.is_do_not_send, 0) = 0
+                   )
+                   {hint_clause}
                )
              ORDER BY cu.id""",
         tuple(params),
     ).fetchall()]
 
     active_pr_ids: set[str] = set()
-    try:
-        for pr in conn.execute(
-            "SELECT customer_id FROM crm_procurement_research "
-            "WHERE status IN ('pending','due','retry','deferred','done_no_buyer')"
-        ).fetchall():
-            active_pr_ids.add(str(pr["customer_id"]))
-    except Exception:
-        pass
+    if has_pr_table:
+        try:
+            for pr in conn.execute(
+                "SELECT customer_id FROM crm_procurement_research "
+                "WHERE status IN ('pending','due','retry','deferred','done_no_buyer')"
+            ).fetchall():
+                active_pr_ids.add(str(pr["customer_id"]))
+        except Exception:
+            pass
 
     ranked_rows: list[tuple[tuple, dict[str, Any]]] = []
     prio_rank = {"A": 0, "B": 1, "C": 2}
@@ -291,6 +390,13 @@ def find_eligible_targets(
             for c in contacts
             if QEV.normalize(c.get("email"))
         }
+        attempted_keys = {
+            a["candidate_key"]
+            for a in HINTS.get_attempts(conn, cust["id"], clean_dom)
+            if a["stage"] == "person_b2b"
+        }
+        seen_keys: set[str] = set()
+
         for c in contacts:
             notes = str(c.get("notes") or "")
             if B2B_FINDER_MARKER in notes:
@@ -302,6 +408,10 @@ def find_eligible_targets(
             if not fl:
                 continue
             first_name, last_name = fl
+            ck = f"{first_name.lower()}:{last_name.lower()}"
+            if ck in attempted_keys or ck in seen_keys:
+                continue
+            seen_keys.add(ck)
             eff_rc = _effective_role_class(c.get("role"), c.get("role_class"), r_rank)
             item = {
                 "customer_id": cust["id"],
@@ -313,6 +423,9 @@ def find_eligible_targets(
                 "source_primary": cust.get("source_primary") or "",
                 "fresh_prospect": fresh_prospect_rank == 0,
                 "contact_id": c["id"],
+                "candidate_key": ck,
+                "hint_only": False,
+                "source_url": "",
                 "contact_name": c["name"],
                 "first_name": first_name,
                 "last_name": last_name,
@@ -327,10 +440,57 @@ def find_eligible_targets(
                 fresh_prospect_rank,
                 prio_rank.get(str(cust.get("priority") or "").upper(), 3),
                 r_rank,
+                0,
                 cust["id"],
                 c["id"],
             )
             ranked_rows.append((sort_key, item))
+
+        if include_research_hints and has_pr_table:
+            hints = HINTS.extract_grounded_named_hints(
+                conn,
+                cust["id"],
+                existing_contacts=contacts,
+                max_items=HINTS.MAX_HINTS_PER_CUSTOMER,
+            )
+            for h in hints:
+                ck = h["candidate_key"]
+                if ck in attempted_keys or ck in seen_keys:
+                    continue
+                seen_keys.add(ck)
+                item = {
+                    "customer_id": cust["id"],
+                    "customer_name": cust["name"],
+                    "country": cust.get("country") or "",
+                    "market_bucket": m_bucket,
+                    "domain": clean_dom,
+                    "priority": cust.get("priority") or "",
+                    "source_primary": cust.get("source_primary") or "",
+                    "fresh_prospect": fresh_prospect_rank == 0,
+                    "contact_id": h.get("existing_contact_id"),
+                    "candidate_key": ck,
+                    "hint_only": not bool(h.get("existing_contact_id")),
+                    "source_url": h.get("source_url") or "",
+                    "linkedin_url": h.get("linkedin_url"),
+                    "contact_name": h["name"],
+                    "first_name": h["first_name"],
+                    "last_name": h["last_name"],
+                    "role_class": h["role_class"],
+                    "role": h["role"],
+                    "role_rank": h["role_rank"],
+                    "corroboration": f"ai_grounded_hint:{h.get('hint_origin') or 'research'}",
+                    "existing_emails": sorted(existing_emails),
+                }
+                sort_key = (
+                    m_rank,
+                    fresh_prospect_rank,
+                    prio_rank.get(str(cust.get("priority") or "").upper(), 3),
+                    h["role_rank"],
+                    1,
+                    cust["id"],
+                    ck,
+                )
+                ranked_rows.append((sort_key, item))
 
     ranked_rows.sort(key=lambda x: x[0])
     return [row for _, row in ranked_rows[:max(1, int(limit))]]
@@ -388,6 +548,88 @@ def _http_hunter_finder(first_name: str, last_name: str, domain: str, api_key: s
     )
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
         return _read_json_body(resp, max_bytes=524288)
+
+
+def _http_hunter_domain_search(domain: str, api_key: str, *, limit: int = 10) -> dict[str, Any]:
+    qs = urllib.parse.urlencode({
+        "domain": domain,
+        "limit": max(1, min(20, int(limit))),
+        "api_key": api_key,
+    })
+    req = urllib.request.Request(
+        f"{HUNTER_DOMAIN_SEARCH_ENDPOINT}?{qs}",
+        headers={"Accept": "application/json", "User-Agent": "LanjingCRM/1.0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        return _read_json_body(resp, max_bytes=1048576)
+
+
+def _parse_hunter_domain_search(body: dict[str, Any], domain: str) -> dict[str, Any]:
+    """Extract corporate email pattern and ranked buyer/R&D/exec personal emails."""
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        return {"pattern": "", "accept_all": None, "candidates": [], "total_emails": 0}
+    pattern = str(data.get("pattern") or "").strip()
+    accept_all = data.get("accept_all")
+    raw_emails = data.get("emails") if isinstance(data.get("emails"), list) else []
+    candidates: list[dict[str, Any]] = []
+    for entry in raw_emails:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("type") or "").lower() not in ("", "personal"):
+            continue
+        addr = QEV.normalize(entry.get("value"))
+        if not addr or "@" not in addr:
+            continue
+        local, dom = addr.split("@", 1)
+        if dom != domain or PQ._is_generic_local_part(local):
+            continue
+        conf = int(entry.get("confidence") or 0)
+        ver = entry.get("verification") if isinstance(entry.get("verification"), dict) else {}
+        ver_status = str(ver.get("status") or "").lower()
+        if conf < MIN_HUNTER_SCORE or ver_status == "invalid":
+            continue
+        first = str(entry.get("first_name") or "").strip()
+        last = str(entry.get("last_name") or "").strip()
+        full_name = f"{first} {last}".strip()
+        if not full_name or PQ.parse_person_name(full_name) is None:
+            continue
+        position = str(entry.get("position") or entry.get("department") or "").strip()
+        r_rank = _multilingual_role_rank({"role": position, "role_class": ""})
+        if r_rank is None:
+            # Skip sales/marketing/HR; allow generic senior executive/untagged only if clearly non-sales
+            low_pos = position.lower()
+            if any(k in low_pos for k in _MULTILINGUAL_SALES_BLOCK) or any(
+                k in low_pos for k in ("marketing", "hr", "human resource", "recruit", "finance", "account", "legal", "privacy", "it ")
+            ):
+                continue
+            continue
+        li_url = LH.extract_linkedin_profile_url(entry.get("linkedin"))
+        sources = entry.get("sources") if isinstance(entry.get("sources"), list) else []
+        src_uri = ""
+        for s in sources:
+            if isinstance(s, dict) and s.get("uri"):
+                src_uri = str(s["uri"]).strip()
+                break
+        candidates.append({
+            "email": addr,
+            "name": full_name,
+            "role": position,
+            "role_class": _effective_role_class(position, "", r_rank),
+            "role_rank": r_rank,
+            "confidence": conf,
+            "linkedin_url": li_url,
+            "source_url": src_uri or f"https://{domain}",
+            "meta": f"hunter_domain(score={conf},status={ver_status or 'ok'})",
+        })
+    candidates.sort(key=lambda x: (x["role_rank"], -x["confidence"], x["email"]))
+    return {
+        "pattern": pattern,
+        "accept_all": accept_all,
+        "candidates": candidates,
+        "total_emails": len(raw_emails),
+    }
 
 
 def _http_apollo_match(
@@ -469,14 +711,17 @@ def run_batch(
     daily_cap: int | None = None,
     customer_id: str | None = None,
     include_low_priority: bool | None = None,
+    include_domain_search: bool = True,
+    include_research_hints: bool = True,
     conn_factory=None,
     hunter_transport=None,
+    hunter_domain_transport=None,
     apollo_transport=None,
     qev_transport=None,
     mx_resolver=None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run bounded Hunter.io / Apollo.io email lookup + strict QEV verification.
+    """Run bounded Hunter.io / Apollo.io domain & person email lookup + strict QEV verification.
 
     Never approves, schedules, or sends any email.
     """
@@ -484,7 +729,7 @@ def run_batch(
         return {"ok": True, "skipped": "not_lanjing", "verified": 0, "sent": False}
 
     providers = configured_providers()
-    if hunter_transport is not None and "hunter" not in providers:
+    if (hunter_transport is not None or hunter_domain_transport is not None) and "hunter" not in providers:
         providers.insert(0, "hunter")
     if apollo_transport is not None and "apollo" not in providers:
         providers.append("apollo")
@@ -493,6 +738,7 @@ def run_batch(
     conn = open_conn()
     try:
         QEV.ensure_schema(conn)
+        HINTS.ensure_schema(conn)
         conn.commit()
         if dry_run:
             snap = status_snapshot(conn)
@@ -501,8 +747,22 @@ def run_batch(
                 customer_id=customer_id,
                 limit=max(1, int(limit)),
                 include_low_priority=include_low_priority,
+                include_research_hints=include_research_hints,
             )
-            return {"ok": True, "dry_run": True, **snap, "sample_targets": targets, "sent": False}
+            domain_targets = find_domain_search_targets(
+                conn,
+                customer_id=customer_id,
+                limit=max(1, int(limit)),
+                include_low_priority=include_low_priority,
+            ) if include_domain_search else []
+            return {
+                "ok": True,
+                "dry_run": True,
+                **snap,
+                "sample_targets": targets,
+                "domain_targets": domain_targets,
+                "sent": False,
+            }
 
         if not providers:
             return {
@@ -535,11 +795,22 @@ def run_batch(
                 "verified": 0,
                 "sent": False,
             }
+        domain_targets = (
+            find_domain_search_targets(
+                conn,
+                customer_id=customer_id,
+                limit=max(1, min(budget, 4)),
+                include_low_priority=include_low_priority,
+            )
+            if (include_domain_search and "hunter" in providers and (hunter_domain_transport is not None or hunter_transport is None))
+            else []
+        )
         targets = find_eligible_targets(
             conn,
             customer_id=customer_id,
             limit=max(budget * 3, 15),
             include_low_priority=include_low_priority,
+            include_research_hints=include_research_hints,
         )
     finally:
         conn.close()
@@ -547,15 +818,130 @@ def run_batch(
     hunter_key = str(os.environ.get(HUNTER_KEY_ENV) or "").strip()
     apollo_key = str(os.environ.get(APOLLO_KEY_ENV) or "").strip()
     call_hunter = hunter_transport or _http_hunter_finder
+    call_hunter_domain = hunter_domain_transport or _http_hunter_domain_search
     call_apollo = apollo_transport or _http_apollo_match
 
     attempts_used = 0
     verified_contacts: list[dict[str, Any]] = []
+    domain_searches: list[dict[str, Any]] = []
     linkedin_enriched: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     catchall_domains: set[str] = set()
     halted_providers: set[str] = set()
 
+    # Phase A: Domain-level Hunter search (discovers exact corporate email pattern + indexed buyers).
+    for d_item in domain_targets:
+        if attempts_used >= budget or "hunter" in halted_providers:
+            break
+        dom = d_item["domain"]
+        cid = d_item["customer_id"]
+        try:
+            body = call_hunter_domain(dom, hunter_key)
+            parsed = _parse_hunter_domain_search(body, dom)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 402, 403, 429):
+                halted_providers.add("hunter")
+            domain_searches.append({"customer_id": cid, "domain": dom, "status": f"http_{exc.code}"})
+            continue
+        except Exception as exc:
+            domain_searches.append({"customer_id": cid, "domain": dom, "status": type(exc).__name__})
+            continue
+
+        attempts_used += 1
+        matched_in_domain = ""
+        qev_checked = 0
+        for cand in parsed["candidates"][:2]:
+            if cand["email"] in d_item["existing_emails"]:
+                continue
+            if dom in catchall_domains:
+                break
+            verdict_row = PQ._queue_and_verify_qev(
+                cand["email"],
+                conn_factory=open_conn,
+                transport=qev_transport,
+                mx_resolver=mx_resolver,
+            )
+            qev_checked += 1
+            verdict = str(verdict_row.get("verdict") or "")
+            accept_all = verdict_row.get("accept_all")
+            disposable = verdict_row.get("disposable")
+            safe_to_send = verdict_row.get("safe_to_send")
+            status = str(verdict_row.get("status") or "")
+            qev_summary = f"status={status},verdict={verdict or 'none'},accept_all={accept_all},safe={safe_to_send}"
+            if accept_all == 1:
+                catchall_domains.add(dom)
+                break
+            if verdict == "valid" and accept_all == 0 and disposable == 0 and safe_to_send == 1:
+                stamp = now_str()
+                conn = open_conn()
+                try:
+                    verify_note = f"B2B域名查寻({cand['meta']}) + {PQ.AUTO_UPGRADED_LABEL}"
+                    audit_line = (
+                        f"{B2B_FINDER_MARKER}{stamp}：经 {cand['meta']} 查得 {cand['email']}，"
+                        f"QEV 实测 {qev_summary}，已自动升级为正式联系人。"
+                    )
+                    mat_cid = HINTS.materialize_verified_hint_contact(
+                        conn,
+                        cid,
+                        name=cand["name"],
+                        role=cand["role"],
+                        role_class=cand["role_class"],
+                        role_rank=cand["role_rank"],
+                        email=cand["email"],
+                        source_url=cand["source_url"],
+                        verify_note=verify_note,
+                        audit_line=audit_line,
+                        linkedin_url=cand.get("linkedin_url"),
+                        stamp=stamp,
+                        actor="procurement_b2b_finder",
+                    )
+                    conn.commit()
+                    matched_in_domain = cand["email"]
+                    verified_contacts.append({
+                        "customer_id": cid,
+                        "customer_name": d_item["customer_name"],
+                        "contact_id": mat_cid,
+                        "contact_name": cand["name"],
+                        "email": cand["email"],
+                        "provider": cand["meta"],
+                    })
+                finally:
+                    conn.close()
+                break
+
+        stamp = now_str()
+        conn = open_conn()
+        try:
+            HINTS.record_attempt(
+                conn,
+                cid,
+                dom,
+                "domain_b2b",
+                "*",
+                "verified" if matched_in_domain else ("catchall_blocked" if dom in catchall_domains else "no_match"),
+                email_found=matched_in_domain,
+                provider="hunter_domain_search",
+                meta={
+                    "pattern": parsed["pattern"],
+                    "hunter_accept_all": parsed["accept_all"],
+                    "total_emails": parsed["total_emails"],
+                    "relevant_candidates": len(parsed["candidates"]),
+                    "qev_checked": qev_checked,
+                },
+                stamp=stamp,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        domain_searches.append({
+            "customer_id": cid,
+            "domain": dom,
+            "pattern": parsed["pattern"],
+            "total_emails": parsed["total_emails"],
+            "verified_email": matched_in_domain,
+        })
+
+    # Phase B: Person-level lookup for named contacts and AI-grounded research hints.
     for item in targets:
         if attempts_used >= budget:
             break
@@ -568,7 +954,7 @@ def run_batch(
 
         found_email = ""
         found_meta = ""
-        found_linkedin = None
+        found_linkedin = item.get("linkedin_url")
         provider_notes: list[str] = []
 
         for prov in active_providers:
@@ -628,8 +1014,73 @@ def run_batch(
                 qev_passed = True
 
         stamp = now_str()
+        ck = item.get("candidate_key") or f"{item['first_name'].lower()}:{item['last_name'].lower()}"
         conn = open_conn()
         try:
+            if item.get("hint_only") or not item.get("contact_id"):
+                if qev_passed and found_email:
+                    verify_note = f"B2B邮箱查寻({found_meta}) + {PQ.AUTO_UPGRADED_LABEL}"
+                    audit_line = (
+                        f"{B2B_FINDER_MARKER}{stamp}：经 {found_meta} 查得 {found_email}，"
+                        f"QEV 实测 {qev_summary}，已自动升级为正式联系人。"
+                    )
+                    mat_cid = HINTS.materialize_verified_hint_contact(
+                        conn,
+                        item["customer_id"],
+                        name=item["contact_name"],
+                        role=item["role"],
+                        role_class=item["role_class"],
+                        role_rank=item["role_rank"],
+                        email=found_email,
+                        source_url=item.get("source_url") or "",
+                        verify_note=verify_note,
+                        audit_line=audit_line,
+                        linkedin_url=found_linkedin,
+                        stamp=stamp,
+                        actor="procurement_b2b_finder",
+                    )
+                    HINTS.record_attempt(
+                        conn, item["customer_id"], dom, "person_b2b", ck, "verified",
+                        email_found=found_email, provider=found_meta,
+                        meta={"hint": True, "contact_id": mat_cid, "qev": qev_summary},
+                        stamp=stamp,
+                    )
+                    conn.commit()
+                    verified_contacts.append({
+                        "customer_id": item["customer_id"],
+                        "customer_name": item["customer_name"],
+                        "contact_id": mat_cid,
+                        "contact_name": item["contact_name"],
+                        "email": found_email,
+                        "provider": found_meta,
+                    })
+                else:
+                    detail = (
+                        f"查得 {found_email}({found_meta}) 但 QEV 未通过严格门禁({qev_summary})"
+                        if found_email
+                        else ("未命中高置信个人邮箱：" + "；".join(provider_notes))
+                    )
+                    HINTS.record_attempt(
+                        conn,
+                        item["customer_id"],
+                        dom,
+                        "person_b2b",
+                        ck,
+                        "catchall_blocked" if dom in catchall_domains else ("qev_rejected" if found_email else "no_match"),
+                        email_found=found_email,
+                        provider=found_meta or ",".join(active_providers),
+                        meta={"hint": True, "notes": provider_notes[:4], "qev": qev_summary},
+                        stamp=stamp,
+                    )
+                    conn.commit()
+                    rejected.append({
+                        "customer_id": item["customer_id"],
+                        "contact_id": None,
+                        "contact_name": item["contact_name"],
+                        "detail": detail,
+                    })
+                continue
+
             current = conn.execute(
                 "SELECT email, notes, verify_note FROM contacts WHERE id = ?",
                 (item["contact_id"],),
@@ -696,6 +1147,12 @@ def run_batch(
                         reason=f"B2B邮箱查寻+QEV实测确认采购/技术联系人({found_email})",
                         actor="procurement_b2b_finder",
                     )
+                HINTS.record_attempt(
+                    conn, item["customer_id"], dom, "person_b2b", ck, "verified",
+                    email_found=found_email, provider=found_meta,
+                    meta={"contact_id": item["contact_id"], "qev": qev_summary},
+                    stamp=stamp,
+                )
                 conn.commit()
                 verified_contacts.append({
                     "customer_id": item["customer_id"],
@@ -719,6 +1176,18 @@ def run_batch(
                     reason="记录B2B邮箱查寻结果（未满足QEV严格门禁或未命中）",
                     actor="procurement_b2b_finder",
                 )
+                HINTS.record_attempt(
+                    conn,
+                    item["customer_id"],
+                    dom,
+                    "person_b2b",
+                    ck,
+                    "catchall_blocked" if dom in catchall_domains else ("qev_rejected" if found_email else "no_match"),
+                    email_found=found_email,
+                    provider=found_meta or ",".join(active_providers),
+                    meta={"contact_id": item["contact_id"], "notes": provider_notes[:4], "qev": qev_summary},
+                    stamp=stamp,
+                )
                 conn.commit()
                 if li_line:
                     linkedin_enriched.append({
@@ -740,6 +1209,7 @@ def run_batch(
         "providers": providers,
         "halted_providers": sorted(halted_providers),
         "attempts_used": attempts_used,
+        "domain_searches": domain_searches,
         "verified": len(verified_contacts),
         "verified_contacts": verified_contacts,
         "linkedin_enriched": linkedin_enriched,

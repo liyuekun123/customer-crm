@@ -129,7 +129,15 @@ def _normalized(s):
 def _identity_keys(name):
     core=LEGAL.sub(" ",str(name or ""))
     words=re.findall(r"[\w]+",core.casefold())
-    return {_normalized(core),_normalized(" ".join(words[:3]))} - {""}
+    keys={_normalized(core),_normalized(" ".join(words[:3]))} - {""}
+    # Short 2-3 char corporate acronyms (e.g. "PCW GmbH", "SKC Ltd") drop below
+    # the 4-char ASCII threshold once the legal suffix is stripped; preserve the
+    # full legal name so official Impressum/contact pages corroborate cleanly.
+    if all(len(k)<4 and not re.search(r"[^\x00-\x7f]",k) for k in keys):
+        full=_normalized(name)
+        if len(full)>=4:
+            keys.add(full)
+    return keys
 
 
 def _company_mentioned(text, name):
@@ -160,14 +168,23 @@ def _role_class(role):
     if BUYER.search(r) or any(x in r for x in (
             "satın alma","zakupy","achiziții","achizitii","compras",
             "achat","achats","acquisti","pengadaan","purchasing",
+            "einkauf","beschaffung","materialwirtschaft","inkoop",
+            "nakup","nákup","pembelian","mua hàng",
             "采购","購買","구매","مشتريات")):
         return "采购"
-    if any(x in r for x in ("r&d","research","technical","technology","quality")):
+    if any(x in r for x in (
+            "r&d","research","technical","technology","quality",
+            "forschung","entwicklung","technik","ricerca","sviluppo",
+            "recherche","développement","developpement","연구","기술")):
         return "技术研发"
     if any(x in r for x in ("production","manufacturing","operations")):
         return "生产"
-    if any(x in r for x in ("director","managing","general","chief",
-                           "ceo","founder","president","owner")):
+    if any(x in r for x in (
+            "director","managing","general","chief","ceo","founder",
+            "president","presidente","owner","geschäftsführer","geschaeftsfuehrer",
+            "geschäftsführung","geschaeftsfuehrung","amministratore","titolare",
+            "gérant","gerant","prezes","zarząd","jednatel","prokurist",
+            "vorstand","inhaber","대표이사")):
         return "管理层"
     return "商务"
 
@@ -809,8 +826,10 @@ def _safe_fetch(url,company_name="",_redirect_count=0):
                     target=urljoin(url,str(response.headers.get("location") or ""))
                     old_host=str(urlparse(url).hostname or "").lower().removeprefix("www.")
                     new_host=str(urlparse(target).hostname or "").lower().removeprefix("www.")
+                    is_grounding=(old_host=="vertexaisearch.cloud.google.com"
+                                  and urlparse(url).path.startswith("/grounding-api-redirect/"))
                     if (_redirect_count>=1 or not _safe_url(target)
-                            or new_host!=old_host):
+                            or (new_host!=old_host and not is_grounding)):
                         raise ValueError("cross_host_redirect_not_followed")
                     return _safe_fetch(target,company_name,_redirect_count+1)
                 response.raise_for_status()
