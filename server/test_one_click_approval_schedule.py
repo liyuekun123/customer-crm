@@ -141,6 +141,52 @@ class OneClickScheduleTests(unittest.TestCase):
         args=submit.call_args.args
         self.assertEqual(args[1:3],(IRIS,"EML-IRIS"))
 
+    def test_4193_reloading_recovers_during_pre_approve_wait_single_click_succeeds(self):
+        states = iter([
+            (False, "policy_reload_required"),
+            (False, "ConnectError"),
+            (True, "ready"),
+        ])
+        calls = {"n": 0}
+        def fake_probe():
+            calls["n"] += 1
+            return next(states, (True, "ready"))
+        with patch.object(ONE.time, "sleep", return_value=None):
+            result = ONE.submit(
+                self.db, self.uid, self.eid,
+                DRAFT.ApprovalIn(expected_content_hash=self.hash, approved_by=self.uid),
+                transport=self.fx.transport, receipt_key=RECEIPT_KEY,
+                enqueue_key=ENQUEUE_KEY, hub_ready_fn=fake_probe,
+            )
+        self.assertEqual(calls["n"], 3)
+        self.assertTrue(result["approved"])
+        self.assertTrue(result["scheduled"])
+        self.assertEqual(result["queue_state"], "accepted")
+        self.assertEqual(self.row()["status"], "scheduled")
+        self.assertEqual(self.fx.post_calls, 1)
+
+    def test_4193_unavailable_refuses_before_approval_without_needs_reconcile(self):
+        with patch.object(ONE, "_ensure_4193_ready", wraps=ONE._ensure_4193_ready):
+            with patch.object(ONE.time, "sleep", return_value=None), \
+                 patch.object(ONE.time, "monotonic", side_effect=[0.0, 0.5, 13.0]):
+                with self.assertRaises(HTTPException) as ctx:
+                    ONE.submit(
+                        self.db, self.uid, self.eid,
+                        DRAFT.ApprovalIn(expected_content_hash=self.hash, approved_by=self.uid),
+                        transport=self.fx.transport, receipt_key=RECEIPT_KEY,
+                        enqueue_key=ENQUEUE_KEY,
+                        hub_ready_fn=lambda: (False, "policy_reload_required"),
+                    )
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("未批准", str(ctx.exception.detail))
+        self.assertEqual(self.row()["status"], "awaiting_approval")
+        self.assertEqual(self.fx.post_calls, 0)
+        intent = self.fx.base.conn.execute(
+            "SELECT * FROM personal_email_handoff_intents WHERE email_id=?",
+            (self.eid,),
+        ).fetchone()
+        self.assertIsNone(intent)
+
 
 if __name__=="__main__":
     unittest.main()

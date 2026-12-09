@@ -5,11 +5,15 @@ not a new SMTP route and never retries an uncertain remote POST.
 """
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime,timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+import httpx
 from fastapi import HTTPException
 
 import email_outbox_service as EOS
@@ -17,12 +21,71 @@ import email_local_hours_policy as HOURS
 import multi_sales_original_draft_m632 as DRAFT
 import multi_sales_personal_writer_m651 as WRITER
 import multi_sales_personal_handoff_live_m652 as HANDOFF
+import multi_sales_step4_transport as UNIFIED
+import sqlite_connection_policy as SQLITE
+
+_LOG = logging.getLogger(__name__)
+_HUB_PREFLIGHT_STATS = {
+    "immediate_ready": 0,
+    "waited_and_recovered": 0,
+    "rejected_unavailable": 0,
+}
+
+
+def _probe_4193_health() -> tuple[bool, str]:
+    """Read-only check that 4193 is reachable and running current policy."""
+    try:
+        with httpx.Client(trust_env=False, timeout=2.0, follow_redirects=False) as client:
+            res = client.get(UNIFIED.ENDPOINT + "/health")
+        if res.status_code == 200:
+            data = res.json()
+            if (isinstance(data, dict) and data.get("ok") is True
+                    and data.get("runtime_policy_current") is True
+                    and not data.get("scheduler_paused_for_policy_reload")):
+                return True, "ready"
+            return False, "policy_reload_required"
+        if res.status_code == 503:
+            return False, "policy_reload_required"
+        return False, f"http_{res.status_code}"
+    except (httpx.HTTPError, ValueError, TypeError, OSError) as exc:
+        return False, type(exc).__name__
+
+
+def _ensure_4193_ready(
+    hub_ready_fn=None,
+    *,
+    max_wait_seconds: float = 12.0,
+    poll_interval: float = 0.75,
+    sleep_fn=time.sleep,
+) -> None:
+    """Wait briefly for a momentary 4193 policy reload BEFORE approving in DB.
+
+    Prevents a single-click approve+schedule from approving locally and then
+    colliding with 4193 HTTP 503 policy_reload_required into `needs_reconcile`.
+    """
+    probe = hub_ready_fn or _probe_4193_health
+    ok, reason = probe()
+    if ok:
+        _HUB_PREFLIGHT_STATS["immediate_ready"] += 1
+        return
+    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+    _LOG.warning("[one_click_schedule] 4193 not ready before approve (%s); waiting up to %.1fs", reason, max_wait_seconds)
+    while time.monotonic() < deadline:
+        sleep_fn(max(0.05, float(poll_interval)))
+        ok, reason = probe()
+        if ok:
+            _HUB_PREFLIGHT_STATS["waited_and_recovered"] += 1
+            _LOG.info("[one_click_schedule] 4193 recovered during pre-approve wait")
+            return
+    _HUB_PREFLIGHT_STATS["rejected_unavailable"] += 1
+    _LOG.warning("[one_click_schedule] 4193 still unavailable after %.1fs (%s); refused before approval", max_wait_seconds, reason)
+    if reason == "policy_reload_required":
+        raise HTTPException(503, "4193 定时发信服务正在热重载策略，请 5 秒后重试；本次未批准、未排程，不会重复提交")
+    raise HTTPException(503, "4193 定时发信服务暂不可用或正在重启，请稍后重试；本次未批准、未排程，不会重复提交")
 
 
 def _read(database,uid,email_id):
-    with closing(sqlite3.connect(str(Path(database)),timeout=12)) as conn:
-        conn.row_factory=sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
+    with closing(SQLITE.read_only(database,timeout=12,rows=True)) as conn:
         row,_mail=DRAFT._mine(conn,uid,email_id)
         return dict(row),conn.execute(
             """SELECT state,approved_content_hash,remote_msgid
@@ -32,9 +95,7 @@ def _read(database,uid,email_id):
 
 def _time_gate(database,uid,email_id,expected_hash):
     """Check the EXACT selected time *before* granting an approval."""
-    with closing(sqlite3.connect(str(Path(database)),timeout=12)) as conn:
-        conn.row_factory=sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
+    with closing(SQLITE.read_only(database,timeout=12,rows=True)) as conn:
         row,_mail=DRAFT._mine(conn,uid,email_id)
         row=dict(row)
         digest=EOS.compute_content_hash(row)
@@ -59,7 +120,7 @@ def _time_gate(database,uid,email_id,expected_hash):
 
 
 def submit(database,uid,email_id,payload:DRAFT.ApprovalIn,*,transport=None,
-           receipt_key=None,enqueue_key=None):
+           receipt_key=None,enqueue_key=None,hub_ready_fn=None):
     """Idempotent one-user-action orchestration, not one impossible DB+HTTP tx.
 
     An approved but unqueued outcome is clearly identified, never presented
@@ -87,6 +148,12 @@ def submit(database,uid,email_id,payload:DRAFT.ApprovalIn,*,transport=None,
     if row["status"] not in ("draft","awaiting_approval","approved"):
         raise HTTPException(409,"原邮件已发送或进入投递阶段，不可再次批准排程")
     _time_gate(database,uid,email_id,digest)
+    # In live production (or when explicitly injected in tests), wait briefly
+    # if 4193 is mid-reload BEFORE approving or creating any handoff intent.
+    if hub_ready_fn is not None or (
+        transport is None and os.environ.get("CRM_TEST_MODE") != "1"
+    ):
+        _ensure_4193_ready(hub_ready_fn=hub_ready_fn)
     if row["status"] in ("draft","awaiting_approval"):
         if intent:
             raise HTTPException(409,"未批准邮件已有远端意图，禁止重新提交")

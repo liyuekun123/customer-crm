@@ -231,12 +231,12 @@ def one_tick(database:Path,runtime:Path,pool):
     return {'ok':True,**counts,'unknown_never_retried':True}
 
 
-async def run(database:Path,runtime:Path,pool,*,interval:float=30.0):
+async def run(database:Path,runtime:Path,pool,*,interval:float=30.0,policy_check_interval:float=2.0):
     import database_access as DB_ACCESS
     if not 10<=interval<=300:raise ValueError('Unsafe mailbox polling interval')
+    check_step=max(0.5,min(float(policy_check_interval),float(interval)))
     reloader=PolicyAutoReloader(debounce_ticks=2)
     while True:
-        sleep_s=interval
         if commissioned():
             try:
                 outcome=await asyncio.to_thread(DRAIN.run,"hub",one_tick,database,runtime,pool)
@@ -245,13 +245,29 @@ async def run(database:Path,runtime:Path,pool,*,interval:float=30.0):
                     if state=='reloading':
                         print('[4193] policy files changed and settled while idle; exiting cleanly for launchd reload')
                         return
-                    if state in ('debouncing','busy_wait'):
-                        sleep_s=5.0
                 else:
                     reloader.reset()
             except (sqlite3.Error,DB_ACCESS.DBError,ValueError,OSError):
                 pass  # no retry of a claimed message; next tick sees queue
-        await asyncio.sleep(sleep_s)
+        # Poll policy file mtime/size every ~2s during the idle interval so a
+        # code update triggers graceful reload in ~4-6s instead of ~35s.
+        slept=0.0
+        while slept<interval:
+            step=min(check_step,interval-slept)
+            await asyncio.sleep(step)
+            slept+=step
+            if not commissioned():
+                continue
+            if not runtime_policy_current():
+                state=await asyncio.to_thread(reloader.observe_stale)
+                if state=='reloading':
+                    print('[4193] policy files changed and settled while idle; exiting cleanly for launchd reload')
+                    return
+                if state in ('debouncing','busy_wait'):
+                    # Stay in fast policy-watch cadence until settled & idle.
+                    slept=max(0.0,interval-check_step)
+            else:
+                reloader.reset()
 
 
 async def run_archive_recovery(database:Path,runtime:Path,*,interval:float=300.0):
