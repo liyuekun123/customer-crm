@@ -760,14 +760,18 @@ def _pdf_company_text(raw,company_name=""):
 
 
 def _cdp_fetch_text(url):
-    """Fetch HTML/JS-rendered page visible text via local debug Chrome if available."""
+    """Fetch HTML/JS-rendered page visible text via local debug Chrome or ephemeral headless Chrome."""
     if ".pdf" in urlparse(str(url or "")).path.lower():
         return None
     import local_chrome_cdp as CDP
-    if not CDP.is_available():
+    if CDP.is_available():
+        page=CDP.fetch_page_text(url)
+        text=str((page or {}).get("text") or "")
+        return text[:160000] if text.strip() else None
+    rendered_html=CDP.headless_fetch_html(url,timeout_seconds=18.0)
+    if not rendered_html:
         return None
-    page=CDP.fetch_page_text(url)
-    text=str((page or {}).get("text") or "")
+    text=PWR._parse_html(rendered_html)[0]
     return text[:160000] if text.strip() else None
 
 

@@ -403,14 +403,15 @@ def _profile_website_candidates(html: str, *, profile_url: str, source_url: str,
     return out
 
 
-def _double_doh_card_public_ips(host: str) -> list[str]:
-    """Pin only a globally routable IPv4 address agreed by TWO public DoH.
+def _double_doh_card_public_ips(host: str, *, allow_geodns_union: bool = False) -> list[str]:
+    """Pin only globally routable IPv4 addresses verified by TWO public DoH resolvers.
 
     Used solely when the OS DNS returned exclusively RFC2544 Fake-IP TUN
     placeholders (198.18/15). Both HTTPS responses must identify the exact
-    requested FQDN, contain no private A addresses and agree on at least one
-    global address. Never substitute a private address or silently trust the
-    proxy's fabricated DNS response.
+    requested FQDN and contain ONLY globally routable IPv4 A addresses.
+    When `allow_geodns_union=True` and CDN GeoDNS returns disjoint global edge
+    PoPs to Google vs Cloudflare DoH, return the verified global union (TLS SNI
+    hostname verification still enforces exact domain authenticity).
     """
     import httpx
     answers=[]
@@ -446,9 +447,11 @@ def _double_doh_card_public_ips(host: str) -> list[str]:
             raise ValueError("evidence_fakeip_doh_no_public_a")
         answers.append(ips)
     common=answers[0].intersection(answers[1])
-    if not common:
-        raise ValueError("evidence_fakeip_doh_no_agreed_public_address")
-    return sorted(common)
+    if common:
+        return sorted(common)
+    if allow_geodns_union:
+        return sorted(answers[0].union(answers[1]))[:4]
+    raise ValueError("evidence_fakeip_doh_no_agreed_public_address")
 
 
 def _safe_fetch_evidence_page(

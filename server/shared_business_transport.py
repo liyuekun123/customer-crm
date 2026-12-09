@@ -39,7 +39,7 @@ def _resolve(hostname,bucket):
         return tuple(str(x) for x in sorted(addresses,key=lambda x:(x.version,int(x))))
     if all(x in FAKE for x in addresses):
         from prospect_source_identity_resolver import _double_doh_card_public_ips
-        ips=tuple(_double_doh_card_public_ips(hostname))
+        ips=tuple(_double_doh_card_public_ips(hostname,allow_geodns_union=True))
         if not ips or not all(ipaddress.ip_address(x).is_global for x in ips):
             raise ValueError("shared_evidence_fakeip_not_verified")
         return ips
@@ -64,11 +64,32 @@ def error_class(error):
     if "404" in s:return "http404"
     if "redirect" in s:return "identity_redirect"
     return "other"
-def fetch(url,*,resolver=None,connection=None,document=False):
+def _www_fallback_url(url):
+    p=urlsplit(str(url or ""))
+    h=str(p.hostname or "").lower().rstrip(".")
+    if (p.scheme!="https" or not h or h.startswith("www.")
+            or is_grounding_redirect(url) or h.count(".")>2):
+        return None
+    netloc="www."+h+(f":{p.port}" if p.port else "")
+    return urlunsplit((p.scheme,netloc,p.path or "/",p.query,""))
+def fetch(url,*,resolver=None,connection=None,document=False,_www_tried=False):
     root=url
     validated_url(url)
     resolver=resolver or resolve_public
     connection=connection or Pinned
+    try:
+        return _fetch_direct(url,root=root,resolver=resolver,connection=connection,document=document)
+    except Exception as exc:
+        if not _www_tried and error_class(exc) in ("certificate","timeout","tls","other"):
+            alt=_www_fallback_url(url)
+            if alt:
+                try:
+                    return _fetch_direct(alt,root=alt,resolver=resolver,connection=connection,document=document)
+                except Exception as www_exc:
+                    import logging
+                    logging.getLogger(__name__).warning("shared_business_transport www fallback failed for %s: %s", alt, type(www_exc).__name__)
+        raise
+def _fetch_direct(url,*,root,resolver,connection,document=False):
     for _ in range(MAX_REDIRECTS+1):
         p=validated_url(url,root)
         ips=tuple(resolver(p.hostname))

@@ -1882,9 +1882,30 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
     pages: list[dict] = []
     errors: list[dict] = []
 
+    headless_used = 0
     def _fetch_and_parse(target_url: str):
+        nonlocal headless_used
         html_doc = fetch(target_url)
         parsed_text, parsed_links = _parse_html(html_doc)
+        # Bounded read-only JS-SPA fallback: when a real public company webpage
+        # returns an almost-empty shell (<300 chars), render once via ephemeral
+        # unauthenticated headless Chrome (max 2 renders per site scan).
+        if fetcher is None and len(parsed_text.strip()) < 300:
+            with strategy_lock:
+                can_render = headless_used < 2
+                if can_render:
+                    headless_used += 1
+            if can_render:
+                try:
+                    import local_chrome_cdp as _CDP
+                    rendered_html = _CDP.headless_fetch_html(target_url, timeout_seconds=18.0)
+                    if rendered_html:
+                        r_text, r_links = _parse_html(rendered_html)
+                        if len(r_text.strip()) > len(parsed_text.strip()) + 150:
+                            return rendered_html, r_text, r_links
+                except Exception as _hexc:
+                    import logging
+                    logging.getLogger(__name__).warning("prospect_website_research headless fallback failed for %s: %s", target_url[:120], _hexc)
         return html_doc, parsed_text, parsed_links
 
     while queue and len(pages) < cap and (not shared or len(visited)<cap+2):

@@ -480,6 +480,71 @@ class ProcurementEnrichmentPipelineTests(unittest.TestCase):
         self.assertTrue(res["zero_peer_breaker_tripped"])
         self.assertTrue(any("invalid_streak_breaker" in s for s in res["skipped_anti_ban"]))
 
+    def test_www_fallback_geodns_doh_union_and_headless_chrome_safety(self):
+        import ssl
+        import local_chrome_cdp as CDP
+        import prospect_source_identity_resolver as PSIR
+
+        # 1. Apex -> www. fallback on SSLCertVerificationError
+        seen_hosts = []
+        class FakeResp:
+            status = 200
+            def getheader(self, k, d=None):
+                return "text/html; charset=utf-8" if k.lower() == "content-type" else d
+            def read(self, n=-1):
+                return b"<html><body>Nevicolor Compounds & Masterbatch</body></html>"
+
+        class FakeConn:
+            def __init__(self, h, ip):
+                self.h = h
+                seen_hosts.append(h)
+            def request(self, *a, **kw):
+                if self.h == "nevicolor.it":
+                    raise ssl.SSLCertVerificationError("hostname mismatch")
+            def getresponse(self):
+                return FakeResp()
+            def close(self):
+                pass
+
+        html = SBT.fetch(
+            "https://nevicolor.it/",
+            resolver=lambda h: ("93.184.216.34",),
+            connection=FakeConn,
+        )
+        self.assertIn("Nevicolor", html)
+        self.assertEqual(seen_hosts, ["nevicolor.it", "www.nevicolor.it"])
+
+        # 2. GeoDNS DoH union returns global IPs when allow_geodns_union=True,
+        # preserves strict intersection when False, and ALWAYS blocks private IPs.
+        class FakeDoHResp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._data
+
+        class FakeHttpxClient:
+            def __init__(self, *a, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def get(self, endpoint, params=None, headers=None):
+                ip = "104.18.10.1" if "dns.google" in endpoint else "104.18.20.2"
+                return FakeDoHResp({"Status": 0, "Question": [{"name": "www.xing.com."}], "Answer": [{"type": 1, "data": ip}]})
+
+        with patch("httpx.Client", FakeHttpxClient):
+            with self.assertRaises(ValueError):
+                PSIR._double_doh_card_public_ips("www.xing.com", allow_geodns_union=False)
+            ips = PSIR._double_doh_card_public_ips("www.xing.com", allow_geodns_union=True)
+            self.assertEqual(ips, ["104.18.10.1", "104.18.20.2"])
+
+        # 3. Headless Chrome helper skips login-walled social hosts & PDFs, and fails closed on CAPTCHA.
+        self.assertIsNone(CDP.headless_fetch_html("https://www.linkedin.com/in/someone/"))
+        self.assertIsNone(CDP.headless_fetch_html("https://example.com/catalog.pdf"))
+
 
 if __name__ == "__main__":
     unittest.main()

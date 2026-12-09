@@ -417,3 +417,138 @@ def fetch_page_text(url: str, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECOND
         )
     finally:
         _TAB_SEMAPHORE.release()
+
+
+# ---------------------------------------------------------------------------
+# Read-only ephemeral headless Chrome fallback for public JS-rendered SPAs
+# (zero cookies, zero login state, single concurrency, fail-closed on challenges)
+# ---------------------------------------------------------------------------
+_HEADLESS_SEMAPHORE = threading.BoundedSemaphore(1)
+_HEADLESS_MAX_HTML_BYTES = 2_000_000
+_HEADLESS_SKIP_HOST_SUFFIXES = (
+    "linkedin.com",
+    "facebook.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+)
+_HEADLESS_STATS = {
+    "calls": 0,
+    "ok": 0,
+    "blocked_challenge": 0,
+    "timeout": 0,
+    "errors": 0,
+}
+
+
+def headless_fetch_stats() -> dict[str, int]:
+    """Return structured counters for read-only headless Chrome JS fallback."""
+    return dict(_HEADLESS_STATS)
+
+
+def headless_chrome_binary() -> str | None:
+    """Locate native Chrome/Chromium binary without installing third-party browser bundles."""
+    import shutil
+
+    env_bin = str(os.environ.get("CRM_HEADLESS_CHROME_BIN") or "").strip()
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    for cand in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def headless_fetch_html(url: str, *, timeout_seconds: float = 18.0) -> str | None:
+    """Render a public JS-heavy company page via ephemeral unauthenticated headless Chrome.
+
+    Safety & compliance guarantees:
+    - Reuses `_validate_target_url` (SSRF/private-IP/scheme checks).
+    - Skips login-walled social platforms (`linkedin.com`, `facebook.com`, etc.) and PDFs.
+    - Uses a fresh empty temporary `--user-data-dir` (zero cookies/auth state), removed on exit.
+    - Enforces single concurrency (`BoundedSemaphore(1)`) and hard timeout + kill.
+    - Fails closed (`None`) on any CAPTCHA / Turnstile / Cloudflare / login-wall detection.
+    """
+    import logging
+    import subprocess
+    import tempfile
+
+    log = logging.getLogger(__name__)
+    chrome_bin = headless_chrome_binary()
+    if not chrome_bin:
+        return None
+    try:
+        target_url = _validate_target_url(url)
+    except Exception as exc:
+        log.warning("headless_fetch_html rejected url %s: %s", str(url)[:120], exc)
+        return None
+    parsed = urlparse(target_url)
+    host = str(parsed.hostname or "").lower().removeprefix("www.")
+    if ".pdf" in (parsed.path or "").lower():
+        return None
+    if any(host == s or host.endswith("." + s) for s in _HEADLESS_SKIP_HOST_SUFFIXES):
+        return None
+
+    acquired = _HEADLESS_SEMAPHORE.acquire(timeout=min(6.0, float(timeout_seconds)))
+    if not acquired:
+        return None
+    _HEADLESS_STATS["calls"] += 1
+    try:
+        with tempfile.TemporaryDirectory(prefix="crm-headless-chrome-") as tmpdir:
+            cmd = [
+                chrome_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--incognito",
+                f"--user-data-dir={tmpdir}",
+                "--virtual-time-budget=5000",
+                "--dump-dom",
+                target_url,
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=False,
+            )
+            try:
+                raw_out, _ = proc.communicate(timeout=float(timeout_seconds))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                _HEADLESS_STATS["timeout"] += 1
+                log.warning("headless_fetch_html timeout (%ss) for %s", timeout_seconds, target_url[:120])
+                return None
+            if proc.returncode != 0 or not raw_out:
+                _HEADLESS_STATS["errors"] += 1
+                return None
+            html = raw_out[:_HEADLESS_MAX_HTML_BYTES].decode("utf-8", errors="replace")
+            if not html.strip():
+                return None
+            parsed_text, _ = PWR._parse_html(html)
+            blocked = _detect_block_reason(target_url, "", parsed_text[:6000])
+            if blocked:
+                _HEADLESS_STATS["blocked_challenge"] += 1
+                log.warning("headless_fetch_html fail-closed (%s) for %s", blocked, target_url[:120])
+                return None
+            _HEADLESS_STATS["ok"] += 1
+            return html
+    except Exception as exc:
+        _HEADLESS_STATS["errors"] += 1
+        log.warning("headless_fetch_html error for %s: %s", target_url[:120], exc)
+        return None
+    finally:
+        _HEADLESS_SEMAPHORE.release()
