@@ -885,10 +885,19 @@ def _contact_candidates(page: dict) -> list[dict]:
             if role_match:
                 gap = max(0, rel_anchor - role_match.end())
                 between = context[role_match.end():max(role_match.end(), rel_anchor)].lower()
-                if gap > 64 or re.search(
-                    r"\b(contact us|contact info|home|about us|business unit|industries|products|careers?|"
-                    r"corporate headquarters|company profile|certifications?|sitemap|agenc(?:y|ies)|branches?|head office)\b",
-                    between,
+                before_role = context[max(0, role_match.start() - 24):role_match.start()].lower()
+                # Reject role keywords that sit inside an introductory prose sentence
+                # (e.g. "...plant & production and procurement. Polyurethane Systems foo@...")
+                # instead of serving as the direct heading for this mailbox.
+                if (
+                    gap > 64
+                    or re.search(r"[.!?。！？](?:\s|$)", between)
+                    or re.search(r"(?:,\s*(?:and\s+)?|\band\s+)$", before_role)
+                    or re.search(
+                        r"\b(contact us|contact info|home|about us|business unit|industries|products|careers?|"
+                        r"corporate headquarters|company profile|certifications?|sitemap|agenc(?:y|ies)|branches?|head office)\b",
+                        between,
+                    )
                 ):
                     role_match = None
         # Department-style and shared company email addresses identify their own

@@ -411,3 +411,40 @@ class BilingualAndPublicMailboxDirectPersonTests(unittest.TestCase):
             )
         )
 
+    def test_two_token_personal_email_research_name_extraction_and_advice(self):
+        # Blank-name personal corporate mailbox gets explicit verification advice (never guess)
+        ctx = I.recipient_context({"id": "CON-1", "name": None, "email": "marco.calzoni@elachem.com"})
+        self.assertIn("first.last@domain", ctx["greeting_advice"])
+        self.assertIn("verify", ctx["greeting_advice"].lower())
+        self.assertIn("never guess", ctx["greeting_advice"].lower())
+
+        # Corroborated full name in positive AI research is extracted cleanly
+        verified = I.extract_verified_name_from_research(
+            "marco.calzoni@elachem.com",
+            {
+                "status": "completed",
+                "strategy": "Public records confirm Marco Calzoni is Procurement Director at Elachem.",
+                "sources": [{"title": "Elachem Contacts", "summary": "Procurement: Marco Calzoni"}],
+            },
+        )
+        self.assertEqual(verified, {"name": "Marco Calzoni", "source": "ai_provider_research"})
+
+        # Negated or missing confirmation never fabricates a name
+        self.assertIsNone(
+            I.extract_verified_name_from_research(
+                "marco.calzoni@elachem.com",
+                {
+                    "status": "completed",
+                    "strategy": "无法核验 Marco Calzoni 是否为该邮箱持有人。",
+                    "sources": [],
+                },
+            )
+        )
+        self.assertIsNone(
+            I.extract_verified_name_from_research(
+                "sales.team@elachem.com",
+                {"status": "completed", "strategy": "Sales Team at Elachem", "sources": []},
+            )
+        )
+
+

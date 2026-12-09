@@ -1244,6 +1244,29 @@ class ProspectWebsiteResearchTests(unittest.TestCase):
         self.assertEqual(r["contact_research_status"], "needs_manual_review")
         self.assertEqual(len(r["errors"]), 1)
 
+    def test_intro_sentence_procurement_does_not_leak_to_next_department_email(self):
+        docs = {
+            "https://elachem.example/": (
+                "<p>Our team covers materials and applications, R&amp;D, regulatory affairs, "
+                "sustainability, plant &amp; production and procurement.</p>"
+                "<h3>Polyurethane Systems</h3>"
+                "<p>marco.valieri@elachem.example</p>"
+                "<h3>Plant &amp; Production</h3>"
+                "<p>giuseppe.galante@elachem.example</p>"
+                "<h3>Procurement</h3>"
+                "<p>marco.calzoni@elachem.example</p>"
+            )
+        }
+        r = PWR.research_website("elachem.example", self.products, fetcher=lambda u: docs[u], max_pages=1)
+        by_email = {c["email"]: c for c in r["contacts"] if c.get("email")}
+        self.assertIn("marco.valieri@elachem.example", by_email)
+        self.assertIn("marco.calzoni@elachem.example", by_email)
+        # Intro prose "...and procurement." must NOT label Polyurethane Systems contact as procurement
+        self.assertNotEqual(by_email["marco.valieri@elachem.example"].get("role_type"), "procurement")
+        self.assertIsNone(by_email["marco.valieri@elachem.example"].get("job_title"))
+        # Direct "Procurement" section heading MUST still label the actual procurement email
+        self.assertEqual(by_email["marco.calzoni@elachem.example"].get("role_type"), "procurement")
+
 
 if __name__ == "__main__":
     unittest.main()

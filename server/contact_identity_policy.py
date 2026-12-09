@@ -382,6 +382,76 @@ def candidate_identity(candidate):
         return {"name":name,"job_title":role}
     return {}
 
+def _two_token_personal_email(email):
+    """Return (tok_a, tok_b) if email looks like a two-token personal corporate mailbox."""
+    addr = str(email or "").strip().lower()
+    if "@" not in addr or mailbox_kind(addr) != "unknown":
+        return None
+    local, _, domain = addr.partition("@")
+    if not domain or domain in _FREE_WEBMAIL_DOMAINS:
+        return None
+    tokens = [t for t in re.split(r"[._-]", local) if t]
+    if len(tokens) != 2 or not all(t.isalpha() and len(t) >= 2 for t in tokens):
+        return None
+    if any(_NON_PERSON_RE.fullmatch(t) for t in tokens):
+        return None
+    return tokens[0], tokens[1]
+
+
+_RESEARCH_NEGATION_RE = re.compile(
+    r"(?:无法核验|未能确认|未查明|无法确认|未确认|尚未确认|未记录|cannot\s+verify|could\s+not\s+verify|not\s+confirmed|unverified)",
+    re.I,
+)
+
+
+def extract_verified_name_from_research(email, provider_research):
+    """Extract a corroborated full name from AI research matching a two-token personal email.
+
+    Never fabricates a name from the email prefix alone: requires the exact two
+    name tokens to appear as a literal full name in positive research evidence
+    (sources or non-negated strategy text).
+    """
+    pair = _two_token_personal_email(email)
+    if not pair or not isinstance(provider_research, dict):
+        return None
+    status = str(provider_research.get("status") or "").strip().lower()
+    if status in ("not_needed", "failed", "blocked"):
+        return None
+    a, b = pair
+    name_pat = re.compile(
+        rf"(?<![\w@.])({re.escape(a)}\s+{re.escape(b)}|{re.escape(b)}\s+{re.escape(a)})(?![\w@.-])",
+        re.I,
+    )
+    texts = []
+    sources = provider_research.get("sources")
+    if isinstance(sources, (list, tuple)):
+        for src in sources[:20]:
+            if isinstance(src, dict):
+                for k in ("title", "summary", "excerpt", "snippet", "evidence", "claim"):
+                    v = str(src.get(k) or "").strip()
+                    if v and not _RESEARCH_NEGATION_RE.search(v):
+                        texts.append(v)
+            elif isinstance(src, str) and src.strip() and not _RESEARCH_NEGATION_RE.search(src):
+                texts.append(src.strip())
+    strategy = str(provider_research.get("strategy") or "").strip()
+    if strategy:
+        for clause in re.split(r"[。；;!\n]+|(?<=\.)\s+", strategy):
+            clause = clause.strip()
+            if clause and not _RESEARCH_NEGATION_RE.search(clause):
+                texts.append(clause)
+    matches = []
+    for txt in texts:
+        for m in name_pat.finditer(txt):
+            cand = person_name(m.group(1))
+            if cand:
+                matches.append(cand)
+    if not matches:
+        return None
+    if len({x.casefold() for x in matches}) != 1:
+        return None
+    return {"name": matches[0], "source": "ai_provider_research"}
+
+
 def enrich_candidate(candidate):
     c=dict(candidate)
     evidence=candidate_identity(c)
@@ -446,13 +516,23 @@ def recipient_context(contact, *, customer_contacts=None, company_name=None):
             "Adapt naturally to established correspondence; do not invent an individual."
         )
     else:
-        hint = (
-            "Identity and mailbox type are unresolved. If context suggests a likely personal "
-            "mailbox, Hello or Hi is natural and acceptable; never force Team. If mailbox "
-            "type is unclear, prefer a company-team greeting on cold first touch when natural. "
-            "Adapt to follow-up or reply context. Do not infer a personal name from the email "
-            "prefix or treat mailbox appearance as identity evidence."
-        )
+        if _two_token_personal_email(c.get("email")):
+            hint = (
+                "This mailbox looks like a personal corporate address (first.last@domain) "
+                "whose name is not yet recorded in CRM. If web search is authorized, verify "
+                "the recipient's real full name and role first: if confirmed in public evidence, "
+                "use a natural personal greeting (e.g., Dear Firstname,) and record the verified "
+                "full name in research.strategy/sources; if NOT confirmed, Hello or Hi is fine "
+                "and never guess a name from the email prefix alone."
+            )
+        else:
+            hint = (
+                "Identity and mailbox type are unresolved. If context suggests a likely personal "
+                "mailbox, Hello or Hi is natural and acceptable; never force Team. If mailbox "
+                "type is unclear, prefer a company-team greeting on cold first touch when natural. "
+                "Adapt to follow-up or reply context. Do not infer a personal name from the email "
+                "prefix or treat mailbox appearance as identity evidence."
+            )
     return {
         "mailbox_kind": kind,
         "recorded_person_name": own_name,
