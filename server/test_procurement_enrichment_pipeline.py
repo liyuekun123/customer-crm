@@ -314,6 +314,38 @@ class ProcurementEnrichmentPipelineTests(unittest.TestCase):
         self.assertTrue(a["ready"])
         self.assertEqual(a["state"], "referral_ready")
 
+    def test_hunter_429_quota_cooldown_prevents_enrichment_stall(self):
+        import urllib.error
+        self._seed_prospect_customer(
+            cid="CUS-9104",
+            pid="PRO-9104",
+            name="ASEP Test",
+            domain="aseptest.example",
+            country="马来西亚",
+            info_email="info@aseptest.example",
+            info_accept_all=0,
+            hints=[],
+        )
+        def raise_429(domain, key):
+            raise urllib.error.HTTPError("https://api.hunter.io", 429, "Too Many Requests", {}, None)
+
+        res = B2B.run_batch(
+            limit=2,
+            customer_id="CUS-9104",
+            conn_factory=self._conn_factory,
+            hunter_domain_transport=raise_429,
+            qev_transport=lambda e, _k=None: {"email": e, "result": "invalid", "accept_all": False, "disposable": False, "safe_to_send": False, "success": "true"},
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        self.assertIn("hunter", res["halted_providers"])
+        self.assertTrue(B2B.provider_in_quota_cooldown(self.conn, "hunter"))
+        # Because Hunter is in 429 quota cooldown and there are no named hints,
+        # V3 must NOT stall in enrichment_pending; it releases referral_ready cleanly.
+        with patch.object(B2B, "configured_providers", return_value=["hunter"]), patch.object(QEV, "configured", return_value=True):
+            a = PF.assessment(self.conn, "CUS-9104")
+        self.assertTrue(a["ready"])
+        self.assertEqual(a["state"], "referral_ready")
+
 
 if __name__ == "__main__":
     unittest.main()

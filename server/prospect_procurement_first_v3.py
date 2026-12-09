@@ -303,7 +303,7 @@ def assessment(conn,cid,*,repository=None,evidence=None):
                     p.get("domain"),
                     research,
                     contacts,
-                    b2b_configured=bool(B2B.configured_providers()),
+                    b2b_configured=bool(B2B.active_configured_providers(conn)),
                     qev_configured=bool(QEV.configured()),
                 )
             except Exception as exc:

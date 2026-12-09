@@ -113,6 +113,51 @@ def configured_providers() -> list[str]:
     return enabled
 
 
+def provider_in_quota_cooldown(conn, provider: str, *, cooldown_hours: int = 24) -> bool:
+    """Return True if provider hit HTTP 402/429 quota exhaustion within cooldown_hours."""
+    try:
+        if not HINTS._table_exists(conn, "crm_procurement_enrichment_audit"):
+            return False
+        row = conn.execute(
+            """SELECT attempted_at, status FROM crm_procurement_enrichment_audit
+                WHERE customer_id = '__PROVIDER__' AND domain = '*'
+                  AND stage = 'provider_quota' AND candidate_key = ?
+                LIMIT 1""",
+            (str(provider or "").strip().lower(),),
+        ).fetchone()
+        if not row or row["status"] != "quota_exhausted":
+            return False
+        from datetime import datetime, timedelta
+        ts = datetime.strptime(str(row["attempted_at"])[:19], "%Y-%m-%d %H:%M:%S")
+        now_dt = datetime.strptime(now_str()[:19], "%Y-%m-%d %H:%M:%S")
+        return (now_dt - ts) < timedelta(hours=max(1, int(cooldown_hours)))
+    except Exception:
+        return False
+
+
+def active_configured_providers(conn) -> list[str]:
+    """Configured providers that are NOT currently in 402/429 quota cooldown."""
+    return [p for p in configured_providers() if not provider_in_quota_cooldown(conn, p)]
+
+
+def _record_provider_quota_exhausted(open_conn, provider: str, http_code: int) -> None:
+    conn = open_conn()
+    try:
+        HINTS.record_attempt(
+            conn,
+            "__PROVIDER__",
+            "*",
+            "provider_quota",
+            provider,
+            "quota_exhausted",
+            provider=provider,
+            meta={"http_code": int(http_code)},
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _daily_cap_setting() -> int:
     try:
         return max(0, int(os.environ.get(DAILY_CAP_ENV) or DEFAULT_DAILY_FINDER_CAP))
@@ -771,6 +816,16 @@ def run_batch(
                 "verified": 0,
                 "sent": False,
             }
+        # Skip providers already known to be in 402/429 quota cooldown (unless explicit test transport).
+        if hunter_transport is None and hunter_domain_transport is None and apollo_transport is None:
+            providers = [p for p in providers if not provider_in_quota_cooldown(conn, p)]
+            if not providers:
+                return {
+                    "ok": True,
+                    "skipped": "all_b2b_providers_in_quota_cooldown",
+                    "verified": 0,
+                    "sent": False,
+                }
         if not QEV.configured() and qev_transport is None:
             return {
                 "ok": True,
@@ -841,6 +896,8 @@ def run_batch(
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 402, 403, 429):
                 halted_providers.add("hunter")
+                if exc.code in (402, 429):
+                    _record_provider_quota_exhausted(open_conn, "hunter", exc.code)
             domain_searches.append({"customer_id": cid, "domain": dom, "status": f"http_{exc.code}"})
             continue
         except Exception as exc:
@@ -971,6 +1028,8 @@ def run_batch(
                 provider_notes.append(f"{prov}:http_{exc.code}")
                 if exc.code in (401, 402, 403, 429):
                     halted_providers.add(prov)
+                    if exc.code in (402, 429):
+                        _record_provider_quota_exhausted(open_conn, prov, exc.code)
                 continue
             except Exception as exc:
                 provider_notes.append(f"{prov}:{type(exc).__name__}")
