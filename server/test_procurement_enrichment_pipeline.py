@@ -613,6 +613,56 @@ class ProcurementEnrichmentPipelineTests(unittest.TestCase):
         self.assertTrue(a["ready"])
         self.assertEqual(a["state"], "buyer_route_ready")
 
+    def test_domain_search_official_page_sales_manager_skips_qev_credit(self):
+        self._seed_prospect_customer(
+            cid="CUS-9109",
+            pid="PRO-9109",
+            name="Sales Trap Sdn Bhd",
+            domain="salestrap.com.my",
+            country="马来西亚",
+            info_email="info@salestrap.com.my",
+            info_accept_all=0,
+            hints=[],
+        )
+        qev_calls = []
+
+        def fake_tomba_domain(dom, key, secret):
+            return {
+                "data": {
+                    "pattern": "{first}",
+                    "catch_all": False,
+                    "emails": [
+                        {
+                            "email": "roy@salestrap.com.my",
+                            "first_name": "Roy",
+                            "last_name": "Yap",
+                            "position": "Founder",  # Mislabeled by B2B DB!
+                            "score": 99,
+                            "verification": {"status": True},
+                            "sources": [{"uri": "https://www.salestrap.com.my/roy-yap"}],
+                        }
+                    ],
+                }
+            }
+
+        def fake_official_page(url):
+            return "<html><body><h1>Roy Yap, Sales Manager</h1><p>Email: roy@salestrap.com.my</p></body></html>"
+
+        res = B2B.run_batch(
+            limit=3,
+            customer_id="CUS-9109",
+            conn_factory=self._conn_factory,
+            tomba_domain_transport=fake_tomba_domain,
+            tomba_transport=lambda f, l, d, k, s: {"data": {}},
+            qev_transport=lambda e, _k=None: qev_calls.append(e) or {"email": e, "result": "valid", "accept_all": False, "disposable": False, "safe_to_send": True, "success": "true"},
+            mx_resolver=lambda _e: ("ok", 1),
+            source_fetcher=fake_official_page,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["verified"], 0)
+        # Crucial: ZERO QEV credits spent because official page confirmed Sales Manager!
+        self.assertEqual(qev_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

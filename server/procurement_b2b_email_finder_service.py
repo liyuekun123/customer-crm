@@ -902,6 +902,93 @@ def _parse_apollo_response(body: dict[str, Any], domain: str) -> dict[str, Any]:
     }
 
 
+def _official_source_marks_sales_or_noise(
+    cand: dict[str, Any],
+    domain: str,
+    *,
+    source_fetcher=None,
+) -> tuple[bool, str]:
+    """Free pre-QEV check: if Tomba/Hunter cites a same-domain official page that
+    actually labels this person as Sales/Marketing/HR/DPO, reject BEFORE spending QEV."""
+    import logging
+    from urllib.parse import urlparse
+
+    src_url = str(cand.get("source_url") or "").strip()
+    if not src_url:
+        return False, ""
+    parsed = urlparse(src_url)
+    src_host = str(parsed.hostname or "").lower().removeprefix("www.")
+    if not src_host or (src_host != domain and not src_host.endswith("." + domain)):
+        return False, ""
+    if (parsed.path or "/").strip("/") == "":
+        return False, ""
+
+    try:
+        import prospect_website_research as PWR
+        import shared_business_transport as SBT
+
+        if source_fetcher is not None:
+            html = source_fetcher(src_url)
+        else:
+            html = SBT.fetch(src_url)
+        if not html:
+            return False, ""
+        text = PWR._parse_html(html)[0]
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "procurement_b2b_finder pre-QEV official source check skipped for %s: %s",
+            src_url[:120],
+            type(exc).__name__,
+        )
+        return False, ""
+
+    clean_text = " ".join(text.split())
+    low_text = clean_text.lower()
+    email = str(cand.get("email") or "").lower()
+    local_part = email.split("@", 1)[0] if "@" in email else ""
+    idx = low_text.find(email) if email else -1
+    if idx == -1 and local_part and len(local_part) >= 3:
+        idx = low_text.find(local_part)
+    window = clean_text[max(0, idx - 320):min(len(clean_text), idx + 320)] if idx >= 0 else clean_text[:700]
+    low_win = window.lower()
+
+    # Check if official page explicitly labels this contact as sales/marketing/HR/DPO
+    # without mentioning any purchasing/R&D/founder role in the same local window.
+    has_sales = any(tok in low_win for tok in _MULTILINGUAL_SALES_BLOCK) or any(
+        tok in low_win for tok in ("sales executive", "account manager", "business development", "marketing manager", "customer service")
+    )
+    has_buyer_or_tech = (
+        any(tok in low_win for tok in _MULTILINGUAL_BUYER_ROLES)
+        or any(tok in low_win for tok in _MULTILINGUAL_TECH_ROLES)
+        or any(tok in low_win for tok in ("purchas", "procur", "buyer", "sourc", "supply chain", "r&d", "founder", "ceo", "managing director", "owner"))
+    )
+    if has_sales and not has_buyer_or_tech:
+        return True, f"official_page_sales_role({src_url[:100]})"
+
+    # Optional Google Decision second-opinion when available (cached, 0 QEV cost)
+    try:
+        import gemini_decision_engine as GDEC
+        if GDEC.available():
+            rv = GDEC.classify_contact_role(
+                str(cand.get("name") or local_part),
+                str(cand.get("role") or ""),
+                page_url=src_url,
+                snippet=window[:600],
+            )
+            if rv:
+                if rv.get("reject_as_privacy_or_irrelevant"):
+                    return True, f"official_page_decision_reject({rv.get('reject_reason')})"
+                if (
+                    rv.get("role_bucket") == "commercial_sales"
+                    and float(rv.get("role_bucket_confidence") or 0.0) >= 0.80
+                    and float(rv.get("is_decision_maker_or_buyer_prob") or 0.0) <= 0.35
+                ):
+                    return True, "official_page_decision_sales"
+    except Exception as exc:
+        logging.getLogger(__name__).warning("procurement_b2b_finder Decision pre-QEV check error: %s", exc)
+    return False, ""
+
+
 def run_batch(
     *,
     limit: int = 2,
@@ -918,6 +1005,7 @@ def run_batch(
     apollo_transport=None,
     qev_transport=None,
     mx_resolver=None,
+    source_fetcher=None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run bounded Tomba.io / Hunter.io / Apollo.io domain & person email lookup + strict QEV verification.
@@ -1097,6 +1185,17 @@ def run_batch(
                 continue
             if dom in catchall_domains:
                 break
+            is_sales_noise, noise_reason = _official_source_marks_sales_or_noise(
+                cand, dom, source_fetcher=source_fetcher
+            )
+            if is_sales_noise:
+                rejected.append({
+                    "customer_id": cid,
+                    "contact_id": None,
+                    "contact_name": cand.get("name"),
+                    "detail": f"skipped_before_qev:{noise_reason}",
+                })
+                continue
             verdict_row = PQ._queue_and_verify_qev(
                 cand["email"],
                 conn_factory=open_conn,
