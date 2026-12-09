@@ -25,9 +25,29 @@ from db import IdGen, now_str
 
 logger = logging.getLogger(__name__)
 
-VERSION = "procurement-enrichment-hints-v1"
+VERSION = "procurement-enrichment-hints-v2"
 MAX_HINTS_PER_CUSTOMER = 4
 MAX_FALLBACK_GATE_TARGETS = 2
+MAX_DECISION_CALLS_PER_CUSTOMER = 6
+
+_DECISION_STATS = {
+    "hint_screen_calls": 0,
+    "hint_rescued_multilingual": 0,
+    "hint_rejected_noise": 0,
+    "hint_rank_scored": 0,
+    "hint_decision_errors": 0,
+}
+
+_DECISION_BUCKET_TO_RANK = {
+    "procurement_buyer": 0,
+    "rd_technical_formulation": 2,
+    "owner_ceo_md": 3,
+}
+
+
+def decision_hint_stats() -> dict[str, int]:
+    """Return structured counters for Google Decision hint screening & ranking."""
+    return dict(_DECISION_STATS)
 
 _DPO_OR_PRIVACY_RE = re.compile(
     r"(?:data\s*protection|datenschutz|privacy\s*officer|\bdpo\b|gdpr|"
@@ -249,6 +269,76 @@ def _iter_research_raw_hints(queries_json: Any) -> list[dict[str, Any]]:
     return raw
 
 
+def _screen_and_score_with_decision(
+    *,
+    name: str,
+    role: str,
+    source_url: str,
+    excerpt: str,
+    heuristic_rank: int | None,
+    budget: dict[str, int],
+) -> tuple[bool, int | None, float, str]:
+    """Screen & score a named candidate with Google Decision 1 (gemini-decision-1).
+
+    Returns (keep, effective_rank, buyer_prob, decision_bucket).
+    - Rescues multilingual/factory titles missed by static keyword regexes when
+      Decision classifies them as procurement_buyer / rd_technical_formulation /
+      owner_ceo_md with buyer_prob >= 0.55.
+    - Rejects disguised DPO/privacy/HR/support/non-person/pure-sales noise.
+    - Fail-safe: if Decision is unavailable or errors, logs warning + increments
+      counter and falls back cleanly to heuristic_rank.
+    """
+    if budget["used"] >= budget["max"]:
+        return (heuristic_rank is not None), heuristic_rank, 0.0, ""
+    try:
+        import gemini_decision_engine as GDEC
+        if not GDEC.available():
+            return (heuristic_rank is not None), heuristic_rank, 0.0, ""
+        budget["used"] += 1
+        _DECISION_STATS["hint_screen_calls"] += 1
+        rv = GDEC.classify_contact_role(
+            name,
+            role,
+            page_url=source_url,
+            snippet=excerpt[:600],
+        )
+        if not rv:
+            return (heuristic_rank is not None), heuristic_rank, 0.0, ""
+        bucket = str(rv.get("role_bucket") or "")
+        conf = float(rv.get("role_bucket_confidence") or 0.0)
+        buyer_prob = float(rv.get("is_decision_maker_or_buyer_prob") or 0.0)
+        if rv.get("reject_as_privacy_or_irrelevant"):
+            _DECISION_STATS["hint_rejected_noise"] += 1
+            return False, None, buyer_prob, bucket
+        if bucket == "commercial_sales" and conf >= 0.80 and buyer_prob <= 0.35:
+            _DECISION_STATS["hint_rejected_noise"] += 1
+            return False, None, buyer_prob, bucket
+
+        dec_rank = _DECISION_BUCKET_TO_RANK.get(bucket)
+        if heuristic_rank is None:
+            # Rescue non-English / non-standard buyer, R&D, plant-head, or MD titles
+            if dec_rank is not None and conf >= 0.65 and buyer_prob >= 0.55:
+                _DECISION_STATS["hint_rescued_multilingual"] += 1
+                _DECISION_STATS["hint_rank_scored"] += 1
+                return True, dec_rank, buyer_prob, bucket
+            return False, None, buyer_prob, bucket
+
+        # Both heuristic and Decision agree candidate is relevant; calibrate rank & score.
+        eff_rank = heuristic_rank
+        if dec_rank is not None and conf >= 0.80 and dec_rank < eff_rank:
+            eff_rank = dec_rank
+        _DECISION_STATS["hint_rank_scored"] += 1
+        return True, eff_rank, buyer_prob, bucket
+    except Exception as exc:
+        _DECISION_STATS["hint_decision_errors"] += 1
+        logger.warning(
+            "procurement_enrichment_hints._screen_and_score_with_decision(%s) failed: %s",
+            name,
+            exc,
+        )
+        return (heuristic_rank is not None), heuristic_rank, 0.0, ""
+
+
 def extract_grounded_named_hints(
     conn,
     customer_id: str,
@@ -256,8 +346,9 @@ def extract_grounded_named_hints(
     research_row: dict[str, Any] | None = None,
     existing_contacts: list[dict[str, Any]] | None = None,
     max_items: int = MAX_HINTS_PER_CUSTOMER,
+    use_decision: bool = True,
 ) -> list[dict[str, Any]]:
-    """Extract deduplicated, role-ranked real-person enrichment hints from AI research.
+    """Extract deduplicated, Google-Decision-screened & ranked real-person enrichment hints.
 
     Never returns marketing slogans, sales-only roles, DPOs, or contacts that
     already have a verified email.
@@ -293,11 +384,11 @@ def extract_grounded_named_hints(
         if not ck:
             continue
         prev = by_key_contact.get(ck)
-        # Prefer contact with email if duplicate names exist
         if prev is None or (QEV.normalize(c.get("email")) and not QEV.normalize(prev.get("email"))):
             by_key_contact[ck] = c
 
-    seen: dict[str, dict[str, Any]] = {}
+    # Deduplicate raw hints first so we never spend redundant Decision calls on the same person.
+    pre_candidates: dict[str, dict[str, Any]] = {}
     for item in _iter_research_raw_hints(research_row.get("queries_json")):
         name = " ".join(str(item.get("name") or "").split()).strip()
         role = " ".join(str(item.get("role") or "").split()).strip()
@@ -312,33 +403,132 @@ def extract_grounded_named_hints(
         existing = by_key_contact.get(ck)
         if existing and (QEV.normalize(existing.get("email")) or existing.get("is_do_not_send")):
             continue
-
-        r_rank = B2B._multilingual_role_rank({"role": role, "role_class": ""})
-        if r_rank is None:
+        h_rank = B2B._multilingual_role_rank({"role": role, "role_class": ""})
+        low_role = role.lower()
+        explicitly_sales_blocked = any(k in low_role for k in B2B._MULTILINGUAL_SALES_BLOCK)
+        if h_rank is None and (not role or explicitly_sales_blocked):
             continue
-
-        li_url = _extract_linkedin_url(item.get("source_url"), item.get("excerpt"))
-        cand = {
+        prev = pre_candidates.get(ck)
+        cand_raw = {
             "candidate_key": ck,
             "name": name,
             "first_name": parsed[0].capitalize(),
             "last_name": parsed[1].capitalize(),
             "role": role,
-            "role_class": B2B._effective_role_class(role, "", r_rank),
-            "role_rank": r_rank,
+            "heuristic_rank": h_rank,
             "source_url": str(item.get("source_url") or "").strip(),
             "excerpt": str(item.get("excerpt") or "").strip()[:320],
             "source_opened": bool(item.get("source_opened")),
-            "linkedin_url": li_url,
+            "linkedin_url": _extract_linkedin_url(item.get("source_url"), item.get("excerpt")),
             "existing_contact_id": existing["id"] if existing else None,
             "hint_origin": item.get("hint_origin") or "ai_research_hint",
         }
-        prev = seen.get(ck)
-        if prev is None or (cand["role_rank"], not cand["source_opened"]) < (prev["role_rank"], not prev["source_opened"]):
-            seen[ck] = cand
+        if prev is None or (
+            (cand_raw["heuristic_rank"] if cand_raw["heuristic_rank"] is not None else 9),
+            not cand_raw["source_opened"],
+        ) < (
+            (prev["heuristic_rank"] if prev["heuristic_rank"] is not None else 9),
+            not prev["source_opened"],
+        ):
+            pre_candidates[ck] = cand_raw
 
-    ranked = sorted(seen.values(), key=lambda x: (x["role_rank"], not x["source_opened"], x["name"]))
+    budget = {"used": 0, "max": MAX_DECISION_CALLS_PER_CUSTOMER}
+    kept: list[dict[str, Any]] = []
+    # Screen heuristic hits first, then unknown multilingual titles (bounded by budget).
+    ordered_raw = sorted(
+        pre_candidates.values(),
+        key=lambda x: (x["heuristic_rank"] is None, x["heuristic_rank"] if x["heuristic_rank"] is not None else 9, x["name"]),
+    )
+    for raw in ordered_raw:
+        h_rank = raw["heuristic_rank"]
+        buyer_prob = 0.0
+        dec_bucket = ""
+        if use_decision:
+            keep, eff_rank, buyer_prob, dec_bucket = _screen_and_score_with_decision(
+                name=raw["name"],
+                role=raw["role"],
+                source_url=raw["source_url"],
+                excerpt=raw["excerpt"],
+                heuristic_rank=h_rank,
+                budget=budget,
+            )
+            if not keep or eff_rank is None:
+                continue
+        else:
+            if h_rank is None:
+                continue
+            eff_rank = h_rank
+
+        kept.append({
+            "candidate_key": raw["candidate_key"],
+            "name": raw["name"],
+            "first_name": raw["first_name"],
+            "last_name": raw["last_name"],
+            "role": raw["role"],
+            "role_class": B2B._effective_role_class(raw["role"], "", eff_rank),
+            "role_rank": eff_rank,
+            "decision_buyer_prob": round(buyer_prob, 4),
+            "decision_bucket": dec_bucket,
+            "source_url": raw["source_url"],
+            "excerpt": raw["excerpt"],
+            "source_opened": raw["source_opened"],
+            "linkedin_url": raw["linkedin_url"],
+            "existing_contact_id": raw["existing_contact_id"],
+            "hint_origin": raw["hint_origin"],
+        })
+
+    ranked = sorted(
+        kept,
+        key=lambda x: (
+            x["role_rank"],
+            -float(x.get("decision_buyer_prob") or 0.0),
+            not x["source_opened"],
+            x["name"],
+        ),
+    )
     return ranked[:max(1, int(max_items))]
+
+
+def rank_targets_with_decision(
+    targets: list[dict[str, Any]],
+    *,
+    max_decision_calls: int = MAX_DECISION_CALLS_PER_CUSTOMER,
+) -> list[dict[str, Any]]:
+    """Use Google Decision 1 to screen & rank a mixed list of contacts + hints for Top-N QEV selection."""
+    if not targets:
+        return []
+    budget = {"used": 0, "max": max(0, int(max_decision_calls))}
+    scored: list[dict[str, Any]] = []
+    for t in targets:
+        # Reuse existing decision score if already computed during hint extraction.
+        if t.get("decision_bucket") or float(t.get("decision_buyer_prob") or 0.0) > 0.0:
+            scored.append(t)
+            continue
+        keep, eff_rank, buyer_prob, bucket = _screen_and_score_with_decision(
+            name=str(t.get("name") or t.get("contact_name") or ""),
+            role=str(t.get("role") or ""),
+            source_url=str(t.get("source_url") or ""),
+            excerpt=str(t.get("excerpt") or t.get("notes") or "")[:500],
+            heuristic_rank=t.get("role_rank"),
+            budget=budget,
+        )
+        if not keep or eff_rank is None:
+            continue
+        nt = dict(t)
+        nt["role_rank"] = eff_rank
+        nt["decision_buyer_prob"] = round(buyer_prob, 4)
+        nt["decision_bucket"] = bucket
+        scored.append(nt)
+
+    scored.sort(
+        key=lambda x: (
+            int(x.get("role_rank") if x.get("role_rank") is not None else 9),
+            -float(x.get("decision_buyer_prob") or 0.0),
+            1 if x.get("hint_only") else 0,
+            str(x.get("contact_id") or x.get("candidate_key") or ""),
+        )
+    )
+    return scored
 
 
 def materialize_verified_hint_contact(
@@ -563,6 +753,7 @@ def enrichment_pending_summary(
         research_row=research_row,
         existing_contacts=contacts,
         max_items=MAX_HINTS_PER_CUSTOMER,
+        use_decision=False,
     ):
         ck = h["candidate_key"]
         if ck in named_targets:

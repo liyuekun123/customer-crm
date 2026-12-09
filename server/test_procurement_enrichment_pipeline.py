@@ -346,6 +346,140 @@ class ProcurementEnrichmentPipelineTests(unittest.TestCase):
         self.assertTrue(a["ready"])
         self.assertEqual(a["state"], "referral_ready")
 
+    def test_google_decision_rescues_multilingual_rejects_noise_and_ranks_top2(self):
+        import gemini_decision_engine as GDEC
+        self._seed_prospect_customer(
+            cid="CUS-9105",
+            pid="PRO-9105",
+            name="Balkan Polymer",
+            domain="balkanpoly.com",
+            country="德国",
+            info_email="info@balkanpoly.com",
+            info_accept_all=0,
+            hints=[
+                {
+                    "name": "Mehmet Kaya",
+                    "reported_role": "Fabrika Müdürü",  # Turkish plant manager (not in static regex)
+                    "source_url": "https://balkanpoly.com/team",
+                    "source_opened": True,
+                    "model_excerpt_for_followup": "Mehmet Kaya - Fabrika Müdürü (Plant Manager)",
+                },
+                {
+                    "name": "Anna Novak",
+                    "reported_role": "Geschäftsführer",  # Heuristic MD, lower buyer prob
+                    "source_url": "https://balkanpoly.com/impressum",
+                    "source_opened": True,
+                    "model_excerpt_for_followup": "Anna Novak - Geschäftsführer",
+                },
+                {
+                    "name": "Peter Weber",
+                    "reported_role": "Geschäftsführer",  # Heuristic MD, higher buyer prob
+                    "source_url": "https://balkanpoly.com/impressum",
+                    "source_opened": True,
+                    "model_excerpt_for_followup": "Peter Weber - Geschäftsführer (Operations & Sourcing)",
+                },
+                {
+                    "name": "Lukas Bauer",
+                    "reported_role": "Datenschutzbeauftragter",  # Disguised DPO -> must reject
+                    "source_url": "https://balkanpoly.com/impressum",
+                    "source_opened": True,
+                    "model_excerpt_for_followup": "Lukas Bauer - Datenschutzbeauftragter",
+                },
+            ],
+        )
+
+        def fake_classify(name, title, page_url="", snippet=""):
+            if "Mehmet" in name:
+                return {
+                    "role_bucket": "procurement_buyer",
+                    "role_bucket_confidence": 0.88,
+                    "is_decision_maker_or_buyer_prob": 0.91,
+                    "reject_as_privacy_or_irrelevant": False,
+                }
+            if "Peter" in name:
+                return {
+                    "role_bucket": "owner_ceo_md",
+                    "role_bucket_confidence": 0.92,
+                    "is_decision_maker_or_buyer_prob": 0.85,
+                    "reject_as_privacy_or_irrelevant": False,
+                }
+            if "Anna" in name:
+                return {
+                    "role_bucket": "owner_ceo_md",
+                    "role_bucket_confidence": 0.90,
+                    "is_decision_maker_or_buyer_prob": 0.62,
+                    "reject_as_privacy_or_irrelevant": False,
+                }
+            return {
+                "role_bucket": "privacy_dpo_legal",
+                "role_bucket_confidence": 0.96,
+                "is_decision_maker_or_buyer_prob": 0.02,
+                "reject_as_privacy_or_irrelevant": True,
+            }
+
+        with patch.object(GDEC, "available", return_value=True), patch.object(GDEC, "classify_contact_role", side_effect=fake_classify):
+            plan = PQ.find_eligible_candidates(self.conn, customer_id="CUS-9105", limit=10)
+        # Top-2 cap enforced, DPO rejected, Turkish plant manager rescued as #1, Peter Weber ranked #2 above Anna!
+        self.assertEqual([p["contact_name"] for p in plan], ["Mehmet Kaya", "Peter Weber"])
+        # Germany uses f.last first and <=3 candidates per person!
+        self.assertEqual(plan[0]["candidates"][0]["template"], "f.last")
+        self.assertLessEqual(len(plan[0]["candidates"]), 3)
+
+    def test_country_template_priority_and_qev_anti_ban_guardrails(self):
+        # 1. Country templates
+        self.assertEqual(PQ.country_zero_peer_templates("德国", role_rank=3), ("f.last", "first.last", "flast"))
+        self.assertEqual(PQ.country_zero_peer_templates("意大利", role_rank=3), ("first.last", "f.last", "first"))
+        self.assertEqual(PQ.country_zero_peer_templates("马来西亚", role_rank=0), ("first.last", "first", "f.last"))
+
+        # 2. Per-domain 30d cap blocks probing once 6 non-generic probes exist on domain
+        self._seed_prospect_customer(
+            cid="CUS-9106",
+            pid="PRO-9106",
+            name="Cap Test SRL",
+            domain="captest.it",
+            country="意大利",
+            info_email="info@captest.it",
+            info_accept_all=0,
+            hints=[{"name": "Mario Rossi", "reported_role": "Presidente", "source_url": "https://captest.it/", "source_opened": True}],
+        )
+        ts = db.now_str()
+        for i in range(6):
+            self.conn.execute(
+                "INSERT INTO crm_qev_verifications (email, status, verdict, accept_all, disposable, safe_to_send, updated_at) VALUES (?, 'completed', 'invalid', 0, 0, 0, ?)",
+                (f"user{i}@captest.it", ts),
+            )
+        self.conn.commit()
+        self.assertEqual(PQ.find_eligible_candidates(self.conn, customer_id="CUS-9106"), [])
+
+        # 3. Daily invalid-streak circuit breaker halts zero-peer probes cleanly
+        self._seed_prospect_customer(
+            cid="CUS-9107",
+            pid="PRO-9107",
+            name="Breaker Test SRL",
+            domain="breakertest.it",
+            country="意大利",
+            info_email="info@breakertest.it",
+            info_accept_all=0,
+            hints=[{"name": "Luigi Verdi", "reported_role": "Presidente", "source_url": "https://breakertest.it/", "source_opened": True}],
+        )
+        for i in range(3):
+            HINTS.record_attempt(
+                self.conn, f"CUS-OLD{i}", f"old{i}.de", "pattern_qev", f"u{i}:v{i}", "no_match",
+                provider="zero_peer_common", meta={"tried": 3}, stamp=ts,
+            )
+        self.conn.commit()
+        calls = []
+        res = PQ.run_batch(
+            limit=5,
+            customer_id="CUS-9107",
+            conn_factory=self._conn_factory,
+            transport=lambda e, _k=None: calls.append(e) or {"email": e, "result": "invalid", "accept_all": False, "disposable": False, "safe_to_send": False, "success": "true"},
+            mx_resolver=lambda _e: ("ok", 1),
+        )
+        self.assertEqual(calls, [])
+        self.assertTrue(res["zero_peer_breaker_tripped"])
+        self.assertTrue(any("invalid_streak_breaker" in s for s in res["skipped_anti_ban"]))
+
 
 if __name__ == "__main__":
     unittest.main()
