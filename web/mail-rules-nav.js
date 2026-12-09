@@ -386,8 +386,11 @@ try{const res=await fetch("/api/admin/mail-gates?days=1&page=1&page_size=1",
       const pulseApprovals = (uiPulseSnapshot && uiPulseSnapshot.approvals) || {};
       const pulseCount = Number(pulseApprovals.count || 0);
       const pulseVersion = pulseApprovals.version || null;
+      const effectiveRenderedCount = approvalsRenderedCount !== null
+        ? approvalsRenderedCount
+        : (body.querySelector(".approval-head") ? computeRenderedPendingApprovalCount() : null);
       const viewDrifted = (
-        (approvalsRenderedCount !== null && pulseCount !== approvalsRenderedCount)
+        (effectiveRenderedCount !== null && pulseCount !== effectiveRenderedCount)
         || (approvalsRenderedVersion !== null && !!pulseVersion && pulseVersion !== approvalsRenderedVersion)
       );
       if ((initial && !viewDrifted) || (!approvalChanged && !transportChanged && !viewDrifted)) return false;
@@ -399,7 +402,7 @@ try{const res=await fetch("/api/admin/mail-gates?days=1&page=1&page_size=1",
       // Never freeze an empty (0-item) approvals page just because an outer recovery/history
       // <details> is expanded; only defer for an expanded individual email card when cards exist.
       const cardDetailsOpen = !!body.querySelector(".approval-card details[open]");
-      if (cardDetailsOpen && Number(approvalsRenderedCount || 0) > 0) return false;
+      if (cardDetailsOpen && Number(effectiveRenderedCount || 0) > 0) return false;
       const nowMs = Date.now();
       if (!approvalChanged && !transportChanged && viewDrifted
           && lastDriftRefreshVersion === pulseVersion
