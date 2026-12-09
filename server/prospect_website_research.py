@@ -1898,7 +1898,7 @@ def research_website(website: str, products: list[dict], *, fetcher=None,
             if can_render:
                 try:
                     import local_chrome_cdp as _CDP
-                    rendered_html = _CDP.headless_fetch_html(target_url, timeout_seconds=18.0)
+                    rendered_html = _CDP.headless_fetch_html(target_url, timeout_seconds=25.0)
                     if rendered_html:
                         r_text, r_links = _parse_html(rendered_html)
                         if len(r_text.strip()) > len(parsed_text.strip()) + 150:

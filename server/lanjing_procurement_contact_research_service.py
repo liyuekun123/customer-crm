@@ -768,7 +768,7 @@ def _cdp_fetch_text(url):
         page=CDP.fetch_page_text(url)
         text=str((page or {}).get("text") or "")
         return text[:160000] if text.strip() else None
-    rendered_html=CDP.headless_fetch_html(url,timeout_seconds=18.0)
+    rendered_html=CDP.headless_fetch_html(url,timeout_seconds=25.0)
     if not rendered_html:
         return None
     text=PWR._parse_html(rendered_html)[0]

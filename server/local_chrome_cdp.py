@@ -465,7 +465,7 @@ def headless_chrome_binary() -> str | None:
     return None
 
 
-def headless_fetch_html(url: str, *, timeout_seconds: float = 18.0) -> str | None:
+def headless_fetch_html(url: str, *, timeout_seconds: float = 25.0) -> str | None:
     """Render a public JS-heavy company page via ephemeral unauthenticated headless Chrome.
 
     Safety & compliance guarantees:
@@ -509,9 +509,10 @@ def headless_fetch_html(url: str, *, timeout_seconds: float = 18.0) -> str | Non
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-background-networking",
+                "--blink-settings=imagesEnabled=false",
                 "--incognito",
                 f"--user-data-dir={tmpdir}",
-                "--virtual-time-budget=5000",
+                "--virtual-time-budget=3500",
                 "--dump-dom",
                 target_url,
             ]
