@@ -135,7 +135,10 @@ async function register(req,env) {
     const value=JSON.stringify({kind:r.kind,destination:r.destination,
       collect_until:r.collect_until,collect: true});
     const previous=await env.TRACKING_ROUTES.get(r.token);
-    if(previous && previous!==value)return new Response("Conflict",{status:409});
+    if(previous){
+      if(previous!==value)return new Response("Conflict",{status:409});
+      continue;
+    }
     await env.TRACKING_ROUTES.put(r.token,value);
   }
   return new Response(JSON.stringify({ok:true,published:entries.length}),{
@@ -161,6 +164,7 @@ async function unregister(req,env) {
     const rawRoute=await env.TRACKING_ROUTES.get(token);
     if(!rawRoute)continue; // Revocation is idempotent; no broken redirect.
     const route=JSON.parse(rawRoute);
+    if(route.collect===false)continue; // Already revoked: avoid redundant KV write.
     route.collect=false;
     await env.TRACKING_ROUTES.put(token,JSON.stringify(route));
   }
@@ -304,9 +308,23 @@ async function pruneSyncedEvents(env) {
   if(result.meta?.changes)console.log("ENGAGEMENT_SYNCED_RETENTION_PRUNED",
     "count="+result.meta.changes,"retention_days="+days);
 }
+async function ensureWorkerMetaTable(env) {
+  await env.ENGAGEMENT_LEDGER.prepare(
+    `CREATE TABLE IF NOT EXISTS worker_meta (
+       key TEXT PRIMARY KEY,
+       value TEXT NOT NULL,
+       updated_at_utc TEXT NOT NULL
+     )`
+  ).run();
+}
 async function recordCronHeartbeat(env) {
-  if(!env.TRACKING_ROUTES)throw new Error("Heartbeat KV binding unavailable");
-  await env.TRACKING_ROUTES.put(CRON_HEARTBEAT_KEY,new Date().toISOString());
+  if(!env.ENGAGEMENT_LEDGER)throw new Error("Heartbeat D1 binding unavailable");
+  const now=new Date().toISOString();
+  await ensureWorkerMetaTable(env);
+  await env.ENGAGEMENT_LEDGER.prepare(
+    `INSERT INTO worker_meta (key, value, updated_at_utc) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at_utc=excluded.updated_at_utc`
+  ).bind(CRON_HEARTBEAT_KEY,now,now).run();
 }
 async function syncStatus(req,env) {
   if(!env.ENGAGEMENT_LEDGER||!env.PUBLISH_SECRET||env.PUBLISH_SECRET.length<32)
@@ -330,9 +348,19 @@ async function syncStatus(req,env) {
   const backlogAge=Number.isFinite(age)?age:null;
   let cronLast=null,cronUnavailable=false;
   try {
-    const raw=await env.TRACKING_ROUTES?.get(CRON_HEARTBEAT_KEY);
+    await ensureWorkerMetaTable(env);
+    const meta=await env.ENGAGEMENT_LEDGER.prepare(
+      `SELECT value FROM worker_meta WHERE key=?`
+    ).bind(CRON_HEARTBEAT_KEY).first();
+    const raw=meta?.value||null;
     if(raw&&Number.isFinite(Date.parse(raw)))cronLast=raw;
   } catch {cronUnavailable=true; }
+  if(!cronUnavailable&&cronLast===null&&env.TRACKING_ROUTES) {
+    try {
+      const legacy=await env.TRACKING_ROUTES.get(CRON_HEARTBEAT_KEY);
+      if(legacy&&Number.isFinite(Date.parse(legacy)))cronLast=legacy;
+    } catch {}
+  }
   const cronAge=cronLast?Math.max(0,Math.floor((Date.now()-Date.parse(cronLast))/1000)):null;
   const cronState=cronUnavailable?"unavailable":cronLast===null?"unknown":
     cronAge>=CRON_STALE_SECONDS?"stale":"running";
