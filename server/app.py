@@ -706,6 +706,54 @@ def save_runtime_control(payload: RuntimeControlIn):
     return {"ok": True, **state}
 
 
+def _health_db_descriptor(conn) -> tuple[str, str]:
+    """Return (engine, sanitized_db_target) for the live connection in /api/health.
+
+    Never exposes credentials, usernames, or raw DSN strings; never falls back
+    to the legacy SQLite DB_PATH when running on PostgreSQL.
+    """
+    import logging as _logging
+    _log = _logging.getLogger(__name__)
+    engine = DB_ACCESS.db_dialect(conn)
+    if engine == "postgresql":
+        info = getattr(conn, "info", None)
+        host = str(getattr(info, "host", "") or "").strip()
+        port_raw = getattr(info, "port", None)
+        port = str(port_raw).strip() if port_raw not in (None, "") else ""
+        dbname = str(getattr(info, "dbname", "") or "").strip()
+        schema = str(getattr(conn, "schema", "") or "").strip()
+        if not dbname or not schema:
+            try:
+                row = conn.execute(
+                    "SELECT current_database(), current_schema()"
+                ).fetchone()
+                if row:
+                    if not dbname and row[0]:
+                        dbname = str(row[0]).strip()
+                    if not schema and row[1]:
+                        schema = str(row[1]).strip()
+            except Exception as exc:
+                _log.warning("health: failed to query PostgreSQL database/schema metadata: %s", exc)
+        if host and not host.startswith("/"):
+            netloc = f"{host}:{port}" if port else host
+            base = f"postgresql://{netloc}/{dbname}" if dbname else f"postgresql://{netloc}"
+        else:
+            base = f"postgresql:///{dbname}" if dbname else "postgresql"
+        target = f"{base}?schema={schema}" if schema else base
+        return "postgresql", target
+
+    try:
+        rows_list = conn.execute("PRAGMA database_list").fetchall()
+        for row in rows_list:
+            if len(row) >= 3 and str(row[1]) == "main":
+                file_path = str(row[2] or "").strip()
+                return "sqlite", (file_path or ":memory:")
+    except Exception as exc:
+        _log.warning("health: failed to inspect SQLite database_list: %s", exc)
+    import db as _db_mod
+    return "sqlite", str(getattr(_db_mod, "DB_PATH", DB_PATH) or DB_PATH)
+
+
 @app.get("/api/health")
 def health():
     conn = get_conn()
@@ -769,9 +817,11 @@ def health():
             ]
         except Exception:
             pass
+        db_engine, db_target = _health_db_descriptor(conn)
         return {
             "ok": True,
-            "db": DB_PATH,
+            "db": db_target,
+            "db_engine": db_engine,
             "customers": c,
             "events": e,
             "runtime_control": RUNTIME_CONTROL.status(),
