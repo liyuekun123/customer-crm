@@ -402,6 +402,18 @@ def ensure_tables(conn) -> None:
         if dialect == "postgresql" and cache_key in _SCHEMA_READY_KEYS:
             return
 
+    skip_ddl = False
+    if dialect == "postgresql":
+        # Least-privilege crm_app has DML only; when migrator has already installed
+        # the 6 customs_radar_* tables, skip CREATE TABLE/INDEX cleanly.
+        chk = conn.execute(
+            "SELECT COUNT(*) FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name = ?",
+            ("customs_radar_settings",),
+        ).fetchone()
+        if chk and int(chk[0] or 0) > 0:
+            skip_ddl = True
+
     pk_auto = "BIGSERIAL PRIMARY KEY" if dialect == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
 
     stmts = (
@@ -511,8 +523,9 @@ def ensure_tables(conn) -> None:
             updated_at TEXT NOT NULL
         )""",
     )
-    for sql in stmts:
-        conn.execute(sql)
+    if not skip_ddl:
+        for sql in stmts:
+            conn.execute(sql)
 
     ts = now_str()
     conn.execute(
