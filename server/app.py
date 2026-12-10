@@ -58,6 +58,7 @@ from router_acquisition_supply import router as acquisition_supply_router  # noq
 from router_website import router as website_router              # noqa: E402
 from router_push import router as push_router                    # noqa: E402
 from router_lanjing import router as lanjing_router               # noqa: E402
+from router_customs_radar import router as customs_radar_router   # noqa: E402
 from email_outbox_service import backfill_content_hashes       # noqa: E402
 import email_result_sync as EMAIL_SYNC                          # noqa: E402
 import email_bounce_sync as EMAIL_BOUNCE_SYNC                   # noqa: E402
@@ -346,7 +347,7 @@ async def no_cache_web_shell(request: Request, call_next):
     app.js that may still contain an older timer implementation.
     """
     response = await call_next(request)
-    if request.url.path in {"/", "/index.html", "/app.js", "/styles.css", "/sw.js", "/manifest.webmanifest"}:
+    if request.url.path in {"/", "/index.html", "/app.js", "/customs_radar.js", "/styles.css", "/sw.js", "/manifest.webmanifest"}:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -387,6 +388,7 @@ app.include_router(acquisition_supply_router)
 app.include_router(website_router)
 app.include_router(push_router)
 app.include_router(lanjing_router)
+app.include_router(customs_radar_router)
 
 
 def rows(cur):
@@ -766,6 +768,12 @@ def health():
             gdec_info = _GDEC.public_stats()
         except Exception:
             gdec_info = None
+        customs_radar_info = None
+        try:
+            import customs_radar_service as _CUSTOMS_RADAR
+            customs_radar_info = _CUSTOMS_RADAR.public_stats()
+        except Exception as _cr_exc:
+            customs_radar_info = {"error": type(_cr_exc).__name__}
         orc_runs = []
         failed_steps = []
         critical_alerts = []
@@ -826,6 +834,7 @@ def health():
             "events": e,
             "runtime_control": RUNTIME_CONTROL.status(),
             "gemini_decision": gdec_info,
+            "customs_radar": customs_radar_info,
             "orchestrator_supervisor": orc_supervisor,
             "orchestrator_runs": orc_runs,
             "failed_steps": failed_steps,

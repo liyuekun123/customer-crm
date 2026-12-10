@@ -33,6 +33,7 @@
       <button class="tab" data-view="held">已挂起</button>
       <button class="tab" data-view="customers">客户</button>
       <button class="tab" data-view="prospects">潜客候选</button>
+      <button class="tab" data-view="customs-radar">海关异动</button>
       <button class="tab" data-view="tools">工具</button>
       <button class="tab" data-view="notifications">消息 <span class="dot" id="notificationDot"></span></button>
       <button class="tab" data-view="attention">异常 <span class="dot" id="attentionDot"></span></button>
@@ -423,6 +424,13 @@
     </div>
   </main>
 
+  <!-- ============ 海关提单异动探测（独立海关分析） ============ -->
+  <main class="layout view" id="view-customs-radar">
+    <div class="wide-pane workspace-page-v2">
+      <div id="customsRadarBody"><div class="empty">加载海关异动工作台…</div></div>
+    </div>
+  </main>
+
   <!-- ============ 工具 ============ -->
   <main class="layout view" id="view-tools">
     <div class="wide-pane workspace-page-v2 tools-page-v2">
@@ -460,6 +468,7 @@
   <script src="/admin_mailbox_m677.js?v=15"></script>
   <script src="/smtp_settings_m736.js?v=4"></script>
   <script src="/login_password_m683.js?v=2"></script>
+  <script src="/customs_radar.js?v=1"></script>
   <script src="/app.js?v=388"></script>
   <script src="/mail-rules-nav.js?v=1"></script>
 </body>
