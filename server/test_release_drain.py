@@ -260,3 +260,145 @@ class SourcePromotionTests(unittest.TestCase):
             self.assertEqual(stops,[])
             self.assertTrue(all(D.holding(x,root) for x in D.SERVICES))
             self.assertEqual(ctl.state["phase"],"failed_held")
+
+
+class ZeroDeadlockTwoStageDrainTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+
+    def test_two_stage_drain_keeps_http_online_while_background_drains(self):
+        from starlette.applications import Starlette
+        from starlette.responses import JSONResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        async def ok_handler(_req):
+            return JSONResponse({"ok":True})
+        app=D.BarrierASGI(Starlette(routes=[Route("/api/test",ok_handler),Route("/",ok_handler)]),"crm",self.root)
+        client=TestClient(app)
+
+        pids={"crm":100}
+        stops=[]
+        t=[0]
+        http_status_during_bg_drain=[]
+
+        bg_lock=D.open_lock(D.bg_paths("crm",self.root)[1])
+        fcntl.flock(bg_lock,fcntl.LOCK_SH)
+        bg_released=[]
+
+        def probe(s):
+            return {
+                "pid":pids[s],
+                "draining":D.holding(s,self.root),
+                "bg_draining":D.bg_holding(s,self.root),
+                "bg_drain_supported":True,
+                "active_background_units":[{"service":s,"unit":"worker_orchestrator.run_once","elapsed_s":12.0}] if not bg_released else [],
+            }
+        def stop(s):
+            self.assertTrue(D.holding(s,self.root))
+            self.assertTrue(D.bg_holding(s,self.root))
+            stops.append(s)
+            pids[s]+=1
+        def sleep(n):
+            t[0]+=n
+            if not bg_released:
+                # During Stage 1 background drain, HTTP traffic MUST stay 200 OK!
+                http_status_during_bg_drain.append(client.get("/api/test").status_code)
+                self.assertFalse(D.holding("crm",self.root))
+                self.assertTrue(D.bg_holding("crm",self.root))
+                os.close(bg_lock)
+                bg_released.append(True)
+
+        ctl=C.Controller(self.root,probe=probe,health=lambda s:True,pid=lambda s:pids[s],
+                         stop=stop,clock=lambda:t[0],sleep=sleep)
+        res=ctl.restart("crm",10)
+        self.assertEqual(res["phase"],"completed")
+        self.assertEqual(http_status_during_bg_drain,[200])
+        self.assertEqual(stops,["crm"])
+        self.assertFalse(D.holding("crm",self.root))
+        self.assertFalse(D.bg_holding("crm",self.root))
+
+    def test_html_browser_gets_auto_refresh_503_while_api_gets_json(self):
+        from starlette.applications import Starlette
+        from starlette.responses import JSONResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        async def ok_handler(_req):
+            return JSONResponse({"ok":True})
+        app=D.BarrierASGI(Starlette(routes=[Route("/",ok_handler),Route("/api/approvals",ok_handler)]),"crm",self.root)
+        client=TestClient(app)
+        D.paths("crm",self.root)[0].write_text("hold")
+        html_r=client.get("/",headers={"Accept":"text/html,application/xhtml+xml"})
+        self.assertEqual(html_r.status_code,503)
+        self.assertIn("text/html",html_r.headers["content-type"])
+        self.assertIn('http-equiv="refresh"',html_r.text.replace("'","\""))
+        api_r=client.get("/api/approvals",headers={"Accept":"text/html,application/json"})
+        self.assertEqual(api_r.status_code,503)
+        self.assertEqual(api_r.json()["status"],"release_draining")
+
+    def test_orphaned_pre_restart_draining_hold_auto_recovers_when_controller_dead(self):
+        req_id="a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        D.paths("crm",self.root)[0].write_text(req_id)
+        D.bg_paths("crm",self.root)[0].write_text(req_id)
+        (self.root/"state.json").write_text(json.dumps({
+            "request_id":req_id,"phase":"draining","service":"crm"
+        }))
+        # controller.lock is NOT held -> dead controller in pre-restart draining phase -> MUST auto-clear!
+        self.assertFalse(D.holding("crm",self.root))
+        self.assertFalse(D.bg_holding("crm",self.root))
+        st=json.loads((self.root/"state.json").read_text())
+        self.assertEqual(st["phase"],"auto_recovered_dead_controller")
+        self.assertIn("crm",st["cleared_holds"])
+
+    def test_live_controller_or_post_mutation_hold_is_never_auto_cleared(self):
+        req_id="b1b2c3d4e5f60718293a4b5c6d7e8f91"
+        D.paths("crm",self.root)[0].write_text(req_id)
+        (self.root/"state.json").write_text(json.dumps({
+            "request_id":req_id,"phase":"draining","service":"crm"
+        }))
+        # Hold controller.lock exclusively -> live controller -> MUST NOT clear!
+        ctrl_fd=D.open_lock(self.root/"controller.lock")
+        try:
+            fcntl.flock(ctrl_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.assertEqual(D.clear_orphaned_draining_holds(self.root),[])
+            self.assertTrue(D.holding("crm",self.root))
+        finally:
+            os.close(ctrl_fd)
+
+        # Post-mutation failed_held -> dead controller -> STILL MUST NOT clear!
+        (self.root/"state.json").write_text(json.dumps({
+            "request_id":req_id,"phase":"failed_held","service":"crm"
+        }))
+        self.assertEqual(D.clear_orphaned_draining_holds(self.root),[])
+        self.assertTrue(D.holding("crm",self.root))
+
+    def test_sigterm_during_drain_releases_both_holds(self):
+        import signal as _sig
+        pids={"crm":100}
+        bg_lock=D.open_lock(D.bg_paths("crm",self.root)[1])
+        fcntl.flock(bg_lock,fcntl.LOCK_SH)
+        try:
+            def probe(s):
+                return {"pid":pids[s],"draining":D.holding(s,self.root),"bg_drain_supported":True}
+            def trigger_sigterm(_n):
+                os.kill(os.getpid(),_sig.SIGTERM)
+            ctl=C.Controller(self.root,probe=probe,health=lambda s:True,pid=lambda s:pids[s],
+                             stop=lambda s:None,clock=lambda:0,sleep=trigger_sigterm)
+            with self.assertRaises(SystemExit):
+                ctl.restart("crm",10)
+            self.assertFalse(D.holding("crm",self.root))
+            self.assertFalse(D.bg_holding("crm",self.root))
+            self.assertEqual(json.loads((self.root/"state.json").read_text())["phase"],"aborted")
+        finally:
+            os.close(bg_lock)
+
+    def test_background_thread_sees_bg_hold_via_holding(self):
+        with D.bg_admission("crm",root=self.root,label="unit_test") as ok:
+            self.assertTrue(ok)
+            self.assertTrue(any(x["unit"]=="unit_test" for x in D.active_background_units("crm")))
+            D.bg_paths("crm",self.root)[0].write_text("hold")
+            self.assertTrue(D.bg_holding("crm",self.root))
+            self.assertFalse(D.holding("crm",self.root))  # explicit root= stays HTTP-only
+        self.assertEqual(D.active_background_units("crm"),[])

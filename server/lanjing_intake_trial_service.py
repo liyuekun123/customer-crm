@@ -3666,8 +3666,11 @@ def run_once(*,check_fn=None,copy_fn=None,target_customer_id=None):
 
 
 def run_batch(*,limit=1):
+    import release_drain as DRAIN
     results=[]
     for _ in range(max(1,min(int(limit),4))):
+        if DRAIN.bg_holding("crm"):
+            break
         result=run_once()
         results.append(result)
         if result.get("action") in ("idle","wrong_company","error","provider_quota_wait"):

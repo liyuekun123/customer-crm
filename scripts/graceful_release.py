@@ -13,8 +13,10 @@ import json
 import os
 import re
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -90,6 +92,7 @@ def service_status(service,*,root=DRAIN.ROOT,probe=None,business=None,pid=None):
     pid=pid or launch_pid
     out={"ok":False,"capable":False,"drain_capability_ok":False,
          "process_alive":False,"hold":DRAIN.holding(service,root),
+         "bg_hold":DRAIN.bg_holding(service,root),
          "business_health":{"healthy":False,"http_status":None}}
     try:
         current=pid(service)
@@ -98,7 +101,7 @@ def service_status(service,*,root=DRAIN.ROOT,probe=None,business=None,pid=None):
         out["process_check_error"]=type(exc).__name__
     try:
         live=probe(service)
-        out.update({k:live[k] for k in ("pid","version","service","draining") if k in live})
+        out.update({k:live[k] for k in ("pid","version","service","draining","bg_draining","bg_drain_supported","active_background_units") if k in live})
         matched=bool(out.get("launchd_pid") and live.get("pid")==out["launchd_pid"])
         out.update(capable=True,drain_capability_ok=matched)
     except Exception as exc:
@@ -108,7 +111,7 @@ def service_status(service,*,root=DRAIN.ROOT,probe=None,business=None,pid=None):
     except Exception as exc:
         out["business_health"]["error_kind"]=type(exc).__name__
     out["ok"]=bool(out["drain_capability_ok"] and out["business_health"].get("healthy") is True
-                   and not out["hold"] and not out.get("draining"))
+                   and not out["hold"] and not out["bg_hold"] and not out.get("draining"))
     return out
 
 def launch_pid(service):
@@ -175,8 +178,31 @@ class Controller:
         self.clock=clock; self.sleep=sleep; self.hub_policy=hub_policy
         self.state={}
         self.owned=[]
+        self.owned_bg=[]
         self.fds=[]
         self.changed=False
+
+    @contextlib.contextmanager
+    def _signal_guard(self):
+        """Convert SIGTERM/SIGHUP into SystemExit so except BaseException always releases pre-restart holds."""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        prev={}
+        def _handle(signum, _frame):
+            raise SystemExit(f"release interrupted by signal {signum}")
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            try:
+                prev[sig]=signal.getsignal(sig)
+                signal.signal(sig,_handle)
+            except (OSError, ValueError):
+                pass
+        try:
+            yield
+        finally:
+            for sig,old in prev.items():
+                try:signal.signal(sig,old)
+                except (OSError, ValueError):pass
 
     def record(self,phase,**fields):
         self.state.update(phase=phase,updated_at=now(),**fields)
@@ -196,6 +222,37 @@ class Controller:
             except BlockingIOError:raise ReleaseError("another release is running")
             yield
         finally:os.close(fd)
+
+    def hold_background(self,service,deadline):
+        """Stage 1: drain long-running background workers while HTTP UI remains 100% online."""
+        marker,lock=DRAIN.bg_paths(service,self.root)
+        fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        self.owned_bg.append(service)
+        try:os.write(fd,self.state["request_id"].encode())
+        finally:os.close(fd)
+        self.record("draining_background",service=service)
+        fd=DRAIN.open_lock(lock)
+        self.fds.append(fd)
+        last_diag=self.clock()
+        while True:
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+            except BlockingIOError:
+                now_c=self.clock()
+                if now_c>=deadline:
+                    units=[]
+                    try:units=self.probe(service).get("active_background_units") or []
+                    except Exception:pass
+                    detail=f" ({units[:3]})" if units else ""
+                    raise ReleaseError(f"{service}: background drain timeout{detail}")
+                if (now_c-last_diag)>=15:
+                    last_diag=now_c
+                    try:
+                        units=self.probe(service).get("active_background_units") or []
+                        if units:
+                            print(json.dumps({"phase":"waiting_background_drain","service":service,"active_background_units":units},ensure_ascii=False),flush=True)
+                    except Exception:pass
+                self.sleep(1)
+        self.record("drained_background",service=service)
 
     def hold(self,service,deadline):
         marker,lock=DRAIN.paths(service,self.root)
@@ -224,13 +281,22 @@ class Controller:
                 raise ReleaseError("maintenance hold ownership changed")
             marker.unlink()
         self.owned.clear()
+        for service in reversed(self.owned_bg):
+            marker,_=DRAIN.bg_paths(service,self.root)
+            if marker.exists():
+                if marker.read_text()!=self.state["request_id"]:
+                    raise ReleaseError("background maintenance hold ownership changed")
+                marker.unlink()
+        self.owned_bg.clear()
 
     def restart(self,target,timeout=900,source=None):
         # Hub-only also drains CRM callers first; CRM-only keeps 4193 running.
-        with self.serialized():
+        with self.serialized(), self._signal_guard():
+            # Auto-clear any orphaned pre-restart drain hold left by a SIGKILL'd prior controller.
+            DRAIN.clear_orphaned_draining_holds(self.root,controller_locked=True)
             self.state={"request_id":uuid.uuid4().hex,"target":target,"requested_target":target,"old_pids":{},"new_pids":{}}
             try:
-                if any(DRAIN.holding(s,self.root) for s in DRAIN.SERVICES):
+                if any(DRAIN.holding(s,self.root) or DRAIN.bg_holding(s,self.root) for s in DRAIN.SERVICES):
                     raise ReleaseError("existing maintenance hold; inspect/recover first")
                 if source is not None:
                     source.preflight()
@@ -248,13 +314,20 @@ class Controller:
                         raise ReleaseError("hub unhealthy; explicit dual-service recovery required")
                 restart_order=("hub","crm") if target=="both" else (target,)
                 drain_order=("crm","hub") if "hub" in restart_order else ("crm",)
+                bg_supported={}
                 for service in drain_order:
                     live=self.probe(service)
                     if live["pid"]!=self.pid(service):
                         raise ReleaseError(service+": launchd PID differs")
                     self.state["old_pids"][service]=live["pid"]
+                    bg_supported[service]=bool(live.get("bg_drain_supported"))
                 self.record("preflight_passed")
                 deadline=self.clock()+timeout
+                # Stage 1: drain long-running background workers first with ZERO HTTP 503 downtime.
+                for service in drain_order:
+                    if bg_supported.get(service):
+                        self.hold_background(service,deadline)
+                # Stage 2: brief HTTP barrier only after background workers are idle.
                 for service in drain_order:self.hold(service,deadline)
                 if source is not None:
                     # Both old processes are drained and fenced. The first
@@ -302,7 +375,7 @@ class Controller:
             except BaseException as e:
                 # Before any restart, no process was disturbed: safely resume.
                 # After a restart attempt, keep maintenance closed on error.
-                if not self.changed and self.owned:self.release_holds()
+                if not self.changed and (self.owned or self.owned_bg):self.release_holds()
                 self.record("failed_held" if self.changed else "aborted",error=str(e)[:300])
                 raise
             finally:
@@ -313,7 +386,8 @@ class Controller:
         """Explicit operator recovery; never clears a live controller's hold."""
         with self.serialized():
             held=[s for s in DRAIN.SERVICES if DRAIN.holding(s,self.root)]
-            if not held:return {"phase":"nothing_to_recover"}
+            held_bg=[s for s in DRAIN.SERVICES if DRAIN.bg_paths(s,self.root)[0].exists() or DRAIN.bg_paths(s,self.root)[0].is_symlink()]
+            if not held and not held_bg:return {"phase":"nothing_to_recover"}
             # A crashed coordinator may have been in the middle of a unit.
             # Only resume if both processes are healthy and all held units drained.
             for s in DRAIN.SERVICES:
@@ -322,11 +396,21 @@ class Controller:
                     raise ReleaseError(s+": unhealthy; hold retained")
             with contextlib.ExitStack() as stack:
                 for s in held:
-                    marker,lock=DRAIN.paths(s,self.root)
+                    _,lock=DRAIN.paths(s,self.root)
                     fd=DRAIN.open_lock(lock)
                     stack.callback(os.close,fd)
                     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                for s in held:DRAIN.paths(s,self.root)[0].unlink()
+                for s in held_bg:
+                    _,lock=DRAIN.bg_paths(s,self.root)
+                    fd=DRAIN.open_lock(lock)
+                    stack.callback(os.close,fd)
+                    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                for s in held:
+                    try:DRAIN.paths(s,self.root)[0].unlink()
+                    except FileNotFoundError:pass
+                for s in held_bg:
+                    try:DRAIN.bg_paths(s,self.root)[0].unlink()
+                    except FileNotFoundError:pass
             self.state={"request_id":uuid.uuid4().hex,"target":"recovery"}
             self.record("operator_recovered")
             return self.state

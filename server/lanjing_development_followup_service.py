@@ -977,7 +977,10 @@ def prepare_due_approval(conn=None, *, limit=2, today=None):
                ORDER BY due_date,id""",
             (TYPE,today,today)
         ).fetchall()]
+        import release_drain as DRAIN
         for r in PLANNER.reorder(conn,due_rows):
+            if DRAIN.bg_holding("crm"):
+                break
             if len(prepared)>=budget:
                 break
             scanned+=1

@@ -61,8 +61,13 @@ def process_run(
     """Run one persisted Discovery Run to a terminal state."""
     _set(running=True, current_run_id=run_id, last_run_id=run_id,
          last_action="running", last_error=None, last_tick=now_str())
+    import release_drain as DRAIN
     last_result: dict[str, Any] = {"id": run_id, "status": "running"}
     while not stop_event.is_set():
+        if DRAIN.bg_holding("crm"):
+            _set(running=False, current_run_id=None, last_run_id=run_id,
+                 last_action="release_drain", last_error=None, last_tick=now_str())
+            return {**last_result, "release_drained": True}
         if not RUNTIME_CONTROL.automation_enabled():
             _set(running=False, current_run_id=run_id, last_run_id=run_id,
                  last_action="crm_paused", last_error=None, last_tick=now_str())
@@ -113,7 +118,7 @@ def _loop() -> None:
     import release_drain as DRAIN
     _set(last_action="started", last_error=None, last_tick=now_str())
     while not _stop.is_set():
-        if DRAIN.holding("crm") or not RUNTIME_CONTROL.automation_enabled():
+        if DRAIN.bg_holding("crm") or not RUNTIME_CONTROL.automation_enabled():
             _set(running=False, current_run_id=None, last_action="crm_paused", last_error=None, last_tick=now_str())
             _wake.clear()
             _wake.wait(_IDLE_POLL_SECONDS)

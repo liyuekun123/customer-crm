@@ -3575,8 +3575,11 @@ def run_once(*, research_fn=None, current=None):
 
 
 def run_batch(*,limit=MAX_BATCH,research_fn=None,current=None):
+    import release_drain as DRAIN
     results=[]
     for _ in range(max(1,min(int(limit),MAX_BATCH))):
+        if DRAIN.bg_holding("crm"):
+            break
         r=run_once(research_fn=research_fn,current=current)
         results.append(r)
         # A single missing-domain, 403, or temporary provider failure should
