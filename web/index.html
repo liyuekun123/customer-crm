@@ -33,6 +33,7 @@
       <button class="tab" data-view="held">已挂起</button>
       <button class="tab" data-view="customers">客户</button>
       <button class="tab" data-view="prospects">潜客候选</button>
+      <button class="tab" data-view="promotion-ledger">晋升统计</button>
       <button class="tab" data-view="customs-radar">海关异动</button>
       <button class="tab" data-view="tools">工具</button>
       <button class="tab" data-view="notifications">消息 <span class="dot" id="notificationDot"></span></button>
@@ -228,7 +229,6 @@
           </div>
           <div class="empty">正在加载来源质量与运行状态…</div>
         </section>
-        <section class="panel" id="promotionLedgerPanel" style="margin-top:10px;padding:12px 14px"></section>
         <section class="panel" id="hunterDiscoverPanel" style="margin-top:10px;padding:12px 14px">
           <div class="row-flex" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
             <div>
@@ -425,6 +425,13 @@
     </div>
   </main>
 
+  <!-- ============ 潜客晋升与采集渠道统计（独立统计页） ============ -->
+  <main class="layout view" id="view-promotion-ledger">
+    <div class="wide-pane workspace-page-v2">
+      <div id="promotionLedgerPageRoot"><div class="empty">加载晋升统计工作台…</div></div>
+    </div>
+  </main>
+
   <!-- ============ 海关提单异动探测（独立海关分析） ============ -->
   <main class="layout view" id="view-customs-radar">
     <div class="wide-pane workspace-page-v2">
@@ -471,7 +478,7 @@
   <script src="/login_password_m683.js?v=2"></script>
   <script src="/customs_radar.js?v=1"></script>
   <script src="/app.js?v=388"></script>
-  <script src="/promotion_ledger.js?v=2"></script>
+  <script src="/promotion_ledger.js?v=3"></script>
   <script src="/mail-rules-nav.js?v=1"></script>
 </body>
 </html>

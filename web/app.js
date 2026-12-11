@@ -1124,6 +1124,7 @@ function setView(v, opts = {}) {
   if (v === "knowledge") renderKnowledge();
   if (v === "customers") ensureCustomerListLoaded();
   if (v === "prospects" && opts.renderProspects !== false) renderProspects();
+  if (v === "promotion-ledger" && typeof renderPromotionLedger === "function") renderPromotionLedger();
   if (v === "customs-radar" && typeof renderCustomsRadar === "function") renderCustomsRadar();
   if (v === "notifications") renderNotifications();
   if (v === "attention") renderAttention();

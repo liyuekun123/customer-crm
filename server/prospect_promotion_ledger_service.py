@@ -551,8 +551,48 @@ def query_promotion_ledger(
                 continue
         filtered.append(item)
 
+    # Compute candidate-pool counts per channel so channels with 0 promotions yet
+    # (e.g. Google Maps newly launched, Hunter AI, Exhibition) remain visible in summary cards.
+    pool_by_channel: dict[str, int] = defaultdict(int)
+    try:
+        ev_map = dict(_EVIDENCE_TYPE_TO_CHANNEL)
+        cand_channel: dict[str, str] = {}
+        prio_rank = {et: idx for idx, (et, _ch) in enumerate(_EVIDENCE_TYPE_TO_CHANNEL)}
+        cand_best_rank: dict[str, int] = {}
+        for erow in conn.execute(
+            """SELECT candidate_id, evidence_type
+               FROM prospect_evidence
+               WHERE evidence_type IN (
+                 'google_maps_places','exhibition_directory','association_directory',
+                 'public_directory','trade_directory','trade_council_directory',
+                 'hunter_discover_ai','web_search_result'
+               )"""
+        ).fetchall():
+            cid_e = str(erow["candidate_id"] or "")
+            et_e = str(erow["evidence_type"] or "").strip().lower()
+            if not cid_e or et_e not in prio_rank:
+                continue
+            r = prio_rank[et_e]
+            if cid_e not in cand_best_rank or r < cand_best_rank[cid_e]:
+                cand_best_rank[cid_e] = r
+                cand_channel[cid_e] = ev_map[et_e]
+        for ch_val in cand_channel.values():
+            pool_by_channel[ch_val] += 1
+    except Exception as exc:
+        logger.warning("pool_by_channel query failed: %s", type(exc).__name__)
+
     # Build summary stats over the filtered set (redact private send/reply totals in shared employee view)
     by_channel: dict[str, dict[str, Any]] = {}
+    for ch_code in ("google_maps", "exhibition", "association", "public_directory", "trade_directory", "hunter_discover_ai", "web_search"):
+        if pool_by_channel.get(ch_code, 0) > 0 or ch_code in {"google_maps", "exhibition", "association", "hunter_discover_ai", "web_search"}:
+            by_channel[ch_code] = {
+                "origin_channel": ch_code,
+                "origin_label": channel_label(ch_code),
+                "pool_candidates": int(pool_by_channel.get(ch_code, 0)),
+                "promoted_count": 0,
+                "sent_customers": 0,
+                "replied_customers": 0,
+            }
     by_month: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     by_country: Counter[str] = Counter()
     for item in filtered:
@@ -562,6 +602,7 @@ def query_promotion_ledger(
             {
                 "origin_channel": ch,
                 "origin_label": channel_label(ch),
+                "pool_candidates": int(pool_by_channel.get(ch, 0)),
                 "promoted_count": 0,
                 "sent_customers": 0,
                 "replied_customers": 0,
@@ -595,7 +636,10 @@ def query_promotion_ledger(
             out_item["owned_by_me"] = True
             page_items.append(out_item)
 
-    channel_rows = sorted(by_channel.values(), key=lambda x: (-x["promoted_count"], x["origin_channel"]))
+    channel_rows = sorted(
+        by_channel.values(),
+        key=lambda x: (-x["promoted_count"], -x["pool_candidates"], x["origin_channel"]),
+    )
     month_rows = [
         {"month": ym, "total": sum(cnts.values()), "by_channel": dict(cnts)}
         for ym, cnts in sorted(by_month.items(), reverse=(order_dir == "DESC"))
