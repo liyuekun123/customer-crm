@@ -348,7 +348,7 @@ async def no_cache_web_shell(request: Request, call_next):
     app.js that may still contain an older timer implementation.
     """
     response = await call_next(request)
-    if request.url.path in {"/", "/index.html", "/app.js", "/customs_radar.js", "/styles.css", "/sw.js", "/manifest.webmanifest"}:
+    if request.url.path in {"/", "/index.html", "/app.js", "/promotion_ledger.js", "/customs_radar.js", "/styles.css", "/sw.js", "/manifest.webmanifest"}:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
