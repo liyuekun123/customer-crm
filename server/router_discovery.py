@@ -2266,3 +2266,57 @@ def run_hunter_domain_search(payload: HunterDomainSearchIn):
             raise HTTPException(502, str(exc))
     finally:
         conn.close()
+
+
+class GoogleMapsRunIn(BaseModel):
+    country: str | None = None
+    max_new: int | None = None
+    verify_websites: bool = True
+
+
+class GoogleMapsToggleIn(BaseModel):
+    paused: bool
+
+
+@router.get("/discovery/google-maps/status")
+def get_google_maps_independent_status():
+    import lanjing_maps_acquisition_worker as LM_WORKER
+    conn = get_conn()
+    try:
+        return LM_WORKER.status(conn)
+    finally:
+        conn.close()
+
+
+@router.post("/discovery/google-maps/run-once")
+def run_google_maps_independent_once(payload: GoogleMapsRunIn | None = None):
+    import lanjing_maps_acquisition_worker as LM_WORKER
+    body = payload or GoogleMapsRunIn()
+    conn = get_conn()
+    try:
+        try:
+            return LM_WORKER.run_once(
+                conn,
+                country=body.country,
+                max_new=body.max_new,
+                verify_websites=body.verify_websites,
+                respect_pause=False,
+            )
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            conn.rollback()
+            raise HTTPException(502, str(exc))
+    finally:
+        conn.close()
+
+
+@router.post("/discovery/google-maps/toggle")
+def toggle_google_maps_independent_worker(payload: GoogleMapsToggleIn):
+    import lanjing_maps_acquisition_worker as LM_WORKER
+    conn = get_conn()
+    try:
+        return LM_WORKER.set_paused(conn, payload.paused)
+    finally:
+        conn.close()

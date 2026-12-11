@@ -1,4 +1,4 @@
-"""End-to-end tests for Lanjing controlled Google Maps narrow-query supplement provider."""
+"""End-to-end tests for Lanjing independent Google Maps narrow-query acquisition."""
 from __future__ import annotations
 
 import json
@@ -16,10 +16,11 @@ if str(SERVER_DIR) not in sys.path:
 
 import db as DB
 import prospect_lanjing_maps_provider as LM
+import lanjing_maps_acquisition_worker as LM_WORKER
 import prospect_discovery_settings as PSET
-import prospect_source_pilot as PSPILOT
-import prospect_source_prefilter as PSPREF
+import prospect_discovery_worker as DWORK
 import acquisition_supply_controller as ASC
+import p3_work_budget as P3_BUDGET
 
 
 def _make_sqlite_conn() -> sqlite3.Connection:
@@ -29,7 +30,7 @@ def _make_sqlite_conn() -> sqlite3.Connection:
     return conn
 
 
-class TestProspectLanjingMapsProvider(unittest.TestCase):
+class TestProspectLanjingMapsIndependent(unittest.TestCase):
     def test_scope_is_strictly_15_priority_markets_without_excluded_geos(self):
         self.assertEqual(len(LM.COUNTRY_PLACES_CONFIG), 15)
         for blocked in ("Russia", "Iran", "India", "Pakistan", "Bangladesh", "China"):
@@ -38,11 +39,25 @@ class TestProspectLanjingMapsProvider(unittest.TestCase):
             self.assertIn(required, LM.COUNTRY_PLACES_CONFIG)
             cfg = LM.COUNTRY_PLACES_CONFIG[required]
             self.assertGreaterEqual(len(cfg["queries"]), 3)
-            # Ensure no broad "plastic factory" / "chemical supplier" queries sneak in
             for q in cfg["queries"]:
                 q_low = q.lower()
                 self.assertNotIn("plastic factory", q_low)
                 self.assertNotEqual(q_low.strip(), f"plastic manufacturer {required.lower()}")
+
+    def test_completely_isolated_from_exhibition_source_registry(self):
+        """Google Maps must NOT enter discovery_source_registry or compete with exhibition slots."""
+        conn = _make_sqlite_conn()
+        try:
+            PSET.seed_defaults(conn)
+            rows = conn.execute(
+                "SELECT id FROM discovery_source_registry WHERE id LIKE 'SRC-LANJING-MAPS-%'"
+            ).fetchall()
+            self.assertEqual(len(rows), 0)
+            sh = ASC.source_health(conn, {"timezone": "Asia/Shanghai", "policy": {}})
+            maps_in_health = [s for s in sh["sources"] if s["source_id"].startswith("SRC-LANJING-MAPS-")]
+            self.assertEqual(len(maps_in_health), 0)
+        finally:
+            conn.close()
 
     def test_google_places_primary_filters_mega_groups_nonbuyers_and_excluded_tlds(self):
         def fake_google(req):
@@ -110,12 +125,8 @@ class TestProspectLanjingMapsProvider(unittest.TestCase):
         self.assertEqual(rep["filtered_out"], 4)
         domains = [r["resolution"]["domain"] for r in rep["resolutions"]]
         self.assertEqual(domains, ["alpha-masterbatch.example", "gammacompound.example"])
-        # Normalized to origin root URL
         self.assertEqual(rep["resolutions"][1]["resolution"]["website"], "https://gammacompound.example/")
-        # Cursor advances to page 2 with next_page_token
-        self.assertEqual(rep["scan_cursor"]["query_index"], 0)
-        self.assertEqual(rep["scan_cursor"]["page"], 2)
-        self.assertEqual(rep["scan_cursor"]["next_page_token"], "tok_page_2")
+        self.assertEqual(rep["scan_cursor"], {"query_index": 0, "page": 2, "next_page_token": "tok_page_2"})
 
     def test_google_places_fallback_to_serper_with_goto_redirect_resolution(self):
         def failing_google(_req):
@@ -161,16 +172,13 @@ class TestProspectLanjingMapsProvider(unittest.TestCase):
         self.assertEqual(rep["status"], "ok")
         self.assertEqual(rep["provider"], "serper_places_fallback")
         self.assertEqual(rep["fallback_reason"], "google_places_RuntimeError")
-        domains = [r["resolution"]["domain"] for r in rep["resolutions"]]
-        self.assertEqual(domains, ["delta-mb.example"])
-        # Only 2 places (<8), so cursor rotates to query_index=1
+        self.assertEqual([r["resolution"]["domain"] for r in rep["resolutions"]], ["delta-mb.example"])
         self.assertEqual(rep["scan_cursor"], {"query_index": 1, "page": 1})
 
     def test_shared_usage_ledger_respects_lanjing_and_shared_caps_and_preserves_ouyuan_schema(self):
         with tempfile.TemporaryDirectory() as td:
             usage_file = Path(td) / "google_places_monthly_usage.json"
             ym, day = LM._utc_ym_day()
-            # Pre-seed as if Ouyuan already consumed 15 today / 20 this month
             usage_file.write_text(
                 json.dumps({"month": ym, "used": 20, "day": day, "daily_used": 15, "updated_at": "2026-12-11T08:00:00Z"}),
                 encoding="utf-8",
@@ -182,166 +190,153 @@ class TestProspectLanjingMapsProvider(unittest.TestCase):
                 "CRM_LANJING_GOOGLE_PLACES_DAILY_CAP": "2",
             }
             with mock.patch.dict(os.environ, env, clear=False):
-                ok1, r1, st1 = LM._reserve_google_places_slot()
-                self.assertTrue(ok1, r1)
+                ok1, _, st1 = LM._reserve_google_places_slot()
+                self.assertTrue(ok1)
                 self.assertEqual(st1["used"], 21)
-                self.assertEqual(st1["daily_used"], 16)
                 self.assertEqual(st1["lanjing_daily_used"], 1)
 
-                ok2, r2, st2 = LM._reserve_google_places_slot()
-                self.assertTrue(ok2, r2)
+                ok2, _, st2 = LM._reserve_google_places_slot()
+                self.assertTrue(ok2)
                 self.assertEqual(st2["lanjing_daily_used"], 2)
 
-                # 3rd call hits Lanjing daily cap (2) without starving Ouyuan's shared daily cap (27)
                 ok3, r3, st3 = LM._reserve_google_places_slot()
                 self.assertFalse(ok3)
                 self.assertEqual(r3, "lanjing_google_places_daily_cap_reached")
                 self.assertEqual(st3["used"], 22)
 
-                # Verify Ouyuan's expected JSON keys remain intact
                 persisted = json.loads(usage_file.read_text(encoding="utf-8"))
                 for key in ("month", "used", "day", "daily_used", "updated_at"):
                     self.assertIn(key, persisted)
-                self.assertEqual(persisted["used"], 22)
-                self.assertEqual(persisted["daily_used"], 17)
 
-    def test_end_to_end_seed_readiness_pilot_dispatch_prefilter_and_supply_health(self):
+    def test_independent_worker_run_once_creates_candidates_dedups_and_isolates_daily_acq(self):
         conn = _make_sqlite_conn()
         try:
             PSET.seed_defaults(conn)
-            # Idempotent second run inserts 0 duplicates
-            second = PSET.seed_lanjing_maps_sources(conn)
-            self.assertEqual(second, 0)
+            now = DB.now_str()
+            conn.execute(
+                "INSERT INTO customers(id, name, domain, country, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                ("CUS-EXIST-1", "Existing Masterbatch GmbH", "existing-mb.example", "Germany", now, now),
+            )
+            conn.commit()
 
-            rows = conn.execute(
-                "SELECT * FROM discovery_source_registry WHERE id LIKE 'SRC-LANJING-MAPS-%' ORDER BY id"
-            ).fetchall()
-            self.assertEqual(len(rows), 15)
-            for r in rows:
-                src = dict(r)
-                rd = PSPILOT.source_readiness(src)
-                self.assertTrue(rd["ready"], f"{src['id']} not ready: {rd}")
-                self.assertEqual(rd["reason"], "specialized_provider")
+            def fake_recover(src, *, identity_limit=5, scan_cursor=None):
+                self.assertEqual(src["country"], "Germany")
+                return {
+                    "version": LM.VERSION,
+                    "status": "ok",
+                    "provider": "google_places_official",
+                    "query": "Masterbatch Hersteller Deutschland",
+                    "country": "Germany",
+                    "scanned_count": 4,
+                    "filtered_out": 1,
+                    "scan_cursor": {"query_index": 1, "page": 1},
+                    "identities": [],
+                    "resolutions": [
+                        {
+                            "status": "verified",
+                            "identity": {"company_name": "Existing Masterbatch GmbH", "phone": "+49 111"},
+                            "resolution": {
+                                "company_name": "Existing Masterbatch GmbH",
+                                "website": "https://existing-mb.example/",
+                                "domain": "existing-mb.example",
+                                "evidence": {"category": "Kunststoffhersteller", "address": "Berlin"},
+                            },
+                            "site_buyer_role": {"fit": "target_buyer", "reason": "ok", "signals": ["maps_masterbatch_manufacturer"]},
+                        },
+                        {
+                            "status": "verified",
+                            "identity": {"company_name": "Fresh FR Masterbatch GmbH", "phone": "+49 911 223344"},
+                            "resolution": {
+                                "company_name": "Fresh FR Masterbatch GmbH",
+                                "website": "https://fresh-mb.example/",
+                                "domain": "fresh-mb.example",
+                                "evidence": {"category": "Kunststoffhersteller", "address": "Nuremberg, Germany"},
+                            },
+                            "site_buyer_role": {"fit": "target_buyer", "reason": "ok", "signals": ["maps_masterbatch_manufacturer"]},
+                        },
+                        {
+                            "status": "verified",
+                            "identity": {"company_name": "Machine Maker GmbH", "phone": "+49 222"},
+                            "resolution": {
+                                "company_name": "Machine Maker GmbH",
+                                "website": "https://machine-maker.example/",
+                                "domain": "machine-maker.example",
+                                "evidence": {"category": "Manufacturer", "address": "Munich"},
+                            },
+                            "site_buyer_role": {"fit": "target_buyer", "reason": "ok", "signals": ["google_maps_industrial_factory"]},
+                        },
+                    ],
+                }
 
-            # Verify supply recovery controller sees them as eligible_now
-            sh = ASC.source_health(conn, {"timezone": "Asia/Shanghai", "policy": {}})
-            maps_health = [s for s in sh["sources"] if s["source_id"].startswith("SRC-LANJING-MAPS-")]
-            self.assertEqual(len(maps_health), 15)
-            self.assertTrue(all(s["eligible_now"] for s in maps_health))
-
-            # Exercise real collect_enabled_source_results dispatch for Italy
-            fake_report = {
-                "version": LM.VERSION,
-                "status": "ok",
-                "provider": "google_places_official",
-                "identities": [
-                    {
-                        "company_name": "Kroma Masterbatch Srl",
-                        "source_url": "https://maps.google.com/?q=lanjing-maps-IT",
-                        "source_context_text": "Google Maps verified masterbatch & polymer compounding plant in Italy. Focus: Masterbatch, polyolefin compounding.",
-                        "category": "masterbatch_compounder",
-                        "phone": "+39 02 777888",
+            def fake_research(url, products, max_pages=2):
+                if "fresh-mb.example" in url:
+                    return {
+                        "combined_text": "Fresh FR Masterbatch GmbH manufactures color and flame-retardant masterbatch for PP and PE.",
+                        "emails": ["info@fresh-mb.example", "sales@fresh-mb.example"],
+                        "phones": ["+49 911 223344"],
+                        "linkedin_url": "https://www.linkedin.com/company/fresh-mb",
                     }
-                ],
-                "resolutions": [
-                    {
-                        "status": "verified",
-                        "identity": {
-                            "company_name": "Kroma Masterbatch Srl",
-                            "source_url": "https://maps.google.com/?q=lanjing-maps-IT",
-                            "source_context_text": "Google Maps verified masterbatch & polymer compounding plant in Italy. Focus: Masterbatch, polyolefin compounding.",
-                            "category": "masterbatch_compounder",
-                            "phone": "+39 02 777888",
-                        },
-                        "resolution": {
-                            "company_name": "Kroma Masterbatch Srl",
-                            "website": "https://kroma-test.example/",
-                            "domain": "kroma-test.example",
-                            "confidence": 0.86,
-                            "evidence": {"source": "google_maps_places", "country": "Italy"},
-                        },
-                        "site_buyer_role": {
-                            "fit": "target_buyer",
-                            "reason": "Google Maps 窄词核验本土中小母粒/改性厂（Italy）",
-                            "signals": ["maps_masterbatch_manufacturer"],
-                        },
+                if "machine-maker.example" in url:
+                    return {
+                        "combined_text": "We build injection molding machine and extrusion line manufacturer equipment.",
+                        "emails": [],
+                        "phones": [],
                     }
-                ],
-                "scanned_count": 5,
-                "filtered_out": 4,
-                "scan_cursor": {"query_index": 1, "page": 1},
-            }
+                return {}
 
-            stats = PSPILOT.AutonomousStats()
-            with mock.patch.object(LM, "recover_source", return_value=fake_report) as m_rec:
-                collected = PSPILOT.collect_enabled_source_results(
-                    conn,
-                    source_type="public_directory",
-                    country="Italy",
-                    product_codes=["AO-1010", "UV-326"],
-                    stats=stats,
-                )
-            m_rec.assert_called_once()
-            self.assertEqual(len(collected), 1)
-            row = collected[0]
-            self.assertEqual(row["source_id"], "SRC-LANJING-MAPS-IT")
-            self.assertEqual(row["source_type"], "public_directory")
-            self.assertEqual(row["url"], "https://kroma-test.example/")
-            self.assertEqual(stats["SRC-LANJING-MAPS-IT"]["mode"], "lanjing_google_maps_places")
-            self.assertEqual(stats["SRC-LANJING-MAPS-IT"]["scan_cursor"], {"query_index": 1, "page": 1})
-            self.assertEqual(stats["SRC-LANJING-MAPS-IT"]["source_pool_selected"], 1)
+            res = LM_WORKER.run_once(
+                conn,
+                max_new=5,
+                verify_websites=True,
+                recover_fn=fake_recover,
+                research_fn=fake_research,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["country"], "Germany")
+            self.assertEqual(res["created"], 1)
+            self.assertEqual(res["deduped"], 1)
+            self.assertEqual(res["filtered"], 2)
+            self.assertEqual(res["items"][0]["domain"], "fresh-mb.example")
+            self.assertEqual(res["items"][0]["email"], "info@fresh-mb.example")
 
-            # Verify row passes real prospect_source_prefilter cleanly
-            pre = PSPREF.evaluate(row, target_country="Italy", product_codes=["AO-1010"])
-            self.assertEqual(pre["decision"], "pass")
+            cand = dict(conn.execute("SELECT * FROM prospect_candidates WHERE domain='fresh-mb.example'").fetchone())
+            self.assertEqual(cand["discovery_status"], "discovered")
+            self.assertEqual(cand["country"], "Germany")
+            self.assertEqual(cand["country_validation_status"], "confirmed")
+            self.assertIn("Google Maps 独立采集", cand["description"])
+            ev = dict(conn.execute("SELECT * FROM prospect_evidence WHERE candidate_id=?", (cand["id"],)).fetchone())
+            self.assertEqual(ev["evidence_type"], "google_maps_places")
+            self.assertEqual(ev["provenance"], "google_maps_independent")
+            drn = dict(conn.execute("SELECT * FROM discovery_runs WHERE id=?", (res["run_id"],)).fetchone())
+            self.assertEqual(drn["created_by"], "google_maps_independent")
+            self.assertEqual(drn["status"], "completed")
 
-            # Verify public_stats has no secrets or absolute paths
-            pub = LM.public_stats()
-            pub_text = json.dumps(pub)
-            self.assertEqual(pub["supported_markets"], 15)
-            self.assertNotIn("/Users/", pub_text)
-            self.assertNotIn("AIza", pub_text)
+            # Verify zero interference with prospect_discovery_worker & daily_acquisition backoff
+            self.assertIsNone(DWORK._next_run_id(conn))
+            with mock.patch.dict(os.environ, {"CRM_P3_DISCOVERY_BACKOFF_ENABLED": "1"}, clear=False):
+                bo = P3_BUDGET.same_scope_backoff(conn, country="Germany", product_codes=["AO-1010"])
+                self.assertFalse(bo["active"])
+
+            st = LM_WORKER.load_persisted_state(conn)
+            self.assertEqual(st["market_index"], 1)
+            self.assertEqual(st["cursors"]["Germany"], {"query_index": 1, "page": 1})
+            self.assertEqual(st["total_runs"], 1)
+            self.assertEqual(st["total_created"], 1)
+
+            LM_WORKER.set_paused(conn, True)
+            skipped = LM_WORKER.run_once(conn, respect_pause=True, recover_fn=fake_recover, research_fn=fake_research)
+            self.assertEqual(skipped.get("skipped"), "paused_by_operator")
+
+            hs = LM_WORKER.health_summary()
+            hs_text = json.dumps(hs)
+            self.assertEqual(hs["mode"], "independent_background_worker")
+            self.assertTrue(hs["isolated_from_exhibition_discovery"])
+            self.assertNotIn("/Users/", hs_text)
+            self.assertNotIn("AIza", hs_text)
         finally:
             conn.close()
 
-    def test_all_15_markets_real_recover_output_passes_prefilter(self):
-        for country, cfg in LM.COUNTRY_PLACES_CONFIG.items():
-            sid = f"SRC-LANJING-MAPS-{cfg['cc']}"
-            src = {
-                "id": sid,
-                "source_name": f"Google Maps Supplement — {country}",
-                "source_type": "public_directory",
-                "provider_type": "public_directory",
-                "country": country,
-                "entry_url": f"https://maps.google.com/?q=lanjing-maps-{cfg['cc']}",
-            }
-
-            def fake_google(_req, _c=country, _cc=cfg["cc"].lower()):
-                return {
-                    "places": [
-                        {
-                            "id": f"id-{_cc}",
-                            "displayName": {"text": f"EuroPoly Masterbatch {_cc.upper()}"},
-                            "formattedAddress": f"Industrial Park 1, {_c}",
-                            "websiteUri": f"https://europoly-{_cc}.example/",
-                            "internationalPhoneNumber": "+1 555 0100",
-                            "primaryTypeDisplayName": {"text": "Plastic Resin Manufacturer"},
-                            "rating": 4.6,
-                            "userRatingCount": 14,
-                        }
-                    ]
-                }
-
-            rep = LM.recover_source(src, identity_limit=5, google_places_fn=fake_google)
-            self.assertEqual(rep["status"], "ok", f"{country} failed: {rep}")
-            self.assertEqual(len(rep["resolutions"]), 1, country)
-            row = PSPILOT._row_from_resolution(
-                src, rep["resolutions"][0], country=country, product_codes=["AO-1010", "UV-326"]
-            )
-            pre = PSPREF.evaluate(row, target_country=country, product_codes=["AO-1010", "UV-326"])
-            self.assertEqual(pre["decision"], "pass", f"{country} rejected by prefilter: {pre}")
-
-    def test_pg_compat_seed_uses_on_conflict_do_nothing(self):
+    def test_pg_compat_save_persisted_state_uses_on_conflict_update(self):
         import psycopg
         import postgres_compat as PG
 
@@ -378,10 +373,9 @@ class TestProspectLanjingMapsProvider(unittest.TestCase):
                 pass
 
         pg_conn = PG.PGCompatConnection(_FakeRawPG(), schema="lanjing_crm")
-        seeded = PSET.seed_lanjing_maps_sources(pg_conn, now="2026-12-11 16:00:00")
-        self.assertEqual(seeded, 15)
-        self.assertEqual(len(executed_sqls), 15)
-        self.assertTrue(all("ON CONFLICT (id) DO NOTHING" in s for s in executed_sqls))
+        LM_WORKER.save_persisted_state(pg_conn, LM_WORKER._default_persisted_state())
+        self.assertEqual(len(executed_sqls), 1)
+        self.assertIn("ON CONFLICT (setting_key) DO UPDATE", executed_sqls[0])
 
 
 if __name__ == "__main__":

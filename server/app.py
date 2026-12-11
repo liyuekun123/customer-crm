@@ -81,6 +81,7 @@ import p1_user_resolution_service as P1_USER_RESOLUTION           # noqa: E402
 import notification_recovery_service as NOTIFICATION_RECOVERY     # noqa: E402
 import p1_retry_lifecycle as P1RL                                # noqa: E402
 import prospect_discovery_worker as DISCOVERY_WORKER             # noqa: E402
+import lanjing_maps_acquisition_worker as LANJING_MAPS_WORKER     # noqa: E402
 import worker_orchestrator_service as ORCHESTRATOR                # noqa: E402
 import acquisition_report_snapshots as ACQUISITION_REPORTS
 import orchestrator_supervisor as ORCHESTRATOR_SUPERVISOR        # noqa: E402
@@ -433,6 +434,7 @@ def _start_background_workers():
         ("agent_work_watchdog", AGENT_WORK_WATCHDOG),
         ("orchestrator_supervisor", ORCHESTRATOR_SUPERVISOR),
         ("prospect_discovery_worker", DISCOVERY_WORKER),
+        ("lanjing_maps_acquisition_worker", LANJING_MAPS_WORKER),
         ("website_inquiry_sync", WEBSITE_INQUIRY_SYNC),
         ("email_bounce_contact_recovery", BOUNCE_RECOVERY_SYNC),
         ("web_push", WEB_PUSH),
@@ -483,6 +485,7 @@ def _stop_background_workers():
         AGENT_WORK_WATCHDOG,
         ORCHESTRATOR_SUPERVISOR,
         DISCOVERY_WORKER,
+        LANJING_MAPS_WORKER,
         WEBSITE_INQUIRY_SYNC,
         BOUNCE_RECOVERY_SYNC,
         WEB_PUSH,
@@ -776,8 +779,7 @@ def health():
             customs_radar_info = {"error": type(_cr_exc).__name__}
         lanjing_maps_info = None
         try:
-            import prospect_lanjing_maps_provider as _LANJING_MAPS
-            lanjing_maps_info = _LANJING_MAPS.public_stats()
+            lanjing_maps_info = LANJING_MAPS_WORKER.health_summary()
         except Exception as _lm_exc:
             lanjing_maps_info = {"error": type(_lm_exc).__name__}
         orc_runs = []

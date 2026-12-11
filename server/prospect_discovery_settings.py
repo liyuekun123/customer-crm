@@ -6,7 +6,6 @@ already-created run or its candidates.
 """
 from __future__ import annotations
 import json
-import logging
 from urllib.parse import urlparse
 
 import services as SV
@@ -14,8 +13,6 @@ from db import now_str
 import prospect_discovery_service as PDS
 import prospect_discovery_seed as PSEED
 import prospect_source_registry as PSRC
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_CORE={
     "qualified_threshold":60,
@@ -97,60 +94,6 @@ def seed_defaults(conn, now:str|None=None)->None:
             ),
             (pid,ptype,label,now,now),
         )
-    seed_lanjing_maps_sources(conn, now=now)
-
-
-def seed_lanjing_maps_sources(conn, now: str | None = None) -> int:
-    """Idempotently seed Lanjing's 15 narrow-query Google Maps supplement sources."""
-    from database_access import sql_for
-    import prospect_lanjing_maps_provider as PLANJING_MAPS
-
-    now = now or now_str()
-    seeded = 0
-    industry_tags = json.dumps(["masterbatch", "compounding", "pvc_compound", "agricultural_film"])
-    product_tags = json.dumps(["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"])
-    for mcountry, mcfg in PLANJING_MAPS.COUNTRY_PLACES_CONFIG.items():
-        msid = f"SRC-LANJING-MAPS-{mcfg['cc']}"
-        mregion = str(mcfg["region"])
-        murl = f"https://maps.google.com/?q=lanjing-maps-{mcfg['cc']}"
-        mname = f"Google Maps Masterbatch & Compounding Supplement — {mcountry}"
-        notes_json = json.dumps(
-            {
-                "provider": "lanjing_google_maps_places",
-                "tier": "supplementary_narrow_vertical",
-                "narrow_verticals": ["masterbatch", "compounding", "pvc_cable_compound", "agricultural_film"],
-                "mega_group_blacklist": True,
-                "shared_account": "ouyuan_google_places_with_serper_fallback",
-                "captcha": False,
-                "login_required": False,
-            },
-            ensure_ascii=False,
-        )
-        try:
-            cur = conn.execute(
-                sql_for(
-                    conn,
-                    sqlite="""INSERT OR IGNORE INTO discovery_source_registry
-                       (id,source_name,source_type,provider_type,country,region,entry_url,
-                        access_mode,industry_tags_json,product_category_tags_json,
-                        is_public,is_enabled,source_only,priority,quality_tier,crawl_health,
-                        notes,created_at,updated_at)
-                       VALUES(?,?,'public_directory','public_directory',?,?,?,'static_html',?,?,1,1,1,'normal','B','healthy',?,?,?)""",
-                    pg="""INSERT INTO discovery_source_registry
-                       (id,source_name,source_type,provider_type,country,region,entry_url,
-                        access_mode,industry_tags_json,product_category_tags_json,
-                        is_public,is_enabled,source_only,priority,quality_tier,crawl_health,
-                        notes,created_at,updated_at)
-                       VALUES(%s,%s,'public_directory','public_directory',%s,%s,%s,'static_html',%s,%s,1,1,1,'normal','B','healthy',%s,%s,%s)
-                       ON CONFLICT (id) DO NOTHING""",
-                ),
-                (msid, mname, mcountry, mregion, murl, industry_tags, product_tags, notes_json, now, now),
-            )
-            if getattr(cur, "rowcount", 0) and int(cur.rowcount) > 0:
-                seeded += 1
-        except Exception as exc:
-            logger.warning("seed Lanjing Maps source %s failed: %s: %s", msid, type(exc).__name__, exc)
-    return seeded
 
 
 def get_core(conn,*,repository=None)->dict:

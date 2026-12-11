@@ -22,7 +22,6 @@ import prospect_polyvia_provider as PPOLYVIA
 import prospect_nrk_provider as PNRK
 import prospect_unionplast_provider as PUNIONPLAST
 import prospect_plexconcil_provider as PPLEX
-import prospect_lanjing_maps_provider as PLANJING_MAPS
 import prospect_source_prefilter as PSPREF
 import prospect_source_roi as PSR
 import prospect_source_lifecycle_v3 as LIFE
@@ -97,7 +96,6 @@ SPECIALIZED_SOURCE_TYPES = {
     "SRC-FR-ASSOC-POLYVIA":"association", "SRC-NL-ASSOC-NRK":"association",
     "SRC-IT-ASSOC-UNIONPLAST":"association", "SRC-IN-TRADE-PLEXCONCIL":"trade",
     "SRC-TH-DIR-OIE-PACKAGING":"public_directory",
-    **{sid: "public_directory" for sid in PLANJING_MAPS.MAPS_SOURCE_ID_TO_COUNTRY},
 }
 
 
@@ -658,50 +656,6 @@ def collect_enabled_source_results(
             # DS-09-01 OIE has its own identity recovery even though the legacy
             # registry row has no ds03b_recovery marker. Run it before the
             # generic DS-03B readiness gate.
-            if source_type == "public_directory" and str(source.get("id") or "").startswith("SRC-LANJING-MAPS-"):
-                bucket["mode"] = "lanjing_google_maps_places"
-                report = PLANJING_MAPS.recover_source(
-                    source,
-                    identity_limit=PILOT_SOURCE_RESULT_CAP,
-                    **({"scan_cursor": (bucket.get("lifecycle") or {}).get("scan_cursor") or {}} if isinstance(stats, AutonomousStats) else {}),
-                )
-                if report.get("scan_cursor") is not None:
-                    bucket["scan_cursor"] = report["scan_cursor"]
-                if report.get("error"):
-                    bucket["errors"].append(str(report["error"])[:300])
-                if report.get("scan_failed") or str(report.get("fetch_status") or report.get("status") or "") == "fetch_failed":
-                    bucket["scan_failed"] = True
-                identities = list(report.get("identities") or [])
-                all_resolutions = list(report.get("resolutions") or [])
-                verified = [
-                    row for row in all_resolutions
-                    if row.get("status") == "verified" and (row.get("resolution") or {}).get("website")
-                ]
-                buyer_ready = [
-                    row for row in verified
-                    if (row.get("site_buyer_role") or {}).get("fit")
-                    in {"target_buyer", "distributor_buyer", "mixed_peer_buyer"}
-                ][:PILOT_SOURCE_RESULT_CAP]
-                scanned_n = int(report.get("scanned_count") or len(identities))
-                filtered_n = int(report.get("filtered_out") or 0)
-                bucket["fetched"] += scanned_n
-                bucket["identity_extracted"] += len(identities)
-                bucket["source_pool_scanned"] += scanned_n
-                bucket["resolved_company_domains"] += len(verified)
-                bucket["prefilter_pass"] += len(buyer_ready)
-                bucket["source_pool_prefilter_rejected"] += filtered_n
-                bucket["funnel_rejected"] += filtered_n
-                bucket["source_pool_selected"] += len(buyer_ready)
-                for row in verified:
-                    domain = str((row.get("resolution") or {}).get("domain") or "")
-                    if domain and domain not in bucket["resolved_domains"]:
-                        bucket["resolved_domains"].append(domain)
-                for row in buyer_ready:
-                    out.append(_row_from_resolution(source, row, country=country, product_codes=product_codes))
-                if not buyer_ready:
-                    bucket["errors"].append(str(report.get("status") or "lanjing_maps_no_buyer_ready_domain"))
-                continue
-
             if source_type == "public_directory" and str(source.get("id") or "") == "SRC-TH-DIR-OIE-PACKAGING":
                 bucket["mode"] = "oie_identity_web_recovery"
                 report = POIE.recover_source(source, identity_limit=PILOT_SOURCE_RESULT_CAP,
