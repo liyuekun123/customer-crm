@@ -398,17 +398,26 @@ def query_promotion_ledger(
     origin_channel: str | None = None,
     country: str | None = None,
     owner_user_id: str | None = None,
+    redact_other_owner_id: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     q: str | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Query promoted companies strictly chronologically with source-channel breakdown & funnel ROI."""
+    """Query promoted companies strictly chronologically with source-channel breakdown & funnel ROI.
+
+    When `redact_other_owner_id` is set (non-admin employee shared discovery view),
+    all company-shared promotion provenance (company, domain, country, origin channel,
+    candidate_id, discovery_run_id, promoted_at) remains visible, while another
+    employee's private `customer_id`, `owner_user_id`, and private send/reply counts
+    are strictly redacted.
+    """
     order_dir = "ASC" if str(order or "").strip().lower() == "asc" else "DESC"
     chan_filter = str(origin_channel or "").strip().lower() or None
     country_filter = str(country or "").strip().lower() or None
     owner_filter = str(owner_user_id or "").strip() or None
+    viewer_id = str(redact_other_owner_id or "").strip() or None
     d_from = str(date_from or "").strip()[:10] or None
     d_to = str(date_to or "").strip()[:10] or None
     q_low = str(q or "").strip().lower() or None
@@ -542,7 +551,7 @@ def query_promotion_ledger(
                 continue
         filtered.append(item)
 
-    # Build summary stats over the filtered set
+    # Build summary stats over the filtered set (redact private send/reply totals in shared employee view)
     by_channel: dict[str, dict[str, Any]] = {}
     by_month: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     by_country: Counter[str] = Counter()
@@ -559,13 +568,32 @@ def query_promotion_ledger(
             },
         )
         bucket["promoted_count"] += 1
-        if item["sent_emails"] > 0:
+        own_row = (viewer_id is None) or (str(item.get("owner_user_id") or "").strip() == viewer_id)
+        if own_row and item["sent_emails"] > 0:
             bucket["sent_customers"] += 1
-        if item["inbound_events"] > 0:
+        if own_row and item["inbound_events"] > 0:
             bucket["replied_customers"] += 1
         ym = str(item.get("promoted_at") or "")[:7] or "unknown"
         by_month[ym][ch] += 1
         by_country[str(item.get("country") or "未标注")] += 1
+
+    page_items = []
+    for item in filtered[skip : skip + cap]:
+        if viewer_id is not None and str(item.get("owner_user_id") or "").strip() != viewer_id:
+            redacted = dict(item)
+            redacted["customer_id"] = None
+            redacted["owner_user_id"] = None
+            redacted["owned_by_me"] = False
+            redacted["customer_status"] = "已归属其他业务员"
+            redacted["sent_emails"] = None
+            redacted["inbound_events"] = None
+            redacted["first_touch_at"] = None
+            redacted["last_touch_at"] = None
+            page_items.append(redacted)
+        else:
+            out_item = dict(item)
+            out_item["owned_by_me"] = True
+            page_items.append(out_item)
 
     channel_rows = sorted(by_channel.values(), key=lambda x: (-x["promoted_count"], x["origin_channel"]))
     month_rows = [
@@ -579,11 +607,12 @@ def query_promotion_ledger(
         "total": len(filtered),
         "limit": cap,
         "offset": skip,
+        "shared_redacted_view": bool(viewer_id),
         "summary": {
             "total_promoted": len(filtered),
             "by_channel": channel_rows,
             "by_month": month_rows,
             "top_countries": [{"country": k, "count": v} for k, v in by_country.most_common(15)],
         },
-        "items": filtered[skip : skip + cap],
+        "items": page_items,
     }

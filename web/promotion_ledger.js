@@ -361,17 +361,21 @@
             if (it.candidate_id) detailParts.push(it.candidate_id);
             if (it.discovery_run_id) detailParts.push(it.discovery_run_id);
             const sentBadge =
-              it.inbound_events > 0
+              it.inbound_events == null && it.sent_emails == null
+                ? `<span class="faint">${esc(it.customer_status || "已归属其他业务员")}</span>`
+                : it.inbound_events > 0
                 ? `<span style="color:#15803d;font-weight:600">已回复 ${it.inbound_events}</span>`
                 : it.sent_emails > 0
                 ? `<span style="color:#0369a1">已发 ${it.sent_emails} 封</span>`
                 : `<span class="faint">${esc(it.customer_status || "待开发")}</span>`;
+            const companyCell = it.customer_id
+              ? `<a href="#" data-open-customer="${esc(it.customer_id)}" style="font-weight:600;color:#0f172a;text-decoration:underline">${esc(it.company_name || it.customer_id)}</a>
+                 <div class="faint" style="font-size:11px">${esc(it.customer_id)}${it.domain ? " · " + esc(it.domain) : ""}</div>`
+              : `<span style="font-weight:600;color:#0f172a">${esc(it.company_name || it.candidate_id || "-")}</span>
+                 <div class="faint" style="font-size:11px">${it.domain ? esc(it.domain) : "-"}</div>`;
             return `<tr style="border-bottom:1px solid #f1f5f9">
               <td style="padding:7px 8px;white-space:nowrap;font-variant-numeric:tabular-nums">${esc(it.promoted_at || "-")}</td>
-              <td style="padding:7px 8px">
-                <a href="#" data-open-customer="${esc(it.customer_id)}" style="font-weight:600;color:#0f172a;text-decoration:underline">${esc(it.company_name || it.customer_id)}</a>
-                <div class="faint" style="font-size:11px">${esc(it.customer_id)}${it.domain ? " · " + esc(it.domain) : ""}</div>
-              </td>
+              <td style="padding:7px 8px">${companyCell}</td>
               <td style="padding:7px 8px;white-space:nowrap">${esc(it.country || "-")}</td>
               <td style="padding:7px 8px;white-space:nowrap">${channelBadge(it.origin_channel, it.origin_label)}</td>
               <td style="padding:7px 8px;font-size:11px" class="faint">${esc(detailParts.join(" / ") || "-")}</td>

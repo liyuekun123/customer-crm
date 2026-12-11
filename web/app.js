@@ -13171,6 +13171,11 @@ async function loadAq03ConversionDashboard() {
        '。无候选与客户可审计关联时，不把这些销售结果归功于潜客发现。</p>' +
       '<p class="faint">来源概览按候选首次来源证据归属；未有 Source ID 的按 Provider / 来源类型汇总，仅作诊断，不能用于源头ROI决策。所选日期是候选创建日，不是回复发生日。</p>';
   } catch(e) {
+    if (String(e?.message || "").includes("Not Found") || String(e?.message || "").includes("404")) {
+      const sec = box.closest("section");
+      if (sec) sec.style.display = "none";
+      return;
+    }
     box.innerHTML='<div class="alert bad">AQ-03C 读取失败：'+esc(e.message)+'</div>';
   }
 }
@@ -13280,6 +13285,10 @@ async function loadSourceQualityDashboard(force=false) {
         target.scrollIntoView({block:"start",behavior:"smooth"});}
     });
   } catch (e) {
+    if (String(e?.message || "").includes("Not Found") || String(e?.message || "").includes("404")) {
+      box.style.display = "none";
+      return;
+    }
     box.innerHTML =
       '<div class="source-quality-head"><div><b>来源质量与运行状态</b><span class="pill">V3</span></div></div>' +
       '<div class="alert bad">Source Quality 加载失败：' + esc(e.message) + '</div>';

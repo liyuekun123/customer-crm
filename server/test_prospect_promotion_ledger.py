@@ -201,6 +201,17 @@ class TestProspectPromotionLedger(unittest.TestCase):
             self.assertEqual(only_gm["items"][0]["customer_id"], r1["customer_id"])
             self.assertEqual(only_gm["summary"]["by_channel"][0]["origin_channel"], "google_maps")
             self.assertEqual(only_gm["summary"]["by_channel"][0]["promoted_count"], 1)
+
+            # Shared employee view (Iris) sees all promoted provenance but redacts Alex's private CUS ID & send stats
+            iris_view = LEDGER.query_promotion_ledger(conn, order="desc", redact_other_owner_id="usr_iris_other")
+            self.assertTrue(iris_view["shared_redacted_view"])
+            self.assertEqual(iris_view["total"], 2)
+            self.assertEqual([x["origin_channel"] for x in iris_view["items"]], ["exhibition", "google_maps"])
+            for it in iris_view["items"]:
+                self.assertIsNone(it["customer_id"])
+                self.assertIsNone(it["sent_emails"])
+                self.assertIsNone(it["inbound_events"])
+                self.assertFalse(it["owned_by_me"])
         finally:
             conn.close()
 
