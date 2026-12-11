@@ -774,6 +774,12 @@ def health():
             customs_radar_info = _CUSTOMS_RADAR.public_stats()
         except Exception as _cr_exc:
             customs_radar_info = {"error": type(_cr_exc).__name__}
+        lanjing_maps_info = None
+        try:
+            import prospect_lanjing_maps_provider as _LANJING_MAPS
+            lanjing_maps_info = _LANJING_MAPS.public_stats()
+        except Exception as _lm_exc:
+            lanjing_maps_info = {"error": type(_lm_exc).__name__}
         orc_runs = []
         failed_steps = []
         critical_alerts = []
@@ -835,6 +841,7 @@ def health():
             "runtime_control": RUNTIME_CONTROL.status(),
             "gemini_decision": gdec_info,
             "customs_radar": customs_radar_info,
+            "lanjing_maps_provider": lanjing_maps_info,
             "orchestrator_supervisor": orc_supervisor,
             "orchestrator_runs": orc_runs,
             "failed_steps": failed_steps,
