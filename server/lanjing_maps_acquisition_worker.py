@@ -43,7 +43,7 @@ STATE_SETTING_KEY = "lanjing_maps_independent_state"
 _ENABLED = os.environ.get("CRM_LANJING_MAPS_WORKER_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
 _INTERVAL_SECONDS = max(300, int(os.environ.get("CRM_LANJING_MAPS_INTERVAL_SECONDS", "5400")))
 _INITIAL_DELAY_SECONDS = max(10, int(os.environ.get("CRM_LANJING_MAPS_INITIAL_DELAY_SECONDS", "90")))
-_DEFAULT_MAX_NEW_PER_TICK = max(1, min(10, int(os.environ.get("CRM_LANJING_MAPS_MAX_NEW_PER_TICK", "5"))))
+_DEFAULT_MAX_NEW_PER_TICK = max(1, min(20, int(os.environ.get("CRM_LANJING_MAPS_MAX_NEW_PER_TICK", "20"))))
 
 # Deterministic priority rotation across Lanjing's 15 priority markets
 PRIORITY_MARKET_ORDER: tuple[str, ...] = (
@@ -300,7 +300,7 @@ def run_once(
         }
         cursors = dict(state.get("cursors") or {})
         cur_cursor = dict(cursors.get(target_country) or {})
-        cap = max(1, min(int(max_new or _DEFAULT_MAX_NEW_PER_TICK), 10))
+        cap = max(1, min(int(max_new or _DEFAULT_MAX_NEW_PER_TICK), 20))
 
         _set_runtime(running=True, last_tick_at=started, last_country=target_country, last_action="fetching_places")
         caller = recover_fn or PLANJING_MAPS.recover_source

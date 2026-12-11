@@ -759,7 +759,7 @@ def _score_place(place: dict[str, Any], domain: str) -> tuple[bool, int, list[st
 def recover_source(
     source: dict,
     *,
-    identity_limit: int = 5,
+    identity_limit: int = 20,
     scan_cursor: dict | None = None,
     google_places_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     serper_places_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -791,7 +791,7 @@ def recover_source(
     page = max(1, min(3, int(cursor.get("page") or 1)))
     page_token = str(cursor.get("next_page_token") or "").strip() or None
     query = queries[q_idx]
-    cap = max(1, min(int(identity_limit or 5), 10))
+    cap = max(1, min(int(identity_limit or 20), 20))
 
     raw_places: list[dict[str, Any]] = []
     next_google_token: str | None = None

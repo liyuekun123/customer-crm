@@ -118,7 +118,7 @@ class TestProspectLanjingMapsIndependent(unittest.TestCase):
             }
 
         src = {"id": "SRC-LANJING-MAPS-IT", "country": "Italy", "entry_url": "https://maps.google.com/?q=lanjing-maps-IT"}
-        rep = LM.recover_source(src, identity_limit=5, google_places_fn=fake_google)
+        rep = LM.recover_source(src, google_places_fn=fake_google)
         self.assertEqual(rep["status"], "ok")
         self.assertEqual(rep["provider"], "google_places_official")
         self.assertEqual(rep["scanned_count"], 6)
@@ -333,6 +333,45 @@ class TestProspectLanjingMapsIndependent(unittest.TestCase):
             self.assertTrue(hs["isolated_from_exhibition_discovery"])
             self.assertNotIn("/Users/", hs_text)
             self.assertNotIn("AIza", hs_text)
+        finally:
+            conn.close()
+
+    def test_single_search_keeps_all_qualifying_places_up_to_full_page_20(self):
+        def fake_google(_req):
+            return {
+                "places": [
+                    {
+                        "id": f"p{i}",
+                        "displayName": {"text": f"PolyMaster {i} Masterbatch GmbH"},
+                        "formattedAddress": f"Industriestr. {i}, Germany",
+                        "websiteUri": f"https://polymaster-{i}.example/",
+                        "internationalPhoneNumber": f"+49 911 100{i:02d}",
+                        "primaryTypeDisplayName": {"text": "Plastic Resin Manufacturer"},
+                        "rating": 4.6,
+                        "userRatingCount": 10 + i,
+                    }
+                    for i in range(1, 13)
+                ]
+            }
+
+        src = {"id": "SRC-LANJING-MAPS-DE", "country": "Germany", "entry_url": "https://maps.google.com/?q=lanjing-maps-DE"}
+        rep = LM.recover_source(src, google_places_fn=fake_google)
+        self.assertEqual(rep["status"], "ok")
+        self.assertEqual(len(rep["resolutions"]), 12)
+
+        conn = _make_sqlite_conn()
+        try:
+            PSET.seed_defaults(conn)
+            res = LM_WORKER.run_once(
+                conn,
+                country="Germany",
+                verify_websites=False,
+                recover_fn=lambda s, *, identity_limit=20, scan_cursor=None: LM.recover_source(
+                    s, identity_limit=identity_limit, scan_cursor=scan_cursor, google_places_fn=fake_google
+                ),
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["created"], 12)
         finally:
             conn.close()
 
