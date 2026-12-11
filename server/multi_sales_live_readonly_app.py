@@ -437,6 +437,12 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
         return FileResponse(WEB/"app.js",media_type="text/javascript",
                             headers={"Cache-Control":"no-store"})
 
+    @app.get("/promotion_ledger.js")
+    def canonical_promotion_ledger_js(request:Request):
+        current(request)
+        return FileResponse(WEB/"promotion_ledger.js",media_type="text/javascript",
+                            headers={"Cache-Control":"no-store"})
+
     @app.get("/signature-logo.png")
     def canonical_signature_preview_logo(request:Request):
         current(request)
@@ -1380,6 +1386,75 @@ def create_app(*,identity_db=None,company_db=None,auth_secret:str,
                 FROM prospect_candidates WHERE target_country IS NOT NULL
                 AND target_country<>'' ORDER BY target_country""")]
             return {"groups":[{"region":"现有潜客目标国家","countries":countries}]}
+
+    @app.get("/api/discovery/promotions/ledger")
+    def original_employee_promotion_ledger(
+        request:Request,
+        order:str="desc",
+        origin_channel:str="",
+        country:str="",
+        date_from:str="",
+        date_to:str="",
+        q:str="",
+        limit:int=100,
+        offset:int=0,
+    ):
+        import prospect_promotion_ledger_service as PROMO_LEDGER
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            ORIGINAL_VIEWS._verified(conn,uid)
+            res=PROMO_LEDGER.query_promotion_ledger(
+                conn,
+                order=order,
+                origin_channel=origin_channel or None,
+                country=country or None,
+                owner_user_id=uid,
+                date_from=date_from or None,
+                date_to=date_to or None,
+                q=q or None,
+                limit=limit,
+                offset=offset,
+            )
+            res["owner_scoped"]=True
+            return res
+
+    @app.get("/api/discovery/promotions/stats")
+    def original_employee_promotion_stats(
+        request:Request,
+        country:str="",
+        date_from:str="",
+        date_to:str="",
+    ):
+        import prospect_promotion_ledger_service as PROMO_LEDGER
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            ORIGINAL_VIEWS._verified(conn,uid)
+            res=PROMO_LEDGER.query_promotion_ledger(
+                conn,
+                order="desc",
+                country=country or None,
+                owner_user_id=uid,
+                date_from=date_from or None,
+                date_to=date_to or None,
+                limit=1,
+                offset=0,
+            )
+            return {
+                "version":res["version"],
+                "total":res["total"],
+                "summary":res["summary"],
+                "owner_scoped":True,
+            }
+
+    @app.get("/api/discovery/google-maps/status")
+    def original_employee_google_maps_status(request:Request):
+        import lanjing_maps_acquisition_worker as LM_WORKER
+        uid=current(request)["id"]
+        with closing(open_business()) as conn:
+            ORIGINAL_VIEWS._verified(conn,uid)
+            res=LM_WORKER.status(conn)
+            res["read_only_employee_view"]=True
+            return res
 
     @app.post("/api/customers/{cid}/contacts")
     def original_api_add_contact(request:Request,cid:str,

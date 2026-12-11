@@ -1083,7 +1083,8 @@ async function restoreRoute() {
   const v = $("#view-" + requested) ? requested : "today";
   routeRestoring = true;
   try {
-    setView(v, { history: false, renderProspects: false,
+    setView(v, { history: false,
+                  renderProspects: !(v === "prospects" && p.get("prospect")),
                   renderHeld: !(v === "held" && p.get("email")) });
     if (v === "customers" && p.get("customer")) {
       await ensureCustomerListLoaded();
@@ -13116,6 +13117,11 @@ function sourceQualityRunHtml(run) {
 async function loadAq03ConversionDashboard() {
   const box = $("#aq03ConversionDashboard");
   if (!box) return;
+  if (currentSignedActorId && currentSignedActorId !== "usr_alex") {
+    const sec = box.closest("section");
+    if (sec) sec.style.display = "none";
+    return;
+  }
   const selectedDate = $("#aq03ConversionDate")?.value || "";
   try {
     const url = "/api/discovery/conversion-funnel" +
@@ -13172,6 +13178,10 @@ async function loadAq03ConversionDashboard() {
 async function loadSourceQualityDashboard(force=false) {
   const box = $("#sourceQualityDashboard");
   if (!box) return;
+  if (currentSignedActorId && currentSignedActorId !== "usr_alex") {
+    box.style.display = "none";
+    return;
+  }
   const now = Date.now();
   if (!force && box.dataset.loaded === "1" && now - sourceQualityLoadedAt < 15000) return;
   try {

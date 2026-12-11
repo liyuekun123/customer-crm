@@ -397,6 +397,7 @@ def query_promotion_ledger(
     order: str = "desc",
     origin_channel: str | None = None,
     country: str | None = None,
+    owner_user_id: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     q: str | None = None,
@@ -407,6 +408,7 @@ def query_promotion_ledger(
     order_dir = "ASC" if str(order or "").strip().lower() == "asc" else "DESC"
     chan_filter = str(origin_channel or "").strip().lower() or None
     country_filter = str(country or "").strip().lower() or None
+    owner_filter = str(owner_user_id or "").strip() or None
     d_from = str(date_from or "").strip()[:10] or None
     d_to = str(date_to or "").strip()[:10] or None
     q_low = str(q or "").strip().lower() or None
@@ -511,6 +513,8 @@ def query_promotion_ledger(
     # Apply filters
     filtered: list[dict[str, Any]] = []
     for item in all_records:
+        if owner_filter and str(item.get("owner_user_id") or "").strip() != owner_filter:
+            continue
         if chan_filter and item["origin_channel"] != chan_filter:
             continue
         if country_filter and str(item.get("country") or "").strip().lower() != country_filter:

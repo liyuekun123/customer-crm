@@ -212,7 +212,14 @@
         : "尚未执行首轮自动采集";
       const quotaTxt = `Google Places 额度：澜晶今日 ${Number(quota.lanjing_daily_used || 0)}/${Number(quota.lanjing_daily_cap || 10)} · 共用月度 ${Number(quota.used || 0)}/${Number(quota.monthly_cap || 1000)}`;
       sumEl.innerHTML = `<b>Google Maps 独立通道</b>：${badge} ｜ ${lastTxt} ｜ ${quotaTxt}`;
-      if (toggleBtn) {
+      const runBtn = document.getElementById("btnGmapsRunOnce");
+      const readOnlyEmployee = Boolean(data.read_only_employee_view);
+      if (readOnlyEmployee) {
+        if (toggleBtn) toggleBtn.style.display = "none";
+        if (runBtn) runBtn.style.display = "none";
+      } else if (toggleBtn) {
+        toggleBtn.style.display = "";
+        if (runBtn) runBtn.style.display = "";
         toggleBtn.textContent = paused ? "恢复 Google Maps" : "暂停 Google Maps";
         toggleBtn.dataset.paused = paused ? "1" : "0";
       }
@@ -410,32 +417,27 @@
     state.initialized = true;
     renderShell(root);
 
-    // Load immediately if Prospects view is active, or lazily when user switches to it
-    const prospectsView = document.getElementById("v-prospects") || root.closest("section[id^='v-']");
-    const isVisible = () => !prospectsView || !prospectsView.classList.contains("hidden");
-    if (isVisible()) {
+    // Load immediately if Prospects view (#view-prospects.active) is visible, or when switched to it
+    const prospectsView = document.getElementById("view-prospects") || root.closest("main[id^='view-']");
+    const isVisible = () => !prospectsView || prospectsView.classList.contains("active");
+    let loadedOnce = false;
+    const ensureLoaded = () => {
+      loadedOnce = true;
       loadAll();
+    };
+    if (isVisible()) {
+      ensureLoaded();
     }
-    let loadedOnce = isVisible();
     const navButtons = document.querySelectorAll("[data-view='prospects'], [data-tab='prospects']");
     navButtons.forEach((btn) => {
       btn.addEventListener("click", () => {
-        setTimeout(() => {
-          if (!loadedOnce) {
-            loadedOnce = true;
-            loadAll();
-          } else {
-            loadAll();
-          }
-        }, 120);
+        setTimeout(() => ensureLoaded(), 120);
       });
     });
-    // Fallback observer in case view switches via hash/script
     if (prospectsView && typeof MutationObserver !== "undefined") {
       const obs = new MutationObserver(() => {
         if (!loadedOnce && isVisible()) {
-          loadedOnce = true;
-          loadAll();
+          ensureLoaded();
         }
       });
       obs.observe(prospectsView, { attributes: true, attributeFilter: ["class"] });
