@@ -22,6 +22,7 @@ import prospect_category_production as PCP
 import multi_sales_identity as MULTI_SALES
 import prospect_crm_research_transfer as RESEARCH_TRANSFER
 import prospect_product_readiness_v3 as PRODUCT
+import prospect_promotion_ledger_service as PROMO_LEDGER
 from prospect_promotion_repository import PromotionRepository
 
 
@@ -421,6 +422,14 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
                 f"官网列示产品（非采购证明）：{', '.join(product_codes) or '-'}；"
                 f"关键来源：{' ; '.join(source_urls[:5]) or '-'}"
             )
+        origin = PROMO_LEDGER.resolve_candidate_origin(
+            conn, candidate_id, candidate=candidate, evidence=evidence
+        )
+        origin_tag = f"原始采集渠道：{origin['origin_label']} ({origin['origin_channel']})"
+        if origin.get("source_id"):
+            origin_tag += f" [{origin['source_id']}]"
+        summary = f"{origin_tag}；{summary}"
+        promoted_at = now_str()
 
         # Human-readable, source-labelled research goes into the CRM profile.
         # Every source row (including raw text, metadata and unverified contact
@@ -468,6 +477,24 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
         RESEARCH_TRANSFER.persist(
             conn,customer_id,candidate_id,research_transfer,repository=repo)
         repo._lookup("promotion_source_ref",*(candidate_id, customer_id))
+        PROMO_LEDGER.record_promotion_ledger(
+            conn,
+            customer_id=customer_id,
+            candidate_id=candidate_id,
+            company_name=category_check["canonical_name"] if (category_mode and category_check) else candidate["company_name"],
+            domain=domain,
+            country=C.normalize_country(candidate.get("country")) or candidate.get("country"),
+            score=int(candidate.get("total_score") or 0),
+            origin=origin,
+            promoted_at=promoted_at,
+            actor=actor,
+            promotion_mode=(
+                "category_manual"
+                if category_mode
+                else ("override" if override else ("automatic" if automatic_actor else "manual"))
+            ),
+            write_row=repo.audit_row,
+        )
 
         contact_ids = []
         accepted_contacts = [dict(r) for r in repo._lookup("accepted_ordered",*(candidate_id,))]
@@ -525,13 +552,13 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
         event_id = C.add_event(
             conn, repo.idgen("events", "EVT"), customer_id,
             channel="other", direction="out", event_type="准备",
-            occurred_at_bj=now_str(),
+            occurred_at_bj=promoted_at,
             subject="潜客发现入库",
             body=summary,
             summary=summary,
             related_products=product_codes,
             outcome=promotion_outcome,
-            source="Prospect Discovery",
+            source=f"Prospect Discovery / {origin['origin_channel']}",
             contact_id=contact_id,repository=repo,
         )
         if event_id:
@@ -597,6 +624,8 @@ def promote_candidate(conn, candidate_id: str, *, actor: str = "web",
             "category_review_hash": category_review_hash if category_mode else None,
             "outbound_authorized": False if category_mode or guard.get("category_research_eligible") else None,
             "research_only_admission":bool(guard.get("category_research_eligible")),
+            "origin": origin,
+            "promoted_at": promoted_at,
         }
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT prospect_promotion")

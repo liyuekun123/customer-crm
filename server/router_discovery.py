@@ -2320,3 +2320,59 @@ def toggle_google_maps_independent_worker(payload: GoogleMapsToggleIn):
         return LM_WORKER.set_paused(conn, payload.paused)
     finally:
         conn.close()
+
+
+@router.get("/discovery/promotions/ledger")
+def get_discovery_promotion_ledger(
+    order: str = "desc",
+    origin_channel: str | None = None,
+    country: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    q: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    import prospect_promotion_ledger_service as PROMO_LEDGER
+    conn = get_conn()
+    try:
+        return PROMO_LEDGER.query_promotion_ledger(
+            conn,
+            order=order,
+            origin_channel=origin_channel,
+            country=country,
+            date_from=date_from,
+            date_to=date_to,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+    finally:
+        conn.close()
+
+
+@router.get("/discovery/promotions/stats")
+def get_discovery_promotion_stats(
+    country: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+):
+    import prospect_promotion_ledger_service as PROMO_LEDGER
+    conn = get_conn()
+    try:
+        res = PROMO_LEDGER.query_promotion_ledger(
+            conn,
+            order="desc",
+            country=country,
+            date_from=date_from,
+            date_to=date_to,
+            limit=1,
+            offset=0,
+        )
+        return {
+            "version": res["version"],
+            "total": res["total"],
+            "summary": res["summary"],
+        }
+    finally:
+        conn.close()
