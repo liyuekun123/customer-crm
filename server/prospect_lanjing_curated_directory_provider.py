@@ -37,7 +37,7 @@ import prospect_source_identity_resolver as PSIR
 import prospect_source_lifecycle_v3 as LIFE
 from db import now_str
 
-VERSION = "lanjing-curated-directories-v1"
+VERSION = "lanjing-curated-directories-v2"
 DEFAULT_IDENTITY_LIMIT = 15
 MAX_IDENTITY_LIMIT = 20
 HEADERS = {
@@ -47,7 +47,28 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
-REQUEST_TIMEOUT = httpx.Timeout(connect=8.0, read=12.0, write=5.0, pool=5.0)
+REQUEST_TIMEOUT = httpx.Timeout(connect=8.0, read=15.0, write=5.0, pool=5.0)
+_KSHOW_LETTERS = tuple("abcdefghijklmnopqrstuvwxyz")
+_KSHOW_COUNTRY_ALIASES: dict[str, tuple[str, ...]] = {
+    "Germany": ("germany", "deutschland"),
+    "Italy": ("italy", "italia"),
+    "France": ("france",),
+    "Spain": ("spain", "españa", "espana"),
+    "Netherlands": ("netherlands", "the netherlands"),
+    "United Kingdom": (
+        "united kingdom",
+        "united kingdom of great britain and northern ireland",
+        "great britain",
+        "uk",
+    ),
+    "Belgium": ("belgium",),
+    "Portugal": ("portugal",),
+    "South Korea": ("korea, republic", "south korea", "republic of korea", "korea"),
+    "Poland": ("poland",),
+    "Czech Republic": ("czechia", "czech republic"),
+    "Malaysia": ("malaysia",),
+    "Turkey": ("türkiye", "turkiye", "turkey"),
+}
 
 logger = logging.getLogger(__name__)
 _STATS_LOCK = threading.Lock()
@@ -65,7 +86,84 @@ _RUNTIME_STATS: dict[str, Any] = {
     "last_error": None,
 }
 
+def _kshow_spec(
+    sid: str,
+    country: str,
+    region: str,
+    *,
+    priority: str,
+    scale_rank: int,
+    approx_exhibitors: int,
+) -> dict[str, Any]:
+    slug = re.sub(r"[^a-z0-9]+", "-", country.lower()).strip("-")
+    return {
+        "source_name": f"K Show 2025 Düsseldorf — {country} Exhibitors",
+        "source_type": "exhibition",
+        "provider_type": "exhibition_directory",
+        "country": country,
+        "region": region,
+        "entry_url": f"https://www.k-expo.com/en/vis/v1/directory/a?country={slug}",
+        "priority": priority,
+        "quality_tier": "A",
+        "scale_tier": "Tier 1 - Global Flagship",
+        "scale_rank": scale_rank,
+        "approx_exhibitors": approx_exhibitors,
+        "industries": ["plastics", "compounding", "masterbatch", "extrusion", "recycling", "packaging"],
+        "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
+    }
+
+
+# Ordered strictly by exhibition scale, industry clout & buyer relevance:
+# Tier 1 Global/European Flagships (scale_rank 10..39) -> Tier 2 Regional Core (40..54)
+# -> Tier 3 National/Vertical (55..59) -> Associations & Public Directories (60..79)
 CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
+    # --- Tier 1: K Show 2025 Düsseldorf (World #1 Plastics Fair, ~6,000 exhibitor profiles) ---
+    "SRC-DE-EXPO-KSHOW": _kshow_spec("SRC-DE-EXPO-KSHOW", "Germany", "Europe", priority="high", scale_rank=10, approx_exhibitors=1330),
+    "SRC-IT-EXPO-KSHOW": _kshow_spec("SRC-IT-EXPO-KSHOW", "Italy", "Europe", priority="high", scale_rank=12, approx_exhibitors=820),
+    "SRC-FR-EXPO-KSHOW": _kshow_spec("SRC-FR-EXPO-KSHOW", "France", "Europe", priority="high", scale_rank=13, approx_exhibitors=355),
+    "SRC-ES-EXPO-KSHOW": _kshow_spec("SRC-ES-EXPO-KSHOW", "Spain", "Europe", priority="high", scale_rank=14, approx_exhibitors=190),
+    "SRC-NL-EXPO-KSHOW": _kshow_spec("SRC-NL-EXPO-KSHOW", "Netherlands", "Europe", priority="high", scale_rank=15, approx_exhibitors=143),
+    "SRC-UK-EXPO-KSHOW": _kshow_spec("SRC-UK-EXPO-KSHOW", "United Kingdom", "Europe", priority="high", scale_rank=16, approx_exhibitors=134),
+    "SRC-BE-EXPO-KSHOW": _kshow_spec("SRC-BE-EXPO-KSHOW", "Belgium", "Europe", priority="high", scale_rank=17, approx_exhibitors=95),
+    "SRC-PT-EXPO-KSHOW": _kshow_spec("SRC-PT-EXPO-KSHOW", "Portugal", "Europe", priority="high", scale_rank=18, approx_exhibitors=86),
+    "SRC-KR-EXPO-KSHOW": _kshow_spec("SRC-KR-EXPO-KSHOW", "South Korea", "East Asia", priority="high", scale_rank=19, approx_exhibitors=86),
+    "SRC-PL-EXPO-KSHOW": _kshow_spec("SRC-PL-EXPO-KSHOW", "Poland", "Europe", priority="high", scale_rank=20, approx_exhibitors=56),
+    "SRC-CZ-EXPO-KSHOW": _kshow_spec("SRC-CZ-EXPO-KSHOW", "Czech Republic", "Europe", priority="high", scale_rank=21, approx_exhibitors=56),
+    "SRC-MY-EXPO-KSHOW": _kshow_spec("SRC-MY-EXPO-KSHOW", "Malaysia", "Southeast Asia", priority="high", scale_rank=22, approx_exhibitors=52),
+    "SRC-TR-EXPO-KSHOW": _kshow_spec("SRC-TR-EXPO-KSHOW", "Turkey", "Europe/MENA", priority="normal", scale_rank=25, approx_exhibitors=433),
+    # --- Tier 1: Fakuma Friedrichshafen (Europe #1 Plastics Processing Fair, ~1,600 exhibitors) ---
+    "SRC-DE-EXPO-FAKUMA": {
+        "source_name": "Fakuma Friedrichshafen — Germany Plastics Processing Exhibitors",
+        "source_type": "exhibition",
+        "provider_type": "exhibition_directory",
+        "country": "Germany",
+        "region": "Europe",
+        "entry_url": "https://www.fakuma-messe.de/en/list-of-exhibitors/",
+        "priority": "high",
+        "quality_tier": "A",
+        "scale_tier": "Tier 1 - European Flagship",
+        "scale_rank": 30,
+        "approx_exhibitors": 1600,
+        "industries": ["plastics", "compounding", "masterbatch", "extrusion", "injection_molding", "recycling"],
+        "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
+    },
+    # --- Tier 1: PLAST Milan 2026 (Europe Top-3 Plastics Fair, 1,163 exhibitors) ---
+    "SRC-IT-EXPO-PLAST": {
+        "source_name": "PLAST Milan 2026 — Italy Plastics & Rubber Exhibitors",
+        "source_type": "exhibition",
+        "provider_type": "exhibition_directory",
+        "country": "Italy",
+        "region": "Europe",
+        "entry_url": "https://dp-plast.fieramilano.it/en/page/espositori",
+        "priority": "high",
+        "quality_tier": "A",
+        "scale_tier": "Tier 1 - European Flagship",
+        "scale_rank": 35,
+        "approx_exhibitors": 1163,
+        "industries": ["plastics", "compounding", "masterbatch", "extrusion", "packaging", "recycling"],
+        "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
+    },
+    # --- Tier 2: Regional Core Plastics Exhibitions ---
     "SRC-FR-EXPO-FIP": {
         "source_name": "FIP France Innovation Plasturgie — Exhibitors",
         "source_type": "exhibition",
@@ -75,9 +173,43 @@ CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "entry_url": "https://www.f-i-p.com/en/exhibitor-list",
         "priority": "high",
         "quality_tier": "A",
+        "scale_tier": "Tier 2 - Regional Core",
+        "scale_rank": 40,
+        "approx_exhibitors": 500,
         "industries": ["plastics", "masterbatch", "compounding", "packaging", "extrusion"],
         "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
     },
+    "SRC-ES-EXPO-EQUIPLAST": {
+        "source_name": "Equiplast Barcelona 2026 — Spain Plastics & Rubber Exhibitors",
+        "source_type": "exhibition",
+        "provider_type": "exhibition_directory",
+        "country": "Spain",
+        "region": "Europe",
+        "entry_url": "https://ecatalogue.firabarcelona.com/equiplast2026/home?filter=ONLY_EXHIBITORS&lang=en_GB",
+        "priority": "high",
+        "quality_tier": "A",
+        "scale_tier": "Tier 2 - Regional Core",
+        "scale_rank": 42,
+        "approx_exhibitors": 355,
+        "industries": ["plastics", "compounding", "masterbatch", "extrusion", "packaging", "recycling"],
+        "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
+    },
+    "SRC-KR-EXPO-KOPLAS": {
+        "source_name": "KOPLAS Korea 2025 — South Korea Plastics & Rubber Exhibitors",
+        "source_type": "exhibition",
+        "provider_type": "exhibition_directory",
+        "country": "South Korea",
+        "region": "East Asia",
+        "entry_url": "https://www.koplas.com/eng/exhibitor/exhibitor_list.asp",
+        "priority": "high",
+        "quality_tier": "A",
+        "scale_tier": "Tier 2 - Regional Core",
+        "scale_rank": 45,
+        "approx_exhibitors": 169,
+        "industries": ["plastics", "compounding", "masterbatch", "engineering_plastics", "film"],
+        "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
+    },
+    # --- Tier 3: National / Vertical Exhibitions ---
     "SRC-VN-EXPO-WIRECABLE": {
         "source_name": "Vietnam Wire & Cable Show — Featured Exhibitors",
         "source_type": "exhibition",
@@ -87,9 +219,13 @@ CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "entry_url": "https://www.wirecableshow.com/exhibitor/featured-exhibitors.php?market=vietnam&source=vietnam_featured_exhibitors",
         "priority": "high",
         "quality_tier": "A",
+        "scale_tier": "Tier 3 - National Vertical",
+        "scale_rank": 55,
+        "approx_exhibitors": 120,
         "industries": ["wire_cable", "cable_compound", "hffr", "polymer_materials"],
         "products": ["Antioxidant", "Flame Retardant", "HALS"],
     },
+    # --- Industry Associations & Public Directories ---
     "SRC-PT-ASSOC-APIP": {
         "source_name": "APIP — Portuguese Plastics Industry Association Members",
         "source_type": "association",
@@ -99,6 +235,9 @@ CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "entry_url": "https://www.apip.pt/en/members/",
         "priority": "high",
         "quality_tier": "A",
+        "scale_tier": "Association",
+        "scale_rank": 62,
+        "approx_exhibitors": 158,
         "industries": ["plastics", "masterbatch", "compounding", "packaging", "film", "pipe"],
         "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
     },
@@ -111,6 +250,9 @@ CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "entry_url": "https://spia.org.sg/member-directory/",
         "priority": "high",
         "quality_tier": "A",
+        "scale_tier": "Association",
+        "scale_rank": 64,
+        "approx_exhibitors": 95,
         "industries": ["plastics", "packaging", "compounding", "polymer_distribution"],
         "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
     },
@@ -123,6 +265,9 @@ CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "entry_url": "https://www.kunststoffweb.de/firmen/",
         "priority": "high",
         "quality_tier": "A",
+        "scale_tier": "Public Directory",
+        "scale_rank": 70,
+        "approx_exhibitors": 2000,
         "industries": ["plastics", "compounding", "masterbatch", "extrusion", "injection_molding"],
         "products": ["Antioxidant", "UV Absorber", "HALS", "Flame Retardant"],
     },
@@ -131,6 +276,19 @@ CURATED_SOURCE_SPECS: dict[str, dict[str, Any]] = {
 CURATED_SOURCE_TYPES: dict[str, str] = {
     sid: spec["source_type"] for sid, spec in CURATED_SOURCE_SPECS.items()
 }
+
+
+def source_scale_rank(source_id: str | None) -> int:
+    """Return numeric scale/strength rank (smaller = larger/higher-clout show)."""
+    sid = str(source_id or "").strip()
+    spec = CURATED_SOURCE_SPECS.get(sid)
+    if spec:
+        return int(spec.get("scale_rank") or 65)
+    if "-EXPO-" in sid:
+        return 58
+    if "-ASSOC-" in sid:
+        return 65
+    return 75
 
 _EXCLUDED_TLDS = (".ru", ".ir", ".su", ".by", ".cn")
 _EXCLUDED_COUNTRY_WORDS = ("russia", "iran", "belarus", "china", "prc", "hong kong", "taiwan")
@@ -152,6 +310,8 @@ _NONBUYER_TERMS = (
     "3d tool", "3dmt", "3dps", "prototyp", "rapid prototyping",
     "spezialreinigung", "cleaning service", "mould maker", "mold maker", "formenbau",
     "werkzeugbau", "tooling", "hot runner", "heisskanal", "chiller", "granulator",
+    "manufacturing of injection molds", "injection molds", "injection moulds",
+    "förderanlagen", "silo- und", "mechatronic", "vision system",
     "shredder", "conveyor", "testing instrument", "laboratory equipment", "metrology",
     "certification", "inspection", "university", "universidade", "institute",
     "technology centre", "centro tecnológico", "association", "federation", "kammer",
@@ -170,6 +330,9 @@ _SKIP_LINK_HOSTS = (
     "polyglobe.net", "plasticsconverters.eu", "apip.pt", "spia.org.sg",
     "f-i-p.com", "wirecableshow.com", "directorist.com", "cookiebot.com",
     "usercentrics.eu", "xing.com", "apple.com", "play.google.com",
+    "k-expo.com", "k-online.com", "messe-duesseldorf.de", "fakuma-messe.de",
+    "schall-messen.de", "fieramilano.it", "plastonline.org", "firabarcelona.com",
+    "equiplast.com", "koplas.com", "ncloudstorage.com", "borlabs.io",
 )
 
 
@@ -201,10 +364,14 @@ def _clean_text(raw: Any) -> str:
 
 def _normalize_website(raw: Any) -> tuple[str | None, str | None]:
     val = html.unescape(str(raw or "")).strip()
-    if not val:
+    if not val or " " in val or "@" in val:
         return None, None
     val = re.sub(r"^https?://https?://", "https://", val, flags=re.I)
     if val.startswith("www."):
+        val = "https://" + val
+    elif not val.startswith(("http://", "https://")) and re.match(
+        r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/.*)?$", val, re.I
+    ):
         val = "https://" + val
     if not val.startswith(("http://", "https://")):
         return None, None
@@ -239,16 +406,42 @@ def _is_buyer_eligible(name: str, domain: str, context: str = "") -> tuple[bool,
     return True, "ok"
 
 
-def _http_get(url: str, *, fetcher=None) -> str:
+def _http_get(url: str, *, fetcher=None, headers: dict[str, str] | None = None) -> str:
     _bump("http_requests")
     if fetcher is not None:
         raw = fetcher(url)
         if hasattr(raw, "read"):
             raw = raw.read()
         return raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    req_headers = {**HEADERS, **(headers or {})}
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True, headers=HEADERS) as client:
+        with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True, headers=req_headers) as client:
             resp = client.get(url)
+            resp.raise_for_status()
+            return resp.text
+    except Exception as exc:
+        _bump("http_errors", error=f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def _http_post(
+    url: str,
+    *,
+    data: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    fetcher=None,
+) -> str:
+    _bump("http_requests")
+    if fetcher is not None:
+        raw = fetcher(url)
+        if hasattr(raw, "read"):
+            raw = raw.read()
+        return raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    req_headers = {**HEADERS, **(headers or {})}
+    try:
+        with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True, headers=req_headers) as client:
+            resp = client.post(url, data=data, json=json_body)
             resp.raise_for_status()
             return resp.text
     except Exception as exc:
@@ -744,6 +937,511 @@ def _recover_de_kunststoffweb(source: dict[str, Any], *, cap: int, scan_cursor: 
 
 
 # ---------------------------------------------------------------------------
+# 6) K Show 2025 Düsseldorf (World #1 Plastics Fair, ~6,000 exhibitor profiles)
+# ---------------------------------------------------------------------------
+def _kshow_country_match(raw_country: str, target_country: str) -> bool:
+    rc = str(raw_country or "").strip().lower()
+    if not rc:
+        return False
+    aliases = _KSHOW_COUNTRY_ALIASES.get(target_country, (target_country.lower(),))
+    return any(rc == a or a in rc for a in aliases)
+
+
+def _extract_kshow_profile_website(profile_json: dict[str, Any]) -> tuple[str | None, str | None]:
+    for link_obj in profile_json.get("links") or []:
+        if not isinstance(link_obj, dict):
+            continue
+        website, domain = _normalize_website(link_obj.get("link") or link_obj.get("url"))
+        if website and domain:
+            return website, domain
+    email = str(profile_json.get("email") or profile_json.get("getInTouchEmail") or "").strip()
+    if "@" in email:
+        mail_host = email.rsplit("@", 1)[-1].strip().lower()
+        if mail_host and mail_host not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+            return _normalize_website(mail_host)
+    return None, None
+
+
+def _recover_kshow(
+    source: dict[str, Any],
+    *,
+    cap: int,
+    scan_cursor: dict[str, Any],
+    fetcher=None,
+) -> dict[str, Any]:
+    target_country = str(source.get("country") or "Germany").strip()
+    letter_idx = max(0, int((scan_cursor or {}).get("letter_idx") or 0))
+    item_offset = max(0, int((scan_cursor or {}).get("item_offset") or 0))
+    if letter_idx >= len(_KSHOW_LETTERS):
+        letter_idx = 0
+        item_offset = 0
+
+    k_headers = {
+        "Accept": "application/json",
+        "Origin": "https://www.k-expo.com",
+        "Referer": "https://www.k-expo.com/",
+        "X-Vis-Domain": "www.k-expo.com",
+    }
+    rows: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    scanned = 0
+    letters_checked = 0
+    max_letters_per_run = 8
+
+    while len(rows) < cap and letters_checked < max_letters_per_run:
+        letter = _KSHOW_LETTERS[letter_idx]
+        dir_url = f"https://finder.messe-duesseldorf.de/vis-api/vis/v1/en/directory/{letter}"
+        raw_dir = _http_get(dir_url, fetcher=fetcher, headers=k_headers)
+        try:
+            entries = json.loads(raw_dir)
+        except Exception:
+            entries = []
+        if not isinstance(entries, list):
+            entries = []
+
+        matched = [
+            e for e in entries
+            if isinstance(e, dict)
+            and e.get("exh")
+            and _kshow_country_match(str(e.get("country") or ""), target_country)
+        ]
+        # Advance through matched entries from item_offset
+        batch_candidates = matched[item_offset:]
+        need = max(1, (cap - len(rows)) * 2)
+        window = batch_candidates[:need]
+        scanned += len(window)
+
+        def _fetch_one(entry: dict[str, Any]) -> dict[str, Any] | None:
+            exh_id = str(entry.get("exh") or "").strip()
+            name = _clean_text(entry.get("name") or entry.get("exhName") or "")
+            if not exh_id or not name:
+                return None
+            # Quick name pre-filter before hitting profile JSON
+            ok_pre, _ = _is_buyer_eligible(name, "", f"K Show {target_country} plastics")
+            if not ok_pre:
+                return None
+            prof_url = f"https://finder.messe-duesseldorf.de/vis-api/vis/v1/en/exhibitors/{exh_id}/slices/profile"
+            try:
+                prof_raw = _http_get(prof_url, fetcher=fetcher, headers=k_headers)
+                prof = json.loads(prof_raw)
+            except Exception as exc:
+                _warn_throttled("kshow_prof", "K Show profile failed (%s): %s", exh_id, type(exc).__name__)
+                return None
+            if not isinstance(prof, dict):
+                return None
+            website, domain = _extract_kshow_profile_website(prof)
+            if not website or not domain:
+                return None
+            desc = _clean_text(
+                prof.get("profileText")
+                or prof.get("teaser")
+                or " ".join(str(t) for t in (entry.get("tags") or []))
+            )
+            city = _clean_text((prof.get("profileAddress") or {}).get("city") or entry.get("city") or "")
+            ctx = f"K Show 2025 Düsseldorf exhibitor | {target_country} {city} | {desc}"[:500]
+            ok, _ = _is_buyer_eligible(name, domain, ctx)
+            if not ok:
+                return None
+            seo_id = str(entry.get("exhSeoId") or exh_id)
+            return {
+                "company_name": name,
+                "website": website,
+                "domain": domain,
+                "source_url": f"https://www.k-expo.com/vis/v1/en/exhprofiles/{seo_id}",
+                "country": target_country,
+                "context_text": ctx,
+            }
+
+        if fetcher is not None:
+            resolved_batch = [r for r in (_fetch_one(e) for e in window) if r]
+        else:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                resolved_batch = [r for r in ex.map(_fetch_one, window) if r]
+
+        for r in resolved_batch:
+            if r["domain"] not in seen_domains:
+                seen_domains.add(r["domain"])
+                rows.append(r)
+                if len(rows) >= cap:
+                    break
+
+        next_offset = item_offset + len(window)
+        if next_offset >= len(matched):
+            letter_idx = (letter_idx + 1) % len(_KSHOW_LETTERS)
+            item_offset = 0
+            letters_checked += 1
+            if letter_idx == 0 and letters_checked >= len(_KSHOW_LETTERS):
+                break
+        else:
+            item_offset = next_offset
+            break
+
+    return {
+        "rows": rows[:cap],
+        "scanned_count": scanned,
+        "next_cursor": {"letter_idx": letter_idx, "item_offset": item_offset},
+        "verification_mode": "kshow_vis_profile_direct_website",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7) Fakuma Friedrichshafen (Europe #1 Plastics Processing Fair, ~1,600 exhibitors)
+# ---------------------------------------------------------------------------
+def _extract_de_fakuma_cards(page_html: str, page_url: str, target_country: str = "Germany") -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    target_lc = target_country.strip().lower()
+    for block in re.findall(
+        r'<div class=["\']nfcompany-contact["\']>([\s\S]*?)</div>\s*</div>',
+        page_html or "",
+        re.I,
+    ):
+        parts = re.findall(r"<div>([\s\S]*?)</div>", block, re.I)
+        addr_lines = [_clean_text(x) for x in re.split(r"<br\s*/?>", parts[0] if parts else "", flags=re.I)]
+        addr_lines = [x for x in addr_lines if x]
+        if not addr_lines:
+            continue
+        name = addr_lines[0]
+        country_line = addr_lines[-1].lower() if len(addr_lines) >= 2 else ""
+        if any(ex in country_line for ex in _EXCLUDED_COUNTRY_WORDS):
+            _bump("filtered_excluded_geo")
+            continue
+        if target_lc and country_line and target_lc not in country_line and "deutschland" not in country_line:
+            continue
+        m_href = re.search(r'href=["\'](https?://[^"\']+)["\']', block, re.I)
+        if not m_href:
+            continue
+        website, domain = _normalize_website(m_href.group(1))
+        if not website or not domain or domain in seen_domains:
+            continue
+        ctx = f"Fakuma Friedrichshafen plastics processing exhibitor | {' '.join(addr_lines)}"
+        ok, _ = _is_buyer_eligible(name, domain, ctx)
+        if not ok:
+            continue
+        seen_domains.add(domain)
+        out.append({
+            "company_name": name,
+            "website": website,
+            "domain": domain,
+            "source_url": page_url,
+            "country": target_country,
+            "context_text": ctx[:500],
+        })
+    return out
+
+
+def _recover_de_fakuma(
+    source: dict[str, Any],
+    *,
+    cap: int,
+    scan_cursor: dict[str, Any],
+    fetcher=None,
+) -> dict[str, Any]:
+    max_pages = 20
+    page = max(1, int((scan_cursor or {}).get("page") or 1))
+    offset = max(0, int((scan_cursor or {}).get("offset") or 0))
+    if page > max_pages:
+        page = 1
+        offset = 0
+
+    rows: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    scanned = 0
+    pages_checked = 0
+
+    while len(rows) < cap and pages_checked < 3 and page <= max_pages:
+        page_url = (
+            "https://www.fakuma-messe.de/en/list-of-exhibitors/"
+            if page == 1
+            else f"https://www.fakuma-messe.de/en/list-of-exhibitors/?pg={page}"
+        )
+        page_html = _http_get(page_url, fetcher=fetcher)
+        page_rows = _extract_de_fakuma_cards(page_html, page_url, target_country="Germany")
+        scanned += len(page_rows)
+        if not page_rows:
+            page = 1
+            offset = 0
+            break
+        remaining = page_rows[offset:]
+        need = cap - len(rows)
+        taken = remaining[:need]
+        for r in taken:
+            if r["domain"] not in seen_domains:
+                seen_domains.add(r["domain"])
+                rows.append(r)
+        if offset + len(taken) >= len(page_rows):
+            page = 1 if page >= max_pages else page + 1
+            offset = 0
+            pages_checked += 1
+        else:
+            offset += len(taken)
+            break
+
+    return {
+        "rows": rows[:cap],
+        "scanned_count": scanned,
+        "next_cursor": {"page": page, "offset": offset},
+        "verification_mode": "fakuma_exhibitor_direct_website",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8) PLAST Milan 2026 (Europe Top-3 Plastics Fair, 1,163 exhibitors)
+# ---------------------------------------------------------------------------
+def _recover_it_plast_milan(
+    source: dict[str, Any],
+    *,
+    cap: int,
+    scan_cursor: dict[str, Any],
+    fetcher=None,
+) -> dict[str, Any]:
+    start = max(0, int((scan_cursor or {}).get("start") or 0))
+    batch_size = 80
+    api_url = "https://dp-plast.fieramilano.it/en/public/api/manifestazione/espositore/list"
+    req_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://dp-plast.fieramilano.it/en/page/espositori",
+        "Accept": "application/json",
+    }
+    rows: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    scanned = 0
+    loops = 0
+    total = 1163
+
+    while len(rows) < cap and loops < 3:
+        raw = _http_post(
+            api_url,
+            data={"manifestazione_id": "2", "start": str(start), "length": str(batch_size)},
+            headers=req_headers,
+            fetcher=fetcher,
+        )
+        payload = json.loads(raw) if raw else {}
+        list_obj = ((payload.get("data") or {}).get("list") or {}) if isinstance(payload, dict) else {}
+        total = int(list_obj.get("total") or total or 0)
+        items = list_obj.get("items") or []
+        if not items:
+            start = 0
+            break
+        scanned += len(items)
+        consumed = 0
+        for it in items:
+            consumed += 1
+            if not isinstance(it, dict):
+                continue
+            # indirizzo_nazione_id == 1 is Italy on Fiera Milano PLAST 2026
+            nat_id = it.get("indirizzo_nazione_id")
+            if nat_id not in (1, "1", None):
+                continue
+            name = _clean_text(it.get("nome") or "")
+            website, domain = _normalize_website(it.get("sito_web") or "")
+            if not name or not website or not domain or domain in seen_domains:
+                continue
+            desc_raw = it.get("descrizione_traduzione") or ""
+            desc = ""
+            if isinstance(desc_raw, str) and desc_raw.startswith("{"):
+                try:
+                    dj = json.loads(desc_raw)
+                    desc = _clean_text(dj.get("en") or dj.get("it") or "")
+                except Exception:
+                    desc = ""
+            city = _clean_text(it.get("indirizzo_comune") or "")
+            ctx = f"PLAST Milan 2026 Italian exhibitor | {city} | {desc}"[:500]
+            ok, _ = _is_buyer_eligible(name, domain, ctx)
+            if not ok:
+                continue
+            seen_domains.add(domain)
+            rows.append({
+                "company_name": name,
+                "website": website,
+                "domain": domain,
+                "source_url": f"https://dp-plast.fieramilano.it/en/page/espositori#{it.get('id') or ''}",
+                "country": "Italy",
+                "context_text": ctx,
+            })
+            if len(rows) >= cap:
+                break
+        start += consumed
+        if total and start >= total:
+            start = 0
+            break
+        loops += 1
+
+    return {
+        "rows": rows[:cap],
+        "scanned_count": scanned,
+        "next_cursor": {"start": start},
+        "verification_mode": "plast_milan_api_direct_website",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 9) Equiplast Barcelona 2026 (Spain #1 Plastics Fair, 355 exhibitors / 96% URL)
+# ---------------------------------------------------------------------------
+def _extract_es_equiplast(
+    exhibitors_json: str,
+    countries_json: str,
+    target_country: str = "Spain",
+) -> list[dict[str, Any]]:
+    c_payload = json.loads(countries_json) if countries_json else {}
+    country_map: dict[int, str] = {}
+    for c in ((c_payload.get("_embedded") or {}).get("countries") or []):
+        if isinstance(c, dict) and c.get("id") is not None:
+            country_map[int(c["id"])] = str(c.get("name") or "").strip().lower()
+
+    e_payload = json.loads(exhibitors_json) if exhibitors_json else {}
+    items = (e_payload.get("_embedded") or {}).get("exhibitors") or []
+    out: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    target_lc = target_country.strip().lower()
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cid = it.get("countryId")
+        cname = country_map.get(int(cid), "") if cid is not None else ""
+        if any(ex in cname for ex in _EXCLUDED_COUNTRY_WORDS):
+            _bump("filtered_excluded_geo")
+            continue
+        if target_lc and cname and target_lc not in cname and "españa" not in cname and "espana" not in cname:
+            continue
+        name = _clean_text(it.get("name") or "")
+        website, domain = _normalize_website(it.get("webSite") or it.get("website") or "")
+        if not name or not website or not domain or domain in seen_domains:
+            continue
+        city = _clean_text(it.get("city") or it.get("province") or "")
+        ctx = f"Equiplast Barcelona 2026 exhibitor | {target_country} {city}"
+        ok, _ = _is_buyer_eligible(name, domain, ctx)
+        if not ok:
+            continue
+        seen_domains.add(domain)
+        out.append({
+            "company_name": name,
+            "website": website,
+            "domain": domain,
+            "source_url": f"https://ecatalogue.firabarcelona.com/equiplast2026/exhibitor/{it.get('id') or ''}/detail?lang=en_GB",
+            "country": target_country,
+            "context_text": ctx[:500],
+        })
+    return out
+
+
+def _recover_es_equiplast(
+    source: dict[str, Any],
+    *,
+    cap: int,
+    scan_cursor: dict[str, Any],
+    fetcher=None,
+) -> dict[str, Any]:
+    hdrs = {"Accept": "application/json", "Origin": "https://ecatalogue.firabarcelona.com"}
+    countries_raw = _http_get(
+        "https://ecatalogue-api.firabarcelona.com/v1/catalogues/168/countriesInUse",
+        fetcher=fetcher,
+        headers=hdrs,
+    )
+    exh_raw = _http_get(
+        "https://ecatalogue-api.firabarcelona.com/v1/catalogues/168/exhibitors",
+        fetcher=fetcher,
+        headers=hdrs,
+    )
+    all_rows = _extract_es_equiplast(exh_raw, countries_raw, target_country="Spain")
+    selected, next_cursor = LIFE.scan_window(all_rows, cap, scan_cursor)
+    return {
+        "rows": selected,
+        "scanned_count": len(all_rows),
+        "next_cursor": next_cursor,
+        "verification_mode": "equiplast_api_direct_website",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 10) KOPLAS Korea 2025 (South Korea #1 Plastics Fair, 169 Korean exhibitors)
+# ---------------------------------------------------------------------------
+def _recover_kr_koplas(
+    source: dict[str, Any],
+    *,
+    cap: int,
+    scan_cursor: dict[str, Any],
+    fetcher=None,
+) -> dict[str, Any]:
+    page = max(1, int((scan_cursor or {}).get("page") or 1))
+    page_list = 30
+    api_url = "https://api.koplas.com/api/web/audience/exhibitor"
+    req_headers = {
+        "Accept": "application/json",
+        "Origin": "https://www.koplas.com",
+        "Referer": "https://www.koplas.com/",
+    }
+    rows: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    scanned = 0
+    loops = 0
+    total_pages = 10
+
+    while len(rows) < cap and loops < 3:
+        raw = _http_post(
+            api_url,
+            json_body={
+                "exhiYear": 2025,
+                "lang": "eng",
+                "country": "KOR",
+                "curPage": page,
+                "pageList": page_list,
+                "offset": (page - 1) * page_list,
+            },
+            headers=req_headers,
+            fetcher=fetcher,
+        )
+        payload = json.loads(raw) if raw else {}
+        paging = payload.get("paging") or {}
+        total_pages = int(paging.get("totalPage") or total_pages or 1)
+        items = payload.get("list") or []
+        if not items:
+            page = 1
+            break
+        scanned += len(items)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            intro = it.get("introduceInfo") or {}
+            online = it.get("onlineInfo") or {}
+            name = _clean_text(
+                intro.get("companyNameEng")
+                or intro.get("companyName")
+                or intro.get("companyNameKor")
+                or ""
+            )
+            website, domain = _normalize_website(online.get("homepage") or "")
+            if not name or not website or not domain or domain in seen_domains:
+                continue
+            desc = _clean_text(intro.get("descEng") or intro.get("desc") or "")
+            ctx = f"KOPLAS 2025 South Korea plastics exhibitor | {desc}"[:500]
+            ok, _ = _is_buyer_eligible(name, domain, ctx)
+            if not ok:
+                continue
+            seen_domains.add(domain)
+            rows.append({
+                "company_name": name,
+                "website": website,
+                "domain": domain,
+                "source_url": f"https://www.koplas.com/eng/exhibitor/exhibitor_list.asp?sn={it.get('sn') or ''}",
+                "country": "South Korea",
+                "context_text": ctx,
+            })
+            if len(rows) >= cap:
+                break
+        page = 1 if page >= total_pages else page + 1
+        loops += 1
+
+    return {
+        "rows": rows[:cap],
+        "scanned_count": scanned,
+        "next_cursor": {"page": page},
+        "verification_mode": "koplas_api_direct_website",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Unified public entry point compatible with `prospect_source_pilot.py`
 # ---------------------------------------------------------------------------
 def recover_source(
@@ -796,6 +1494,16 @@ def recover_source(
             )
         elif sid == "SRC-DE-DIR-KUNSTSTOFFWEB":
             raw_out = _recover_de_kunststoffweb(source, cap=cap, scan_cursor=cursor, fetcher=fetcher)
+        elif sid.endswith("-EXPO-KSHOW"):
+            raw_out = _recover_kshow(source, cap=cap, scan_cursor=cursor, fetcher=fetcher)
+        elif sid == "SRC-DE-EXPO-FAKUMA":
+            raw_out = _recover_de_fakuma(source, cap=cap, scan_cursor=cursor, fetcher=fetcher)
+        elif sid == "SRC-IT-EXPO-PLAST":
+            raw_out = _recover_it_plast_milan(source, cap=cap, scan_cursor=cursor, fetcher=fetcher)
+        elif sid == "SRC-ES-EXPO-EQUIPLAST":
+            raw_out = _recover_es_equiplast(source, cap=cap, scan_cursor=cursor, fetcher=fetcher)
+        elif sid == "SRC-KR-EXPO-KOPLAS":
+            raw_out = _recover_kr_koplas(source, cap=cap, scan_cursor=cursor, fetcher=fetcher)
         else:
             raise ValueError(f"Unhandled curated source: {sid}")
     except Exception as exc:
@@ -866,6 +1574,9 @@ def ensure_lanjing_curated_sources(conn) -> dict[str, Any]:
                 "seeded_at": now,
                 "verified_public_zero_captcha": True,
                 "source_result_cap": DEFAULT_IDENTITY_LIMIT,
+                "scale_tier": spec.get("scale_tier") or "Standard",
+                "scale_rank": int(spec.get("scale_rank") or 65),
+                "approx_exhibitors": int(spec.get("approx_exhibitors") or 0),
             },
             ensure_ascii=False,
         )

@@ -968,12 +968,16 @@ def _apply_supply_discovery_scope(
             and str(row.get("country") or "").strip().lower() == selected_country.lower()
         ]
         # Fair same-country rotation across Exhibition / Association / Public Directory:
-        # pick the least-recently-attempted eligible source (never-run first) so one
-        # high-tier source does not starve another verified source in the same country.
+        # pick the least-recently-attempted eligible source (never-run first), and
+        # break ties strictly by exhibition scale & industry clout (`source_scale_rank`)
+        # so Tier 1 global flagships (K Show -> Fakuma / PLAST Milan -> Regional) run first.
         if len(eligible) > 1:
+            import prospect_lanjing_curated_directory_provider as PLCURATED
+
             eligible.sort(
                 key=lambda r: (
                     str(r.get("last_attempt_at") or ""),
+                    PLCURATED.source_scale_rank(r.get("source_id")),
                     str(r.get("source_id") or ""),
                 )
             )

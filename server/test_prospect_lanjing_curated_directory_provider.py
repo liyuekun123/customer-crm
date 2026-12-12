@@ -133,22 +133,154 @@ class TestLanjingCuratedDirectories(unittest.TestCase):
         self.assertEqual(rep["status"], "recovery_compatible")
         self.assertEqual([r["resolution"]["domain"] for r in rep["resolutions"]], ["leibe.eu"])
 
+    def test_kshow_filters_country_nonbuyers_and_advances_cursor(self):
+        pages = {
+            "https://finder.messe-duesseldorf.de/vis-api/vis/v1/en/directory/a": json.dumps([
+                {"exh": "k2025.1", "exhSeoId": "seo1", "name": "AF-COLOR GmbH", "country": "Germany", "city": "Niederzissen"},
+                {"exh": "k2025.2", "exhSeoId": "seo2", "name": "BASF SE", "country": "Germany", "city": "Ludwigshafen"},
+                {"exh": "k2025.3", "exhSeoId": "seo3", "name": "Italian Compounder Srl", "country": "Italy", "city": "Milan"},
+            ]),
+            "https://finder.messe-duesseldorf.de/vis-api/vis/v1/en/exhibitors/k2025.1/slices/profile": json.dumps({
+                "name": "AF-COLOR GmbH",
+                "profileAddress": {"city": "Niederzissen", "country": "Germany"},
+                "links": [{"link": "https://www.af-color.com"}],
+                "profileText": "Masterbatch and plastic additives compounding",
+            }),
+        }
+        rep = PLCURATED.recover_source(
+            {"id": "SRC-DE-EXPO-KSHOW", **PLCURATED.CURATED_SOURCE_SPECS["SRC-DE-EXPO-KSHOW"]},
+            identity_limit=1,
+            fetcher=lambda u: pages.get(u, "[]"),
+        )
+        self.assertEqual(rep["status"], "recovery_compatible")
+        self.assertEqual([r["resolution"]["domain"] for r in rep["resolutions"]], ["af-color.com"])
+        self.assertEqual(rep["scan_cursor"], {"letter_idx": 1, "item_offset": 0})
+
+    def test_fakuma_filters_country_mega_and_mold_makers(self):
+        html = """
+        <div class="nfcompany-contact">
+          <div>3A Composites GmbH<br>Alusingenplatz 1<br>78224 Singen<br>Germany</div>
+          <div><a href="https://3acindustry.com/">3acindustry.com/</a></div>
+        </div></div>
+        <div class="nfcompany-contact">
+          <div>BASF SE<br>67056 Ludwigshafen<br>Germany</div>
+          <div><a href="https://basf.com/">basf.com/</a></div>
+        </div></div>
+        <div class="nfcompany-contact">
+          <div>BAZIGOS S.A Manufacturing of Injection Molds<br>Athens<br>Greece</div>
+          <div><a href="https://bazigos.gr/">bazigos.gr/</a></div>
+        </div></div>
+        """
+        rep = PLCURATED.recover_source(
+            {"id": "SRC-DE-EXPO-FAKUMA", **PLCURATED.CURATED_SOURCE_SPECS["SRC-DE-EXPO-FAKUMA"]},
+            identity_limit=10,
+            fetcher=lambda u: html if "?pg=" not in u else "",
+        )
+        self.assertEqual(rep["status"], "recovery_compatible")
+        self.assertEqual([r["resolution"]["domain"] for r in rep["resolutions"]], ["3acindustry.com"])
+
+    def test_plast_milan_equiplast_and_koplas_adapters(self):
+        plast_payload = json.dumps({
+            "success": True,
+            "data": {
+                "list": {
+                    "total": 2,
+                    "items": [
+                        {"id": 1, "nome": "3DZ", "sito_web": "www.3dz.it", "indirizzo_nazione_id": 1},
+                        {"id": 2, "nome": "GOTER COMPOUNDS SPA", "sito_web": "www.gotertc.it", "indirizzo_nazione_id": 1, "indirizzo_comune": "Milan"},
+                    ],
+                }
+            },
+        })
+        rep_it = PLCURATED.recover_source(
+            {"id": "SRC-IT-EXPO-PLAST", **PLCURATED.CURATED_SOURCE_SPECS["SRC-IT-EXPO-PLAST"]},
+            identity_limit=5,
+            fetcher=lambda _u: plast_payload,
+        )
+        self.assertEqual([r["resolution"]["domain"] for r in rep_it["resolutions"]], ["gotertc.it"])
+
+        eq_pages = {
+            "https://ecatalogue-api.firabarcelona.com/v1/catalogues/168/countriesInUse": json.dumps({
+                "_embedded": {"countries": [{"id": 209, "name": "SPAIN"}, {"id": 84, "name": "GERMANY"}]}
+            }),
+            "https://ecatalogue-api.firabarcelona.com/v1/catalogues/168/exhibitors": json.dumps({
+                "_embedded": {
+                    "exhibitors": [
+                        {"id": 1, "name": "RECOFEM MACHINERY S.L.U", "countryId": 209, "webSite": "https://recofem.com"},
+                        {"id": 2, "name": "RADICI PLASTICS IBERICA S.L.", "countryId": 209, "webSite": "https://www.radicigroup.com"},
+                        {"id": 3, "name": "KRAIBURG TPE GMBH", "countryId": 84, "webSite": "https://www.kraiburg-tpe.com"},
+                    ]
+                }
+            }),
+        }
+        rep_es = PLCURATED.recover_source(
+            {"id": "SRC-ES-EXPO-EQUIPLAST", **PLCURATED.CURATED_SOURCE_SPECS["SRC-ES-EXPO-EQUIPLAST"]},
+            identity_limit=5,
+            fetcher=lambda u: eq_pages[u],
+        )
+        self.assertEqual([r["resolution"]["domain"] for r in rep_es["resolutions"]], ["radicigroup.com"])
+
+        koplas_payload = json.dumps({
+            "paging": {"totalPage": 2},
+            "list": [
+                {"sn": "k1", "introduceInfo": {"companyNameEng": "Hube Polymer Co., Ltd.", "descEng": "Masterbatch"}, "onlineInfo": {"homepage": "www.hube.co.kr"}},
+                {"sn": "k2", "introduceInfo": {"companyNameEng": "LG Chem", "descEng": "Petrochemical"}, "onlineInfo": {"homepage": "www.lgchem.com"}},
+            ],
+        })
+        rep_kr = PLCURATED.recover_source(
+            {"id": "SRC-KR-EXPO-KOPLAS", **PLCURATED.CURATED_SOURCE_SPECS["SRC-KR-EXPO-KOPLAS"]},
+            identity_limit=5,
+            fetcher=lambda _u: koplas_payload,
+        )
+        self.assertEqual([r["resolution"]["domain"] for r in rep_kr["resolutions"]], ["hube.co.kr"])
+
+    def test_scale_rank_orders_exhibitions_by_clout(self):
+        ordered = sorted(
+            [
+                "SRC-DE-DIR-KUNSTSTOFFWEB",
+                "SRC-DE-EXPO-FAKUMA",
+                "SRC-DE-EXPO-KSHOW",
+                "SRC-IT-EXPO-PLAST",
+                "SRC-FR-EXPO-FIP",
+                "SRC-ES-EXPO-EQUIPLAST",
+                "SRC-KR-EXPO-KOPLAS",
+                "SRC-VN-EXPO-WIRECABLE",
+            ],
+            key=PLCURATED.source_scale_rank,
+        )
+        self.assertEqual(
+            ordered,
+            [
+                "SRC-DE-EXPO-KSHOW",
+                "SRC-DE-EXPO-FAKUMA",
+                "SRC-IT-EXPO-PLAST",
+                "SRC-FR-EXPO-FIP",
+                "SRC-ES-EXPO-EQUIPLAST",
+                "SRC-KR-EXPO-KOPLAS",
+                "SRC-VN-EXPO-WIRECABLE",
+                "SRC-DE-DIR-KUNSTSTOFFWEB",
+            ],
+        )
+
     def test_ensure_lanjing_curated_sources_and_pilot_readiness(self):
         conn = _make_conn()
         try:
             res = PLCURATED.ensure_lanjing_curated_sources(conn)
             conn.commit()
             self.assertTrue(res["ok"])
-            self.assertEqual(len(res["seeded"]), 5)
+            self.assertEqual(len(res["seeded"]), len(PLCURATED.CURATED_SOURCE_SPECS))
             # Re-run is idempotent
             res2 = PLCURATED.ensure_lanjing_curated_sources(conn)
             self.assertEqual(len(res2["seeded"]), 0)
-            # Every curated source reports ready=True in prospect_source_pilot
+            # Every curated source reports ready=True in prospect_source_pilot with scale metadata
             for sid in PLCURATED.CURATED_SOURCE_SPECS:
                 row = dict(conn.execute("SELECT * FROM discovery_source_registry WHERE id=?", (sid,)).fetchone())
                 rd = PSP.source_readiness(row)
                 self.assertTrue(rd["ready"], f"{sid} should be ready: {rd}")
                 self.assertEqual(rd["reason"], "specialized_provider")
+                notes = json.loads(row["notes"])
+                self.assertIn("scale_rank", notes)
+                self.assertIn("scale_tier", notes)
         finally:
             conn.close()
 
