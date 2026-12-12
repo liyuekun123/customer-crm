@@ -8,7 +8,7 @@ import prospect_source_identity_resolver as R
 SOURCE_TYPE="public_directory"
 DEFAULT_LIMIT=12
 MAX_SCAN=30
-PILOT_RESOLUTION_LIMIT=5
+PILOT_RESOLUTION_LIMIT=15
 FREE_EMAIL_HOSTS={"gmail.com","hotmail.com","outlook.com","yahoo.com","live.com","icloud.com"}
 URL_RE=re.compile(r'https?://[^\s<>"\']+',re.I)
 

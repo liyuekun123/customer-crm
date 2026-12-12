@@ -14,7 +14,7 @@ import prospect_website_research as PWR
 
 ENTRY = "https://www.nrk.nl/over-de-federatie-nrk/onze-leden"
 MAX_PAGES = 8
-RESOLUTION_LIMIT = 5
+RESOLUTION_LIMIT = 15
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36"
 
 BUYER_HINTS = (

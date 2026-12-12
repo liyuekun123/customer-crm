@@ -15,7 +15,7 @@ import prospect_website_research as PWR
 ENTRY = "https://www.polyvia.fr/fr/entreprises-plasturgie"
 BASE = "https://www.polyvia.fr"
 MAX_SCAN = 1600
-RESOLUTION_LIMIT = 5
+RESOLUTION_LIMIT = 15
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36"
 
 POSITIVE_CATEGORY = {"plasturgiste": 6, "recyclage": 3, "intégré": 2, "utilisateur": 1}

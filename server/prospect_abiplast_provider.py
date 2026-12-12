@@ -15,7 +15,7 @@ import prospect_website_research as PWR
 
 ENTRY = "https://restrito.abiplast.org.br/associados"
 MAX_SCAN = 180
-RESOLUTION_LIMIT = 5
+RESOLUTION_LIMIT = 15
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"

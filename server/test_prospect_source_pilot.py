@@ -45,19 +45,19 @@ class SourcePilotTests(unittest.TestCase):
             self.assertEqual(kwargs["limit"],P.PILOT_PREFILTER_POOL_CAP)
             return [
                 {"title":f"Company {i} Ltd.","url":f"https://c{i}.example/","source_type":"association_directory"}
-                for i in range(9)
+                for i in range(20)
             ]
         rows=P.collect_enabled_source_results(
             self.conn,source_type="association",country="Thailand",product_codes=["AO-1010"],
             stats=stats,direct_discoverer=discoverer,
         )
-        self.assertEqual(len(rows),5)
+        self.assertEqual(len(rows),P.PILOT_SOURCE_RESULT_CAP)
         self.assertTrue(all(r["source_id"]=="SRC-D" and r["provider_id"]=="SRC-D" for r in rows))
-        self.assertEqual(stats["SRC-D"]["fetched"],9)
-        self.assertEqual(stats["SRC-D"]["identity_extracted"],9)
-        self.assertEqual(stats["SRC-D"]["resolved_company_domains"],9)
-        self.assertEqual(stats["SRC-D"]["source_pool_scanned"],9)
-        self.assertEqual(stats["SRC-D"]["source_pool_selected"],5)
+        self.assertEqual(stats["SRC-D"]["fetched"],20)
+        self.assertEqual(stats["SRC-D"]["identity_extracted"],20)
+        self.assertEqual(stats["SRC-D"]["resolved_company_domains"],20)
+        self.assertEqual(stats["SRC-D"]["source_pool_scanned"],20)
+        self.assertEqual(stats["SRC-D"]["source_pool_selected"],P.PILOT_SOURCE_RESULT_CAP)
 
     def test_resolution_row_preserves_structured_source_contacts(self):
         source={
@@ -150,7 +150,7 @@ class SourcePilotTests(unittest.TestCase):
         self._source("SRC-R","exhibition","India",recovery=True)
         stats={}
         def recovery(source,identity_limit):
-            self.assertEqual(identity_limit,5)
+            self.assertEqual(identity_limit,P.PILOT_SOURCE_RESULT_CAP)
             return {
                 "identities":[{"company_name":f"C{i} Ltd."} for i in range(3)],
                 "resolutions":[

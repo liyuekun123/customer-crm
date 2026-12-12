@@ -22,6 +22,7 @@ import prospect_polyvia_provider as PPOLYVIA
 import prospect_nrk_provider as PNRK
 import prospect_unionplast_provider as PUNIONPLAST
 import prospect_plexconcil_provider as PPLEX
+import prospect_lanjing_curated_directory_provider as PLCURATED
 import prospect_source_prefilter as PSPREF
 import prospect_source_roi as PSR
 import prospect_source_lifecycle_v3 as LIFE
@@ -30,8 +31,8 @@ import prospect_public_source_crawler as CRAWLER
 class AutonomousStats(dict):
     """In-process marker; serializes as ordinary existing progress JSON."""
 
-PILOT_SOURCE_RESULT_CAP = 5
-PILOT_PREFILTER_POOL_CAP = 12
+PILOT_SOURCE_RESULT_CAP = 15
+PILOT_PREFILTER_POOL_CAP = 20
 PREFILTER_VERSION = "buyer-icp-prefilter-v1"
 DS04_SOURCE_IDS = (
     "SRC-VN-EXPO-WIRECABLE",
@@ -96,6 +97,7 @@ SPECIALIZED_SOURCE_TYPES = {
     "SRC-FR-ASSOC-POLYVIA":"association", "SRC-NL-ASSOC-NRK":"association",
     "SRC-IT-ASSOC-UNIONPLAST":"association", "SRC-IN-TRADE-PLEXCONCIL":"trade",
     "SRC-TH-DIR-OIE-PACKAGING":"public_directory",
+    **PLCURATED.CURATED_SOURCE_TYPES,
 }
 
 
@@ -656,6 +658,40 @@ def collect_enabled_source_results(
             # DS-09-01 OIE has its own identity recovery even though the legacy
             # registry row has no ds03b_recovery marker. Run it before the
             # generic DS-03B readiness gate.
+            if str(source.get("id") or "") in PLCURATED.CURATED_SOURCE_SPECS and recovery_fn is None:
+                bucket["mode"] = "lanjing_curated_directory_recovery"
+                report = PLCURATED.recover_source(
+                    source,
+                    identity_limit=PILOT_SOURCE_RESULT_CAP,
+                    **({"scan_cursor": (bucket.get("lifecycle") or {}).get("scan_cursor") or {}} if isinstance(stats, AutonomousStats) else {}),
+                )
+                if report.get("scan_cursor") is not None:
+                    bucket["scan_cursor"] = report["scan_cursor"]
+                if report.get("error"):
+                    bucket["errors"].append(str(report["error"])[:300])
+                if report.get("scan_failed") or str(report.get("fetch_status") or report.get("status") or "") == "fetch_failed":
+                    bucket["scan_failed"] = True
+                identities = list(report.get("identities") or [])
+                verified = [
+                    row for row in (report.get("resolutions") or [])
+                    if row.get("status") == "verified" and (row.get("resolution") or {}).get("website")
+                ][:PILOT_SOURCE_RESULT_CAP]
+                bucket["fetched"] += int(report.get("scanned_count") or len(identities))
+                bucket["identity_extracted"] += len(identities)
+                bucket["source_pool_scanned"] += int(report.get("scanned_count") or len(identities))
+                bucket["resolved_company_domains"] += len(verified)
+                bucket["prefilter_pass"] += len(verified)
+                bucket["source_pool_selected"] += len(verified)
+                for row in verified:
+                    domain = str((row.get("resolution") or {}).get("domain") or "")
+                    if domain and domain not in bucket["resolved_domains"]:
+                        bucket["resolved_domains"].append(domain)
+                    row_country = str((row.get("identity") or {}).get("country") or country)
+                    out.append(_row_from_resolution(source, row, country=row_country, product_codes=product_codes))
+                if not verified:
+                    bucket["errors"].append(str(report.get("status") or "curated_source_no_verified_domain"))
+                continue
+
             if source_type == "public_directory" and str(source.get("id") or "") == "SRC-TH-DIR-OIE-PACKAGING":
                 bucket["mode"] = "oie_identity_web_recovery"
                 report = POIE.recover_source(source, identity_limit=PILOT_SOURCE_RESULT_CAP,

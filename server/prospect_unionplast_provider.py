@@ -14,7 +14,7 @@ import prospect_source_identity_resolver as R
 import prospect_website_research as PWR
 
 ENTRY = "https://www.federazionegommaplastica.it/aziende-associate/"
-RESOLUTION_LIMIT = 5
+RESOLUTION_LIMIT = 15
 PROFILE_SAMPLE_LIMIT = 12
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36"
 
