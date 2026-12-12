@@ -333,18 +333,26 @@ def _source_buyer_icp_signal(*, source_type: str | None, buyer_fit: dict,
         return None
     hay = " " + " ".join(str(source_text or "").lower().split()) + " "
     downstream = (
-        "masterbatch", " master batch", "compound", "compounding",
-        "pvc compound", "cable compound", "wire compound",
-        "plastic packaging", "flexible packaging", "plastic film",
-        "engineering plastics", "plastic granules", "hạt nhựa",
+        "masterbatch", " master batch", "compound", "compounding", "compoundage",
+        "pvc compound", "cable compound", "wire compound", "wire & cable", "wire and cable",
+        "plastic packaging", "flexible packaging", "plastic film", "plastic pipe",
+        "plastic sheet", "plastic profile", "plastic recycling", "plastic manufacturing",
+        "injection molding", "injection moulding", "blow molding", "blow moulding",
+        "extrusion", "thermoforming", "rotomolding", "rotomoulding",
+        "engineering plastics", "plastic granules", "hạt nhựa", "polymer", "polymers",
         "fibc", "woven sack", "woven bag", "woven fabric", "laminated bag", "laminated sack",
-        "extrusão", "injecao", "injeção", "rotomoldagem", "termoformagem",
-        "embalagens", "filmes", "tubos", "pré-formas", "pre-formas",
+        "extrusão", "injecao", "injeção", "rotomoldagem", "termoformagem", "moldação", "moldacao",
+        "embalagens", "filmes", "tubos", "pré-formas", "pre-formas", "espumas",
+        "plásticos", "plasticos", "polímeros", "polimeros",
+        "plasturgie", "polymère", "polymères", "moulage", "soufflage",
+        "mélanges maîtres", "melanges maitres",
         "injection plastique", "injection des plastiques", "thermoformage",
         "rotomoulage", "transformation plastique", "transformation des plastiques",
         "pièces plastiques", "pieces plastiques", "emballage plastique",
         "films plastiques", "tubes plastiques", "profilés plastiques", "profiles plastiques",
         "recyclage plastique", "plastique recyclé", "plastique recycle",
+        "kunststofftechnik", "kunststoffverarbeitung", "kunststoffteile",
+        "spritzguss", "blasformen", "folien", "thermoplast",
         "verified_downstream_processor", "downstream plastics processing",
         "unionplast_trasformatore", "unionplast_downstream_activity",
     )
@@ -2416,6 +2424,10 @@ def _execute_run_batch_unlocked(conn, run_id: str, *, searcher=None, researcher=
             query_duplicate_hits = 0
             researched_this_query = 0
             query_research_budget = _effective_research_budget(research_budget_base, list(results), q.get("query_type"),buyer_scene=buyer_scene_mode)
+            if source_pilot_enabled:
+                pilot_rows_in_query = sum(1 for r in results if r.get("source_id"))
+                if pilot_rows_in_query > query_research_budget:
+                    query_research_budget = min(pilot_rows_in_query, PSPILOT.PILOT_SOURCE_RESULT_CAP)
             if lookalike:query_research_budget=min(query_research_budget,LOOK.MAX_RESEARCH_PER_QUERY)
             researched_existing_this_query = 0
             import prospect_multisource_v3 as MS
