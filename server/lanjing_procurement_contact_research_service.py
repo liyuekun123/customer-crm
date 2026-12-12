@@ -96,8 +96,91 @@ _OFFICIAL_FOUNDER_NAME=re.compile(
     r"(?:\s+and\b|\s*[,.;]|\s*$)",re.I)
 DEPT=re.compile(r"^(?:purchase|purchasing|procurement|sourcing|buyer|buying|"
                 r"supply[._-]?chain)(?:[._-].*)?$",re.I)
-BAD_LOCAL=re.compile(r"^(?:grievance(?:cell)?|complaints?|privacy|gdpr|legal|"
-                     r"noreply|no-reply|abuse|jobs?|recruitment|hr)(?:[._-].*)?$",re.I)
+BAD_LOCAL=re.compile(
+    r"^(?:grievance(?:cell)?|complaints?|ethics|whistleblow[a-z0-9._-]*|"
+    r"privacy[a-z0-9._-]*|dpo[a-z0-9._-]*|gdpr[a-z0-9._-]*|iod|datenschutz[a-z0-9._-]*|"
+    r"legal|compliance|scm[._-]?compliance|webmaster|hostmaster|postmaster|"
+    r"noreply|no-reply|donotreply|do-not-reply|abuse|unsubscribe|"
+    r"ordini[a-z0-9._-]*|orders?|support|helpdesk|customercare|customerservice|"
+    r"customer[._-]?care|customer[._-]?service|visita[a-z0-9._-]*|logistica|logistics|"
+    r"billing|accounts|accounting|finance|payroll|press|media|pr|"
+    r"jobs?|careers?|recruit(?:ment|ing)?|[a-z0-9._-]*recruit[a-z0-9._-]*|hr|rh)(?:[._-].*)?$",
+    re.I,
+)
+_TESTIMONIAL_CONTEXT_RE=re.compile(
+    r"(?:what\s+our\s+(?:clients?|customers?)\s+say|"
+    r"(?:client|customer)\s+(?:testimonials?|reviews?|feedback|stories)|"
+    r"\btestimonials?\b|"
+    r"worked\s+closely\s+with\s+our\s+(?:r\s*&\s*d|team)|"
+    r"we\s+have\s+been\s+(?:working|buying|partnering|sourcing)\s+with|"
+    r"(?:great|excellent|outstanding)\s+(?:service|support|quality|partner)\s+(?:from|with)|"
+    r"\bhighly\s+recommend(?:ed)?\b|"
+    r"our\s+valued\s+(?:clients?|customers?))",
+    re.I,
+)
+_EXTERNAL_COMPANY_AFTER_ROLE_RE=re.compile(
+    r"^\s*(?:[-–—,|@/]|\bat\b|\bof\b)\s*(?P<org>[A-Z][A-Za-z0-9&.'’\-\s]{2,70}?"
+    r"(?:\b(?:Ltd\.?|Limited|Pvt\.?\s*Ltd\.?|Private\s+Limited|Inc\.?|Corp\.?|"
+    r"Corporation|LLC|LLP|GmbH|S\.p\.A\.?|S\.r\.l\.?|S\.A\.?|B\.V\.?|Sdn\.?\s*Bhd\.?|"
+    r"Communications|Polyethylene|Solutions|Industries|Group|SCG|Asia|Plastics|Polymers|Chemicals)\b))",
+)
+_FORMER_EMPLOYEE_RE=re.compile(
+    r"(?:\b(?:former|ex-[a-z]+|previously|retired|alumni|left\s+(?:the\s+)?company|"
+    r"no\s+longer\s+(?:at|with)|past\s+(?:director|manager|ceo|president|employee|head))\b|"
+    r"\b(?:19\d{2}|20[01]\d|202[0-4])\s*[-–—]\s*(?:19\d{2}|20[01]\d|202[0-4])\b)",
+    re.I,
+)
+_NONBUYER_EXTRACTED_ROLE_RE=re.compile(
+    r"(?:\b(?:marketing\s+manager|digital\s+marketing|social\s+media|"
+    r"logistik|logistics|personalwesen|human\s+resources|hr\s+manager|"
+    r"customer\s+(?:care|service|support)|web\s+design|digital\s+agency|"
+    r"data\s+protection|privacy\s+officer|compliance\s+officer|ethics)\b)",
+    re.I,
+)
+_CONTACT_FILTER_STATS={"testimonial_or_external":0,"former_or_retired":0,"nonbuyer_role":0}
+
+
+def _org_matches_customer(org: str, customer: dict) -> bool:
+    org_tokens={t for t in re.findall(r"[a-z0-9]{3,}", str(org or "").casefold())
+                if t not in {"ltd","limited","pvt","private","inc","corp","corporation",
+                             "llc","llp","gmbh","spa","srl","sdn","bhd","group",
+                             "company","industries","solutions","international","global",
+                             "asia","india","plastics","polymers","chemicals"}}
+    if not org_tokens:
+        return True
+    cust_text=f"{customer.get('name') or ''} {customer.get('domain') or ''}".casefold()
+    cust_tokens={t for t in re.findall(r"[a-z0-9]{3,}", cust_text)
+                 if t not in {"www","com","net","org","ltd","limited","pvt","private",
+                              "inc","corp","llc","gmbh","spa","srl","group","company"}}
+    return bool(org_tokens & cust_tokens)
+
+
+def _looks_like_testimonial_or_external_person(source: str, start: int, end: int, customer: dict) -> bool:
+    before=source[max(0, start - 360):start]
+    around=source[max(0, start - 360):min(len(source), end + 240)]
+    after=source[end:min(len(source), end + 140)]
+    if _TESTIMONIAL_CONTEXT_RE.search(around):
+        return True
+    # Quoted praise directly preceding the person's attribution line
+    if re.search(r"[\"“][^\"”]{25,300}[\"”]\s*[-–—]?\s*$", before):
+        return True
+    ext=_EXTERNAL_COMPANY_AFTER_ROLE_RE.match(after)
+    if ext and not _org_matches_customer(ext.group("org"), customer):
+        return True
+    return False
+
+
+def _looks_like_former_or_retired_person(source: str, start: int, end: int) -> bool:
+    around=source[max(0, start - 140):min(len(source), end + 140)]
+    if not _FORMER_EMPLOYEE_RE.search(around):
+        return False
+    # Allow if explicitly current/present in the same snippet (e.g. "2018-Present")
+    if re.search(r"\b(?:present|current|currently|to\s+date)\b", around, re.I) and not re.search(
+        r"\b(?:former|ex-[a-z]+|previously|retired|left\s+(?:the\s+)?company|no\s+longer\s+(?:at|with))\b",
+        around, re.I
+    ):
+        return False
+    return True
 _BAD_NAME={"Group Purchase","Purchase Manager","Company Limited","Private Limited",
            "Customer Service","Managing Director","Group Head","Human Resources",
            "Raw Materials","Materials Purchase","Raw Material"}
@@ -234,6 +317,15 @@ def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
                 "customer service","other company","public directory"):
             continue
         role=match.group("role").strip()
+        if _NONBUYER_EXTRACTED_ROLE_RE.search(role) and not BUYER.search(role):
+            _CONTACT_FILTER_STATS["nonbuyer_role"] += 1
+            continue
+        if _looks_like_testimonial_or_external_person(source, match.start(), match.end(), customer):
+            _CONTACT_FILTER_STATS["testimonial_or_external"] += 1
+            continue
+        if _looks_like_former_or_retired_person(source, match.start(), match.end()):
+            _CONTACT_FILTER_STATS["former_or_retired"] += 1
+            continue
         # Link a personal mailbox only if literal and adjacent to this
         # person's role on the same original page, never infer an address.
         trailing=source[match.end():match.end()+110]
@@ -280,6 +372,12 @@ def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
         if any(x["name"].casefold()==name.casefold() for x in result):
             continue
         role=match.group("role").strip()
+        if _looks_like_testimonial_or_external_person(source, match.start(), match.end(), customer):
+            _CONTACT_FILTER_STATS["testimonial_or_external"] += 1
+            continue
+        if _looks_like_former_or_retired_person(source, match.start(), match.end()):
+            _CONTACT_FILTER_STATS["former_or_retired"] += 1
+            continue
         result.append({
             "name":name,"email":None,"role":role,
             "role_class":_role_class(role),"source_url":source_url,
@@ -301,6 +399,12 @@ def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
         if any(x["name"].casefold()==name.casefold() for x in result):
             continue
         role=match.group("role").strip()
+        if _looks_like_testimonial_or_external_person(source, match.start(), match.end(), customer):
+            _CONTACT_FILTER_STATS["testimonial_or_external"] += 1
+            continue
+        if _looks_like_former_or_retired_person(source, match.start(), match.end()):
+            _CONTACT_FILTER_STATS["former_or_retired"] += 1
+            continue
         result.append({
             "name":name,"email":None,"role":role,
             "role_class":_role_class(role),"source_url":source_url,
@@ -1018,7 +1122,8 @@ def _sourced_buyer_route(item):
 
 
 def investigate(customer,*,search_fn=None,fetch_fn=None,
-                provider_fn=None,ai_allowed=True,research_context=None):
+                provider_fn=None,ai_allowed=True,research_context=None,
+                linkedin_search_fn=None):
     def relevant_search(q,cap):
         return SEARCH.search(q,cap,relevance=lambda hit: (
             _company_attributed(str(hit.get("title") or "")+" "+str(hit.get("description") or ""),customer,hit.get("url") or "",False)
@@ -1183,6 +1288,20 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
     if customer.get("research_domain_unconfirmed"):
         for x in findings:x["identity_unconfirmed"]=True
     buyer_address_found=any(_sourced_buyer_route(x) for x in findings)
+    import linkedin_public_research_service as LINKEDIN_PUB
+    serper_li={"provider":"skipped","company_page":None,"people":[],"queries_run":[]}
+    if linkedin_search_fn is not None or (search_fn is None and LINKEDIN_PUB.serper_configured()):
+        serper_li=LINKEDIN_PUB.investigate_company_linkedin(customer,search_fn=linkedin_search_fn)
+        if serper_li.get("queries_run"):
+            attempts.append({
+                "category":"linkedin_public_index",
+                "status":"ok" if (serper_li.get("company_page") or serper_li.get("people")) else "no_match",
+                "provider":serper_li.get("provider"),
+                "results":len(serper_li.get("people") or [])+(1 if serper_li.get("company_page") else 0),
+                "company_url":(serper_li.get("company_page") or {}).get("url"),
+                "people_count":len(serper_li.get("people") or []),
+            })
+    ai_report_contacts=[]
     if not findings or (research_context is not None and not buyer_address_found):
         if provider_fn is None and search_fn is None and ai_allowed:
             # Public source research is the only context sent to the live AI.
@@ -1201,7 +1320,20 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
             ai_status="provider_quota_wait" if AIP.quota_wait_state("discover_procurement_contacts_v1") else "not_configured_or_mock_search"
         else:
             try:
-                stage2_targets=_stage2_named_email_targets(customer,research_context,findings)
+                serper_people_as_findings=[
+                    {"name":p.get("name"),"role":p.get("role"),"role_class":p.get("role_class"),"email":""}
+                    for p in (serper_li.get("people") or [])
+                ]
+                stage2_targets=_stage2_named_email_targets(customer,research_context,findings+serper_people_as_findings)
+                prior_unopened=list((research_context or {}).get("prior_unopened_leads") or [])
+                for p in (serper_li.get("people") or [])[:6]:
+                    prior_unopened.append({
+                        "name":p.get("name"),"reported_role":p.get("role"),
+                        "source_url":p.get("linkedin_url"),
+                        "model_excerpt_for_followup":p.get("excerpt") or "",
+                    })
+                li_co_url=(serper_li.get("company_page") or {}).get("url")
+                li_company_note=(f" Known LinkedIn company page: {li_co_url}." if li_co_url else "")
                 payload={
                     "customer_id": (research_context or {}).get("customer_id"),
                     "research_budget":{"max_search_rounds":4,"max_sources":min(6,MAX_DOCUMENT_FETCH)},
@@ -1218,7 +1350,7 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                     "prior_source_discovery":{"fetched_sources":sum(
                         x.get("matching_sources",0) for x in attempts
                         if x.get("category")=="first_party_or_known_sources"),
-                        "named_leads":sum(bool(x.get("name")) for x in findings)},
+                        "named_leads":sum(bool(x.get("name")) for x in findings)+len(serper_li.get("people") or [])},
                     "business_contact_relevance_review":{
                         "supplier":"Qingdao Lanjing Chemical",
                         "supplier_product_families":"antioxidants, UV absorbers, HALS, flame retardants, rubber additives and actual in-stock polymer additives",
@@ -1247,15 +1379,22 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                         "contact_purpose":PURPOSE.classification(x),
                         "current_employment_confirmed":False,
                     } for x in findings[:10]],
-                    "prior_unopened_leads":(
-                        (research_context or {}).get("prior_unopened_leads") or [])[:12],
+                    "prior_unopened_leads":prior_unopened[:12],
                     "keyless_search_degraded":keyless_backend_degraded,
                     "research_objective":(
                         "Stage 1: Verify known leads first and find the BEST relevant buyers, "
                         "supplier-onboarding decision-makers and category/portfolio "
                         "managers for this specific company's polymer-additives "
                         "business, then adjacent technical/R&D and management "
-                        "referrals only where supported. "
+                        "referrals only where supported." + li_company_note + " "
+                        "Always include public LinkedIn index searches (site:linkedin.com/company "
+                        "and multilingual site:linkedin.com/in for Procurement/Purchasing/Buyer/Sourcing/"
+                        "Supply Chain/Einkauf/Acquisti/Compras/Achats/Zakupy/R&D/Managing Director/CEO) "
+                        "disambiguated with the customer's English country name and plastics/polymer/chemical "
+                        "industry or domain so foreign homonym companies (e.g. a US/UK/India namesake, IT firm, "
+                        "accounting firm, or certification acronym) are NEVER attached; return exact canonical "
+                        "linkedin.com/in/ URLs and verbatim search snippets as indexed_unopened leads "
+                        "(never invent emails). "
                         "Stage 2: For any named purchasing, R&D or leadership contact lacking an email "
                         "(including stage2_named_email_targets), use remaining search rounds to run "
                         "targeted person-email lookups ('\"<Name>\" \"@<domain>\"', '\"<Name>\" \"<Company>\" email', "
@@ -1312,7 +1451,8 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 # bounded by MAX_DOCUMENT_FETCH; every returned candidate
                 # still gets a durable, non-sendable evidence disposition.
                 ai_fetch_count=0
-                for row in (report.get("contacts") or []) if isinstance(report,dict) else []:
+                ai_report_contacts=list(report.get("contacts") or []) if isinstance(report,dict) else []
+                for row in ai_report_contacts:
                     if not isinstance(row,dict):continue
                     url=str(row.get("source_url") or "").strip()
                     excerpt=str(row.get("evidence_excerpt") or "")[:1800]
@@ -1476,9 +1616,14 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                                  "status":ai_status,"results":0})
     if customer.get("research_domain_unconfirmed"):
         for x in findings:x["identity_unconfirmed"]=True
+    ai_li=LINKEDIN_PUB.extract_linkedin_leads_from_ai_report(
+        customer,ai_report_contacts,weak_original_unavailable)
+    merged_li=LINKEDIN_PUB.merge_linkedin_results(serper_li,ai_li)
     return {"version":VERSION,"coverage":attempts,"findings":findings[:16],
             "sources_checked":[x["category"] for x in attempts],
             "ai_fallback_status":ai_status,
+            "linkedin_public_company":merged_li.get("company_page"),
+            "linkedin_public_people":merged_li.get("people") or [],
             "research_metrics":{
                 "named_leads":sum(bool(x.get("name")) for x in findings),
                 "literal_emails":sum(bool(x.get("email")) for x in findings),
@@ -1487,6 +1632,8 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 "unopened_named_research_hints":len(weak_original_unavailable),
                 "model_candidates_audited":len(ai_candidate_audit),
                 "keyless_search_degraded":keyless_backend_degraded,
+                "linkedin_company_found":bool(merged_li.get("company_page")),
+                "linkedin_people_found":len(merged_li.get("people") or []),
                 "search_result_count":sum(int(x.get("results") or 0)
                     for x in attempts if x.get("category") not in (
                         "first_party_or_known_sources","ai_live_public_source")),
@@ -1588,8 +1735,19 @@ def persist(conn,customer,result,*,repository=None):
            note)
         created.append({"id":cid,"email":email,"name":name,
                         "source_url":url,"verified":False})
+    li_saved={"company_saved":False,"created":[],"enriched":[],"skipped":0}
+    if result.get("linkedin_public_company") or result.get("linkedin_public_people"):
+        import linkedin_public_research_service as LINKEDIN_PUB
+        li_saved=LINKEDIN_PUB.persist_linkedin_findings(
+            conn,customer,
+            company_page=result.get("linkedin_public_company"),
+            people=result.get("linkedin_public_people"),
+            actor=VERSION,commit=False)
     return {"created":created,"existing":existing,"conflicts":conflicts,
-            "enriched":enriched}
+            "enriched":enriched,
+            "linkedin_company_saved":bool(li_saved.get("company_saved")),
+            "linkedin_contacts_created":li_saved.get("created") or [],
+            "linkedin_contacts_enriched":li_saved.get("enriched") or []}
 
 
 
@@ -2211,6 +2369,9 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
          now_str(),int(quota_wait),customer["id"],VERSION)
     return {"action":status,"customer_id":customer["id"],"sources_checked":
             result.get("sources_checked") or [],"new_contact_candidates":len(saved["created"]),
+            "linkedin_contacts_created":len(saved.get("linkedin_contacts_created") or []),
+            "linkedin_contacts_enriched":len(saved.get("linkedin_contacts_enriched") or []),
+            "linkedin_company_saved":bool(saved.get("linkedin_company_saved")),
             "provider_budget":budget,
             "named_candidates":sum(bool(x["name"]) for x in saved["created"]),
             "existing_contacts_enriched":len(saved.get("enriched") or []),
@@ -2270,13 +2431,25 @@ def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
             _recover_worker_startup(conn,current)
             conn.commit()
             items=[]
-            for _ in range(max(1,min(int(limit),2))):
+            target = max(1, min(int(limit), 4))
+            max_attempts = max(target * 4, 8)
+            real_executed = 0
+            for _ in range(max_attempts):
+                if real_executed >= target:
+                    break
                 item=_run_one(conn,search_fn=search_fn,fetch_fn=fetch_fn,
                               provider_fn=provider_fn,current=current,diagnostic=diagnostic)
                 items.append(item)
-                if item["action"]=="idle":break
+                act = str(item.get("action") or "")
+                if act == "idle":
+                    break
+                # Fast local pre-gate deferrals (e.g. intake_business_official_missing) do zero
+                # network/AI work and must not starve real procurement research slots in the same cycle.
+                if act != "deferred":
+                    real_executed += 1
             return {"ok":True,"version":VERSION,"researched":sum(
-                x["action"] not in ("idle","wrong_company") for x in items),
+                x["action"] not in ("idle","wrong_company","deferred") for x in items),
+                "deferred":sum(x["action"]=="deferred" for x in items),
                 "results":items,"sent":False,"outbound_created":False}
     except Exception as exc:
         if conn is not None:conn.rollback()

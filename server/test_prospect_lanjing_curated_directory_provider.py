@@ -284,6 +284,22 @@ class TestLanjingCuratedDirectories(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_curated_channel_priority_bonus_ranks_exhibitions_and_maps_first(self):
+        import prospect_research_continuity as RC
+        base = {
+            "state": "deep_research",
+            "country_validation_status": "confirmed",
+            "buyer_fit": "target_buyer",
+            "contact_research_attempts": 0,
+        }
+        web_score = RC.quality_priority({**base, "evidence_types": ["web_search"]})
+        assoc_score = RC.quality_priority({**base, "evidence_types": ["association"]})
+        maps_score = RC.quality_priority({**base, "evidence_types": ["google_maps_places"]})
+        expo_score = RC.quality_priority({**base, "evidence_types": ["exhibition"]})
+        self.assertGreater(expo_score, maps_score)
+        self.assertGreater(maps_score, assoc_score)
+        self.assertGreater(assoc_score, web_score)
+
 
 if __name__ == "__main__":
     unittest.main()

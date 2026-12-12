@@ -12,9 +12,11 @@ import contextvars
 import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -57,6 +59,53 @@ import task_gate_failure_service as TGF
 import whatsapp_outbox_service as WOS
 
 RELEVANT_ROLES = {"procurement", "supply_chain", "rd", "technical", "product", "management"}
+_LOGGER = logging.getLogger(__name__)
+_FT_EXC_LOCK = threading.Lock()
+_FT_EXC_STATS: dict[str, Any] = {
+    "count": 0,
+    "by_type": {},
+    "last_at": None,
+    "last_customer_id": None,
+    "last_error": None,
+}
+_FT_EXC_LAST_WARN_AT = 0.0
+
+
+def first_touch_exception_stats() -> dict[str, Any]:
+    with _FT_EXC_LOCK:
+        return {
+            "count": _FT_EXC_STATS["count"],
+            "by_type": dict(_FT_EXC_STATS["by_type"]),
+            "last_at": _FT_EXC_STATS["last_at"],
+            "last_customer_id": _FT_EXC_STATS["last_customer_id"],
+            "last_error": _FT_EXC_STATS["last_error"],
+        }
+
+
+def _record_first_touch_exception(
+    *, customer_id: str, task_id: str, error_type: str, error_message: str
+) -> None:
+    global _FT_EXC_LAST_WARN_AT
+    now = time.monotonic()
+    should_warn = False
+    with _FT_EXC_LOCK:
+        _FT_EXC_STATS["count"] += 1
+        _FT_EXC_STATS["by_type"][error_type] = int(_FT_EXC_STATS["by_type"].get(error_type) or 0) + 1
+        _FT_EXC_STATS["last_at"] = now_str()
+        _FT_EXC_STATS["last_customer_id"] = customer_id
+        _FT_EXC_STATS["last_error"] = f"{error_type}: {error_message}"[:260]
+        if now - _FT_EXC_LAST_WARN_AT >= 60.0:
+            _FT_EXC_LAST_WARN_AT = now
+            should_warn = True
+    if should_warn:
+        _LOGGER.warning(
+            "first_touch IOAI.generate exception customer=%s task=%s %s: %s",
+            customer_id,
+            task_id,
+            error_type,
+            error_message,
+            exc_info=True,
+        )
 AUTO_ACCEPT_MIN_CONFIDENCE = 0.75
 AUTO_GATEWAY_MIN_CONFIDENCE = 0.55
 ACTIVE_OUTBOX = {"draft", "awaiting_approval", "approved", "scheduled", "sending", "awaiting_confirmation", "failed"}
@@ -548,6 +597,8 @@ def queue_snapshot(limit: int = 100) -> dict:
             "qg03_official_pages":(p.get("qg03_readiness") or {}).get("official_pages",0),
             "qg03_identity_verified":bool((p.get("qg03_readiness") or {}).get("identity_verified")),
             "buyer_fit": p.get("buyer_fit"),
+            "buyer_fit_signals": p.get("buyer_fit_signals") or [],
+            "evidence_types": p.get("evidence_types") or [],
             "country_validation_status": p.get("country_validation_status"),
             "website": p.get("website"),
             "domain": p.get("domain"),
@@ -782,6 +833,8 @@ def queue_snapshot(limit: int = 100) -> dict:
             "company_name": x.get("company_name"),
             "contact_research_attempts": x.get("contact_research_attempts"),
             "buyer_fit": x.get("buyer_fit"),
+            "buyer_fit_signals": x.get("buyer_fit_signals") or [],
+            "evidence_types": x.get("evidence_types") or [],
             "country_validation_status": x.get("country_validation_status"),
             "website": x.get("website"),
             "domain": x.get("domain"),
@@ -3655,12 +3708,31 @@ def prepare_existing_first_touch_draft(
         ai_draft = IOAI.generate(
             conn, candidate_id, customer, contact, channel, draft_state == "gateway"
         )
-    except Exception:
+    except Exception as exc:
         conn.rollback()
+        err_type = type(exc).__name__
+        err_msg = str(exc)[:240]
+        _record_first_touch_exception(
+            customer_id=str(customer.get("id") or ""),
+            task_id=str(task_id or ""),
+            error_type=err_type,
+            error_message=err_msg,
+        )
         if claimed:
-            FIRST_V3.finish(conn,task_id,state="needs_human",reason="provider_result_uncertain")
+            FIRST_V3.finish(
+                conn,
+                task_id,
+                state="needs_human",
+                reason=f"provider_result_uncertain:{err_type}",
+            )
             conn.commit()
-        return {"blocked":"provider_result_uncertain","task_id":task_id,"candidate_id":candidate_id}
+        return {
+            "blocked": "provider_result_uncertain",
+            "error_type": err_type,
+            "error": err_msg,
+            "task_id": task_id,
+            "candidate_id": candidate_id,
+        }
     if ai_draft.get("failure_kind")=="provider_quota_wait":
         if claimed:
             FIRST_V3.finish(conn,task_id,state="idle",reason="provider_quota_wait")

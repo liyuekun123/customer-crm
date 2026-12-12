@@ -21,6 +21,7 @@ from typing import Any, Callable
 from db import IdGen, get_conn, now_str
 import orchestrator_log_codec as LOG_CODEC
 import orchestrator_checkpoint_repository as CHECKPOINTS
+import orchestrator_run_heartbeat as RUN_HEARTBEAT
 from orchestrator_priority_policy import prospect_priority
 import sqlite_connection_policy as SQLITE
 import orchestrator_log_lifecycle as LOG_LIFECYCLE
@@ -436,6 +437,7 @@ def status() -> dict[str, Any]:
         "resume_recovery": _resume_snapshot(),
         "default_limit": DEFAULT_LIMIT,
         "run_lock_busy": _RUN_LOCK.locked(),
+        "run_heartbeat": RUN_HEARTBEAT.status(),
         "step_order": list(STEP_ORDER),
         "schema_ready": schema_ready,
         "last_run": last,
@@ -915,6 +917,29 @@ def _step_commercial_progress_projector(limit: int) -> dict:
         limit=max(100, min(int(limit or DEFAULT_LIMIT) * 100, 1000)),
         actor="orchestrator_commercial_projector",
     )
+    # Phase-1 Art. 28: idempotent 08:30 Beijing daily focus report generation
+    # with planner lease deduplication. Never fails commercial projection or sends.
+    try:
+        import commercial_intel_service as INTEL
+        import daily_outreach_planner as PLANNER
+        conn = get_conn()
+        try:
+            owners = [r[0] for r in conn.execute(
+                """SELECT DISTINCT owner_user_id FROM customers
+                   WHERE excluded=0 AND COALESCE(merged_into,'')=''
+                     AND COALESCE(owner_user_id,'')<>'' ORDER BY owner_user_id"""
+            ).fetchall()]
+            focus_results = {}
+            for uid in owners:
+                focus_results[uid] = INTEL.ensure_morning_focus_report(
+                    conn, owner_user_id=uid, claim_leases=(PLANNER.mode() == "on"),
+                )
+            conn.commit()
+            out["daily_focus_report"] = focus_results
+        finally:
+            conn.close()
+    except Exception as exc:
+        out["daily_focus_report_error"] = f"{type(exc).__name__}:{str(exc)[:160]}"
     return _require_ok(
         "commercial_progress_projector", out,
         "Commercial Progress Projector failed",
@@ -1130,8 +1155,17 @@ def _step_intake_research(_limit: int) -> dict:
         contact_recovery={"ok":False,"error":type(exc).__name__,
                           "ai_called":False,"sent":False}
     try:
+        import release_drain as DRAIN
+        def _drain_bail(stage: str) -> dict:
+            return {"ok":True,"release_drained":True,"stopped_before":stage,
+                    "email_verification":qev,"contact_recovery":contact_recovery,
+                    "sent":False,"approved":False}
+        if DRAIN.bg_holding("crm"): return _drain_bail("employee_mailbox_ready")
         mailboxes=LANJING_EMPLOYEE_MAILBOX.run_once(limit=30)
+        if DRAIN.bg_holding("crm"): return _drain_bail("intake_research")
         research=LANJING_INTAKE_RESEARCH.run_batch(limit=min(5,max(1,_limit)))
+        RUN_HEARTBEAT.touch("intake_research:intake_batch")
+        if DRAIN.bg_holding("crm"): return _drain_bail("v3_post_promotion")
         # An independent, bounded cross-source procurement lane follows the
         # company's verified first-party crawl. It records searches/weak
         # historical contacts and NEVER changes email approvals or sends.
@@ -1142,18 +1176,21 @@ def _step_intake_research(_limit: int) -> dict:
             try:
                 post_handoff=POST.reconcile(post_conn)
                 post_conn.commit()
-                post_business=POST.run_due(post_conn,limit=1)
+                post_business={} if DRAIN.bg_holding("crm") else POST.run_due(post_conn,limit=3)
             finally:post_conn.close()
         except Exception as exc:
             post_handoff={"error":type(exc).__name__};post_business={}
+        if DRAIN.bg_holding("crm"): return _drain_bail("procurement_contact_research")
         try:
-            procurement=PROCUREMENT_RESEARCH.run_batch(limit=1)
+            procurement=PROCUREMENT_RESEARCH.run_batch(limit=2)
             procurement["v3_post_promotion"]=post_handoff
             procurement["v3_business_evidence"]=post_business
         except Exception as exc:
             import dispatch_dependency_state as DEP
             procurement={"ok":False,**DEP.error_detail(exc,"procurement_orchestration"),
                          "research_only":True,"sent":False}
+        RUN_HEARTBEAT.touch("intake_research:procurement_batch")
+        if DRAIN.bg_holding("crm"): return _drain_bail("department_mx")
         # Independent MX of PUBLIC, fetched same-domain purchasing-department
         # mailboxes; historical/index-only or cross-domain channels stay held.
         try:
@@ -1163,29 +1200,41 @@ def _step_intake_research(_limit: int) -> dict:
                     procurement_conn,limit=2)
                 generic_named_mx=PROCUREMENT_RESEARCH.verify_pending_named_for_generic_review(
                     procurement_conn,limit=2)
-                import prospect_procurement_first_v3 as PROCUREMENT_STAGE
-                generic_named_mx["procurement_stage_handoff"]=PROCUREMENT_STAGE.reconcile(procurement_conn,limit=5)
                 procurement_conn.commit()
             finally:
                 procurement_conn.close()
         except Exception as exc:
             department_mx={"verified":0,"error":type(exc).__name__,"sent":False}
             generic_named_mx={"verified":0,"error":type(exc).__name__,"sent":False}
-        # Controlled same-domain corporate email pattern inference + QEV live
-        # verification (strict 3-gate: observed real peer template, corroborated
-        # person, non-catch-all valid+safe_to_send; never starves outbound QEV).
-        try:
-            import procurement_email_pattern_qev_service as PATTERN_QEV
-            generic_named_mx["pattern_qev"]=PATTERN_QEV.run_batch(limit=2)
-        except Exception as exc:
-            generic_named_mx["pattern_qev"]={"ok":False,"error":type(exc).__name__,"verified":0,"sent":False}
-        # Optional Hunter.io / Apollo.io B2B Email Finder + strict QEV gate
-        # (fail-closed zero-call until CRM_HUNTER_API_KEY or CRM_APOLLO_API_KEY is configured).
+        if DRAIN.bg_holding("crm"): return _drain_bail("b2b_email_finder")
+        # Run B2B Email Finder (Hunter/Apollo domain + person lookup) and
+        # controlled corporate email pattern + QEV verification BEFORE
+        # releasing any generic info@ first-touch draft.
         try:
             import procurement_b2b_email_finder_service as B2B_FINDER
-            generic_named_mx["b2b_email_finder"]=B2B_FINDER.run_batch(limit=2)
+            generic_named_mx["b2b_email_finder"]=B2B_FINDER.run_batch(limit=3)
         except Exception as exc:
             generic_named_mx["b2b_email_finder"]={"ok":False,"error":type(exc).__name__,"verified":0,"sent":False}
+        RUN_HEARTBEAT.touch("intake_research:b2b_email_finder")
+        if DRAIN.bg_holding("crm"): return _drain_bail("pattern_qev")
+        try:
+            import procurement_email_pattern_qev_service as PATTERN_QEV
+            generic_named_mx["pattern_qev"]=PATTERN_QEV.run_batch(limit=4)
+        except Exception as exc:
+            generic_named_mx["pattern_qev"]={"ok":False,"error":type(exc).__name__,"verified":0,"sent":False}
+        RUN_HEARTBEAT.touch("intake_research:pattern_qev")
+        if DRAIN.bg_holding("crm"): return _drain_bail("procurement_stage_handoff")
+        try:
+            procurement_stage_conn=get_conn()
+            try:
+                import prospect_procurement_first_v3 as PROCUREMENT_STAGE
+                generic_named_mx["procurement_stage_handoff"]=PROCUREMENT_STAGE.reconcile(procurement_stage_conn,limit=5)
+                procurement_stage_conn.commit()
+            finally:
+                procurement_stage_conn.close()
+        except Exception as exc:
+            generic_named_mx["procurement_stage_handoff"]={"ok":False,"error":type(exc).__name__,"sent":False}
+        if DRAIN.bg_holding("crm"): return _drain_bail("linkedin_handoff")
         # Auto-seed deduplicated, rate-capped manual LinkedIn outreach tasks for
         # verified named buyers/R&D contacts who have a LinkedIn /in/ profile
         # and no direct verified buyer email yet.
@@ -1194,6 +1243,7 @@ def _step_intake_research(_limit: int) -> dict:
             generic_named_mx["linkedin_handoff"]=LINKEDIN_HANDOFF.run_batch(limit=3)
         except Exception as exc:
             generic_named_mx["linkedin_handoff"]={"ok":False,"error":type(exc).__name__,"created":0,"sent":False}
+        if DRAIN.bg_holding("crm"): return _drain_bail("contact_recovery_after_research")
         # Newly researched buyer leads can now re-enter the SAME persisted
         # recovery task rather than being stranded behind the original
         # invalid recipient. No extra research budget is granted.
@@ -1208,6 +1258,7 @@ def _step_intake_research(_limit: int) -> dict:
         except Exception as exc:
             contact_recovery_after={"ok":False,"error":type(exc).__name__,
                                     "ai_called":False,"sent":False}
+        if DRAIN.bg_holding("crm"): return _drain_bail("contact_recovery_drafts")
         # AI drafting is separated from contact/QEV/research transactions:
         # it may run only after a persisted, exact-address passed verdict.
         # Current active 4193 drafts are replaced ONLY after signed remote
@@ -1217,6 +1268,8 @@ def _step_intake_research(_limit: int) -> dict:
         except Exception as exc:
             contact_recovery_drafts={"ok":False,"error":type(exc).__name__,
                                      "sent":False,"auto_approved":False}
+        RUN_HEARTBEAT.touch("intake_research:contact_recovery_drafts")
+        if DRAIN.bg_holding("crm"): return _drain_bail("manual_info_handoff")
         # Close explicit owner pause->procurement research->new recipient
         # handoffs AFTER verification. Never emit SMTP/approval actions.
         try:
@@ -1225,6 +1278,7 @@ def _step_intake_research(_limit: int) -> dict:
         except Exception as exc:
             info_handoff={"ok":False,"error":type(exc).__name__,
                           "sent":False,"approved":False}
+        if DRAIN.bg_holding("crm"): return _drain_bail("intake_trial")
         # Intake contact proof and first-touch preparation are independent
         # bounded tasks. Never send, approve, or schedule outgoing messages.
         trial=LANJING_INTAKE_TRIAL.run_batch(limit=3)
@@ -1625,18 +1679,28 @@ def _step_general_task_worker(_limit: int) -> dict:
                 safe_conn.close()
         except Exception as exc:
             referral_guard={"ok":False,"error":type(exc).__name__}
+        import release_drain as _GTW_DRAIN
+        def _gtw_drain_bail(stage: str) -> dict:
+            return {"ok":True,"release_drained":True,"stopped_before":stage,
+                    "followup":followup_result,"commercial":commercial_result,
+                    "pool":pool_result,"approved":False,"scheduled":False,"sent":False}
         # HIGH PRIORITY: already-contacted customers and their commercial
         # commitments get handled before ordinary company/website research.
         # These passes only prepare human approval; never approve or send.
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("followup_reconcile")
         followup_plan = LANJING_FOLLOWUP.reconcile()
+        RUN_HEARTBEAT.touch("general_task_worker:followup_reconcile")
         # Already-sent retained accounts outrank cold research. Four Provider
         # attempts per three-minute cycle remain bounded and auditable; the
         # due/task/source protections are enforced in the service.
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("followup_prepare_due")
         followup_drafts = LANJING_FOLLOWUP.prepare_due_approval(limit=4)
+        RUN_HEARTBEAT.touch("general_task_worker:followup_prepare_due")
         followup_result = {"plan":followup_plan,"drafts":followup_drafts}
         followup_result["historical_referral_guard"]=referral_guard
         followup_result["historical_reply_followup_guard"]=followup_referral_guard
         followup_result["unified_contact_directory"]=unified_sync
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("retained_ai_fit")
         # Prioritize evidence-backed retained customers before ANY new
         # prospect Provider classification, without a daily AI-call ceiling.
         try:
@@ -1645,17 +1709,24 @@ def _step_general_task_worker(_limit: int) -> dict:
         except Exception as exc:
             retained_ai_fit={"ok":False,"reason":type(exc).__name__,
                              "no_auto_email":True}
+        RUN_HEARTBEAT.touch("general_task_worker:retained_ai_fit")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("development_activate")
         commercial_result = LANJING_DEVELOPMENT.activate()
         commercial_result["retained_ai_commercial_fit"]=retained_ai_fit
         promoted = LANJING_DEVELOPMENT.promote_prepared(
             limit=capacity["promote_limit"])
+        RUN_HEARTBEAT.touch("general_task_worker:development_promote")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("replacement_contacts")
         # Resolve blocked P2 contacts before allocating P3 copy capacity.
         # Otherwise a single impossible contact preflight permanently wins
         # priority over all eligible introductory candidates.
         replacements = LANJING_DEVELOPMENT.recover_replacement_contacts(limit=1)
         commercial_result["replacement_contacts"] = replacements
+        RUN_HEARTBEAT.touch("general_task_worker:replacement_contacts")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("official_contact_conversion")
         try:
             verified_official = LANJING_OFFICIAL_OUTREACH.verify_batch(limit=3)
+            RUN_HEARTBEAT.touch("general_task_worker:official_verify_batch")
             refreshed_conn=get_conn()
             try:
                 latest_slots=(ABS.snapshot(refreshed_conn).get("remaining")
@@ -1666,13 +1737,13 @@ def _step_general_task_worker(_limit: int) -> dict:
                     post_preflight,stage="after_workers")
             finally:
                 refreshed_conn.close()
-            if copy_capacity["official_draft_limit"]:
+            if copy_capacity["official_draft_limit"] and not _GTW_DRAIN.bg_holding("crm"):
                 official_drafts=LANJING_OFFICIAL_OUTREACH.prepare_batch(
                     limit=copy_capacity["official_draft_limit"])
             else:
                 official_drafts={"ok":True,"created":0,"items":[],
                     "ai_provider_attempted":0,
-                    "reason":copy_capacity["no_draft_reason"],
+                    "reason":"release_drain" if _GTW_DRAIN.bg_holding("crm") else copy_capacity["no_draft_reason"],
                     "approved":False,"sent":False}
             commercial_result["official_contact_conversion"] = {
                 "verification":verified_official,"drafts":official_drafts,
@@ -1683,6 +1754,8 @@ def _step_general_task_worker(_limit: int) -> dict:
             commercial_result["official_contact_conversion"] = {
                 "ok":False,"error":f"{type(exc).__name__}: {exc}"[:180],
                 "approved":False,"sent":False}
+        RUN_HEARTBEAT.touch("general_task_worker:official_contact_conversion")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("parallel_person_contact")
         # Distinct named recipients may be reviewed alongside a general-mailbox
         # thread. The first person email is always a fresh human-approval draft.
         try:
@@ -1693,13 +1766,27 @@ def _step_general_task_worker(_limit: int) -> dict:
         commercial_result["parallel_person_contact"] = {
             "verification":parallel_person_verify,"drafts":parallel_person_drafts,
             "approved":False,"sent":False}
+        RUN_HEARTBEAT.touch("general_task_worker:parallel_person_contact")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("direct_customer_first_touch")
+        try:
+            import direct_customer_first_touch_service as DIRECT_FT
+            direct_ft_result = DIRECT_FT.run_batch(limit=2)
+        except Exception as exc:
+            direct_ft_result = {"ok":False,"error":type(exc).__name__,
+                                "created":0,"approved":False,"sent":False}
+        commercial_result["direct_customer_first_touch"] = direct_ft_result
         followup_result["existing_contacts_promoted"] = promoted
+        RUN_HEARTBEAT.touch("general_task_worker:direct_customer_first_touch")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("existing_customer_remediation")
 
         # SECOND PRIORITY: valid old-account contacts and internal identity,
         # country, application research. This remains per-cycle bounded, not
         # throttled by an arbitrary count of tasks already handled today.
         remediation_result = LANJING_EXISTING_REMEDIATION.run_batch(limit=3)
+        RUN_HEARTBEAT.touch("general_task_worker:existing_customer_remediation")
+        if _GTW_DRAIN.bg_holding("crm"): return _gtw_drain_bail("pool_research")
         pool_result = LANJING_POOL.run_batch()
+        RUN_HEARTBEAT.touch("general_task_worker:pool_research")
         pool_result["existing_customer_remediation"] = remediation_result
         pool_result["legacy_referral_contact_sync"] = referral_sync
         pool_result["legacy_saved_contact_sync"] = {"new":card_sync["new"],"sent":False}
@@ -1717,10 +1804,20 @@ def _step_general_task_worker(_limit: int) -> dict:
             dispatch_yield=YIELD.snapshot(stats_conn)
         finally:
             stats_conn.close()
+    import release_drain as _GTW_DRAIN_TAIL
+    if _GTW_DRAIN_TAIL.bg_holding("crm"):
+        return {"ok":True,"release_drained":True,"stopped_before":"prospect_v2_and_task_worker",
+                "followup":followup_result,"commercial":commercial_result,
+                "pool":pool_result,"approved":False,"scheduled":False,"sent":False}
     # The production 4193 login path uses CRM_MULTI_USER_AUTH=0. The V2
     # lane must be called here, after priority retained-customer work,
     # rather than only from the retired multi-user shadow branch.
     prospect_research_v2,prospect_contact_v2=_run_owner_scoped_prospect_v2()
+    RUN_HEARTBEAT.touch("general_task_worker:prospect_v2")
+    if _GTW_DRAIN_TAIL.bg_holding("crm"):
+        return {"ok":True,"release_drained":True,"stopped_before":"task_work_sync",
+                "followup":followup_result,"commercial":commercial_result,
+                "pool":pool_result,"approved":False,"scheduled":False,"sent":False}
     mode = getattr(TASK_WORK_SYNC, "BACKGROUND_MODE", "shadow")
     opportunity_tasks = None
     existing_customer_growth = None
@@ -1756,6 +1853,7 @@ def _step_general_task_worker(_limit: int) -> dict:
             conn.close()
 
     out = _provider_isolated("general_task_safe_write", TASK_WORK_SYNC.run_once)
+    RUN_HEARTBEAT.touch("general_task_worker:task_work_sync")
     if out.get("dependency_paused"):
         return out
     draft_out = None
@@ -1851,14 +1949,40 @@ def _step_prospect_worker(limit: int) -> dict:
         recovered=CONV.restore_paused_initial(conn)
         conn.commit()
         approval_budget = ABS.snapshot(conn)
+        has_due_provider_wait_task = bool(
+            conn.execute(
+                """SELECT 1 FROM tasks
+                   WHERE status='open' AND kind='waiting'
+                     AND note LIKE '%agent_source=prospect:%:initial-provider-wait%'
+                     AND note LIKE '%provider_retryable=1%'
+                     AND (due_date IS NULL OR due_date<=?)
+                   LIMIT 1""",
+                (now_str(),),
+            ).fetchone()
+        )
     finally:
         conn.close()
-    snap = AWS.queue_snapshot(limit=500)
-    counts = snap.get("counts") or {}
-    conn=get_conn()
-    try:
-        provider_retry=len(CONV.provider_candidates(conn,snap.get("auto",[])))
-    finally:conn.close()
+    _provider_candidates_unpatched = (
+        getattr(CONV.provider_candidates, "__module__", "") == "outreach_conversion_recovery"
+    )
+    if (
+        DAILY_ACQ_STATE.CONTROLLER_ENABLED
+        and not has_due_provider_wait_task
+        and _provider_candidates_unpatched
+    ):
+        # Fast-path: when Daily Acquisition owns cold prospects and there are no
+        # due initial-provider-wait tasks, queue_snapshot() cannot yield any
+        # provider_retry items and prospect_priority() does not inspect
+        # counts["contacts"]; skip the expensive 500-candidate queue_snapshot() scan.
+        counts = {}
+        provider_retry = 0
+    else:
+        snap = AWS.queue_snapshot(limit=500)
+        counts = snap.get("counts") or {}
+        conn=get_conn()
+        try:
+            provider_retry=len(CONV.provider_candidates(conn,snap.get("auto",[])))
+        finally:conn.close()
     approval_count = int(approval_budget["counts"]["total"])
     slots = int(approval_budget["remaining"]["total"])
 
@@ -1998,6 +2122,7 @@ def _step_daily_acquisition(limit: int) -> dict:
         "Daily Acquisition controller failed",
     )
     result["v3_first_touch_stale_actions"]=stale_initial
+    RUN_HEARTBEAT.touch("daily_acquisition:controller_done")
     conn = get_conn()
     try:
         supply_alerts = SUPPLY_ALERTS.reconcile(
@@ -2236,6 +2361,20 @@ def _step_recalculate_today(_limit: int) -> dict:
                 weekly_calibration = WEEKLY_CAL.maybe_run_weekly(conn)
             except Exception as _cal_exc:
                 weekly_calibration = {"ok": False, "error": type(_cal_exc).__name__}
+        market_radar_sync = None
+        if (
+            os.environ.get("CRM_MARKET_RADAR_SYNC_ENABLED", "1") == "1"
+            and os.environ.get("CRM_TEST_MODE") != "1"
+        ):
+            try:
+                import market_radar_service as MARKET_RADAR
+                market_radar_sync = MARKET_RADAR.maybe_sync_scheduled(conn)
+            except Exception as _mr_exc:
+                import logging as _logging
+                _logging.getLogger("crm.market_radar").warning(
+                    "orchestrator scheduled market_radar sync failed: %s", _mr_exc
+                )
+                market_radar_sync = {"ok": False, "error": type(_mr_exc).__name__}
     finally:
         conn.close()
     return {
@@ -2246,6 +2385,7 @@ def _step_recalculate_today(_limit: int) -> dict:
         "outreach_funnel": funnel,
         "generic_mailbox_review": generic_review,
         "weekly_calibration": weekly_calibration,
+        "market_radar_sync": market_radar_sync,
     }
 
 
@@ -2286,7 +2426,12 @@ def _step_start(conn, run_id: str, index: int, name: str) -> str:
     sid = f"{run_id}:{index:02d}"
     now = now_str()
     CHECKPOINTS.START.execute(conn,id=sid,run=run_id,idx=index,name=name,stamp=now)
+    conn.execute(
+        "UPDATE worker_orchestrator_runs SET updated_at=? WHERE id=? AND status='running'",
+        (now, run_id),
+    )
     conn.commit()
+    RUN_HEARTBEAT.mark_updated(f"step_start:{name}", run_id=run_id, stamp=now)
     return sid
 
 
@@ -2425,6 +2570,7 @@ def run_once(
             run_id, recovered_stale_run_id = _create_run(
                 conn, limit=cap, requested_by=str(requested_by or "web")
             )
+            RUN_HEARTBEAT.begin_run(run_id)
         except OrchestratorBusyError as exc:
             return {
                 "ok": False,
@@ -2503,10 +2649,14 @@ def run_once(
                     "duration_ms": duration,
                     "result": stored_result,
                 })
+                step_done_at = now_str()
                 conn.execute(
                     """UPDATE worker_orchestrator_runs
                        SET completed_steps=?,updated_at=? WHERE id=?""",
-                    (index, now_str(), run_id),
+                    (index, step_done_at, run_id),
+                )
+                RUN_HEARTBEAT.mark_updated(
+                    f"step_done:{name}", run_id=run_id, stamp=step_done_at
                 )
                 if partial:
                     NS.upsert_notification(conn,dedupe_key="orchestrator-partial:"+name,kind="orchestrator_step_fatal",
@@ -2631,6 +2781,7 @@ def run_once(
         conn.commit()
         return payload
     finally:
+        RUN_HEARTBEAT.end_run(run_id)
         try:
             conn.close()
         finally:
@@ -2709,7 +2860,7 @@ def _background_loop() -> None:
     resume_pending = False
     resume_grace_applied = False
     while not _stop.is_set():
-        if DRAIN.holding("crm"):
+        if DRAIN.bg_holding("crm"):
             if _stop.wait(2.0):break
             continue
         now = time.time()
