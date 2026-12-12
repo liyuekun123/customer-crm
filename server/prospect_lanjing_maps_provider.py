@@ -60,21 +60,14 @@ _SERPER_PLACES_ENDPOINT = "https://google.serper.dev/places"
 _DEFAULT_OUYUAN_GOOGLE_PLACES_KEY_FILE = Path.home() / ".config/ouyuan/google_places_api_key"
 _DEFAULT_LANJING_GOOGLE_PLACES_KEY_FILE = Path.home() / ".config/lanjingcrm/google_places_api_key"
 _DEFAULT_LANJING_SERPER_KEY_FILE = Path.home() / ".config/lanjingcrm/serper_api_key"
-_DEFAULT_SHARED_USAGE_FILE = (
-    Path(__file__).resolve().parents[2]
-    / "ouyuan"
-    / "ouyuan-crm"
-    / "runtime"
-    / "google_places_monthly_usage.json"
-)
-_LOCAL_FALLBACK_USAGE_FILE = (
+_LOCAL_USAGE_FILE = (
     Path(__file__).resolve().parent / "data" / "lanjing_google_places_usage.json"
 )
 
 _FREE_TIER_MONTHLY_CAP = 1000
-_DEFAULT_MONTHLY_CAP = 1500
-_DEFAULT_SHARED_DAILY_CAP = 55
-_DEFAULT_LANJING_DAILY_CAP = 20
+_DEFAULT_MONTHLY_CAP = 1000
+_DEFAULT_SHARED_DAILY_CAP = 35
+_DEFAULT_LANJING_DAILY_CAP = 35
 
 _STATS_LOCK = threading.Lock()
 _WARN_LAST_TS: dict[str, float] = {}
@@ -416,12 +409,10 @@ def _read_serper_key() -> str:
 
 
 def _usage_file_path() -> Path:
-    env_path = str(os.environ.get("CRM_GOOGLE_PLACES_USAGE_FILE") or "").strip()
+    env_path = (os.environ.get("CRM_GOOGLE_PLACES_USAGE_FILE") or "").strip()
     if env_path:
         return Path(env_path)
-    if _DEFAULT_SHARED_USAGE_FILE.parent.exists():
-        return _DEFAULT_SHARED_USAGE_FILE
-    return _LOCAL_FALLBACK_USAGE_FILE
+    return _LOCAL_USAGE_FILE
 
 
 def _caps() -> tuple[int, int, int]:

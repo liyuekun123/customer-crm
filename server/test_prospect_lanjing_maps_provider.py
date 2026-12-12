@@ -185,8 +185,8 @@ class TestProspectLanjingMapsIndependent(unittest.TestCase):
             )
             env = {
                 "CRM_GOOGLE_PLACES_USAGE_FILE": str(usage_file),
-                "CRM_GOOGLE_PLACES_MONTHLY_CAP": "1500",
-                "CRM_GOOGLE_PLACES_SHARED_DAILY_CAP": "55",
+                "CRM_GOOGLE_PLACES_MONTHLY_CAP": "1000",
+                "CRM_GOOGLE_PLACES_SHARED_DAILY_CAP": "35",
                 "CRM_LANJING_GOOGLE_PLACES_DAILY_CAP": "2",
             }
             with mock.patch.dict(os.environ, env, clear=False):
