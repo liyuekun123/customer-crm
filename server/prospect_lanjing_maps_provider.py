@@ -72,8 +72,8 @@ _LOCAL_FALLBACK_USAGE_FILE = (
 )
 
 _FREE_TIER_MONTHLY_CAP = 1000
-_DEFAULT_SHARED_DAILY_CAP = 27
-_DEFAULT_LANJING_DAILY_CAP = 10
+_DEFAULT_SHARED_DAILY_CAP = 45
+_DEFAULT_LANJING_DAILY_CAP = 12
 
 _STATS_LOCK = threading.Lock()
 _WARN_LAST_TS: dict[str, float] = {}
@@ -134,12 +134,13 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
         "focus_hint": "Masterbatch, polymer compounding, PVC & cable compounds",
     },
     "Vietnam": {
-        "cc": "VN", "region": "Southeast Asia", "gl": "vn", "hl": "vi",
+        "cc": "VN", "region": "Southeast Asia", "gl": "vn", "hl": "en",
         "queries": (
-            "nhà máy hạt nhựa màu",
             "masterbatch manufacturer Vietnam",
+            "hạt nhựa màu Việt Nam",
+            "plastic compounding Vietnam",
             "hạt nhựa compound Việt Nam",
-            "nhà máy màng phủ nông nghiệp",
+            "agricultural film manufacturer Vietnam",
         ),
         "focus_hint": "Color/filler masterbatch, polymer compounding & agricultural film",
     },
@@ -154,10 +155,11 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
         "focus_hint": "Masterbatch, polymer compounding & regional plastic resin distributors",
     },
     "South Korea": {
-        "cc": "KR", "region": "East Asia", "gl": "kr", "hl": "ko",
+        "cc": "KR", "region": "East Asia", "gl": "kr", "hl": "en",
         "queries": (
-            "플라스틱 컴파운딩",
-            "엔지니어링 플라스틱 컴파운드 제조",
+            "masterbatch manufacturer South Korea",
+            "plastic compounding South Korea",
+            "polymer compound manufacturer Korea",
             "칼라 마스터배치 제조",
             "케이블 컴파운드 제조",
         ),
@@ -266,10 +268,11 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
         "focus_hint": "Masterbatch, technical compounding, PVC compounds & agri-film",
     },
     "Romania": {
-        "cc": "RO", "region": "Europe", "gl": "ro", "hl": "ro",
+        "cc": "RO", "region": "Europe", "gl": "ro", "hl": "en",
         "queries": (
+            "masterbatch manufacturer Romania",
+            "plastic compounding Romania",
             "producător masterbatch România",
-            "compoundare mase plastice România",
             "granule PVC producător România",
             "folie agricolă producător România",
         ),
@@ -745,8 +748,11 @@ def _score_place(place: dict[str, Any], domain: str) -> tuple[bool, int, list[st
     if not has_core and not any(
         tok in cat_low
         for tok in (
-            "plastic", "polymer", "resin", "chemical", "kunststoff", "plastique",
-            "plastiche", "plástico", "tworzyw", "nhựa", "플라스틱", "화학", "manufacturer", "produttore", "hersteller",
+            "plastic", "polymer", "resin", "chemical", "kunststoff", "kunststof", "plastique",
+            "plastiche", "plástico", "plastico", "plastik", "mase plastice", "plastů", "tworzyw",
+            "nhựa", "플라스틱", "화학", "manufacturer", "produttore", "hersteller",
+            "fabricant", "fabricante", "fabrikant", "producent", "producător", "výrobce",
+            "supplier", "wholesaler", "distributor", "industrial", "factory", "plant",
         )
     ):
         _bump_stat("filtered_nonbuyer")
@@ -817,6 +823,37 @@ def recover_source(
             raw_places, next_google_token = _normalize_google_places_response(g_body or {})
             provider_used = "google_places_official"
         except Exception as exc:
+            err_msg = str(exc)
+            is_cap_block = any(
+                k in err_msg
+                for k in (
+                    "google_places_monthly_cap_reached",
+                    "google_places_shared_daily_cap_reached",
+                    "lanjing_google_places_daily_cap_reached",
+                )
+            )
+            # When official Google Places hits daily/monthly cap and no explicit serper_places_fn
+            # override was supplied, pause cleanly without advancing cursor (Serper /places wraps
+            # URLs in google.com/goto redirects that fail ~90%+ under rate limits and waste cursors).
+            if is_cap_block and serper_places_fn is None:
+                _warn_throttled(
+                    f"gplaces_cap:{country}",
+                    "Lanjing Maps waiting for next Google Places quota window (%s / %s): %s",
+                    country, query, err_msg,
+                )
+                return {
+                    "version": VERSION,
+                    "status": "quota_waiting",
+                    "provider": "google_places_official",
+                    "error": err_msg[:240],
+                    "query": query,
+                    "country": country,
+                    "identities": [],
+                    "resolutions": [],
+                    "scanned_count": 0,
+                    "filtered_out": 0,
+                    "scan_cursor": cursor,
+                }
             _bump_stat("google_places_fallbacks", error=f"{type(exc).__name__}: {exc}")
             fallback_reason = f"google_places_{type(exc).__name__}"
             _warn_throttled(

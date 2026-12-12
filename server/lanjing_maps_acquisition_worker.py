@@ -306,13 +306,28 @@ def run_once(
         caller = recover_fn or PLANJING_MAPS.recover_source
         report = caller(source_stub, identity_limit=cap, scan_cursor=cur_cursor)
 
+        status = str(report.get("status") or "")
+        if status == "quota_waiting":
+            err = str(report.get("error") or "google_places_quota_waiting")[:240]
+            _set_runtime(
+                running=False,
+                last_action="quota_waiting",
+                last_error=err,
+            )
+            return {
+                "ok": True,
+                "skipped": "quota_waiting",
+                "country": target_country,
+                "source_id": source_id,
+                "reason": err,
+                "created": 0,
+            }
         if report.get("scan_cursor") is not None:
             cursors[target_country] = report["scan_cursor"]
         state["cursors"] = cursors
         if country is None:
             state["market_index"] = next_market_idx
 
-        status = str(report.get("status") or "")
         if status == "fetch_failed":
             err = str(report.get("error") or "maps_fetch_failed")[:240]
             state["last_run_at"] = now_str()

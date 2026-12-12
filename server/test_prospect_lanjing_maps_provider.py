@@ -375,6 +375,33 @@ class TestProspectLanjingMapsIndependent(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_daily_cap_waits_cleanly_without_advancing_cursor_or_falling_back_to_broken_serper(self):
+        def capped_google(_req):
+            raise RuntimeError("google_places_shared_daily_cap_reached")
+
+        src = {"id": "SRC-LANJING-MAPS-FR", "country": "France", "entry_url": "https://maps.google.com/?q=lanjing-maps-FR"}
+        rep = LM.recover_source(src, scan_cursor={"query_index": 0, "page": 1}, google_places_fn=capped_google)
+        self.assertEqual(rep["status"], "quota_waiting")
+        self.assertEqual(rep["scan_cursor"], {"query_index": 0, "page": 1})
+
+        conn = _make_sqlite_conn()
+        try:
+            PSET.seed_defaults(conn)
+            before = LM_WORKER.load_persisted_state(conn)
+            out = LM_WORKER.run_once(
+                conn,
+                recover_fn=lambda s, *, identity_limit=20, scan_cursor=None: LM.recover_source(
+                    s, identity_limit=identity_limit, scan_cursor=scan_cursor, google_places_fn=capped_google
+                ),
+            )
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["skipped"], "quota_waiting")
+            after = LM_WORKER.load_persisted_state(conn)
+            self.assertEqual(after["market_index"], before["market_index"])
+            self.assertEqual(after["cursors"], before["cursors"])
+        finally:
+            conn.close()
+
     def test_pg_compat_save_persisted_state_uses_on_conflict_update(self):
         import psycopg
         import postgres_compat as PG

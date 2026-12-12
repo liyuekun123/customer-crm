@@ -237,7 +237,7 @@
       const lastTxt = persisted.last_run_at
         ? `最近一轮：${esc(persisted.last_run_at)} · ${esc(persisted.last_country || "-")} · 累计入潜客池 <b>${Number(persisted.total_created || 0)}</b> 家`
         : "尚未执行首轮自动采集";
-      const quotaTxt = `Google Places 额度：澜晶今日 ${Number(quota.lanjing_daily_used || 0)}/${Number(quota.lanjing_daily_cap || 10)} · 共用月度 ${Number(quota.used || 0)}/${Number(quota.monthly_cap || 1000)}`;
+      const quotaTxt = `Google Places 额度：澜晶今日(UTC 08:00重置) ${Number(quota.lanjing_daily_used || 0)}/${Number(quota.lanjing_daily_cap || 12)} · 共用月度 ${Number(quota.used || 0)}/${Number(quota.monthly_cap || 1000)}`;
       sumEl.innerHTML = `<b>Google Maps 独立通道</b>：${badge} ｜ ${lastTxt} ｜ ${quotaTxt}`;
       const readOnlyEmployee = Boolean(data.read_only_employee_view);
       if (readOnlyEmployee) {
