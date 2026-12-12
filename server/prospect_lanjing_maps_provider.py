@@ -72,8 +72,9 @@ _LOCAL_FALLBACK_USAGE_FILE = (
 )
 
 _FREE_TIER_MONTHLY_CAP = 1000
-_DEFAULT_SHARED_DAILY_CAP = 45
-_DEFAULT_LANJING_DAILY_CAP = 12
+_DEFAULT_MONTHLY_CAP = 1500
+_DEFAULT_SHARED_DAILY_CAP = 55
+_DEFAULT_LANJING_DAILY_CAP = 20
 
 _STATS_LOCK = threading.Lock()
 _WARN_LAST_TS: dict[str, float] = {}
@@ -424,8 +425,8 @@ def _usage_file_path() -> Path:
 
 
 def _caps() -> tuple[int, int, int]:
-    monthly_cap = max(1, min(_FREE_TIER_MONTHLY_CAP, int(os.environ.get("CRM_GOOGLE_PLACES_MONTHLY_CAP") or _FREE_TIER_MONTHLY_CAP)))
-    shared_daily_cap = max(1, min(100, int(os.environ.get("CRM_GOOGLE_PLACES_SHARED_DAILY_CAP") or _DEFAULT_SHARED_DAILY_CAP)))
+    monthly_cap = max(1, min(5000, int(os.environ.get("CRM_GOOGLE_PLACES_MONTHLY_CAP") or _DEFAULT_MONTHLY_CAP)))
+    shared_daily_cap = max(1, min(200, int(os.environ.get("CRM_GOOGLE_PLACES_SHARED_DAILY_CAP") or _DEFAULT_SHARED_DAILY_CAP)))
     lanjing_daily_cap = max(1, min(shared_daily_cap, int(os.environ.get("CRM_LANJING_GOOGLE_PLACES_DAILY_CAP") or _DEFAULT_LANJING_DAILY_CAP)))
     return monthly_cap, shared_daily_cap, lanjing_daily_cap
 
