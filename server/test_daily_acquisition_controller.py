@@ -547,16 +547,42 @@ class DailyAcquisitionControllerTests(unittest.TestCase):
         ctx = out["learning_overlay"]
         self.assertEqual(ctx["source_pilot"]["source_ids"],["SRC-IN-ASSOC-GSPMA"])
         self.assertTrue(ctx["source_pilot"]["source_first"])
-        self.assertEqual(ctx["source_pilot"]["source_result_cap"],5)
+        self.assertEqual(ctx["source_pilot"]["source_result_cap"],DAC.SOURCE_PILOT.PILOT_SOURCE_RESULT_CAP)
         self.assertEqual(ctx["source_pilot"]["runtime_mode"],"spa04_bounded_runtime")
         self.assertEqual(ctx["source_pilot"]["portfolio_tier"],"P3_LOW_EFFICIENCY")
-        self.assertEqual(ctx["supply_recovery"]["bounded_candidate_cap"],2)
+        self.assertEqual(ctx["supply_recovery"]["bounded_candidate_cap"],DAC.SPA04_SOURCE_CANDIDATE_CAP)
         self.assertTrue(ctx["supply_recovery"]["manual_country_priority_authoritative"])
         self.assertFalse(ctx["supply_recovery"]["mutates_settings"])
         row = self.conn.execute(
             "SELECT is_enabled FROM discovery_source_registry WHERE id='SRC-IN-ASSOC-GSPMA'"
         ).fetchone()
         self.assertEqual(row["is_enabled"],1)
+
+    def test_same_country_multi_source_rotates_by_least_recently_attempted(self):
+        DAC.DISCOVERY_RUN.PSET.seed_defaults(self.conn)
+        now = "2026-12-12 10:00:00"
+        self.conn.executemany(
+            """INSERT INTO discovery_source_registry(
+               id,source_name,source_type,provider_type,country,entry_url,
+               is_enabled,crawl_health,created_at,updated_at
+               ) VALUES(?,?,?,?,?,?,1,'healthy',?,?)""",
+            [
+                ("SRC-FR-EXPO-FIP","FIP","exhibition","exhibition_directory","France","https://fip.example/1",now,now),
+                ("SRC-FR-ASSOC-POLYVIA","Polyvia","association","association_directory","France","https://polyvia.example/1",now,now),
+            ],
+        )
+        self.conn.commit()
+        scope = {"country":"France","product_codes":["AO-1010"],"learning_overlay":{}}
+        plan = {
+            "provider":"pilot_source",
+            "source_id":"SRC-FR-EXPO-FIP",
+            "source_recovery":{"sources":[
+                {"source_id":"SRC-FR-EXPO-FIP","country":"France","eligible_now":True,"portfolio_advisory_eligible":True,"portfolio_tier":"P1_BOUNDED_PRIORITY","last_attempt_at":"2026-12-12 10:34:00"},
+                {"source_id":"SRC-FR-ASSOC-POLYVIA","country":"France","eligible_now":True,"portfolio_advisory_eligible":True,"portfolio_tier":"P3_OBSERVE","last_attempt_at":"2026-12-11 09:48:00"},
+            ]},
+        }
+        out = DAC._apply_supply_discovery_scope(self.conn, scope, plan)
+        self.assertEqual(out["learning_overlay"]["source_pilot"]["source_ids"], ["SRC-FR-ASSOC-POLYVIA"])
 
     def test_slo04_source_country_mismatch_falls_back_to_web_search(self):
         DAC.DISCOVERY_RUN.PSET.seed_defaults(self.conn)
@@ -803,11 +829,11 @@ class DailyAcquisitionControllerTests(unittest.TestCase):
         ), mock.patch.object(
             DAC,"_finish",return_value=(preview,{"id":"ACQ-TEST"})
         ):
-            out=DAC.run_once(limit=10)
+            out=DAC.run_once(limit=20)
         self.assertEqual(out["action"],"discovery_started")
-        self.assertEqual(out["candidate_limit"],2)
-        self.assertEqual(calls["candidate_limit"],2)
-        self.assertEqual(calls["strategy_context"]["source_pilot"]["source_result_cap"],5)
+        self.assertEqual(out["candidate_limit"],DAC.SPA04_SOURCE_CANDIDATE_CAP)
+        self.assertEqual(calls["candidate_limit"],DAC.SPA04_SOURCE_CANDIDATE_CAP)
+        self.assertEqual(calls["strategy_context"]["source_pilot"]["source_result_cap"],DAC.SOURCE_PILOT.PILOT_SOURCE_RESULT_CAP)
         self.assertEqual(calls["strategy_context"]["source_pilot"]["source_ids"],["SRC-BR-P1"])
 
     def test_discovery_starts_one_bounded_run_and_does_not_stack(self):

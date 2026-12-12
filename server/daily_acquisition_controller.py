@@ -42,7 +42,7 @@ import p3_work_budget as P3_BUDGET
 
 VERSION = "daily-acquisition-controller-v4"
 LEARNING_OVERLAY_VERSION = "daily-acquisition-learning-overlay-v1"
-SPA04_SOURCE_CANDIDATE_CAP = 2
+SPA04_SOURCE_CANDIDATE_CAP = 12
 MARKET_EXPLORATION_ZERO_STREAK=6
 MARKET_EXPLORATION_MIN_RESULTS=60
 MARKET_EXPLORATION_EVERY_N_RUNS=4
@@ -967,7 +967,18 @@ def _apply_supply_discovery_scope(
             and row.get("portfolio_advisory_eligible", row.get("eligible_now"))
             and str(row.get("country") or "").strip().lower() == selected_country.lower()
         ]
-        if source_id and not any(str(row.get("source_id") or "") == source_id for row in eligible):
+        # Fair same-country rotation across Exhibition / Association / Public Directory:
+        # pick the least-recently-attempted eligible source (never-run first) so one
+        # high-tier source does not starve another verified source in the same country.
+        if len(eligible) > 1:
+            eligible.sort(
+                key=lambda r: (
+                    str(r.get("last_attempt_at") or ""),
+                    str(r.get("source_id") or ""),
+                )
+            )
+            source_id = str(eligible[0].get("source_id") or "")
+        elif source_id and not any(str(row.get("source_id") or "") == source_id for row in eligible):
             source_id = str(eligible[0].get("source_id") or "") if eligible else ""
         elif not source_id and eligible:
             source_id = str(eligible[0].get("source_id") or "")

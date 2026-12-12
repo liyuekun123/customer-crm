@@ -356,17 +356,13 @@ def run_once(
         provider_used = str(report.get("provider") or "google_places_official")
         query_used = str(report.get("query") or "")
 
-        cand_gen = IdGen(conn, "prospect_candidates", "PRO")
-        ev_gen = IdGen(conn, "prospect_evidence", "PEV")
-        run_gen = IdGen(conn, "discovery_runs", "DRN")
-        run_id = run_gen.next()
-
         created_items: list[dict[str, Any]] = []
         deduped_count = 0
         website_rejected_count = 0
         seen_batch_domains: set[str] = set()
 
-        # Evaluate candidates before inserting the completed audit run row
+        # Evaluate candidates & probe websites BEFORE allocating PG display_id_counters
+        # so network I/O never holds a row lock on `display_id_counters`.
         pending_inserts: list[dict[str, Any]] = []
         for row in resolutions:
             if len(pending_inserts) >= cap:
@@ -467,7 +463,6 @@ def run_once(
                 "linkedin_url": linkedin_url,
                 "total_score": total_score,
                 "evidence_meta": {
-                    "run_id": run_id,
                     "channel": CREATED_BY,
                     "source_id": source_id,
                     "provider": provider_used,
@@ -478,6 +473,35 @@ def run_once(
                     "site_check": site_note,
                 },
             })
+
+        def _alloc_id(gen: IdGen) -> str:
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    conn.execute("SAVEPOINT sp_gmaps_id")
+                    val = gen.next()
+                    conn.execute("RELEASE SAVEPOINT sp_gmaps_id")
+                    return val
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        conn.execute("ROLLBACK TO SAVEPOINT sp_gmaps_id")
+                        conn.execute("RELEASE SAVEPOINT sp_gmaps_id")
+                    except Exception:
+                        pass
+                    is_lock = "lock" in type(exc).__name__.lower() or "lock timeout" in str(exc).lower()
+                    if not is_lock or attempt >= 2:
+                        raise
+                    _warn_throttled("pg_id_lock", "Google Maps ID allocation lock retry %d: %s", attempt + 1, type(exc).__name__)
+                    time.sleep(1.5 * (attempt + 1))
+            raise last_exc or RuntimeError("id_allocation_failed")
+
+        cand_gen = IdGen(conn, "prospect_candidates", "PRO")
+        ev_gen = IdGen(conn, "prospect_evidence", "PEV")
+        run_gen = IdGen(conn, "discovery_runs", "DRN")
+        run_id = _alloc_id(run_gen)
+        for item in pending_inserts:
+            item["evidence_meta"]["run_id"] = run_id
 
         completed = now_str()
         funnel_stats = {
@@ -519,7 +543,7 @@ def run_once(
         )
 
         for item in pending_inserts:
-            cid = cand_gen.next()
+            cid = _alloc_id(cand_gen)
             conn.execute(
                 """INSERT INTO prospect_candidates (
                        id, discovery_run_id, company_name, normalized_name,
@@ -566,7 +590,7 @@ def run_once(
                        provenance, observed_at, created_at
                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    ev_gen.next(),
+                    _alloc_id(ev_gen),
                     cid,
                     None,
                     "google_maps_places",
