@@ -443,6 +443,99 @@ class TestProspectLanjingMapsIndependent(unittest.TestCase):
         self.assertEqual(len(executed_sqls), 1)
         self.assertIn("ON CONFLICT (setting_key) DO UPDATE", executed_sqls[0])
 
+    def test_worker_persists_website_pages_https_upgrade_and_product_matches(self):
+        conn = _make_sqlite_conn()
+        try:
+            PSET.seed_defaults(conn)
+            def fake_recover(_source, **kwargs):
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "provider": "google_places_official",
+                    "query": "masterbatch manufacturer Germany",
+                    "scanned_count": 1,
+                    "filtered_out": 0,
+                    "scan_cursor": {"query_index": 1, "page": 1},
+                    "resolutions": [
+                        {
+                            "status": "verified",
+                            "resolution": {
+                                "website": "http://euro-mb.example/",
+                                "domain": "euro-mb.example",
+                                "company_name": "Euro Masterbatch GmbH",
+                                "evidence": {"category": "Masterbatch Manufacturer", "address": "Munich, Germany"},
+                            },
+                            "identity": {"company_name": "Euro Masterbatch GmbH", "phone": "+49 89 123456"},
+                            "site_buyer_role": {
+                                "fit": "target_buyer",
+                                "reason": "Masterbatch producer",
+                                "signals": ["maps_masterbatch_manufacturer"],
+                            },
+                        }
+                    ],
+                }
+
+            def fake_research(url, products, max_pages=3):
+                return {
+                    "website": "https://euro-mb.example/",
+                    "combined_text": "We manufacture color and UV stabilizer masterbatch and polyolefin compounds in Germany.",
+                    "emails": ["purchasing@euro-mb.example"],
+                    "phones": ["+49 89 123456"],
+                    "pages": [
+                        {
+                            "url": "https://euro-mb.example/",
+                            "page_type": "homepage",
+                            "text": "Euro Masterbatch GmbH manufactures color masterbatch and polymer additive compounds for PE and PP film extrusion.",
+                        },
+                        {
+                            "url": "https://euro-mb.example/products",
+                            "page_type": "products",
+                            "text": "Our products include UV stabilizer masterbatch, antioxidant compounds, and polyolefin masterbatch solutions.",
+                        },
+                    ],
+                    "matches": [
+                        {
+                            "product_code": "AO-1010",
+                            "match_type": "strong",
+                            "match_score": 82,
+                            "reason": "Antioxidant polyolefin masterbatch",
+                            "evidence": [
+                                {
+                                    "source_url": "https://euro-mb.example/products",
+                                    "page_type": "products",
+                                    "reason": "Antioxidant compounds",
+                                    "matched_terms": ["antioxidant", "masterbatch"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+
+            res = LM_WORKER.run_once(
+                conn,
+                country="Germany",
+                recover_fn=fake_recover,
+                research_fn=fake_research,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["created"], 1)
+            cand = dict(conn.execute("SELECT * FROM prospect_candidates WHERE domain='euro-mb.example'").fetchone())
+            self.assertEqual(cand["website"], "https://euro-mb.example/")
+            wp_rows = conn.execute(
+                "SELECT source_url, source_title FROM prospect_evidence WHERE candidate_id=? AND evidence_type='website_page'",
+                (cand["id"],),
+            ).fetchall()
+            self.assertEqual(len(wp_rows), 2)
+            self.assertTrue(all(str(r["source_url"]).startswith("https://") for r in wp_rows))
+            pm_rows = conn.execute(
+                "SELECT product_code, match_type, match_score FROM prospect_product_matches WHERE candidate_id=?",
+                (cand["id"],),
+            ).fetchall()
+            self.assertEqual(len(pm_rows), 1)
+            self.assertEqual(pm_rows[0]["product_code"], "AO-1010")
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from db import IdGen, get_conn, now_str
 import crm_runtime_control as RUNTIME_CONTROL
@@ -263,6 +264,174 @@ def _website_nonbuyer_check(research: dict[str, Any], maps_signals: list[str]) -
     return True, "website_verified"
 
 
+def _load_active_discovery_products(conn) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT * FROM discovery_products WHERE is_active=1 ORDER BY product_code"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception as exc:
+        _warn_throttled("active_products", "Failed loading active discovery_products: %s", type(exc).__name__)
+        return []
+
+
+def _resolve_preferred_website(original_url: str, research: dict[str, Any], domain: str) -> str:
+    """Prefer the actual https:// URL returned by website research when same domain."""
+    cand_urls: list[str] = []
+    if research.get("website"):
+        cand_urls.append(str(research.get("website") or "").strip())
+    for pg in research.get("pages") or []:
+        u = str(pg.get("url") or "").strip()
+        if u:
+            cand_urls.append(u)
+    clean_dom = str(domain or "").strip().lower().removeprefix("www.")
+    for u in cand_urls:
+        if u.lower().startswith("https://"):
+            host = (urlparse(u).hostname or "").lower().removeprefix("www.")
+            if not clean_dom or host == clean_dom:
+                return u
+    return original_url
+
+
+def _persist_website_research_artifacts(
+    conn,
+    *,
+    alloc_id_fn: Callable[[IdGen], str],
+    ev_gen: IdGen,
+    match_gen: IdGen,
+    candidate_id: str,
+    research: dict[str, Any],
+    run_id: str | None,
+    observed_at: str,
+    provenance: str = CREATED_BY,
+) -> dict[str, int]:
+    """Persist fetched first-party website_page rows & product matches so downstream
+    category-evidence and product-readiness promotion gates see real official pages."""
+    pages_saved = 0
+    matches_saved = 0
+    seen_urls: set[str] = set()
+    try:
+        existing_rows = conn.execute(
+            "SELECT source_url FROM prospect_evidence WHERE candidate_id=? AND evidence_type='website_page'",
+            (candidate_id,),
+        ).fetchall()
+        seen_urls = {str(r[0] or "").strip() for r in existing_rows if r[0]}
+    except Exception as exc:
+        _warn_throttled("existing_wp_check", "Failed checking existing website_page rows: %s", type(exc).__name__)
+
+    for page in research.get("pages") or []:
+        purl = str(page.get("url") or "").strip()
+        ptext = str(page.get("text") or "").strip()
+        if not purl or not ptext or purl in seen_urls:
+            continue
+        seen_urls.add(purl)
+        conn.execute(
+            """INSERT INTO prospect_evidence (
+                   id, candidate_id, product_code, evidence_type, source_url,
+                   source_title, raw_text, confidence, metadata_json,
+                   provenance, observed_at, created_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                alloc_id_fn(ev_gen),
+                candidate_id,
+                None,
+                "website_page",
+                purl,
+                str(page.get("page_type") or "homepage")[:120],
+                ptext[:8000],
+                0.80,
+                json.dumps({"run_id": run_id, "channel": provenance, "page_type": page.get("page_type")}, ensure_ascii=False),
+                provenance,
+                observed_at,
+                observed_at,
+            ),
+        )
+        pages_saved += 1
+
+    for match in research.get("matches") or []:
+        product_code = str(match.get("product_code") or "").strip()
+        match_type = str(match.get("match_type") or "").strip().lower()
+        if not product_code or match_type not in {"strong", "moderate"}:
+            continue
+        score = int(match.get("match_score") or 0)
+        reason = str(match.get("reason") or "")[:400]
+        ev_list = list(match.get("evidence") or [])
+        ev_cnt = max(1, len(ev_list))
+        existing_m = conn.execute(
+            "SELECT id, match_score FROM prospect_product_matches WHERE candidate_id=? AND product_code=?",
+            (candidate_id, product_code),
+        ).fetchone()
+        if existing_m:
+            if score > int(existing_m["match_score"] or 0):
+                conn.execute(
+                    """UPDATE prospect_product_matches
+                       SET match_type=?, match_score=?, reason=?, evidence_count=?, updated_at=?
+                       WHERE id=?""",
+                    (match_type, score, reason, ev_cnt, observed_at, existing_m["id"]),
+                )
+        else:
+            conn.execute(
+                """INSERT INTO prospect_product_matches (
+                       id, candidate_id, product_code, match_type, match_score,
+                       reason, evidence_count, created_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    alloc_id_fn(match_gen),
+                    candidate_id,
+                    product_code,
+                    match_type,
+                    score,
+                    reason,
+                    ev_cnt,
+                    observed_at,
+                    observed_at,
+                ),
+            )
+            matches_saved += 1
+        for hit in ev_list[:2]:
+            hit_url = str(hit.get("source_url") or "").strip()
+            if not hit_url:
+                continue
+            dup_ev = conn.execute(
+                """SELECT 1 FROM prospect_evidence
+                   WHERE candidate_id=? AND evidence_type='website_product_match'
+                     AND product_code=? AND source_url=? LIMIT 1""",
+                (candidate_id, product_code, hit_url),
+            ).fetchone()
+            if dup_ev:
+                continue
+            conn.execute(
+                """INSERT INTO prospect_evidence (
+                       id, candidate_id, product_code, evidence_type, source_url,
+                       source_title, raw_text, confidence, metadata_json,
+                       provenance, observed_at, created_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    alloc_id_fn(ev_gen),
+                    candidate_id,
+                    product_code,
+                    "website_product_match",
+                    hit_url,
+                    str(hit.get("page_type") or "products")[:120],
+                    json.dumps(
+                        {
+                            "reason": hit.get("reason") or reason,
+                            "matched_terms": hit.get("matched_terms") or [],
+                            "match_type": hit.get("match_type") or match_type,
+                            "run_id": run_id,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    0.90 if match_type == "strong" else 0.75,
+                    json.dumps({"run_id": run_id, "channel": provenance}, ensure_ascii=False),
+                    provenance,
+                    observed_at,
+                    observed_at,
+                ),
+            )
+    return {"pages_saved": pages_saved, "matches_saved": matches_saved}
+
+
 def run_once(
     conn=None,
     *,
@@ -363,6 +532,7 @@ def run_once(
 
         # Evaluate candidates & probe websites BEFORE allocating PG display_id_counters
         # so network I/O never holds a row lock on `display_id_counters`.
+        active_products = _load_active_discovery_products(conn)
         pending_inserts: list[dict[str, Any]] = []
         for row in resolutions:
             if len(pending_inserts) >= cap:
@@ -393,7 +563,7 @@ def run_once(
             if verify_websites:
                 try:
                     rf = research_fn or PWR.research_website
-                    research = rf(website, [], max_pages=2) or {}
+                    research = rf(website, active_products, max_pages=3) or {}
                     ok_site, site_note = _website_nonbuyer_check(research, maps_signals)
                     if not ok_site:
                         website_rejected_count += 1
@@ -407,6 +577,7 @@ def run_once(
                         domain, type(exc).__name__,
                     )
 
+            website = _resolve_preferred_website(website, research, domain)
             seen_batch_domains.add(domain)
             fit = str(role.get("fit") or "target_buyer")
             if fit not in {"target_buyer", "distributor_buyer"}:
@@ -472,6 +643,7 @@ def run_once(
                     "address": maps_addr,
                     "site_check": site_note,
                 },
+                "research": research,
             })
 
         def _alloc_id(gen: IdGen) -> str:
@@ -498,6 +670,7 @@ def run_once(
 
         cand_gen = IdGen(conn, "prospect_candidates", "PRO")
         ev_gen = IdGen(conn, "prospect_evidence", "PEV")
+        match_gen = IdGen(conn, "prospect_product_matches", "PMT")
         run_gen = IdGen(conn, "discovery_runs", "DRN")
         run_id = _alloc_id(run_gen)
         for item in pending_inserts:
@@ -603,6 +776,17 @@ def run_once(
                     completed,
                     completed,
                 ),
+            )
+            _persist_website_research_artifacts(
+                conn,
+                alloc_id_fn=_alloc_id,
+                ev_gen=ev_gen,
+                match_gen=match_gen,
+                candidate_id=cid,
+                research=item.get("research") or {},
+                run_id=run_id,
+                observed_at=completed,
+                provenance=CREATED_BY,
             )
             created_items.append({
                 "id": cid,
