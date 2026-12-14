@@ -262,13 +262,13 @@ def _curated_channel_priority_bonus(item: dict) -> int:
     ahead of generic web-search stock backlog within the same market band."""
     ev_types = {str(e).strip().lower() for e in (item.get("evidence_types") or []) if e}
     signals = " ".join(str(s).strip().lower() for s in (item.get("buyer_fit_signals") or []) if s)
-    if "exhibition" in ev_types or any(
+    if any(e in {"exhibition", "exhibition_directory"} or "exhibition" in e for e in ev_types) or any(
         tok in signals for tok in ("public_exhibition", "kshow", "fakuma", "plast", "equiplast", "koplas", "creativeworld", "christmasworld", "ambiente")
     ):
         return 30
     if "google_maps_places" in ev_types or "google_maps" in signals or "maps_" in signals:
         return 28
-    if "association" in ev_types or "stockist" in signals:
+    if any(e in {"association", "association_directory"} or "association" in e for e in ev_types) or "stockist" in signals:
         return 22
     return 0
 

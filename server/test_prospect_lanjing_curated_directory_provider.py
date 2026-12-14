@@ -292,10 +292,10 @@ class TestLanjingCuratedDirectories(unittest.TestCase):
             "buyer_fit": "target_buyer",
             "contact_research_attempts": 0,
         }
-        web_score = RC.quality_priority({**base, "evidence_types": ["web_search"]})
-        assoc_score = RC.quality_priority({**base, "evidence_types": ["association"]})
+        web_score = RC.quality_priority({**base, "evidence_types": ["web_search_result"]})
+        assoc_score = RC.quality_priority({**base, "evidence_types": ["association_directory"]})
         maps_score = RC.quality_priority({**base, "evidence_types": ["google_maps_places"]})
-        expo_score = RC.quality_priority({**base, "evidence_types": ["exhibition"]})
+        expo_score = RC.quality_priority({**base, "evidence_types": ["exhibition_directory"]})
         self.assertGreater(expo_score, maps_score)
         self.assertGreater(maps_score, assoc_score)
         self.assertGreater(assoc_score, web_score)
