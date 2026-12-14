@@ -278,11 +278,29 @@ def _inventory(
     # unseen tail; never treat every old review/waiting row as executable.
     # The upper bound retains capacity safety without turning 501 mostly
     # inactive rows into a permanent acquisition halt.
+    google_maps_open = _count(
+        conn,
+        """SELECT COUNT(*) FROM prospect_candidates pc
+           JOIN discovery_runs dr ON dr.id = pc.discovery_run_id
+           WHERE dr.created_by = 'google_maps_independent'
+             AND pc.crm_customer_id IS NULL
+             AND pc.discovery_status IN ('discovered','qualified')""",
+    )
     if agent_snapshot.get("inventory_v3_full_coverage"):
-        active_ids={str(r["id"]) for r in conn.execute("SELECT id FROM prospect_candidates WHERE crm_customer_id IS NULL AND discovery_status IN ('discovered','qualified')")}
+        # Decouple daily_acquisition's discovery backlog from:
+        # 1) google_maps_independent (which runs its own independent worker + backlog cap);
+        # 2) legacy review_triage stock (which has its own isolated stock_cap research pool).
+        active_ids={
+            str(r["id"]) for r in conn.execute(
+                """SELECT pc.id FROM prospect_candidates pc
+                   LEFT JOIN discovery_runs dr ON dr.id = pc.discovery_run_id
+                   WHERE pc.crm_customer_id IS NULL
+                     AND pc.discovery_status IN ('discovered','qualified')
+                     AND COALESCE(dr.created_by, '') != 'google_maps_independent'"""
+            )
+        }
         regular=active_ids & set(agent_snapshot.get("inventory_v3_active_executable_ids") or [])
-        triage=active_ids & set(agent_snapshot.get("inventory_v3_triage_ids") or [])
-        discovery_executable=len(regular)+min(len(triage),triage_executable)
+        discovery_executable=len(regular)
     elif discovery_backlog > 500:
         executable_states = {
             "recommended", "gateway", "contacts", "deep_research",
@@ -295,15 +313,17 @@ def _inventory(
                 and triage_executable > 0)
         )
         discovery_executable = min(
-            discovery_backlog,
-            visible_executable + max(0, discovery_backlog - 500),
+            max(0, discovery_backlog - google_maps_open),
+            visible_executable + max(0, discovery_backlog - google_maps_open - 500),
         )
     else:
         active_ids = {
             str(row["id"]) for row in conn.execute(
-                """SELECT id FROM prospect_candidates
-                    WHERE crm_customer_id IS NULL
-                      AND discovery_status IN ('discovered','qualified')"""
+                """SELECT pc.id FROM prospect_candidates pc
+                   LEFT JOIN discovery_runs dr ON dr.id = pc.discovery_run_id
+                    WHERE pc.crm_customer_id IS NULL
+                      AND pc.discovery_status IN ('discovered','qualified')
+                      AND COALESCE(dr.created_by, '') != 'google_maps_independent'"""
             )
         }
         executable_states = {
@@ -335,6 +355,7 @@ def _inventory(
     executable=len(plan["tasks"])+len(plan["candidates"])
     return {
         "discovery_backlog": discovery_backlog,
+        "discovery_google_maps_backlog": google_maps_open,
         "discovery_executable_backlog": discovery_executable,
         "discovery_waiting_review_backlog": max(0, discovery_backlog-discovery_executable),
         "discovery_on_hold": discovery_on_hold,

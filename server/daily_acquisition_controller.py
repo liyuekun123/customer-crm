@@ -597,6 +597,94 @@ def _country_promotion_priority_map(conn) -> dict[str, int]:
     return ranks
 
 
+def _candidate_channel_map(conn, candidate_ids: list[str]) -> dict[str, str]:
+    """Classify candidates into acquisition channel buckets for fair promotion interleaving."""
+    if not candidate_ids:
+        return {}
+    out: dict[str, str] = {}
+    ph = ",".join("?" for _ in candidate_ids)
+    try:
+        rows = conn.execute(
+            f"""SELECT candidate_id, evidence_type
+                FROM prospect_evidence
+                WHERE candidate_id IN ({ph})
+                  AND evidence_type IN (
+                      'exhibition_directory', 'exhibition',
+                      'google_maps_places',
+                      'association_directory', 'association'
+                  )""",
+            tuple(candidate_ids),
+        ).fetchall()
+    except Exception:
+        return out
+    rank = {"exhibition": 0, "google_maps": 1, "association": 2}
+    for r in rows:
+        cid = str(r["candidate_id"])
+        et = str(r["evidence_type"] or "").lower()
+        if "exhibition" in et:
+            ch = "exhibition"
+        elif et == "google_maps_places":
+            ch = "google_maps"
+        elif "association" in et:
+            ch = "association"
+        else:
+            continue
+        prev = out.get(cid)
+        if prev is None or rank[ch] < rank[prev]:
+            out[cid] = ch
+    return out
+
+
+def _interleave_by_channel_within_country_tier(
+    conn, rows: list[dict], country_ranks: dict[str, int], normalize_fn
+) -> list[dict]:
+    """Preserve country-tier priority (high -> normal -> low) while round-robin interleaving
+    channels (exhibition -> google_maps -> association -> web_other) inside each tier so no
+    single high-score channel starves exhibitions or associations out of daily promotion slots."""
+    if len(rows) <= 1:
+        return rows
+    ch_map = _candidate_channel_map(conn, [str(r["id"]) for r in rows])
+    channel_order = ("exhibition", "google_maps", "association", "web_other")
+
+    def _c_rank(r: dict) -> int:
+        if not country_ranks:
+            return 0
+        raw_c = str(r.get("country") or r.get("target_country") or "").strip()
+        norm_c = str(normalize_fn(raw_c) or "").strip()
+        return country_ranks.get(raw_c.casefold(), country_ranks.get(norm_c.casefold(), 2))
+
+    def _inner_key(r: dict):
+        return (
+            -int(r.get("review_priority") or 0),
+            -int(r.get("total_score") or 0),
+            str(r.get("updated_at") or ""),
+            str(r.get("id") or ""),
+        )
+
+    by_tier: dict[int, dict[str, list[dict]]] = {}
+    for r in rows:
+        tier = _c_rank(r)
+        ch = ch_map.get(str(r["id"]), "web_other")
+        by_tier.setdefault(tier, {c: [] for c in channel_order})[ch].append(r)
+
+    ordered: list[dict] = []
+    for tier in sorted(by_tier.keys()):
+        buckets = by_tier[tier]
+        for c in channel_order:
+            buckets[c].sort(key=_inner_key)
+        idx = {c: 0 for c in channel_order}
+        while True:
+            progressed = False
+            for c in channel_order:
+                if idx[c] < len(buckets[c]):
+                    ordered.append(buckets[c][idx[c]])
+                    idx[c] += 1
+                    progressed = True
+            if not progressed:
+                break
+    return ordered
+
+
 def _promotable_ids(conn, limit: int, *, diagnostics=None) -> list[str]:
     from importers import common as C
     rows = [
@@ -620,19 +708,7 @@ def _promotable_ids(conn, limit: int, *, diagnostics=None) -> list[str]:
         )
     ]
     country_ranks = _country_promotion_priority_map(conn)
-    if country_ranks:
-        def _rank_key(r: dict):
-            raw_c = str(r.get("country") or r.get("target_country") or "").strip()
-            norm_c = str(C.normalize_country(raw_c) or "").strip()
-            c_rank = country_ranks.get(raw_c.casefold(), country_ranks.get(norm_c.casefold(), 2))
-            return (
-                c_rank,
-                -int(r.get("review_priority") or 0),
-                -int(r.get("total_score") or 0),
-                str(r.get("updated_at") or ""),
-                str(r.get("id") or ""),
-            )
-        rows.sort(key=_rank_key)
+    rows = _interleave_by_channel_within_country_tier(conn, rows, country_ranks, C.normalize_country)
     _,duplicates=INV.canonical(conn)
     out: list[str] = []
     if diagnostics is not None:diagnostics.update(guard_ready=0,guard_errors=0,excluded_by_status=0)

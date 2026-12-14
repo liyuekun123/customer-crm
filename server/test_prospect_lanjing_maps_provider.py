@@ -536,6 +536,89 @@ class TestProspectLanjingMapsIndependent(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_backlog_decoupling_maps_self_throttle_and_channel_promotion_interleaving(self):
+        import daily_acquisition_controller as DAC
+        import daily_acquisition_service as DAS
+        conn = _make_sqlite_conn()
+        try:
+            PSET.seed_defaults(conn)
+            now = DB.now_str()
+            conn.execute(
+                """INSERT INTO discovery_runs(id, product_scope, country_scope, created_by, status, started_at, completed_at)
+                   VALUES('DRN-GM-1','[]','["Germany"]','google_maps_independent','completed',?,?)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO discovery_runs(id, product_scope, country_scope, created_by, status, started_at, completed_at)
+                   VALUES('DRN-EX-1','[]','["Belgium"]','daily_acquisition','completed',?,?)""",
+                (now, now),
+            )
+            # Seed 12 unresearched Maps leads + 2 Exhibition leads + 1 Association lead
+            for i in range(12):
+                conn.execute(
+                    """INSERT INTO prospect_candidates
+                       (id, discovery_run_id, company_name, country, discovery_status,
+                        contact_research_attempts, review_priority, total_score, created_at, updated_at)
+                       VALUES(?, 'DRN-GM-1', ?, 'Germany', 'discovered', 0, 72, 74, ?, ?)""",
+                    (f"PRO-GM-{i}", f"Maps Co {i}", now, now),
+                )
+                conn.execute(
+                    """INSERT INTO prospect_evidence(id, candidate_id, evidence_type, source_url, raw_text, observed_at, created_at)
+                       VALUES(?, ?, 'google_maps_places', 'https://m.example', 'maps', ?, ?)""",
+                    (f"PEV-GM-{i}", f"PRO-GM-{i}", now, now),
+                )
+            for i in range(2):
+                conn.execute(
+                    """INSERT INTO prospect_candidates
+                       (id, discovery_run_id, company_name, country, discovery_status,
+                        contact_research_attempts, review_priority, total_score, created_at, updated_at)
+                       VALUES(?, 'DRN-EX-1', ?, 'Belgium', 'discovered', 0, 62, 25, ?, ?)""",
+                    (f"PRO-EX-{i}", f"Expo Co {i}", now, now),
+                )
+                conn.execute(
+                    """INSERT INTO prospect_evidence(id, candidate_id, evidence_type, source_url, raw_text, observed_at, created_at)
+                       VALUES(?, ?, 'exhibition_directory', 'https://e.example', 'expo', ?, ?)""",
+                    (f"PEV-EX-{i}", f"PRO-EX-{i}", now, now),
+                )
+            conn.commit()
+
+            # 1) daily_acquisition _inventory ignores google_maps_independent & review_triage stock
+            fake_snap = {
+                "inventory_v3_full_coverage": True,
+                "inventory_v3_active_executable_ids": [f"PRO-GM-{i}" for i in range(12)] + ["PRO-EX-0", "PRO-EX-1"],
+                "inventory_v3_triage_ids": [],
+                "auto": [],
+                "counts": {"deep_research": 14},
+            }
+            inv = DAS._inventory(conn, agent_snapshot=fake_snap)
+            self.assertEqual(inv["discovery_google_maps_backlog"], 12)
+            self.assertEqual(inv["discovery_executable_backlog"], 2)
+
+            # 2) Maps worker self-throttles at pause_threshold (respect_pause=True) without consuming quota
+            called = {"recover": 0}
+            def fake_recover(*a, **kw):
+                called["recover"] += 1
+                return {"status": "ok", "resolutions": []}
+            with mock.patch.dict(os.environ, {"CRM_MAPS_MAX_UNRESEARCHED_BACKLOG": "10", "CRM_MAPS_RESUME_UNRESEARCHED_BACKLOG": "5"}):
+                skipped = LM_WORKER.run_once(conn, respect_pause=True, recover_fn=fake_recover)
+            self.assertEqual(skipped.get("skipped"), "maps_backlog_waiting")
+            self.assertEqual(skipped.get("maps_unresearched_backlog"), 12)
+            self.assertEqual(called["recover"], 0)
+
+            # 3) Promotion interleaving puts Exhibition ahead/interleaved with higher-score Maps inside same country tier
+            rows = [
+                {"id": "PRO-GM-0", "country": "Germany", "target_country": "Germany", "review_priority": 72, "total_score": 74, "updated_at": now},
+                {"id": "PRO-GM-1", "country": "Germany", "target_country": "Germany", "review_priority": 72, "total_score": 74, "updated_at": now},
+                {"id": "PRO-EX-0", "country": "Belgium", "target_country": "Belgium", "review_priority": 62, "total_score": 25, "updated_at": now},
+                {"id": "PRO-EX-1", "country": "Belgium", "target_country": "Belgium", "review_priority": 61, "total_score": 10, "updated_at": now},
+            ]
+            ordered = DAC._interleave_by_channel_within_country_tier(
+                conn, rows, {"germany": 0, "belgium": 0}, lambda s: s
+            )
+            self.assertEqual([r["id"] for r in ordered], ["PRO-EX-0", "PRO-GM-0", "PRO-EX-1", "PRO-GM-1"])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

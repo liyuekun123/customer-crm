@@ -432,6 +432,29 @@ def _persist_website_research_artifacts(
     return {"pages_saved": pages_saved, "matches_saved": matches_saved}
 
 
+def _maps_backlog_thresholds() -> tuple[int, int]:
+    pause_at = max(10, int(os.environ.get("CRM_MAPS_MAX_UNRESEARCHED_BACKLOG", "80") or 80))
+    resume_at = max(5, min(pause_at - 10, int(os.environ.get("CRM_MAPS_RESUME_UNRESEARCHED_BACKLOG", "60") or 60)))
+    return pause_at, resume_at
+
+
+def _maps_unresearched_backlog(conn) -> int:
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*) FROM prospect_candidates pc
+               JOIN discovery_runs dr ON dr.id = pc.discovery_run_id
+               WHERE dr.created_by = ?
+                 AND pc.crm_customer_id IS NULL
+                 AND pc.discovery_status IN ('discovered', 'qualified')
+                 AND COALESCE(pc.contact_research_attempts, 0) = 0""",
+            (CREATED_BY,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception as exc:
+        _warn_throttled("maps_backlog_count", "Failed counting Google Maps unresearched backlog: %s", type(exc).__name__)
+        return 0
+
+
 def run_once(
     conn=None,
     *,
@@ -454,6 +477,33 @@ def run_once(
         if respect_pause and state.get("paused"):
             _set_runtime(last_tick_at=started, last_action="paused_by_operator")
             return {"ok": True, "skipped": "paused_by_operator", "created": 0}
+
+        if respect_pause:
+            pause_at, resume_at = _maps_backlog_thresholds()
+            maps_backlog = _maps_unresearched_backlog(conn)
+            was_waiting = bool(state.get("backlog_waiting"))
+            if maps_backlog >= pause_at or (was_waiting and maps_backlog >= resume_at):
+                if not was_waiting:
+                    state["backlog_waiting"] = True
+                    save_persisted_state(conn, state)
+                    conn.commit()
+                _set_runtime(
+                    last_tick_at=started,
+                    last_action="maps_backlog_waiting",
+                    last_error=None,
+                )
+                return {
+                    "ok": True,
+                    "skipped": "maps_backlog_waiting",
+                    "maps_unresearched_backlog": maps_backlog,
+                    "pause_threshold": pause_at,
+                    "resume_threshold": resume_at,
+                    "created": 0,
+                }
+            if was_waiting:
+                state["backlog_waiting"] = False
+                save_persisted_state(conn, state)
+                conn.commit()
 
         target_country, next_market_idx = _select_next_market(conn, state, requested_country=country)
         if not target_country:
