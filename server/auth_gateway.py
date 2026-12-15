@@ -33,6 +33,10 @@ try:
     from .lan_gateway import is_read_only_historical_route
 except ImportError:  # Support legacy direct-module test invocation.
     from lan_gateway import is_read_only_historical_route
+try:
+    from .public_api_docs import PUBLIC_API_DOC_PATHS
+except ImportError:  # Support direct-module test invocation.
+    from public_api_docs import PUBLIC_API_DOC_PATHS
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -622,6 +626,69 @@ def create_app(
         )
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    async def _serve_public_api_docs(request: Request) -> Response:
+        if isolated_pg_approval:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        if request.method.upper() not in {"GET", "HEAD"}:
+            return Response(
+                "Method Not Allowed",
+                status_code=405,
+                headers={"Allow": "GET, HEAD", "Cache-Control": "no-store"},
+            )
+        # Anonymous upstream fetch: NEVER forward Cookie, Authorization, or
+        # X-CRM-* identity headers for public read-only documentation routes.
+        pub_headers = {"accept-encoding": "identity"}
+        if request.headers.get("accept"):
+            pub_headers["accept"] = request.headers["accept"]
+        fwd_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+        if fwd_host:
+            pub_headers["x-forwarded-host"] = fwd_host
+        fwd_proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+        if fwd_proto:
+            pub_headers["x-forwarded-proto"] = fwd_proto
+        target = request.url.path
+        if request.url.query:
+            target += "?" + request.url.query
+        try:
+            for attempt in range(2):
+                try:
+                    upstream_response = await client.request(
+                        request.method.upper(),
+                        target,
+                        headers=pub_headers,
+                        timeout=httpx.Timeout(timeout),
+                    )
+                    break
+                except httpx.HTTPError:
+                    if attempt == 1:
+                        raise
+                    await asyncio.sleep(0.25)
+        except httpx.HTTPError as exc:
+            _LOG.error("Public API docs upstream failed: exception=%s", type(exc).__name__)
+            return Response(
+                "CRM API docs are temporarily unavailable; retry shortly.",
+                status_code=(504 if isinstance(exc, httpx.TimeoutException) else 502),
+                media_type="text/plain",
+                headers={"Cache-Control": "no-store"},
+            )
+        downstream = Response(
+            content=upstream_response.content,
+            status_code=upstream_response.status_code,
+        )
+        for name, value in upstream_response.headers.multi_items():
+            if name.lower() not in (_RESPONSE_DROP | {"set-cookie"}):
+                downstream.headers.append(name, value)
+        downstream.headers["X-Content-Type-Options"] = "nosniff"
+        downstream.headers["X-Frame-Options"] = "DENY"
+        downstream.headers["Referrer-Policy"] = "same-origin"
+        downstream.headers["X-Robots-Tag"] = "noindex, nofollow"
+        if request.headers.get("x-forwarded-proto", "").lower() == "https":
+            downstream.headers["Strict-Transport-Security"] = "max-age=31536000"
+        return downstream
+
+    for _doc_path in sorted(PUBLIC_API_DOC_PATHS):
+        app.add_api_route(_doc_path, _serve_public_api_docs, methods=_METHODS)
 
     @app.middleware("http")
     async def admin_mailbox_session_guard(request:Request, call_next):

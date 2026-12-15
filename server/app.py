@@ -38,6 +38,7 @@ from router_employee_workspace import router as employee_workspace_router # noqa
 from router_staff_admin_m679 import router as staff_admin_router # noqa: E402
 import multi_sales_original_customer_page as EMPLOYEE_CUSTOMERS_PAGE  # noqa: E402
 from router_views import router as views_router                # noqa: E402
+from public_api_docs import router as public_api_docs_router   # noqa: E402
 from router_write import router as write_router                # noqa: E402
 import customer_manual_event_m704 as MANUAL_EVENTS             # noqa: E402
 import communication_record_maintenance as COMM_MAINTENANCE   # noqa: E402
@@ -371,6 +372,7 @@ app.include_router(company_workspace_router)
 app.include_router(employee_workspace_router)
 app.include_router(staff_admin_router)
 app.include_router(views_router)
+app.include_router(public_api_docs_router)
 app.include_router(write_router)
 app.include_router(CUSTOMER_INTAKE.router)
 app.include_router(email_router)

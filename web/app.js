@@ -10541,6 +10541,15 @@ async function loadToolCustomerIntake() {
       <h3>完整 CRM API Token <span class="n">与本人网页登录权限一致</span></h3>
       <div class="alert warn">该 Token 可调用当前账号在网页上有权使用的 CRM API，包括有权审批、定时或发送的操作。请仅交给可信 Agent，以密钥方式保存；原有人工审批与收件人、发件人、安全检查仍由后端执行。切勿使用旧的客户接入 ljint_ Token 代替。</div>
       <div class="faint">调用：Authorization: Bearer ljapi_… · HTTPS CRM 地址 + 原有 /api/ 路径。每个 Token 绑定当前账号，密码更改或账号停用后自动失效，支持单独撤销。</div>
+      <div class="row-flex" style="gap:8px;flex-wrap:wrap;margin:10px 0;align-items:center">
+        <span class="faint">免登录公开接口文档（可直接交给 Agent 读取）：</span>
+        <a class="ghost" href="/api-docs" target="_blank" rel="noopener">交互式文档 (/api-docs)</a>
+        <a class="ghost" href="/api-docs.md" target="_blank" rel="noopener">Markdown (/api-docs.md)</a>
+        <a class="ghost" href="/api-docs.json" target="_blank" rel="noopener">JSON (/api-docs.json)</a>
+        <a class="ghost" href="/api-docs/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1</a>
+        <a class="ghost" href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
+        <button class="ghost" id="crmApiCopyAgentPrompt">复制 Agent 免传文档提示词</button>
+      </div>
       <div class="row-flex" style="gap:8px;flex-wrap:wrap;margin:12px 0">
         <input id="crmApiTokenName" placeholder="用途，例如 Alex CRM Agent" style="min-width:200px;flex:1">
         <select id="crmApiTokenDays">
@@ -10610,6 +10619,16 @@ async function loadToolCustomerIntake() {
   $("#intakeAddCustomer").addEventListener("click", openCustomerForm);
   $("#intakeOpenGuide").addEventListener("click", () => openCustomerIntakeGuide("overview"));
   $("#intakeOpenAgentGuide").addEventListener("click", () => openCustomerIntakeGuide("agent"));
+  $("#crmApiCopyAgentPrompt")?.addEventListener("click", async () => {
+    const base = window.location.origin;
+    const prompt = `你将通过 Qingdao Lanjing Chemical CRM HTTP API（${base}）协助工作。请先直接读取免登录公开接口文档：${base}/llms.txt 与 ${base}/api-docs.md（需要精确字段结构时读取 ${base}/api-docs/openapi.json 或 ${base}/api-docs.json?q=关键词）。Token 单独提供，请求头使用 Authorization: Bearer <token>，切勿回显 Token。所有写操作前先查重并读取完整客户上下文；未经我明确授权，严禁批准、排程或发送邮件/WhatsApp，严禁删除/合并客户或改动禁联状态。`;
+    try {
+      await navigator.clipboard.writeText(prompt);
+      toast("已复制 Agent 免传文档提示词", "ok");
+    } catch (_) {
+      window.prompt("复制以下提示词给 Agent：", prompt);
+    }
+  });
   $("#crmApiTokenCreate").addEventListener("click",async(ev)=>{
     const name=$("#crmApiTokenName").value.trim();
     if(!name){toast("请填写 Token 用途","bad");return;}
