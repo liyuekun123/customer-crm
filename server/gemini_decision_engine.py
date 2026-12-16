@@ -582,20 +582,26 @@ def screen_prospect_website(
             ),
             "criteria": {
                 "relevant_manufacturer_compounder": (
-                    "Downstream plastics compounder, color/additive masterbatch producer, polymer film/sheet/pipe/cable/"
-                    "extrusion/injection molder, industrial coatings/inks/adhesives/sealants/PU/rubber/synthetic fiber manufacturer."
+                    "Polymer compounder, color/additive masterbatch producer, PVC/wire-cable compounder, "
+                    "agricultural/greenhouse/mulch film or sheet/pipe extruder that formulates with polymer additives, "
+                    "polymer recycler/recompounder, or industrial coatings/inks/adhesives/sealants/PU/synthetic-fiber formulator. "
+                    "Do NOT include pure downstream finished-part injection/blow molders, finished bottle/bag/pharma-packaging "
+                    "converters without in-house compounding, or pure EPDM/SBR/HNBR rubber-only compounders."
                 ),
                 "relevant_chemical_distributor": (
                     "Industrial chemical or plastics-additives importer, distributor, or specialty chemical trader "
-                    "supplying plastics, polymer, coatings, or rubber manufacturers."
+                    "supplying plastics, polymer, masterbatch, or coatings manufacturers."
                 ),
                 "supplier_or_competitor_factory": (
                     "Competing polymer-additive producer/exporter selling its own branded additives (e.g., flame retardants, "
                     "antioxidants, stabilizers), or a B2B marketplace/directory/media portal."
                 ),
                 "unrelated_nonbuyer": (
-                    "Unrelated industry (e.g., IT/software, finance, real estate, restaurant/food retail, pure freight/logistics, "
-                    "finished plastic bag/disposable packaging reseller without manufacturing or chemical distribution, metal workshop)."
+                    "Unrelated industry (IT/software, finance, real estate, food retail, freight/logistics, metal workshop, "
+                    "plastics machinery/extruder/silo/conveyor/heating-element/paint-stripping equipment, acrylic-sheet retail shop), "
+                    "OR pure downstream finished-part injection/blow molding or finished plastic-bag/bottle/pharma-packaging converter "
+                    "buying ready-made resin/compounds without formulating single polymer additives, "
+                    "OR pure EPDM/SBR/HNBR rubber-only compounder / rubber masterbatch maker."
                 ),
                 "uncertain": "Insufficient or ambiguous official website evidence to classify confidently.",
             },
@@ -607,17 +613,18 @@ def screen_prospect_website(
                 "polymer additives (antioxidants, UV absorbers, HALS, optical brighteners, flame retardants, polymer lubricants)."
             ),
             "criteria": [
-                "No polymer, plastics, coatings, rubber, or chemical additive relevance",
-                "Weak/tangential industrial or finished-packaging resale mention without clear additive consumption or chemical trading",
-                "Clear downstream polymer/plastics/masterbatch/coatings/adhesives/rubber manufacturing or chemical distribution fit",
+                "No polymer additive relevance (unrelated, machinery/silo/heating/retail, or pure EPDM/SBR rubber-only compounder)",
+                "Weak/tangential relevance (pure downstream finished-part injection/blow molder or bag/bottle converter without in-house additive formulation)",
+                "Clear downstream polymer compounding, masterbatch, PVC/cable/film extrusion, coatings/adhesives formulation, or chemical distribution fit",
                 "Strong direct fit explicitly mentioning polymer compounding, masterbatch, weatherable coatings/plastics, UV stabilization, or chemical additives distribution",
             ],
         },
         "is_real_b2b_buyer": {
             "type": "noul",
             "instructions": (
-                "Does the official website provide clear evidence that this company manufactures polymer/plastics/coatings/"
-                "rubber products or distributes industrial chemical raw materials?"
+                "Does the official website provide clear evidence that this company compounds/formulates plastics, masterbatch, "
+                "PVC, wire/cable, agricultural film, coatings/adhesives, or distributes industrial chemical/polymer raw materials "
+                "(excluding pure finished-part injection/blow molders, pure rubber-only compounders, and machinery makers)?"
             ),
         },
         "is_seo_keyword_stuffed_name": {

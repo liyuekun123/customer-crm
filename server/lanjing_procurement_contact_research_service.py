@@ -29,6 +29,9 @@ MAX_QUERIES=6
 MAX_RESULTS_PER_QUERY=4
 MAX_DOCUMENT_FETCH=10
 MAX_AI_DOCUMENT_FETCH=8
+# run_batch outcomes that did no AI/search work and must not use a slot.
+FREE_PREGATE_ACTIONS=frozenset({"deferred","business_evidence_wait",
+    "reused_verified_buyer_route","superseded","identity_hold"})
 # Replaying a prior completed Provider receipt must not consume a second
 # *new-model-execution* research slot. Unknown or failed outcomes still count:
 # ambiguity must never be an excuse to bypass the owner's daily budget.
@@ -94,6 +97,24 @@ _OFFICIAL_FOUNDER_NAME=re.compile(
     r"(?:Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+)?"
     r"(?P<name>(?-i:[A-Z][a-z]{1,}(?:\s+[A-Z][a-z]{1,}){2,4}))"
     r"(?:\s+and\b|\s*[,.;]|\s*$)",re.I)
+# Statutory & official first-party "Role: Name" patterns (DE Impressum, IT/FR/ES/EN
+# legal notices and team pages). Only applied to fetched same-domain official pages.
+_EUR_UPPER = r"A-ZÄÖÜÀÁÂÃÅÇÈÉÊËÌÍÎÏÑÒÓÔÕØÙÚÛÝŁŚŹŻĆŃ"
+_EUR_LOWER = r"a-zäöüßàáâãåçèéêëìíîïñòóôõøùúûýÿłśźżćń"
+_STATUTORY_ROLE_BEFORE_NAME = re.compile(
+    r"(?P<role>"
+    r"Geschäftsführer(?:in)?|Geschaeftsfuehrer(?:in)?|Geschäftsführung|Geschaeftsfuehrung|"
+    r"Vertreten\s+durch|Inhaber(?:in)?|Vorstand|Einkaufsleiter(?:in)?|"
+    r"Amministratore\s+(?:Unico|Delegato)|Legale\s+Rappresentante|Responsabile\s+Acquisti|"
+    r"Gérant(?:e)?|Directeur\s+Général|Responsable\s+Achats|"
+    r"Administrador(?:a)?\s+(?:Único|Unico|General)|Gerente\s+(?:General|de\s+Compras)|"
+    r"Jefe\s+de\s+Compras|Representante\s+Legal|"
+    r"Managing\s+Director|Procurement\s+Manager|Purchasing\s+Manager|Supply\s+Chain\s+Manager"
+    r")\s*[:–—\-]\s*"
+    r"(?:(?:Prof\.?\s+|Dr\.?\s+|Dipl\.-[A-Za-z]+\.?\s+|Ing\.?\s+|Herr\s+|Frau\s+|Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+))*"
+    r"(?P<name>[" + _EUR_UPPER + r"][" + _EUR_LOWER + r"\-\.]{1,22}"
+    r"(?:\s+[" + _EUR_UPPER + r"][" + _EUR_LOWER + r"\-]{1,22}){1,2})",
+)
 DEPT=re.compile(r"^(?:purchase|purchasing|procurement|sourcing|buyer|buying|"
                 r"supply[._-]?chain)(?:[._-].*)?$",re.I)
 BAD_LOCAL=re.compile(
@@ -184,8 +205,13 @@ def _looks_like_former_or_retired_person(source: str, start: int, end: int) -> b
 _BAD_NAME={"Group Purchase","Purchase Manager","Company Limited","Private Limited",
            "Customer Service","Managing Director","Group Head","Human Resources",
            "Raw Materials","Materials Purchase","Raw Material"}
-LEGAL=re.compile(r"\b(?:PRIVATE|PVT|LTD|LIMITED|INC|LLC|CO|COMPANY|"
-                 r"CORPORATION|CORP|PT|PLC|GMBH|SA|PTE)\b",re.I)
+LEGAL=re.compile(
+    r"\b(?:PRIVATE|PVT|LTD|LIMITED|INC|LLC|LLP|CO|COMPANY|CORPORATION|CORP|"
+    r"PT|PLC|GMBH\s*&\s*CO\.?\s*KG|GMBH|KG|AG|SA|PTE|SDN\.?\s*BHD\.?|"
+    r"S\.?\s*R\.?\s*L\.?|S\.?\s*P\.?\s*A\.?|S\.?\s*A\.?\s*S\.?|S\.?\s*A\.?\s*R\.?\s*L\.?|"
+    r"S\.?\s*L\.?|B\.?\s*V\.?|N\.?\s*V\.?|SP\.?\s*Z\s*O\.?\s*O\.?)\b",
+    re.I,
+)
 
 
 def ensure_schema(conn):
@@ -415,6 +441,41 @@ def _extract_name_role_pairs(text, customer, source_url, *, fetched, category):
                              min(len(source),match.end()+155)][:600]})
     if fetched and RESEARCH_CONTEXT.domain_match(
             source_url,customer.get("domain") or ""):
+        # Statutory / official first-party "Role: Name" entries (e.g. German /impressum
+        # Geschäftsführer, Italian Amministratore Unico, Spanish Gerente General, Einkaufsleiter).
+        for match in _STATUTORY_ROLE_BEFORE_NAME.finditer(source):
+            person = " ".join(match.group("name").split())
+            role = " ".join(match.group("role").split())
+            tokens = person.split()
+            if not 2 <= len(tokens) <= 3:
+                continue
+            if any(w.lower().strip(".") in _NON_PERSON_WORDS for w in tokens):
+                continue
+            if person in _BAD_NAME or _is_privacy_officer_role(role):
+                continue
+            if _looks_like_former_or_retired_person(source, match.start(), match.end()):
+                continue
+            if any(str(x.get("name") or "").casefold() == person.casefold() for x in result):
+                continue
+            trailing = source[match.end():match.end() + 120]
+            following_email = PWR.EMAIL_RE.search(trailing)
+            email = (following_email.group(0).lower() if following_email else None)
+            if email and (BAD_LOCAL.match(email.split("@")[0]) or PURPOSE.is_shared_mailbox(email)):
+                email = None
+            result.append({
+                "name": person,
+                "email": email,
+                "role": role,
+                "role_class": _role_class(role),
+                "source_url": source_url,
+                "category": category,
+                "fetched": True,
+                "publication_status": "official_statutory_or_team_page",
+                "company_association": "same_domain",
+                "excerpt": source[max(0, match.start() - 120):min(len(source), match.end() + 160)][:600],
+            })
+            if len(result) >= 12:
+                break
         # "Established in 2024 by Mr X" is independent official evidence of
         # a historical founder. It does NOT verify a current appointment or
         # any right to receive purchasing mail.
@@ -604,6 +665,15 @@ def _is_privacy_officer_role(role: str | None) -> bool:
     return bool(_PRIVACY_OFFICER_ROLE_RE.search(str(role or "")))
 
 
+_LINKEDIN_AUTHWALL_RE=re.compile(
+    r"(?:sign\s+in\s+to\s+view\b.{0,80}\bfull\s+profile|"
+    r"new\s+to\s+linkedin\?\s*join\s+now|"
+    r"sign\s+in\s+with\s+email\s+or\s+new\s+to\s+linkedin|"
+    r"agree\s+to\s+linkedin[’']s\s+user\s+agreement)",
+    re.I,
+)
+
+
 def _independently_supported_ai_person(original, customer, url, proposed):
     """Check model-suggested people by LITERAL original text, not a job whitelist.
 
@@ -614,6 +684,19 @@ def _independently_supported_ai_person(original, customer, url, proposed):
     if not _safe_url(url) or _is_privacy_policy_url(url) or _is_privacy_officer_role(proposed.get("job_title")):
         return None
     text=" ".join(str(original or "").split())[:160000]
+    if "linkedin.com/in/" in str(url or "").lower():
+        # Never treat LinkedIn's HTTP 200 login/authwall page as a verified original source,
+        # and always enforce v3 LinkedIn geo/industry/homonym attribution checks.
+        if _LINKEDIN_AUTHWALL_RE.search(text):
+            return None
+        import linkedin_public_research_service as LINKEDIN_PUB
+        name_for_check = " ".join(str(proposed.get("name") or "").split())
+        clean_text = LINKEDIN_PUB._strip_person_name_from_text(text[:4000], name_for_check)
+        ok_li, _reason_li = LINKEDIN_PUB.verify_linkedin_entity_match(
+            clean_text, customer, url=str(url or ""),
+        )
+        if not ok_li:
+            return None
     if not _company_attributed(text,customer,url,True):
         return None
     name=" ".join(str(proposed.get("name") or "").split())
@@ -789,29 +872,96 @@ def _english_country(raw):
     return text
 
 
+def _official_legal_and_team_fallbacks(domain: str, country_raw: str | None) -> list[str]:
+    """Country-aware first-party statutory/team/about fallback slugs (strictly bounded)."""
+    if not domain or not re.fullmatch(r"[a-z0-9.-]+", domain):
+        return []
+    c_en = _english_country(country_raw).lower()
+    base = "https://" + domain
+    if c_en in {"germany", "austria", "switzerland"}:
+        slugs = ["/impressum", "/impressum/", "/ueber-uns/", "/unternehmen/", "/kontakt/"]
+    elif c_en == "italy":
+        slugs = ["/chi-siamo/", "/azienda/", "/note-legali/", "/contatti/"]
+    elif c_en == "france":
+        slugs = ["/mentions-legales/", "/qui-sommes-nous/", "/a-propos/", "/contact/"]
+    elif c_en in {"spain", "mexico", "chile", "colombia", "peru", "argentina", "ecuador"}:
+        slugs = ["/aviso-legal/", "/quienes-somos/", "/nosotros/", "/contacto/"]
+    elif c_en in {"netherlands", "belgium"}:
+        slugs = ["/over-ons/", "/team/", "/contact/"]
+    elif c_en == "poland":
+        slugs = ["/o-nas/", "/kontakt/"]
+    elif c_en in {"portugal", "brazil"}:
+        slugs = ["/sobre/", "/quem-somos/", "/contato/"]
+    elif c_en == "south korea":
+        slugs = ["/about/", "/company/", "/contact/"]
+    else:
+        slugs = ["/team/", "/about-us/", "/about/", "/leadership/", "/contact/"]
+    return [base + s for s in slugs]
+
+
 def queries(customer):
     name=" ".join(str(customer.get("name") or "").split())[:95]
     country_en=_english_country(customer.get("country"))
     country_org=_COUNTRY_PLASTICS_ORG.get(country_en.lower(),"plastics industry association")
-    # Removing "Co., Ltd." leaves orphan punctuation otherwise (e.g.
-    # Korea PTG ., .), poisoning exact-phrase queries. Preserve meaningful
-    # words and Hangul; strip punctuation from the DISCOVERY term only.
+    raw_dom=str(customer.get("domain") or customer.get("website") or "").strip().lower()
+    raw_dom=re.sub(r"^https?://","",raw_dom).split("/",1)[0].split("?",1)[0].split(":",1)[0]
+    if raw_dom.startswith("www."):raw_dom=raw_dom[4:]
+    clean_dom=raw_dom if ("." in raw_dom and "@" not in raw_dom and len(raw_dom)>=4) else ""
+    # Removing "Co., Ltd." / "S.r.l." / "GmbH & Co. KG" cleanly avoids poisoned
+    # exact-phrase queries; for long legal names (>=4 words) also include a 2-word brand short form.
     legal_free=" ".join(re.findall(
         r"[A-Za-z0-9\uac00-\ud7a3]+",LEGAL.sub(" ",name)))
     compound=re.sub(r"(?i)master\s+batches", "masterbatches",legal_free)
-    variants=list(dict.fromkeys(x for x in (legal_free,compound)
+    short_brand = ""
+    lf_words = legal_free.split()
+    if len(lf_words) >= 4:
+        cand_short = " ".join(lf_words[:2])
+        if len(cand_short) >= 6:
+            short_brand = cand_short
+    variants=list(dict.fromkeys(x for x in (short_brand, legal_free, compound)
         if len(x)>=6))[:2]
     company=("("+" OR ".join(f'"{x}"' for x in variants)+")"
              if variants else f'"{name}"')
     company_geo=f"{company} {country_en}" if country_en else company
-    return [
-        ("purchase_roles",f'{company_geo} procurement purchasing head buyer email'),
+    local=_LOCAL_PURCHASE_TERMS.get(country_en.lower(),())
+    local_or="".join(f' OR "{t}"' for t in local)
+    q_list=[
+        ("purchase_roles",f'{company_geo} (procurement OR purchasing OR buyer OR sourcing{local_or}) (manager OR head OR email)'),
         ("association_roster",f'{company} {country_org} association directory purchase email'),
         ("import_export",f'{company} customs import exporter importer purchase contact'),
         ("exhibitor_catalogue",f'{company} plastics expo exhibitor catalogue contact buyer'),
-        ("professional_profiles",f'{company_geo} purchasing sourcing manager LinkedIn'),
-        ("purchase_department",f'{company} purchase@ procurement@ purchasing sourcing email'),
+        ("professional_profiles",f'{company_geo} (purchasing OR sourcing OR procurement{local_or}) manager LinkedIn'),
+        ("purchase_department",(
+            f'site:{clean_dom} (impressum OR team OR management OR about OR procurement OR purchasing OR kontakt{local_or})'
+            if clean_dom else
+            f'{company} purchase@ procurement@ purchasing sourcing email'
+        )),
     ]
+    return q_list
+
+
+# Native-language purchasing titles for priority/high-volume markets. Used as
+# OR alternatives (never AND) so English results are not filtered out.
+_LOCAL_PURCHASE_TERMS={
+    "germany":("Einkauf","Einkaufsleiter"),"austria":("Einkauf","Einkaufsleiter"),
+    "switzerland":("Einkauf","Einkaufsleiter"),
+    "italy":("acquisti","responsabile acquisti"),
+    "spain":("compras","jefe de compras"),"mexico":("compras","gerente de compras"),
+    "colombia":("compras","jefe de compras"),"argentina":("compras","jefe de compras"),
+    "chile":("compras","jefe de compras"),"peru":("compras","jefe de compras"),
+    "ecuador":("compras","jefe de compras"),
+    "portugal":("compras","diretor de compras"),"brazil":("compras","gerente de compras"),
+    "france":("achats","responsable achats"),"belgium":("achats","inkoop"),
+    "netherlands":("inkoop","inkoper"),
+    "poland":("zakupy","kierownik zakupów"),
+    "czech republic":("nákup","nákupčí"),"czechia":("nákup","nákupčí"),
+    "romania":("achiziții","aprovizionare"),
+    "turkey":("satın alma","satınalma"),"türkiye":("satın alma","satınalma"),
+    "vietnam":("mua hàng","phòng mua hàng"),
+    "south korea":("구매","구매팀"),
+    "indonesia":("pembelian",),"malaysia":("pembelian",),
+    "thailand":("จัดซื้อ",),
+}
 
 
 def _safe_url(url):
@@ -1051,13 +1201,33 @@ def _extract(text,customer,source_url,category,*,fetched):
                 else "cross_domain_requires_verification",
             "excerpt":excerpt[:600],
         })
-    # Do not require a buyer keyword or email just to RETAIN a sourced lead.
-    # The existing purchasing/email parser above remains the strict channel
-    # for actual departmental buyer addresses and cross-domain checks.
+    # AI-first structured extraction on fetched official/roster pages (2026-12-13):
+    # handles multilingual titles, "Role: Name", Impressum, tables and team cards
+    # with strict deterministic verbatim grounding. Falls back seamlessly to regex.
+    if fetched and category != "ai_original_role_recheck":
+        try:
+            import official_staff_ai_extractor as AI_STAFF
+            if AI_STAFF.available():
+                for ai_lead in AI_STAFF.extract_staff_from_page(
+                        text, company_name=name, domain=domain,
+                        source_url=source_url, category=category):
+                    if any(
+                        str(x.get("name") or "").casefold() == str(ai_lead.get("name") or "").casefold()
+                        and (x.get("email") or "") == (ai_lead.get("email") or "")
+                        for x in candidates
+                    ):
+                        continue
+                    candidates.append(ai_lead)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning(
+                "procurement_research ai staff extract fallback to regex (%s): %s",
+                source_url[:100], type(exc).__name__)
+    # Complementary deterministic regex extraction (and primary when AI is offline/in tests).
     for lead in _extract_name_role_pairs(
             text,customer,source_url,fetched=fetched,category=category):
-        if any(x.get("name")==lead["name"] and
-               x.get("email")==lead["email"] for x in candidates):
+        if any(str(x.get("name") or "").casefold()==str(lead.get("name") or "").casefold() and
+               (not lead.get("email") or x.get("email")==lead["email"]) for x in candidates):
             continue
         candidates.append(lead)
     return candidates[:12]
@@ -1124,8 +1294,11 @@ def _sourced_buyer_route(item):
 def investigate(customer,*,search_fn=None,fetch_fn=None,
                 provider_fn=None,ai_allowed=True,research_context=None,
                 linkedin_search_fn=None):
+    import intel_search_gateway as SEARCH_GATEWAY
     def relevant_search(q,cap):
-        return SEARCH.search(q,cap,relevance=lambda hit: (
+        # Serper (Google index) first when configured, keyless fallback.
+        return SEARCH_GATEWAY.search(q,cap,country=customer.get("country"),
+            purpose="procurement",relevance=lambda hit: (
             _company_attributed(str(hit.get("title") or "")+" "+str(hit.get("description") or ""),customer,hit.get("url") or "",False)
             or RESEARCH_CONTEXT.domain_match(hit.get("url") or "",customer.get("domain") or "")))
     searcher=search_fn or relevant_search
@@ -1153,9 +1326,7 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
         official_home=(["https://"+domain+"/"]
                        if domain and re.fullmatch(r"[a-z0-9.-]+",domain) else [])
         official_fallbacks=(
-            ["https://"+domain+"/about-us/",
-             "https://"+domain+"/contact/",
-             "https://"+domain+"/contact"]
+            _official_legal_and_team_fallbacks(domain, customer.get("country"))
             if official_home else [])
         known=list(research_context.get("existing_source_urls") or [])[:6]
         import local_chrome_cdp as CDP
@@ -1171,10 +1342,10 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
         # slugs. One original association lead is more useful than four
         # 404s when the research request is budget- and time-bounded.
         import third_party_directory_policy as DIR_POLICY
-        source_urls=list(dict.fromkeys(official_home+known+cdp_retry_urls+official_fallbacks))[:8+len(cdp_retry_urls)]
+        source_urls=list(dict.fromkeys(official_home+known+cdp_retry_urls+official_fallbacks))[:10+len(cdp_retry_urls)]
         checked=0;matches=0;failures=0
         for url in source_urls:
-            if checked>=5+len(cdp_retry_urls):break
+            if checked>=7+len(cdp_retry_urls):break
             if not _safe_url(url) or url in seen:continue
             if DIR_POLICY.is_directory_or_platform_host(url):
                 continue
@@ -1217,7 +1388,15 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                          "checked":checked,"matching_sources":matches,
                          "document_failures":failures,"results":len(findings),
                          "company_identity_corroborated":identity_confirmed})
-    for category,query in queries(customer)[:MAX_QUERIES]:
+    search_plan = list(queries(customer)[:MAX_QUERIES])
+    try:
+        import flash_research_funnel as _FLASH_FUNNEL
+        if _FLASH_FUNNEL.available():
+            search_plan = _FLASH_FUNNEL.augment_queries(customer, search_plan, max_extra=2)[: MAX_QUERIES + 2]
+    except Exception as _ff_q_exc:
+        import logging as _ff_log
+        _ff_log.getLogger(__name__).warning("flash_research_funnel augment_queries failed: %s", type(_ff_q_exc).__name__)
+    for category,query in search_plan:
         if search_fn is None and unreliable_keyless_lanes>=2:
             keyless_backend_degraded=True
             attempts.append({
@@ -1229,6 +1408,14 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
         try:
             hits=searcher(query,MAX_RESULTS_PER_QUERY) or []
             if not isinstance(hits,list):raise ValueError("search_result_not_list")
+            if len(hits) >= 4:
+                try:
+                    import flash_research_funnel as _FLASH_FUNNEL
+                    if _FLASH_FUNNEL.available():
+                        hits = _FLASH_FUNNEL.rank_and_filter_hits(customer, hits, limit=MAX_RESULTS_PER_QUERY)
+                except Exception as _ff_r_exc:
+                    import logging as _ff_log
+                    _ff_log.getLogger(__name__).warning("flash_research_funnel rank_and_filter_hits failed: %s", type(_ff_r_exc).__name__)
             rec={"category":category,"query":query,"status":"searched",
                  "results":min(len(hits),MAX_RESULTS_PER_QUERY),"source_urls":[]}
             for hit in hits[:MAX_RESULTS_PER_QUERY]:
@@ -1248,7 +1435,7 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 # Prefer retrieving source text, especially association/PDF
                 # roster pages; never pretend unavailable documents were read.
                 if fetch_count<MAX_DOCUMENT_FETCH and (
-                        category in {"association_roster","import_export","exhibitor_catalogue","purchase_roles","professional_profiles","purchase_department"}
+                        category in {"official_site_roles","association_roster","import_export","exhibitor_catalogue","purchase_roles","professional_profiles","purchase_department"}
                         or bool(entries)):
                     fetch_count+=1
                     try:
@@ -1268,8 +1455,13 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 if len(findings)>=16:break
             if rec["results"] and not rec["source_urls"]:
                 rec["status"]="off_topic_results_not_company_evidence"
+            if SEARCH_GATEWAY.served_by_serper(hits):
+                rec["provider"]="serper_google"
+            # The off-topic guard targets the polluted KEYLESS backend only;
+            # an indexed-search miss for one lane is not backend failure.
             if (search_fn is None and rec["status"]==
-                    "off_topic_results_not_company_evidence"):
+                    "off_topic_results_not_company_evidence"
+                    and not SEARCH_GATEWAY.served_by_serper(hits)):
                 unreliable_keyless_lanes+=1
             attempts.append(rec)
         except Exception as exc:
@@ -1422,6 +1614,17 @@ def investigate(customer,*,search_fn=None,fetch_fn=None,
                 }
                 from agent_research_entrypoints import active_plan
                 agent_plan=active_plan("discover_procurement_contacts_v1")
+                if agent_plan is None:
+                    try:
+                        import flash_research_funnel as _FLASH_FUNNEL
+                        if _FLASH_FUNNEL.available():
+                            _f_brief = _FLASH_FUNNEL.build_prefilter_brief(customer, findings, attempts, serper_li)
+                            if _f_brief:
+                                payload["flash_prefilter_brief"] = _f_brief
+                                payload["research_budget"] = {"max_search_rounds": 2, "max_sources": min(4, MAX_DOCUMENT_FETCH)}
+                    except Exception as _ff_b_exc:
+                        import logging as _ff_log
+                        _ff_log.getLogger(__name__).warning("flash_research_funnel build_prefilter_brief failed: %s", type(_ff_b_exc).__name__)
                 if agent_plan is not None:
                     agent_plan.validate_input("discover_procurement_contacts_v1",
                         "procurement-public-sources-v1",payload,agent_plan.request.business_schema)
@@ -2087,7 +2290,21 @@ def _merge_research_lead_audit(existing_json, latest_coverage, latest_findings):
         })
     # The complete candidate disposition ledger is preserved as bounded
     # diagnostic evidence; only a short shortlist is sent to the model.
-    result=list(latest_coverage[:MAX_QUERIES+2])
+    # Never slice off critical structured stages (first_party, linkedin, ai_live)
+    # when extra search channels are present.
+    critical_categories = frozenset({
+        "first_party_or_known_sources",
+        "linkedin_public_index",
+        "ai_live_public_source",
+    })
+    kept_non_critical = 0
+    result = []
+    for step in latest_coverage:
+        if isinstance(step, dict) and step.get("category") in critical_categories:
+            result.append(step)
+        elif kept_non_critical < MAX_QUERIES:
+            result.append(step)
+            kept_non_critical += 1
     result.append({
         "category":"carryforward_ai_lead_audit",
         "status":"research_only_non_sendable",
@@ -2095,7 +2312,7 @@ def _merge_research_lead_audit(existing_json, latest_coverage, latest_findings):
         "unopened_research_hints":hints,
         "candidate_total":len(history),
     })
-    return result[:MAX_QUERIES+3]
+    return result
 
 
 def _run_one(conn,*,search_fn=None,fetch_fn=None,provider_fn=None,current=None,diagnostic=None):
@@ -2193,14 +2410,27 @@ def _research_admitted_customer(conn,customer,original_name,context,now,manual,*
         if identity.get("status")!="official_alias_for_research":
             current_row=repo._lookup("research_attempt_count",*(customer["id"],)).fetchone()
             attempt_count=int(current_row["attempt_count"]) if current_row else 0
+            # Exponential back-off for repeated unresolved identity (F11):
+            # 1,2,4,8,16,30 days instead of re-fetching the same pages daily.
+            prev=conn.execute("SELECT last_error FROM crm_procurement_research WHERE customer_id=?",
+                              (customer["id"],)).fetchone()
+            prev_err=str((prev["last_error"] if prev else "") or "")
+            streak=1
+            hold_match=re.match(r"identity_presearch:[^#]*#(\d+)$",prev_err)
+            if hold_match:
+                streak=min(int(hold_match.group(1))+1,99)
+            elif prev_err.startswith("identity_presearch:"):
+                streak=2
+            hold_days=min(30,2**(streak-1))
             next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
-                      dt.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+                      dt.timedelta(days=hold_days)).strftime("%Y-%m-%d %H:%M:%S")
             repo._lookup("research_identity_hold",*(customer["id"],VERSION,attempt_count,next_due,
-                 "identity_presearch:"+str(identity.get("reason") or "unresolved"),
+                 "identity_presearch:"+str(identity.get("reason") or "unresolved")+"#"+str(streak),
                  now,now_str()))
             conn.commit()
             return {"action":"identity_hold","customer_id":customer["id"],
-                    "reason":identity.get("reason"),
+                    "reason":identity.get("reason"),"hold_streak":streak,
+                    "next_due_at":next_due,
                     "provider_called":False,"search_credits_used":0,
                     "sent":False,"research_only":True}
         customer["research_aliases"]=[identity["name"]]
@@ -2338,9 +2568,13 @@ def _persist_research_result(conn,customer,original_name,result,attempts,now,man
             else "deferred" if ai_status in ("daily_budget_deferred","provider_quota_wait")
             else "retry" if unreliable and attempts<2
             else "done_no_buyer")
-    # The no-buyer watch recurs monthly with the most recent evidence retained.
+    # Tiered cooldown: true no-buyer after full AI + public check recurs monthly (30d);
+    # incomplete/degraded done_no_buyer retries sooner (3d) instead of idling a month.
+    cooldown_days=(1 if status in ("retry","deferred")
+                   else 3 if (status=="done_no_buyer" and (unreliable or not ai_completed))
+                   else 30)
     next_due=(dt.datetime.strptime(now[:19],"%Y-%m-%d %H:%M:%S")+
-              dt.timedelta(days=1 if status in ("retry","deferred") else 30)
+              dt.timedelta(days=cooldown_days)
               ).strftime("%Y-%m-%d %H:%M:%S")
     if manual and status in ("done","done_no_buyer","retry") and SCHED.table(conn,"lanjing_manual_info_followup_requests",repository=repo):
         active_parallel=repo.row("research_parallel_active",customer["id"],SCHED.next_day(now))
@@ -2443,9 +2677,12 @@ def run_batch(*,limit=1,search_fn=None,fetch_fn=None,
                 act = str(item.get("action") or "")
                 if act == "idle":
                     break
-                # Fast local pre-gate deferrals (e.g. intake_business_official_missing) do zero
-                # network/AI work and must not starve real procurement research slots in the same cycle.
-                if act != "deferred":
+                # Fast local pre-gate outcomes (deferrals, missing business
+                # evidence, reused verified route, superseded) do no AI work
+                # and must not starve real procurement research slots (F11).
+                # identity_hold does at most two page fetches and is now
+                # backed off exponentially, so it does not consume a slot.
+                if act not in FREE_PREGATE_ACTIONS:
                     real_executed += 1
             return {"ok":True,"version":VERSION,"researched":sum(
                 x["action"] not in ("idle","wrong_company","deferred") for x in items),
@@ -2632,6 +2869,18 @@ def verify_pending_named_for_generic_review(conn, *, fetch_fn=None,
                     url,{"name":contact["name"],"email":email,
                          "job_title":contact["role"]})
                 if not supported or supported.get("email")!=email:
+                    continue
+            else:
+                # Third-party roster / PDF sources cannot be re-fetched as
+                # first-party pages. They are accepted only when the excerpt
+                # stored at research time (already-read source) literally
+                # contains BOTH the exact email and the person's name; MX
+                # alone never verifies a named contact.
+                notes_text=str(contact.get("notes") or "")
+                name_tokens=[t for t in re.findall(r"[^\W\d_]{2,}",str(contact.get("name") or ""))]
+                if (email not in notes_text.lower() or not name_tokens
+                        or not all(t.lower() in notes_text.lower() for t in name_tokens)):
+                    failure_reason="non_first_party_source_without_stored_literal_excerpt"
                     continue
             mx=check(email,check_mx=True)
             if (mx.get("result")!="通过" or mx.get("mx_status")!="ok"):
