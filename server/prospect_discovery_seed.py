@@ -22,6 +22,8 @@ CATEGORY_DEFAULTS = {
     "阻燃剂": ("Flame Retardant", "flame retardant", ["polymer flame retardant", "flame retardant additive"], ["engineering plastics", "wire and cable", "polymer compounding", "masterbatch"], ["flame retardant distributor", "engineering plastics compounder", "cable compound manufacturer", "masterbatch manufacturer"]),
     "荧光增白剂": ("Optical Brightener", "optical brightener", ["plastic optical brightener", "fluorescent whitening agent"], ["plastics", "masterbatch", "polymer compounding"], ["polymer additives distributor", "masterbatch manufacturer", "plastic compounder"]),
     "成核剂": ("Nucleating Agent", "nucleating agent", ["polymer nucleating agent", "plastic nucleating agent"], ["polypropylene", "masterbatch", "polymer compounding"], ["polymer additives distributor", "masterbatch manufacturer", "plastic compounder"]),
+    "热稳定剂": ("Heat Stabilizer", "heat stabilizer", ["copper halide heat stabilizer", "polyamide heat stabilizer", "nylon heat stabilizer"], ["PA6", "PA66", "polyamide compounding", "engineering plastics compounding"], ["polyamide compounder", "engineering plastics compounder", "polymer additives distributor"]),
+    "HEAT STABILIZERS": ("Heat Stabilizer", "heat stabilizer", ["copper halide heat stabilizer", "polyamide heat stabilizer", "nylon heat stabilizer"], ["PA6", "PA66", "polyamide compounding", "engineering plastics compounding"], ["polyamide compounder", "engineering plastics compounder", "polymer additives distributor"]),
     "阻聚剂": ("Polymerization Inhibitor", "polymerization inhibitor", ["polymerization inhibitor", "radical inhibitor"], ["chemical processing", "monomer storage", "polymer production"], ["chemical manufacturer", "chemical additives distributor", "polymer manufacturer"]),
     "橡胶防老剂": ("Rubber Antidegradant", "rubber antidegradant", ["rubber antioxidant", "rubber ageing protection additive", "rubber antidegradant"], ["tire rubber", "retread compounds", "natural rubber", "synthetic rubber"], ["tire retreading compound manufacturer", "tire manufacturer", "rubber compound manufacturer", "rubber additives distributor"]),
     "橡胶促进剂": ("Rubber Accelerator", "rubber vulcanization accelerator", ["rubber vulcanization accelerator", "rubber accelerator"], ["natural rubber", "synthetic rubber", "rubber latex", "vulcanization"], ["rubber compound manufacturer", "rubber latex manufacturer", "rubber additives distributor"]),
@@ -39,20 +41,137 @@ def _unique(values):
     return out
 
 
+SPECIALTY_PRODUCT_PROFILES = {
+    "CuI": {
+        "product_code": "CuI",
+        "category": "Heat Stabilizer",
+        "exact": [
+            "copper(I) iodide",
+            "cuprous iodide",
+            "7681-65-4",
+            "CuI heat stabilizer",
+            "copper halide stabilizer",
+        ],
+        "generic": [
+            "copper halide heat stabilizer",
+            "polyamide heat stabilizer",
+            "nylon heat stabilizer",
+            "thermal stabilizer polyamide",
+            "heat stabilized polyamide",
+        ],
+        "applications": [
+            "PA6",
+            "PA66",
+            "polyamide compounding",
+            "nylon compounding",
+            "glass fiber reinforced polyamide",
+            "engineering plastics compounding",
+            "automotive under-the-hood",
+            "radiator end tank",
+            "electrical connectors",
+        ],
+        "buyer_types": [
+            "polyamide compounder",
+            "nylon compound manufacturer",
+            "engineering plastics compounder",
+            "thermoplastic compounder",
+            "polymer additives distributor",
+        ],
+        "negative": [
+            "laboratory reagent",
+            "analytical reagent",
+            "research chemical",
+            "sigma-aldrich",
+            "university",
+            "academic",
+            "perovskite",
+            "hole transport",
+            "photovoltaic research",
+        ],
+    },
+    "KBr": {
+        "product_code": "KBr",
+        "category": "Heat Stabilizer",
+        "exact": [
+            "potassium bromide heat stabilizer",
+            "potassium bromide polyamide",
+            "7758-02-3",
+            "KBr heat stabilizer",
+            "copper halide co-stabilizer",
+        ],
+        "generic": [
+            "copper halide heat stabilizer",
+            "polyamide heat stabilizer",
+            "nylon heat stabilizer",
+            "thermal stabilizer polyamide",
+            "heat stabilized polyamide",
+        ],
+        "applications": [
+            "PA6",
+            "PA66",
+            "polyamide compounding",
+            "nylon compounding",
+            "glass fiber reinforced polyamide",
+            "engineering plastics compounding",
+            "automotive under-the-hood",
+            "radiator end tank",
+            "electrical connectors",
+        ],
+        "buyer_types": [
+            "polyamide compounder",
+            "nylon compound manufacturer",
+            "engineering plastics compounder",
+            "thermoplastic compounder",
+            "polymer additives distributor",
+        ],
+        "negative": [
+            "laboratory reagent",
+            "analytical reagent",
+            "research chemical",
+            "sigma-aldrich",
+            "university",
+            "academic",
+            "ftir",
+            "infrared spectroscopy",
+            "kbr pellet",
+            "optical window",
+            "veterinary",
+            "epilepsy",
+            "seizure",
+            "pharmaceutical",
+            "darkroom",
+            "photographic",
+            "kellogg brown",
+        ],
+    },
+}
+
+
 def _catalog_profile(row: dict) -> dict:
+    code=str(row.get("code") or "").strip()
+    special = SPECIALTY_PRODUCT_PROFILES.get(code)
+    if special:
+        return {
+            "product_code": special["product_code"],
+            "category": special["category"],
+            "exact": _unique(special["exact"]),
+            "generic": _unique(special["generic"]),
+            "applications": _unique(special["applications"]),
+            "buyer_types": _unique(special["buyer_types"]),
+            "negative": _unique(special["negative"]),
+        }
     category, descriptor, generic, applications, buyers = CATEGORY_DEFAULTS.get(
         str(row.get("category") or "").strip(),
         ("Other", "polymer additive", ["polymer additive"], ["plastics", "polymer compounding"], ["polymer additives distributor", "plastic compounder"]),
     )
-    code=str(row.get("code") or "").strip()
     aliases=[x.strip() for x in re.split(r"[,;]", str(row.get("aliases") or "")) if x.strip()]
     exact=[f"{code} {descriptor}", code]
     for alias in aliases:
         exact.extend((f"{alias} {descriptor}", alias))
-    # RD on its own is highly ambiguous (e.g. "R&D" or department abbreviations).
-    # Keep RD/TMQ available for deliberate lookup but avoid broad bare-RD discovery.
-    if code.upper() == "RD":
-        exact = [x for x in exact if x.upper() != "RD"]
+    # RD / CuI / KBr on their own are highly ambiguous (e.g. "R&D", KBR engineering, FTIR KBr pellets).
+    # Keep them available via full chemical/heat-stabilizer phrases rather than bare short tokens.
+    if code.upper() in {"RD", "CUI", "KBR"}:
+        exact = [x for x in exact if x.upper() != code.upper()]
     return {
         "product_code": code,
         "category": category,

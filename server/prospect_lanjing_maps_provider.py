@@ -124,8 +124,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "PVC compound manufacturer Malaysia",
             "color masterbatch Selangor",
             "cable compound manufacturer Malaysia",
+            "polyamide engineering plastics compounding Malaysia",
         ),
-        "focus_hint": "Masterbatch, polymer compounding, PVC & cable compounds",
+        "focus_hint": "Masterbatch, polymer compounding, polyamide engineering plastics, PVC & cable compounds",
     },
     "Vietnam": {
         "cc": "VN", "region": "Southeast Asia", "gl": "vn", "hl": "en",
@@ -135,8 +136,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "plastic compounding Vietnam",
             "hạt nhựa compound Việt Nam",
             "agricultural film manufacturer Vietnam",
+            "engineering plastics polyamide compound Vietnam",
         ),
-        "focus_hint": "Color/filler masterbatch, polymer compounding & agricultural film",
+        "focus_hint": "Color/filler masterbatch, polymer & polyamide compounding & agricultural film",
     },
     "Singapore": {
         "cc": "SG", "region": "Southeast Asia", "gl": "sg", "hl": "en",
@@ -156,8 +158,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "polymer compound manufacturer Korea",
             "칼라 마스터배치 제조",
             "케이블 컴파운드 제조",
+            "polyamide engineering plastics compound South Korea",
         ),
-        "focus_hint": "Engineering polymer compounding, color masterbatch & cable compounds",
+        "focus_hint": "Engineering polymer & polyamide compounding, color masterbatch & cable compounds",
     },
     # --- Europe Core & CEE (11 priority markets) ---
     "Germany": {
@@ -168,8 +171,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "PVC Compound Hersteller Deutschland",
             "Farbmasterbatch Hersteller Deutschland",
             "Agrarfolien Hersteller Deutschland",
+            "Polyamid Compounding Hersteller Deutschland",
         ),
-        "focus_hint": "Masterbatch, engineering polymer compounding, PVC compounds & agri-film",
+        "focus_hint": "Masterbatch, polyamide & engineering polymer compounding, PVC compounds & agri-film",
     },
     "Italy": {
         "cc": "IT", "region": "Europe", "gl": "it", "hl": "it",
@@ -179,8 +183,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "PVC compound produttore Italia",
             "produttore film agricolo Italia",
             "masterbatch colore materie plastiche Italia",
+            "compound poliammide PA6 PA66 Italia",
         ),
-        "focus_hint": "Masterbatch, recycled/polyolefin compounding, PVC compounds & agri-film",
+        "focus_hint": "Masterbatch, polyamide/polyolefin compounding, PVC compounds & agri-film",
     },
     "France": {
         "cc": "FR", "region": "Europe", "gl": "fr", "hl": "fr",
@@ -189,8 +194,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "compoundage plastique France",
             "fabricant compound PVC France",
             "fabricant film agricole plastique France",
+            "compoundage polyamide plastiques techniques France",
         ),
-        "focus_hint": "Masterbatch, polymer compounding, PVC compounds & agricultural film",
+        "focus_hint": "Masterbatch, polymer & polyamide compounding, PVC compounds & agricultural film",
     },
     "Spain": {
         "cc": "ES", "region": "Europe", "gl": "es", "hl": "es",
@@ -199,8 +205,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "compounding plásticos España",
             "fabricante compuesto PVC España",
             "fabricante plástico invernadero Almería",
+            "compounding poliamida plásticos técnicos España",
         ),
-        "focus_hint": "Masterbatch, polymer compounding & greenhouse agricultural film",
+        "focus_hint": "Masterbatch, polymer & polyamide compounding & greenhouse agricultural film",
     },
     "Netherlands": {
         "cc": "NL", "region": "Europe", "gl": "nl", "hl": "nl",
@@ -229,8 +236,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "kompaundowanie tworzyw sztucznych Polska",
             "producent granulatu PVC Polska",
             "producent folii rolniczej Polska",
+            "kompaundowanie poliamidu PA6 PA66 Polska",
         ),
-        "focus_hint": "Masterbatch, polymer compounding, PVC granules & agri-film",
+        "focus_hint": "Masterbatch, polymer & polyamide compounding, PVC granules & agri-film",
     },
     "Portugal": {
         "cc": "PT", "region": "Europe", "gl": "pt", "hl": "pt",
@@ -248,8 +256,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "výrobce masterbatch Česká republika",
             "kompaundace plastů Česká republika",
             "výrobce PVC granulátu Česká republika",
+            "kompaundace polyamidu PA6 PA66 Česká republika",
         ),
-        "focus_hint": "Masterbatch, polymer compounding & PVC compounds",
+        "focus_hint": "Masterbatch, polymer & polyamide compounding & PVC compounds",
     },
     "United Kingdom": {
         "cc": "GB", "region": "Europe", "gl": "gb", "hl": "en",
@@ -258,8 +267,9 @@ COUNTRY_PLACES_CONFIG: dict[str, dict[str, Any]] = {
             "polymer compounding manufacturer UK",
             "PVC compound manufacturer UK",
             "agricultural film manufacturer UK",
+            "polyamide engineering plastics compounder UK",
         ),
-        "focus_hint": "Masterbatch, technical compounding, PVC compounds & agri-film",
+        "focus_hint": "Masterbatch, polyamide & technical compounding, PVC compounds & agri-film",
     },
     "Romania": {
         "cc": "RO", "region": "Europe", "gl": "ro", "hl": "en",
@@ -347,6 +357,7 @@ _CORE_MASTERBATCH_RE = re.compile(
 _CORE_COMPOUND_RE = re.compile(
     r"(?:compound(?:ing|er|s)?|kompaund|pvc\s+compound|cable\s+compound|"
     r"컴파운딩|컴파운드|hạt nhựa kỹ thuật|regranul|recycled\s+compound|"
+    r"polyamid(?:e)?|poliammid|poliamid|폴리아미드|engineering\s+plastics|"
     r"tpv\s+compound|polymer\s+technology|resin\s+compounding)",
     re.I,
 )

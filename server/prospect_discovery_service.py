@@ -57,6 +57,34 @@ AMBIGUOUS_EXACT_CONTEXT = {
         "intumescent",
         "phosphorus flame retardant",
     ),
+    "CUI": (
+        "copper(i) iodide",
+        "cuprous iodide",
+        "7681-65-4",
+        "heat stabilizer",
+        "thermal stabilizer",
+        "copper halide",
+        "polyamide",
+        "pa6",
+        "pa66",
+        "nylon",
+        "compound",
+        "polymer",
+    ),
+    "KBR": (
+        "potassium bromide",
+        "7758-02-3",
+        "heat stabilizer",
+        "thermal stabilizer",
+        "co-stabilizer",
+        "copper halide",
+        "polyamide",
+        "pa6",
+        "pa66",
+        "nylon",
+        "compound",
+        "polymer",
+    ),
 }
 AMBIGUOUS_EXACT_CONTEXT_RADIUS = 180
 
@@ -347,6 +375,10 @@ def generate_search_queries(conn, product_codes: Iterable[str], country: str,
                 ("광안정제 HALS 플라스틱 첨가제 유통 업체 한국", "generic_distributor"),
                 ("광안정제 마스터배치 필름 업체 한국", "application"),
             ],
+            "Heat Stabilizer": [
+                ("폴리아미드 PA6 PA66 엔지니어링 플라스틱 컴파운딩 제조 한국", "application"),
+                ("열안정제 플라스틱 첨가제 유통 업체 한국", "generic_distributor"),
+            ],
         }
         by_category: dict[str, list[dict]] = {}
         for product in active_products:
@@ -406,6 +438,10 @@ def generate_search_queries(conn, product_codes: Iterable[str], country: str,
             "cable compound polymer additives manufacturer",
             "polyolefin compound wire cable additives company",
         ]),
+        ({"CuI", "KBr"}, [
+            "polyamide PA6 PA66 compounding engineering plastics manufacturer",
+            "nylon glass fiber reinforced compound heat stabilizer manufacturer",
+        ]),
     ]
     strategy_queries: list[str] = []
     for required, phrases in strategy_sets:
@@ -419,6 +455,7 @@ def generate_search_queries(conn, product_codes: Iterable[str], country: str,
         "HALS": "HALS light stabilizer plastics masterbatch distributor company",
         "UV Absorber": "UV absorber stabilizer plastics coatings distributor company",
         "Flame Retardant": "flame retardant engineering plastics cable compound distributor company",
+        "Heat Stabilizer": "polyamide PA6 PA66 nylon engineering plastics compounder manufacturer",
     }
     for category in categories:
         if family_intent.get(category):
