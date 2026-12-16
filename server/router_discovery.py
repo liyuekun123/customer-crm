@@ -2376,3 +2376,23 @@ def get_discovery_promotion_stats(
         }
     finally:
         conn.close()
+
+
+@router.get("/discovery/research-quality/scorecard")
+def get_research_quality_scorecard(days: int = 7):
+    import research_quality_monitor_service as RQ_MON
+    conn = get_conn()
+    try:
+        return RQ_MON.compute_scorecard(conn, days=days)
+    finally:
+        conn.close()
+
+
+@router.get("/discovery/research-quality/audit-sample")
+def get_research_quality_audit_sample(days: int = 7, per_bucket: int = 5):
+    import research_quality_monitor_service as RQ_MON
+    conn = get_conn()
+    try:
+        return RQ_MON.build_weekly_audit_sample(conn, days=days, per_bucket=per_bucket)
+    finally:
+        conn.close()

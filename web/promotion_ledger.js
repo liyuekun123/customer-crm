@@ -28,6 +28,9 @@
     total: 0,
     loading: false,
     initialized: false,
+    activeTab: "ledger",
+    rqDays: 7,
+    rqLoaded: false,
   };
 
   function esc(val) {
@@ -88,11 +91,16 @@
             <span class="pill" id="promoLedgerTotalPill" style="margin-left:8px">加载中…</span>
             <div class="faint" style="font-size:12px;margin-top:4px">独立统计页：按原始采集渠道（Google Maps / 展会 / 协会 / Hunter / 全网搜索）查看潜客池储备与历次晋升时间线</div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <div style="display:inline-flex;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;background:#f8fafc">
+              <button type="button" class="mini primary" id="btnTabPromoLedger" style="border-radius:0;border:0">渠道晋升台账</button>
+              <button type="button" class="mini ghost" id="btnTabResearchQuality" style="border-radius:0;border:0">背调质量监控</button>
+            </div>
             <button type="button" class="mini ghost" id="btnPromoLedgerRefresh">刷新数据</button>
           </div>
         </div>
 
+        <div id="promoLedgerTabBody">
         <div id="gmapsIndependentBar" style="margin-top:12px;padding:10px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px">
           <div id="gmapsIndependentSummary"><span class="faint">正在读取 Google Maps 独立采集状态…</span></div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -107,9 +115,35 @@
         </div>
 
         <div id="promoLedgerMonthBar" class="faint" style="margin-top:12px;font-size:12px;padding:8px 10px;background:#f8fafc;border-radius:6px;border:1px solid #f1f5f9"></div>
+        </div>
+
+        <div id="researchQualityTabBody" style="display:none;margin-top:14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <span id="rqHealthBadge" class="pill">加载中…</span>
+              <span id="rqPeriodLabel" class="faint" style="font-size:12px"></span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <select id="rqDaysSelect" aria-label="统计周期" style="min-width:105px">
+                <option value="7">近 7 天</option>
+                <option value="14">近 14 天</option>
+                <option value="30">近 30 天</option>
+              </select>
+              <button type="button" class="mini primary" id="btnRqAuditSample">生成本周 20 家错题抽检清单</button>
+            </div>
+          </div>
+          <div id="rqKpiGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px"></div>
+          <div id="rqAlertsBox" style="margin-top:12px"></div>
+          <div id="rqCohortsBox" style="margin-top:12px"></div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px;margin-top:12px">
+            <div id="rqChannelTableBox"></div>
+            <div id="rqCountryTableBox"></div>
+          </div>
+          <div id="rqAuditSampleBox" style="margin-top:14px"></div>
+        </div>
       </section>
 
-      <section class="panel" style="margin-top:12px;padding:16px 18px">
+      <section class="panel" id="promoLedgerTableSection" style="margin-top:12px;padding:16px 18px">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <select id="promoLedgerOrder" aria-label="按晋升时间排序" style="min-width:135px">
             <option value="desc">最新晋升在前</option>
@@ -164,7 +198,20 @@
       </section>
     `;
 
-    root.querySelector("#btnPromoLedgerRefresh").addEventListener("click", () => loadAll());
+    root.querySelector("#btnPromoLedgerRefresh").addEventListener("click", () => {
+      if (state.activeTab === "quality") {
+        loadResearchQuality();
+      } else {
+        loadAll();
+      }
+    });
+    root.querySelector("#btnTabPromoLedger").addEventListener("click", () => switchTab("ledger"));
+    root.querySelector("#btnTabResearchQuality").addEventListener("click", () => switchTab("quality"));
+    root.querySelector("#rqDaysSelect").addEventListener("change", (e) => {
+      state.rqDays = Number(e.target.value || 7);
+      loadResearchQuality();
+    });
+    root.querySelector("#btnRqAuditSample").addEventListener("click", () => loadResearchAuditSample());
     root.querySelector("#promoLedgerOrder").addEventListener("change", (e) => {
       state.order = e.target.value;
       state.offset = 0;
@@ -479,9 +526,256 @@
     }
   }
 
+  function switchTab(tab) {
+    state.activeTab = tab === "quality" ? "quality" : "ledger";
+    const isQuality = state.activeTab === "quality";
+    const ledgerBody = document.getElementById("promoLedgerTabBody");
+    const ledgerSec = document.getElementById("promoLedgerTableSection");
+    const qualityBody = document.getElementById("researchQualityTabBody");
+    const btnLedger = document.getElementById("btnTabPromoLedger");
+    const btnQuality = document.getElementById("btnTabResearchQuality");
+    if (ledgerBody) ledgerBody.style.display = isQuality ? "none" : "";
+    if (ledgerSec) ledgerSec.style.display = isQuality ? "none" : "";
+    if (qualityBody) qualityBody.style.display = isQuality ? "" : "none";
+    if (btnLedger) btnLedger.className = isQuality ? "mini ghost" : "mini primary";
+    if (btnQuality) btnQuality.className = isQuality ? "mini primary" : "mini ghost";
+    if (isQuality && !state.rqLoaded) {
+      loadResearchQuality();
+    }
+  }
+
+  function fmtPct(v) {
+    return v == null ? "—" : `${Number(v).toFixed(1)}%`;
+  }
+
+  function fmtDelta(delta, higherIsBetter) {
+    if (delta == null) return '<span class="faint">较上期 —</span>';
+    const d = Number(delta);
+    const sign = d > 0 ? "+" : "";
+    const good = higherIsBetter ? d >= 0 : d <= 0;
+    const color = d === 0 ? "#64748b" : good ? "#15803d" : "#b91c1c";
+    return `<span style="color:${color};font-weight:600">较上期 ${sign}${d.toFixed(1)}pp</span>`;
+  }
+
+  async function loadResearchQuality() {
+    const kpiEl = document.getElementById("rqKpiGrid");
+    const badgeEl = document.getElementById("rqHealthBadge");
+    const periodEl = document.getElementById("rqPeriodLabel");
+    const alertsEl = document.getElementById("rqAlertsBox");
+    const cohortsEl = document.getElementById("rqCohortsBox");
+    const chEl = document.getElementById("rqChannelTableBox");
+    const ctryEl = document.getElementById("rqCountryTableBox");
+    if (!kpiEl) return;
+    kpiEl.innerHTML = '<div class="faint" style="padding:10px">正在聚合背调质量指标…</div>';
+    try {
+      const data = await apiJson(`/api/discovery/research-quality/scorecard?days=${encodeURIComponent(state.rqDays)}`);
+      state.rqLoaded = true;
+      const healthMap = {
+        green: { text: "背调质量：健康", bg: "#dcfce7", fg: "#15803d", bd: "#86efac" },
+        yellow: { text: "背调质量：需关注", bg: "#fef3c7", fg: "#b45309", bd: "#fcd34d" },
+        red: { text: "背调质量：存在告警", bg: "#fee2e2", fg: "#b91c1c", bd: "#fca5a5" },
+      };
+      const hm = healthMap[data.overall_health] || healthMap.yellow;
+      if (badgeEl) {
+        badgeEl.textContent = hm.text;
+        badgeEl.style.background = hm.bg;
+        badgeEl.style.color = hm.fg;
+        badgeEl.style.border = `1px solid ${hm.bd}`;
+      }
+      if (periodEl) {
+        const p = data.period || {};
+        periodEl.textContent = `统计窗口：近 ${data.window_days} 天（${String(p.start || "").slice(0, 10)} ~ ${String(p.end || "").slice(0, 10)}）｜商业转化回溯：近 ${data.outcome_window_days} 天`;
+      }
+
+      const k = data.kpis || {};
+      const wc = data.website_coverage || {};
+      const tq = data.triage_quality || {};
+      const cp = data.contact_and_procurement || {};
+      const co = data.commercial_outcomes || {};
+      const card = (title, val, sub, deltaHtml) => `
+        <div style="padding:12px 14px;border-radius:8px;border:1px solid #e2e8f0;background:#fff">
+          <div class="faint" style="font-size:12px">${esc(title)}</div>
+          <div style="font-size:22px;font-weight:700;margin:4px 0">${esc(val)}</div>
+          <div style="font-size:12px;color:#475569">${esc(sub)}</div>
+          <div style="font-size:11px;margin-top:4px">${deltaHtml}</div>
+        </div>`;
+
+      kpiEl.innerHTML = [
+        card(
+          "1. 官网页面抓回率 (≥1页)",
+          fmtPct(k.website_page_1plus_rate && k.website_page_1plus_rate.value),
+          `样本 ${wc.total_candidates || 0} 家 · ≥2页 ${fmtPct(wc.page_2plus_rate)} · HTTPS ${fmtPct(wc.https_rate)}`,
+          fmtDelta(k.website_page_1plus_rate && k.website_page_1plus_rate.delta_pp, true)
+        ),
+        card(
+          "2. AI 初筛低置信度率 (<0.75)",
+          fmtPct(k.triage_low_conf_rate && k.triage_low_conf_rate.value),
+          `初筛 ${tq.total_triaged || 0} 家 · uncertain ${fmtPct(tq.uncertain_rate)} · nonbuyer ${fmtPct(tq.nonbuyer_rate)}`,
+          fmtDelta(k.triage_low_conf_rate && k.triage_low_conf_rate.delta_pp, false)
+        ),
+        card(
+          "3. CRM 采购背调命中率 (done)",
+          fmtPct(k.procurement_hit_rate && k.procurement_hit_rate.value),
+          `命中 ${cp.procurement_done || 0} / 完结 ${(cp.procurement_done || 0) + (cp.procurement_done_no_buyer || 0)} · deferred ${fmtPct(cp.procurement_deferred_rate)}`,
+          fmtDelta(k.procurement_hit_rate && k.procurement_hit_rate.delta_pp, true)
+        ),
+        card(
+          `4. 新晋升实发硬退信率 (${data.outcome_window_days}天)`,
+          fmtPct(co.bounce_rate),
+          `实发 ${co.sent_customers || 0} 家 · 退信 ${co.bounced_customers || 0} · 实回复 ${co.replied_customers || 0} (${fmtPct(co.reply_rate)})`,
+          `<span class="faint">潜客公邮占比 ${fmtPct(cp.prospect_generic_gateway_rate)} · 实名决策人 ${fmtPct(cp.prospect_named_dm_rate)}</span>`
+        ),
+      ].join("");
+
+      const alerts = data.alerts || [];
+      if (alertsEl) {
+        if (!alerts.length) {
+          alertsEl.innerHTML = '<div style="padding:10px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;font-size:12px;color:#15803d">当前周期所有背调质量指标均在健康阈值内，无触发红黄灯告警。</div>';
+        } else {
+          alertsEl.innerHTML = `<div style="padding:10px 12px;border-radius:8px;background:#fffbeb;border:1px solid #fde68a;font-size:12px">
+            <div style="font-weight:700;color:#92400e;margin-bottom:6px">质量红黄灯告警与定向优化建议（${alerts.length} 项）</div>
+            ${alerts.map((a) => {
+              const isRed = a.severity === "red";
+              const tag = isRed
+                ? '<span style="padding:1px 6px;border-radius:4px;background:#fee2e2;color:#b91c1c;font-weight:700;margin-right:6px">红灯</span>'
+                : '<span style="padding:1px 6px;border-radius:4px;background:#fef3c7;color:#b45309;font-weight:700;margin-right:6px">黄灯</span>';
+              return `<div style="margin:4px 0;line-height:1.5">${tag}<b>${esc(a.metric)}</b> = <b>${fmtPct(a.value)}</b>（阈值 ${esc(a.threshold)}%）→ ${esc(a.action_hint)}</div>`;
+            }).join("")}
+          </div>`;
+        }
+      }
+
+      if (cohortsEl) {
+        const cohorts = co.contact_cohorts || [];
+        cohortsEl.innerHTML = `<div style="padding:10px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px">
+          <div style="font-weight:600;margin-bottom:6px">商业结果对照（近 ${data.outcome_window_days} 天新晋升客户：三类联系人形态 → 实发回复率 &amp; 退信率）</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px">
+            ${cohorts.map((c) => `
+              <div style="padding:8px 10px;background:#fff;border:1px solid #e2e8f0;border-radius:6px">
+                <div style="font-weight:600">${esc(c.label)}</div>
+                <div class="faint" style="margin-top:3px">已发 <b>${c.sent}</b> 家 · 回复 <b style="color:#15803d">${c.replied}</b>（${fmtPct(c.reply_rate)}）· 退信 ${c.bounced}（${fmtPct(c.bounce_rate)}）</div>
+              </div>`).join("")}
+          </div>
+        </div>`;
+      }
+
+      if (chEl) {
+        const webByCh = {};
+        (wc.by_channel || []).forEach((r) => { webByCh[r.channel] = r; });
+        const triByCh = {};
+        (tq.by_channel || []).forEach((r) => { triByCh[r.channel] = r; });
+        const prByCh = {};
+        (cp.by_channel || []).forEach((r) => { prByCh[r.channel] = r; });
+        const allCh = Array.from(new Set([...Object.keys(webByCh), ...Object.keys(triByCh), ...Object.keys(prByCh)]));
+        chEl.innerHTML = `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;background:#fff">
+          <div style="font-weight:600;font-size:13px;margin-bottom:8px">各采集渠道背调质量（近 ${data.window_days} 天）</div>
+          <table style="width:100%;border-collapse:collapse;font-size:12px">
+            <thead><tr style="border-bottom:1px solid #e2e8f0;text-align:left">
+              <th style="padding:5px 4px">渠道</th>
+              <th style="padding:5px 4px">官网抓回</th>
+              <th style="padding:5px 4px">非买家率</th>
+              <th style="padding:5px 4px">采购命中</th>
+            </tr></thead>
+            <tbody>${allCh.length ? allCh.map((ch) => {
+              const w = webByCh[ch] || {};
+              const t = triByCh[ch] || {};
+              const p = prByCh[ch] || {};
+              const lbl = w.label || t.label || p.label || ch;
+              return `<tr style="border-bottom:1px solid #f1f5f9">
+                <td style="padding:5px 4px">${channelBadge(ch, lbl)}</td>
+                <td style="padding:5px 4px">${w.total ? `${fmtPct(w.page_1plus_rate)} (${w.with_1plus_pages}/${w.total})` : "—"}</td>
+                <td style="padding:5px 4px">${t.total ? `${fmtPct(t.nonbuyer_rate)} (${t.nonbuyer}/${t.total})` : "—"}</td>
+                <td style="padding:5px 4px">${(p.done || 0) + (p.done_no_buyer || 0) ? `${fmtPct(p.hit_rate)} (${p.done}/${(p.done || 0) + (p.done_no_buyer || 0)})` : "—"}</td>
+              </tr>`;
+            }).join("") : '<tr><td colspan="4" class="faint" style="padding:8px 4px">暂无数据</td></tr>'}</tbody>
+          </table>
+        </div>`;
+      }
+
+      if (ctryEl) {
+        const rows = cp.by_country || [];
+        ctryEl.innerHTML = `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;background:#fff">
+          <div style="font-weight:600;font-size:13px;margin-bottom:8px">各重点市场采购背调命中率（近 ${data.window_days} 天）</div>
+          <table style="width:100%;border-collapse:collapse;font-size:12px">
+            <thead><tr style="border-bottom:1px solid #e2e8f0;text-align:left">
+              <th style="padding:5px 4px">国家/市场</th>
+              <th style="padding:5px 4px">命中 (done)</th>
+              <th style="padding:5px 4px">未命中</th>
+              <th style="padding:5px 4px">命中率</th>
+            </tr></thead>
+            <tbody>${rows.length ? rows.map((r) => `<tr style="border-bottom:1px solid #f1f5f9">
+              <td style="padding:5px 4px">${esc(r.country)}</td>
+              <td style="padding:5px 4px;font-weight:600;color:#15803d">${r.done}</td>
+              <td style="padding:5px 4px">${r.done_no_buyer}${r.deferred ? ` <span class="faint">(跳${r.deferred})</span>` : ""}</td>
+              <td style="padding:5px 4px;font-weight:600">${fmtPct(r.hit_rate)}</td>
+            </tr>`).join("") : '<tr><td colspan="4" class="faint" style="padding:8px 4px">暂无数据</td></tr>'}</tbody>
+          </table>
+        </div>`;
+      }
+    } catch (err) {
+      kpiEl.innerHTML = `<div style="color:#b91c1c;padding:10px">加载背调质量监控失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  async function loadResearchAuditSample() {
+    const box = document.getElementById("rqAuditSampleBox");
+    if (!box) return;
+    box.innerHTML = '<div class="faint" style="padding:10px">正在分层抽样 20 家错题复核样本…</div>';
+    try {
+      const data = await apiJson(`/api/discovery/research-quality/audit-sample?days=${encodeURIComponent(state.rqDays)}&per_bucket=5`);
+      const items = data.items || [];
+      const bucketNames = {
+        procurement_done: "采购命中复核",
+        procurement_no_buyer: "漏挖复核 (no_buyer)",
+        newly_promoted: "新晋升防误判",
+        triage_edge: "初筛边界 (uncertain/nonbuyer)",
+      };
+      box.innerHTML = `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px;background:#fff">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <div style="font-weight:600;font-size:13px">周度分层抽检清单（共 ${items.length} 家，近 ${data.window_days} 天）</div>
+          <span class="faint" style="font-size:11px">点击公司直接打开 CRM 档案或潜客详情复核</span>
+        </div>
+        <div style="overflow-x:auto">
+          <table style="width:100%;border-collapse:collapse;font-size:12px">
+            <thead><tr style="border-bottom:1px solid #e2e8f0;text-align:left">
+              <th style="padding:6px 4px">抽检桶</th>
+              <th style="padding:6px 4px">公司 &amp; 国家</th>
+              <th style="padding:6px 4px">渠道</th>
+              <th style="padding:6px 4px">背调摘要</th>
+              <th style="padding:6px 4px">核对重点</th>
+            </tr></thead>
+            <tbody>${items.map((it) => {
+              const linkAttr = it.entity_type === "customer"
+                ? `data-rq-open-customer="${esc(it.entity_id)}"`
+                : `data-rq-open-prospect="${esc(it.entity_id)}"`;
+              return `<tr style="border-bottom:1px solid #f1f5f9">
+                <td style="padding:6px 4px;white-space:nowrap"><b>${esc(bucketNames[it.bucket] || it.bucket)}</b></td>
+                <td style="padding:6px 4px"><a href="#" ${linkAttr} style="font-weight:600">${esc(it.name)}</a> <span class="faint">(${esc(it.country || "-")})</span><div class="faint">${esc(it.domain || "")}</div></td>
+                <td style="padding:6px 4px">${channelBadge(it.channel, it.channel_label)}</td>
+                <td style="padding:6px 4px">${esc(it.summary)}</td>
+                <td style="padding:6px 4px;color:#475569">${esc(it.audit_question)}</td>
+              </tr>`;
+            }).join("")}</tbody>
+          </table>
+        </div>
+      </div>`;
+      box.querySelectorAll("a[data-rq-open-customer]").forEach((a) => {
+        a.addEventListener("click", (e) => { e.preventDefault(); openCustomerById(a.getAttribute("data-rq-open-customer")); });
+      });
+      box.querySelectorAll("a[data-rq-open-prospect]").forEach((a) => {
+        a.addEventListener("click", (e) => { e.preventDefault(); openProspectById(a.getAttribute("data-rq-open-prospect")); });
+      });
+    } catch (err) {
+      box.innerHTML = `<div style="color:#b91c1c;padding:10px">生成抽检清单失败：${esc(err.message)}</div>`;
+    }
+  }
+
   function loadAll() {
     loadGmapsStatus();
     loadLedger();
+    if (state.activeTab === "quality") {
+      loadResearchQuality();
+    }
   }
 
   function ensureMounted() {
